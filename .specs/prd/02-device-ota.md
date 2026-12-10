@@ -194,7 +194,7 @@ The desired state of `01-fleet-service.md` gains: the features the operator adde
 
 Constraint: what may talk to what.
 
-Constraint: messages between the host agent and the QM agent are uProtocol messages over Zenoh, on a local socket shared into QM. Messages between an enrolled device and the fleet service are uProtocol messages over MQTT 5, through the broker. The device agents are written in Rust.
+Constraint: messages between the host agent and the QM agent are uProtocol messages over Zenoh, on a local socket shared into QM. Messages between an enrolled device and the fleet service are uProtocol messages over MQTT 5, through the broker. The device agents are written in Rust, as everything that runs on a device is; C or C++ is the fallback only where Rust cannot do the job. The fleet service's side is Go, in the module `github.com/txsvc/fleetctl`.
 
 Constraint: the QM agent holds the device's only connection to the fleet service and the broker. Before enrollment it speaks HTTPS to the fleet service's two enrollment endpoints, and to nothing else there. Nothing it receives from the cloud is passed to the host agent unchecked.
 

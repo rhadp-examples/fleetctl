@@ -20,6 +20,16 @@ these steps skips step 1.
 Read only files tracked by git (`git ls-files`): what `.gitignore` excludes is
 private notes and local secrets, not project material.
 
+## Languages
+
+- **Cloud and offboard components** (the fleet service `fleetd`, the CLI
+  `fleetctl`, anything else that does not run on a device) are written in Go.
+  The Go module is `github.com/txsvc/fleetctl`.
+- **Onboard components** (everything that runs on an AutoSD device, in the
+  host or in QM) are written in Rust. C or C++ is the fallback, only where
+  Rust cannot do the job, for example a library with no usable Rust binding;
+  say why in the change that introduces it.
+
 ## Quality Commands
 
 None are defined yet.
