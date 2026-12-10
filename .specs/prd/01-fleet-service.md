@@ -46,11 +46,11 @@ How the operator brings the fleet service up and keeps it running.
 
 The fleet service is `fleetd` (new), one process with its database in one file.
 
-Locally, `make cloud-up` starts it on a developer machine, Linux or macOS. On its first run it does apikit's first start with the email in `ADMIN_EMAIL`, moves the admin token to `.fleetd/admin-token` (mode 0600), creates the fleet service's certificate authority and a server certificate for `localhost` and the machine's addresses under `.fleetd/`, then starts serving HTTPS on port 8443. It prints, as JSON, the endpoint URL, the path of the admin token and the path of the CA certificate. Later runs start serving at once and print the same. `make cloud-down` stops it and keeps `.fleetd/`.
+Locally, `make cloud-up` starts it on a developer machine, Linux or macOS. On its first run it does apikit's first start with the email in `ADMIN_EMAIL`, moves the admin token to `.fleetd/admin-token` (mode 0600), creates the fleet service's certificate authority and a server certificate for `localhost` and the machine's addresses under `.fleetd/`, then starts `fleetd` and, in front of it, a TLS proxy that serves HTTPS on port 8443. It prints, as JSON, the endpoint URL, the path of the admin token and the path of the CA certificate. Later runs start serving at once and print the same. `make cloud-down` stops it and keeps `.fleetd/`.
 
 On OpenShift, the operator runs `oc apply -k` on the repository's Kustomize manifests (new) for a namespace. A one-time Job does the first start with the email from the manifests' configuration and stores the admin token in the Secret `fleetd-admin-token`; the fleet service then starts and reports ready within 120 s of the apply. The certificate authority, the fleet service's server certificate and their renewal are cert-manager resources in the same manifests; the fleet service is reached through a TLS route that presents that server certificate. The fleet service's image is built and pushed with `make images` to `$(REGISTRY)/$(NAMESPACE)`, `REGISTRY` being `quay.io` unless set.
 
-Constraint: TLS everywhere. The fleet service serves HTTPS only, locally too, with a certificate under its own CA; `fleetctl` and MCP clients are given the CA certificate (`--ca-file`, `FLEETCTL_CA_FILE`, or `ca_file` in the configuration file).
+Constraint: TLS everywhere. The fleet service is reached over HTTPS only, locally too, with a certificate under its own CA. apikit's server speaks plain HTTP, so `fleetd` listens only on the loopback address locally and only inside its pod on OpenShift, and TLS ends in front of it: at the proxy `make cloud-up` starts, and at the route on OpenShift. A request that reaches port 8443 without TLS is refused. `fleetctl` and MCP clients are given the CA certificate (`--ca-file`, `FLEETCTL_CA_FILE`, or `ca_file` in the configuration file).
 
 Constraint: the fleet service runs under OpenShift's default `restricted-v2` security context: an arbitrary non-root user, no added capabilities, no host access.
 
@@ -94,7 +94,7 @@ Who may act, and the record of what they did.
 
 Callers identify themselves with one of apikit's bearer credentials. The admin token may do everything. A person runs `fleetctl login --provider github` and acts with the API key it stores; an API key may do everything. Any GitHub user may log in, and the first to do so becomes an admin; a user an admin has blocked is refused with 403. An AI agent acts with a personal access token, which may do only what its permissions say.
 
-An admin creates a user with no identity provider (`fleetctl admin users create --username <name> --email <email>`), and creates a personal access token for any user (`fleetctl admin tokens create --user <id> --name <n> --permissions <list> [--expires <days>]`); the token is shown once. A user creates tokens of their own with `fleetctl tokens create`. So the whole of this PRD works with the admin token alone and no GitHub application.
+An admin creates a user with no identity provider (`fleetctl admin users create --username <name> --email <email>`), and creates a personal access token for any user (`fleetctl admin tokens create <user> --name <n> --permissions <list> [--expires 0|30|60|90]`); the token is shown once. A user creates tokens of their own with `fleetctl tokens create`. So the whole of this PRD works with the admin token alone and no GitHub application.
 
 The fleet service registers these permissions, each with `read` and `write`: `device_types`, `fleets`, `releases`, `devices`, `enrollments`; and `audit:read`. `02-device-ota.md` and `03-device-metrics.md` add theirs.
 
@@ -163,7 +163,7 @@ Failures: a call without a credential or with an unknown one is refused with HTT
 7. **How does an AI agent get a token with no GitHub application?** An admin creates a user without an identity provider and a personal access token for it. Where apikit cannot do that today, it is a change to apikit. Why: The person's decision.
 8. **How does the fleet service come up the first time?** A bootstrap step: `make cloud-up` does it locally and leaves the admin token in a file, a one-time Job does it on OpenShift and leaves it in a Secret. Why: The person's decision; apikit's first start exits without serving.
 9. **Where does the fleet service run?** As one process on a developer machine and on OpenShift from Kustomize manifests. Why: The person's decision; local devices need a local fleet service.
-10. **How are connections secured?** TLS everywhere under the fleet service's own CA, locally too; on OpenShift cert-manager manages the CA and the certificates. Why: The person's decision.
+10. **How are connections secured?** TLS everywhere under the fleet service's own CA, locally too; on OpenShift cert-manager manages the CA and the certificates. apikit's server stays plain HTTP, so TLS ends in front of `fleetd`, at a local proxy and at the route. Why: The person's decisions, here and for apikit.
 11. **What is the CLI called, and the server?** `fleetctl` and `fleetd`. Why: The person's decision.
 12. **Where is the MCP server reached, and how are actions exposed?** At `/mcp` on the fleet service, over streamable HTTP, with the REST API's bearer credentials; one typed tool per action, named as the `fleetctl` command; no stdio server in `fleetctl`. Why: The person's decision; one place to authenticate and audit.
 13. **Do long-running commands wait?** Not by default; `--wait <seconds>` (at most 3600) and the tools' `wait_seconds` (at most 300) block until every device concerned reaches a resting state. Why: The person's decision; an agent should not have to write a polling loop, and an MCP call should not outlive a client's timeout.
@@ -186,7 +186,7 @@ Failures: a call without a credential or with an unknown one is refused with HTT
 
 ## Dependencies
 
-- github.com/txsvc/apikit: the server, credentials, permissions and CLI command tree. Read at commit 8a6c265 (2026-10-15); it has no release tag. This PRD needs two things of it that were not found: an admin creating a user with no identity provider, and an admin creating a personal access token for another user.
+- github.com/txsvc/apikit: the server, credentials, permissions and CLI command tree. Read at commit 8a6c265 (2026-10-15); it has no release tag. This PRD needs four changes to it, specified in apikit's `docs/prd/02-support-service-accounts-in-consuming-projects.md` (github.com/txsvc/apikit/pull/57) and not yet implemented: an admin creating a user with no identity provider, an admin creating a personal access token for another user, the permission checks exported from the root package, and a CA file setting in the CLI. The part `fleet_service_core` cannot be implemented before them.
 - An OpenShift cluster with cert-manager installed, and a persistent volume for the fleet service's database.
 - A remote container registry (`quay.io` by default) that holds the fleet service's image.
 - A GitHub OAuth application: needed only for `fleetctl login`.
@@ -199,9 +199,9 @@ Read in `docs/generated/apikit.txt`, `docs/custom-cli.md`, `docs/cli.md` and `do
 
 Status: **verified**
 
-### apikit: what this PRD needs and was not read or not found
+### apikit: what this PRD needs and is not there yet
 
-Not found: a way for an admin to create a user without `--provider` and `--provider-id`, and a call that creates a personal access token for another user (the client has `ListUserTokens` and `RevokeUserToken` only). Not read: how a handler outside the module checks a permission (`RequirePermission` is in `internal/auth`); whether the CLI prints `error_type` in its error envelope; whether the server can serve HTTPS with a given certificate and the CLI client can be given a CA or its own HTTP client; whether a request can run longer than the 30 s default, as `--wait` needs.
+Read in `internal/handlers/users.go`, `internal/handlers/pat.go`, `internal/auth/auth.go`, `internal/cli/user.go`, `internal/cli/output.go`, `internal/cli/root.go` and `server.go` at commit 8a6c265. Not there: creating a user without `provider` and `provider_id` (both are required, and `NOT NULL` in the database); an endpoint, command or client call that creates a personal access token for another user; `RequirePermission`, `RequireAdmin` and `RequireOwnerOrAdmin` outside `internal/auth`; a CA setting in the CLI. All four are specified in apikit's `docs/prd/02-support-service-accounts-in-consuming-projects.md`. The server has no TLS and will not get any, so TLS ends in front of `fleetd`. Already there: the CLI prints `error_type` in its error envelope, and `DoRequest` applies its 30 s timeout only when the context has no deadline, so `--wait` can run longer. A token's expiry is 0, 30, 60 or 90 days.
 
 Status: **NOT FOUND**
 
