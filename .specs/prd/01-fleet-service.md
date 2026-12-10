@@ -94,13 +94,13 @@ Who may act, and the record of what they did.
 
 Callers identify themselves with one of apikit's bearer credentials. The admin token may do everything. A person runs `fleetctl login --provider github` and acts with the API key it stores; an API key may do everything. Any GitHub user may log in, and the first to do so becomes an admin; a user an admin has blocked is refused with 403. An AI agent acts with a personal access token, which may do only what its permissions say.
 
-An admin creates a user with no identity provider (`fleetctl admin users create --username <name> --email <email>`), and creates a personal access token for any user (`fleetctl admin tokens create <user> --name <n> --permissions <list> [--expires 0|30|60|90]`); the token is shown once. A user creates tokens of their own with `fleetctl tokens create`. So the whole of this PRD works with the admin token alone and no GitHub application.
+An admin creates a user with no identity provider (`fleetctl admin users create --username <name> --email <email>`), and creates a personal access token for such a user (`fleetctl admin tokens create <user> --name <n> --permissions <list> [--expires 0|30|60|90]`); the token is shown once. A user who logged in through GitHub creates tokens of their own with `fleetctl tokens create`, and an admin cannot create one for them. So the whole of this PRD works with the admin token alone and no GitHub application.
 
 The fleet service registers these permissions, each with `read` and `write`: `device_types`, `fleets`, `releases`, `devices`, `enrollments`; and `audit:read`. `02-device-ota.md` and `03-device-metrics.md` add theirs.
 
 Every change an operator makes records an audit entry: the time, the user (or `admin-token`), the credential's kind and id, the action, the resource and the request id. What a device does (an enrollment request, a report) is not an operator's change and is not recorded. Reads are not recorded. `fleetctl audit list [--since <time>] [--user <id>] [--resource <kind>/<name>]` prints the entries, newest first, at most 1000 per call. An entry is deleted 90 days after it was made.
 
-Failures: `--permissions` naming a permission that is not registered is refused with 400 `invalid-request` naming it. `admin users create` and `admin tokens create` from a credential that is not admin are refused with 403 `forbidden`. A token past its expiry is refused with 401 `unauthenticated`. `fleetctl login` against a fleet service with no identity provider configured exits 1 with `error_type` `no-provider`.
+Failures: `--permissions` naming a permission that is not registered is refused with 400 `invalid-request` naming it. `admin users create` and `admin tokens create` from a credential that is not admin are refused with 403 `forbidden`. `admin tokens create` for a user who logged in through GitHub is refused with 409 `tokens can be created only for local users`, and no token is created. A token past its expiry is refused with 401 `unauthenticated`. `fleetctl login` against a fleet service with no identity provider configured exits 1 with `error_type` `no-provider`.
 
 ### Device types, fleets, releases and desired state
 
@@ -186,7 +186,7 @@ Failures: a call without a credential or with an unknown one is refused with HTT
 
 ## Dependencies
 
-- github.com/txsvc/apikit: the server, credentials, permissions and CLI command tree. Read at commit 8a6c265 (2026-10-15); it has no release tag. This PRD needs four changes to it, specified in apikit's `docs/prd/02-support-service-accounts-in-consuming-projects.md` (github.com/txsvc/apikit/pull/57) and not yet implemented: an admin creating a user with no identity provider, an admin creating a personal access token for another user, the permission checks exported from the root package, and a CA file setting in the CLI. The part `fleet_service_core` cannot be implemented before them.
+- github.com/txsvc/apikit: the server, credentials, permissions and CLI command tree. Read at commit 8a6c265 (2026-10-15); it has no release tag. This PRD needs four changes to it, specified in apikit's `docs/prd/02-support-service-accounts-in-consuming-projects.md` (github.com/txsvc/apikit/pull/57, narrowed by pull/58) and not yet implemented: an admin creating a user with no identity provider (a local user), an admin creating a personal access token for a local user, the permission checks exported from the root package, and a CA file setting in the CLI. The part `fleet_service_core` cannot be implemented before them.
 - An OpenShift cluster with cert-manager installed, and a persistent volume for the fleet service's database.
 - A remote container registry (`quay.io` by default) that holds the fleet service's image.
 - A GitHub OAuth application: needed only for `fleetctl login`.
@@ -201,15 +201,15 @@ Status: **verified**
 
 ### apikit: what this PRD needs and is not there yet
 
-Read in `internal/handlers/users.go`, `internal/handlers/pat.go`, `internal/auth/auth.go`, `internal/cli/user.go`, `internal/cli/output.go`, `internal/cli/root.go` and `server.go` at commit 8a6c265. Not there: creating a user without `provider` and `provider_id` (both are required, and `NOT NULL` in the database); an endpoint, command or client call that creates a personal access token for another user; `RequirePermission`, `RequireAdmin` and `RequireOwnerOrAdmin` outside `internal/auth`; a CA setting in the CLI. All four are specified in apikit's `docs/prd/02-support-service-accounts-in-consuming-projects.md`. The server has no TLS and will not get any, so TLS ends in front of `fleetd`. Already there: the CLI prints `error_type` in its error envelope, and `DoRequest` applies its 30 s timeout only when the context has no deadline, so `--wait` can run longer. A token's expiry is 0, 30, 60 or 90 days.
+Read in `internal/handlers/users.go`, `internal/handlers/pat.go`, `internal/auth/auth.go`, `internal/cli/user.go`, `internal/cli/output.go`, `internal/cli/root.go` and `server.go` at commit 8a6c265. Not there: creating a user without `provider` and `provider_id` (both are required, and `NOT NULL` in the database); an endpoint, command or client call that creates a personal access token for another user (the apikit PRD allows it for local users only); `RequirePermission`, `RequireAdmin` and `RequireOwnerOrAdmin` outside `internal/auth`; a CA setting in the CLI. All four are specified in apikit's `docs/prd/02-support-service-accounts-in-consuming-projects.md`. The server has no TLS and will not get any, so TLS ends in front of `fleetd`. Already there: the CLI prints `error_type` in its error envelope, and `DoRequest` applies its 30 s timeout only when the context has no deadline, so `--wait` can run longer. A token's expiry is 0, 30, 60 or 90 days.
 
 Status: **NOT FOUND**
 
 ### github.com/modelcontextprotocol/go-sdk v1.9.1
 
-The version is the latest on the Go module proxy (2026-12-07). Assumed: a server with typed tools, served over streamable HTTP as an `http.Handler` that can be mounted on Echo, with access to the request's `Authorization` header. Signatures not read.
+Read in the package `mcp` of the repository at tag v1.9.1 (commit 028bb33, 2026-12-07): `shared.go`, `streamable.go` and `go doc`. `NewServer(impl *Implementation, options *ServerOptions) *Server` with `Implementation{Name, Title, ...}`; `AddTool[In, Out any](s *Server, t *Tool, h ToolHandlerFor[In, Out])` with `ToolHandlerFor[In, Out any] func(context.Context, *CallToolRequest, In) (*CallToolResult, Out, error)`; `CallToolRequest = ServerRequest[*CallToolParamsRaw]`, and `ServerRequest` has `Extra *RequestExtra` with `Header http.Header`, the HTTP request's headers, so a tool sees the caller's `Authorization` header. `NewStreamableHTTPHandler(getServer func(*http.Request) *Server, opts *StreamableHTTPOptions) *StreamableHTTPHandler` has `ServeHTTP(http.ResponseWriter, *http.Request)`, so it mounts on Echo as an `http.Handler`; `StreamableHTTPOptions` has `Stateless bool` and `JSONResponse bool`. The module requires Go 1.25.0. Not tried: a call through it.
 
-Status: **unverified**
+Status: **verified**
 
 ### cert-manager on OpenShift
 
