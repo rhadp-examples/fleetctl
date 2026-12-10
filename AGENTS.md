@@ -30,6 +30,23 @@ private notes and local secrets, not project material.
   Rust cannot do the job, for example a library with no usable Rust binding;
   say why in the change that introduces it.
 
+## Repository Layout
+
+This is a monorepo: the Go and the Rust components live side by side and are
+equals. Whatever is set up for one (build, tests, lint, CI, documentation)
+is set up for the other.
+
+- The overall structure follows Go conventions: `go.mod` at the root,
+  one directory per binary under `cmd/`, and packages that are not for
+  import by other projects under `internal/`.
+- The Rust components are one Cargo workspace, with its `Cargo.toml` at the
+  root and one crate per directory under `crates/`.
+- Both toolchains work from the root: `go build ./...` and `cargo build`
+  build everything of their language, and neither needs the other
+  installed.
+- The root `Makefile` is the one entry point for both: each of its targets
+  that builds, tests or lints covers the Go and the Rust components.
+
 ## Quality Commands
 
 None are defined yet.
