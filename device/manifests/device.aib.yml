@@ -16,6 +16,9 @@ name: fleet-device
 content:
   rpms:
     - openssh-server
+    # A QEMU device has no clock that keeps the time: without the time of
+    # day it trusts no certificate.
+    - chrony
   make_dirs:
     - path: /usr/lib/fleet
       parents: true
@@ -44,7 +47,10 @@ content:
       source_path: ../units/fleet-seed.service
     - path: /usr/libexec/fleet/copy-seed
       source_path: ../units/copy-seed.sh
-    # What of the host the QM container is shown.
+    # What of the host the QM container is shown, as QM's launcher reads it:
+    # the directory of the socket the two agents talk over, and the device's
+    # seed, read-only. Nothing else of the host's /run is shared: the
+    # device-state service's socket stays on the host.
     - path: /etc/qmc.conf.d/fleet.conf
       source_path: ../units/qm-fleet.conf
   chmod_files:
@@ -57,6 +63,7 @@ content:
   systemd:
     enabled_services:
       - sshd.service
+      - chronyd.service
       - device-state.service
       - host-agent.service
       - fleet-device-id.service
@@ -88,6 +95,13 @@ qm:
         source_path: ../units/qm-agent.container
       - path: /etc/ticker/config.toml
         source_path: ../units/ticker-config.toml
+
+image:
+  # QM's SELinux policy lets a container of QM reach the host through
+  # programs and sockets of its own types only, which a manifest cannot give
+  # the host agent and the seed. Until the image carries a policy for them it
+  # logs what the policy would deny and denies nothing.
+  selinux_mode: permissive
 
 auth:
   # A development image: root logs in on the serial console and over SSH

@@ -2,6 +2,7 @@ package devkit_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path"
 	"path/filepath"
@@ -26,6 +27,9 @@ type (
 		QM      struct {
 			Content content `yaml:"content"`
 		} `yaml:"qm"`
+		Image struct {
+			SELinuxMode string `yaml:"selinux_mode"`
+		} `yaml:"image"`
 		Auth struct {
 			RootPassword string `yaml:"root_password"`
 			SSHDConfig   struct {
@@ -171,7 +175,17 @@ func withoutComments(text string) string {
 
 // qmDropIn returns the drop-in the manifest adds for the QM container, the
 // one file under /etc/qmc.conf.d.
-func qmDropIn(t *testing.T, m manifest) string {
+// qmMount is one mount of the QM container, as QM's launcher reads it from
+// a JSON file under /etc/qmc.conf.d.
+type qmMount struct {
+	Source      string   `json:"source"`
+	Destination string   `json:"destination"`
+	Options     []string `json:"options"`
+}
+
+// qmDropIn returns the mounts of the one file the manifest adds under
+// /etc/qmc.conf.d, which may set nothing else, and the file's text.
+func qmDropIn(t *testing.T, m manifest) ([]qmMount, string) {
 	t.Helper()
 	var at []string
 	for _, f := range m.Content.AddFiles {
@@ -182,7 +196,16 @@ func qmDropIn(t *testing.T, m manifest) string {
 	if len(at) != 1 {
 		t.Fatalf("the manifest adds %d files under /etc/qmc.conf.d, want one: %q", len(at), at)
 	}
-	return read(t, m.Content, at[0])
+	text := read(t, m.Content, at[0])
+	var conf struct {
+		Mounts []qmMount `json:"mounts"`
+	}
+	dec := json.NewDecoder(strings.NewReader(text))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&conf); err != nil {
+		t.Fatalf("%s is not the JSON QM's launcher reads, with mounts and nothing else: %v\n%s", at[0], err, text)
+	}
+	return conf.Mounts, text
 }
 
 func TestManifestRunsDeviceStateAndTheHostAgentAsEnabledHostServices(t *testing.T) {
@@ -325,11 +348,13 @@ var runPath = regexp.MustCompile(`/run(/[A-Za-z0-9._/-]*)?`)
 
 func TestManifestSharesOnlyTheHostLinkDirectoryOfRunIntoQM(t *testing.T) {
 	m, _ := loadManifest(t)
-	dropIn := qmDropIn(t, m)
-	if !slices.Contains(values(dropIn, "Container", "Volume"), "/run/hostlink:/run/hostlink") {
-		t.Errorf("the QM drop-in does not mount /run/hostlink at /run/hostlink: %q", values(dropIn, "Container", "Volume"))
+	mounts, dropIn := qmDropIn(t, m)
+	if !slices.ContainsFunc(mounts, func(mt qmMount) bool {
+		return mt.Source == "/run/hostlink" && mt.Destination == "/run/hostlink"
+	}) {
+		t.Errorf("the QM drop-in does not mount /run/hostlink at /run/hostlink: %+v", mounts)
 	}
-	for _, p := range runPath.FindAllString(withoutComments(dropIn), -1) {
+	for _, p := range runPath.FindAllString(dropIn, -1) {
 		if p != "/run/hostlink" {
 			t.Errorf("the QM drop-in names %s: of the host's /run, QM sees /run/hostlink and nothing else", p)
 		}
@@ -442,7 +467,9 @@ func TestManifestWritesTheMachineIDToTheConsoleAtEveryBoot(t *testing.T) {
 		t.Errorf("%s has no WantedBy, so enabling it starts it at no boot", name)
 	}
 	start := strings.Join(values(unit, "Service", "ExecStart"), "\n")
-	for _, want := range []string{"fleet-device did=", "/etc/machine-id", "/dev/console"} {
+	// The kernel's last console is /dev/console, and on a device that is
+	// not the serial one: the line goes to every console the kernel has.
+	for _, want := range []string{"fleet-device did=", "/etc/machine-id", "/sys/class/tty/console/active"} {
 		if !strings.Contains(start, want) {
 			t.Errorf("%s's ExecStart does not name %s: %q", name, want, start)
 		}
@@ -493,9 +520,11 @@ func TestManifestCopiesTheSeedOnceAndShowsItReadOnlyInQM(t *testing.T) {
 		t.Error("the seed script does not make the seed directory, which QM's mount needs whether or not a seed was given")
 	}
 
-	dropIn := qmDropIn(t, m)
-	if !slices.Contains(values(dropIn, "Container", "Volume"), seedDir+":/etc/fleet/seed:ro") {
-		t.Errorf("the QM drop-in does not show %s read-only at /etc/fleet/seed: %q", seedDir, values(dropIn, "Container", "Volume"))
+	mounts, _ := qmDropIn(t, m)
+	if !slices.ContainsFunc(mounts, func(mt qmMount) bool {
+		return mt.Source == seedDir && mt.Destination == "/etc/fleet/seed" && slices.Contains(mt.Options, "ro")
+	}) {
+		t.Errorf("the QM drop-in does not show %s read-only at /etc/fleet/seed: %+v", seedDir, mounts)
 	}
 	agent := read(t, m.QM.Content, qmQuadletDir+"qm-agent.container")
 	if !slices.Contains(values(agent, "Container", "Volume"), "/etc/fleet/seed:/etc/fleet/seed:ro") {

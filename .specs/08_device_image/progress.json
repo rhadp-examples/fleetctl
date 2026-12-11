@@ -3,7 +3,7 @@
   "spec_id": "08",
   "spec_name": "device_image",
   "schema_version": 3,
-  "updated_at": "2026-12-11T20:53:03Z",
+  "updated_at": "2026-12-11T21:26:51Z",
   "tasks": [
     {
       "id": 1,
@@ -608,7 +608,21 @@
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "tests": [
+            {
+              "test": "./test/e2e:TestOperatorBuildsTheImageAndStartsTwoDevicesThatBootWithTheirSeed",
+              "passed": {
+                "at": "2026-12-11T21:24:44Z",
+                "tree": "a63b1c5d14fc52b9fa2a719a3d907b7c2f6954b0"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

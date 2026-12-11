@@ -59,6 +59,29 @@ Read at aib 1.3.10 and at autosd-example 77bc8fd:
   group whose leader is gone while the file still names it, so that a QEMU
   that outlived its `air` does not keep the device's SSH port.
 
+What the first devices booted from the image showed (2026-12-11, on macOS
+on Apple silicon), and what the image does about it:
+
+- QM is started by its own launcher, `qmc`, which reads JSON from
+  `/etc/qmc.conf.d/*.conf`; there is no Podman container named `qm` on the
+  host. The image's drop-in is JSON with two `mounts`, the seed's with the
+  option `ro`, and a command is run in QM with `qmc exec -- <command>`.
+- QM's SELinux policy lets a container of QM connect to a socket and read a
+  file of the host only when they carry QM's own types (`ipc_var_run_t`,
+  programs of the type `ipc_exec_t`), which a manifest cannot give the host
+  agent, its socket or the seed. The image is built with
+  `image.selinux_mode: permissive`: the policy logs what it would deny and
+  denies nothing. An enforcing image needs a policy module for the host
+  agent and the seed.
+- The kernel's last console, which `/dev/console` is, is the display
+  (`console=ttyAMA0 console=tty0`). The unit that writes `fleet-device
+  did=<machine id>` writes it to every console the kernel lists in
+  `/sys/class/tty/console/active`, so that it reaches the serial log.
+- A QEMU device has no real-time clock the kernel reads: it starts at the
+  time the image was built and trusts no certificate issued after that. The
+  image installs `chrony` and enables `chronyd`, which sets the clock from
+  the public NTP pool a few seconds after the network is up.
+
 ## Consequences
 
 - The builder is called twice, and a first build also builds the build
