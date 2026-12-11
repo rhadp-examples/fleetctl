@@ -22,6 +22,7 @@ import (
 
 	"github.com/txsvc/fleetctl/internal/bootstrap"
 	"github.com/txsvc/fleetctl/internal/fleetd"
+	"github.com/txsvc/fleetctl/internal/kube"
 	"github.com/txsvc/fleetctl/internal/local"
 )
 
@@ -42,6 +43,10 @@ const defaultStateDir = ".fleetd"
 // proxyShutdownTimeout bounds how long the proxy waits for requests in flight
 // when it is stopped.
 const proxyShutdownTimeout = 10 * time.Second
+
+// bootstrapKube is where `fleetd bootstrap` finds the Kubernetes API and its
+// service account: the pod's when zero, which it is outside tests.
+var bootstrapKube kube.Config
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -121,7 +126,7 @@ func serve(args []string, stderr io.Writer) int {
 func bootstrapCmd(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("bootstrap", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	opts := bootstrap.Options{Log: stderr}
+	opts := bootstrap.Options{Kube: bootstrapKube, Log: stderr}
 	fs.StringVar(&opts.DBPath, "db", "", "database file (default $FLEETD_DB, else apikit's database.path)")
 	fs.StringVar(&opts.AdminEmail, "admin-email", "", "the admin's email, for the first start (default $ADMIN_EMAIL)")
 	if code, ok := parse(fs, args, stderr); !ok {
