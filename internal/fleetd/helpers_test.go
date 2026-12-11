@@ -97,6 +97,13 @@ func startServer(t *testing.T, dbPath string, setup ...func(*Server)) *testServe
 // returns the status and the body.
 func do(t *testing.T, method, url, token string, body any) (int, []byte) {
 	t.Helper()
+	status, _, raw := send(t, method, url, token, body)
+	return status, raw
+}
+
+// send is do that also returns the answer's headers.
+func send(t *testing.T, method, url, token string, body any) (int, http.Header, []byte) {
+	t.Helper()
 	var r io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -124,7 +131,7 @@ func do(t *testing.T, method, url, token string, body any) (int, []byte) {
 	if err != nil {
 		t.Fatalf("read body: %v", err)
 	}
-	return resp.StatusCode, raw
+	return resp.StatusCode, resp.Header, raw
 }
 
 // decode parses a JSON body into v.
@@ -195,11 +202,18 @@ func (ts *testServer) mustCreateToken(t *testing.T, userID string, permissions .
 // the database handle, and returns its plaintext.
 func (ts *testServer) mustCreateAPIKey(t *testing.T, userID string) string {
 	t.Helper()
-	key, err := apikit.GenerateAPIKey(ts.srv.DB().SqlDB, userID, 0, ts.srv.Echo().Logger)
+	key, _ := ts.mustCreateAPIKeyWithID(t, userID)
+	return key
+}
+
+// mustCreateAPIKeyWithID is mustCreateAPIKey that also returns the key's id.
+func (ts *testServer) mustCreateAPIKeyWithID(t *testing.T, userID string) (key, keyID string) {
+	t.Helper()
+	res, err := apikit.GenerateAPIKey(ts.srv.DB().SqlDB, userID, 0, ts.srv.Echo().Logger)
 	if err != nil {
 		t.Fatalf("create API key for %s: %v", userID, err)
 	}
-	return key.FullKey
+	return res.FullKey, res.KeyID
 }
 
 // userCount returns how many users the fleet service holds, as the admin sees

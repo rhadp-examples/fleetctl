@@ -15,6 +15,7 @@ import (
 
 	"github.com/labstack/echo/v4"
 	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/audit"
 )
 
 // DefaultAddr is where the fleet service listens when neither Options.Addr
@@ -54,16 +55,20 @@ func (e *BootstrapCompleteError) Unwrap() error { return apikit.ErrBootstrapComp
 
 // Server is the fleet service on its open database.
 type Server struct {
-	api *apikit.Server
-	db  *apikit.DB
-	cfg *apikit.Config
+	api    *apikit.Server
+	db     *apikit.DB
+	cfg    *apikit.Config
+	audit  *auditRecorder
+	purger *purger
 }
 
 // New loads apikit's configuration, opens the database and runs apikit's
 // first start. When that start made the admin token, New returns a
 // *BootstrapCompleteError and no server. Otherwise it returns the fleet
 // service, ready to Start: apikit's REST API under /api/v1 with the fleet's
-// permissions, the probes, and an error_type on every error answer.
+// permissions, the probes, an error_type on every error answer, and the
+// audit log: every change an operator makes is recorded, and GET /api/v1/audit
+// lists the entries.
 func New(opts Options) (*Server, error) {
 	cfg, err := apikit.LoadConfig()
 	if err != nil {
@@ -105,14 +110,24 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string) (*Server, e
 		return nil, err
 	}
 
+	store, err := audit.NewStore(db.SqlDB, time.Now)
+	if err != nil {
+		return nil, err
+	}
+	recorder := &auditRecorder{store: store}
+
 	api := apikit.NewServer(cfg, check)
+	// The audit middleware runs outside the error-type middleware, which
+	// answers returned errors, so that it sees the status that was sent.
+	api.Echo().Use(recorder.middleware())
 	api.Echo().Use(errorTypeMiddleware())
 	if err := api.MountHandlers(db, Permissions()...); err != nil {
 		return nil, fmt.Errorf("mounting handlers: %w", err)
 	}
 	// Routes added after MountHandlers run behind apikit's auth middleware.
 	registerCA(api.APIGroup())
-	return &Server{api: api, db: db, cfg: cfg}, nil
+	registerAudit(api.APIGroup(), store)
+	return &Server{api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store)}, nil
 }
 
 // Bootstrap runs apikit's first start on the database opts names and returns
@@ -140,8 +155,13 @@ func Bootstrap(opts Options) (string, error) {
 }
 
 // Start listens on ListenAddr and serves until Shutdown, SIGTERM or SIGINT.
-// It returns nil after a clean shutdown.
-func (s *Server) Start() error { return s.api.Start() }
+// While it serves, audit entries past the retention are removed at once and
+// every 24 hours. It returns nil after a clean shutdown.
+func (s *Server) Start() error {
+	s.purger.run()
+	defer s.purger.halt()
+	return s.api.Start()
+}
 
 // Addr is the address the server listens on once Start has bound it, and
 // empty before and after.
@@ -152,14 +172,22 @@ func (s *Server) ListenAddr() string {
 	return net.JoinHostPort(s.cfg.Server.Bind, strconv.Itoa(s.cfg.Server.Port))
 }
 
-// Shutdown stops serving, waiting for requests in flight, and closes the
-// database.
+// Shutdown stops the removal of old audit entries and serving, waiting for
+// requests in flight, and closes the database.
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.purger.halt()
 	if err := s.api.Shutdown(ctx); err != nil {
 		return err
 	}
 	return s.db.Close()
 }
+
+// AuditLog is the fleet service's audit log.
+func (s *Server) AuditLog() *audit.Store { return s.audit.store }
+
+// AuditWriteFailures is how many audit entries the fleet service could not
+// write since it was made; each is also logged.
+func (s *Server) AuditWriteFailures() int64 { return s.audit.failures.Load() }
 
 // DB is the fleet service's database.
 func (s *Server) DB() *apikit.DB { return s.db }
