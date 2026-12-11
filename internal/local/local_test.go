@@ -21,8 +21,15 @@ import (
 	"time"
 )
 
-// fleetdBin is the fleetd binary TestMain builds once for every test.
-var fleetdBin string
+// fleetdBin and fleetctlBin are the binaries TestMain builds once for every
+// test.
+var fleetdBin, fleetctlBin string
+
+// fleetctlLDFlags mirror the Makefile's FLEETCTL_LDFLAGS: FLEETCTL_* and
+// ~/.fleetctl hold only in a binary linked with the token prefix fleetctl.
+const fleetctlLDFlags = "-X github.com/txsvc/apikit/internal/cli.TokenPrefix=fleetctl" +
+	" -X github.com/txsvc/apikit/internal/cli.Version=test" +
+	" -X github.com/txsvc/apikit/internal/cli.Build=test"
 
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "fleetd-test-")
@@ -31,13 +38,20 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	fleetdBin = filepath.Join(dir, "fleetd")
-	build := exec.Command(goTool(), "build", "-o", fleetdBin, "github.com/txsvc/fleetctl/cmd/fleetd")
-	build.Stdout = os.Stderr
-	build.Stderr = os.Stderr
-	if err := build.Run(); err != nil {
-		fmt.Fprintln(os.Stderr, "build fleetd:", err)
-		os.RemoveAll(dir)
-		os.Exit(1)
+	fleetctlBin = filepath.Join(dir, "fleetctl")
+	builds := [][]string{
+		{"build", "-o", fleetdBin, "github.com/txsvc/fleetctl/cmd/fleetd"},
+		{"build", "-ldflags", fleetctlLDFlags, "-o", fleetctlBin, "github.com/txsvc/fleetctl/cmd/fleetctl"},
+	}
+	for _, args := range builds {
+		build := exec.Command(goTool(), args...)
+		build.Stdout = os.Stderr
+		build.Stderr = os.Stderr
+		if err := build.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "go %s: %v\n", strings.Join(args, " "), err)
+			os.RemoveAll(dir)
+			os.Exit(1)
+		}
 	}
 	code := m.Run()
 	os.RemoveAll(dir)

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"github.com/txsvc/apikit"
 )
 
 func TestMain(m *testing.M) {
@@ -33,8 +34,9 @@ type testServer struct {
 
 // newTestServer bootstraps a fresh database in a temporary directory, which is
 // also apikit's configuration directory, and starts the fleet service on a free
-// loopback port. The server is stopped when the test ends.
-func newTestServer(t *testing.T) *testServer {
+// loopback port. Each setup runs on the server before it starts, to add test
+// routes. The server is stopped when the test ends.
+func newTestServer(t *testing.T, setup ...func(*Server)) *testServer {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
@@ -44,19 +46,23 @@ func newTestServer(t *testing.T) *testServer {
 	if err != nil {
 		t.Fatalf("Bootstrap: %v", err)
 	}
-	ts := startServer(t, dbPath)
+	ts := startServer(t, dbPath, setup...)
 	ts.adminToken = token
 	return ts
 }
 
 // startServer starts the fleet service on the database at dbPath and a free
-// loopback port, and waits until it listens. stop shuts it down and waits for
-// Start to return; it runs at the end of the test too.
-func startServer(t *testing.T, dbPath string) *testServer {
+// loopback port, and waits until it listens. Each setup runs on the server
+// before it starts. stop shuts it down and waits for Start to return; it runs
+// at the end of the test too.
+func startServer(t *testing.T, dbPath string, setup ...func(*Server)) *testServer {
 	t.Helper()
 	srv, err := New(Options{DBPath: dbPath, Addr: "127.0.0.1:0"})
 	if err != nil {
 		t.Fatalf("New: %v", err)
+	}
+	for _, fn := range setup {
+		fn(srv)
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Start() }()
@@ -183,6 +189,30 @@ func (ts *testServer) mustCreateToken(t *testing.T, userID string, permissions .
 	}
 	decode(t, raw, &tok)
 	return tok.Token
+}
+
+// mustCreateAPIKey gives userID an API key, as apikit's login does, through
+// the database handle, and returns its plaintext.
+func (ts *testServer) mustCreateAPIKey(t *testing.T, userID string) string {
+	t.Helper()
+	key, err := apikit.GenerateAPIKey(ts.srv.DB().SqlDB, userID, 0, ts.srv.Echo().Logger)
+	if err != nil {
+		t.Fatalf("create API key for %s: %v", userID, err)
+	}
+	return key.FullKey
+}
+
+// userCount returns how many users the fleet service holds, as the admin sees
+// it.
+func (ts *testServer) userCount(t *testing.T) int {
+	t.Helper()
+	status, raw := do(t, http.MethodGet, ts.url+"/api/v1/users", ts.adminToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("list users: status %d: %s", status, raw)
+	}
+	var users []json.RawMessage
+	decode(t, raw, &users)
+	return len(users)
 }
 
 // tokenCount returns how many tokens userID holds, as the admin sees it.

@@ -110,6 +110,8 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string) (*Server, e
 	if err := api.MountHandlers(db, Permissions()...); err != nil {
 		return nil, fmt.Errorf("mounting handlers: %w", err)
 	}
+	// Routes added after MountHandlers run behind apikit's auth middleware.
+	registerCA(api.APIGroup())
 	return &Server{api: api, db: db, cfg: cfg}, nil
 }
 
