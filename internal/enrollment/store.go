@@ -9,16 +9,20 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/catalog"
 	"github.com/txsvc/fleetctl/internal/fleets"
 )
 
@@ -45,6 +49,9 @@ const (
 // request beyond them is ErrTooManyPending.
 const MaxPending = 1000
 
+// MaxReasonLength is how many characters the reason of a denial may have.
+const MaxReasonLength = 500
+
 // tokenPrefix starts every plaintext, so that a person or a secret scanner
 // can tell an enrollment token from other secrets.
 const tokenPrefix = "fet_"
@@ -68,11 +75,15 @@ var ErrDIDInUse = errors.New("did in use")
 // enrollment requests are Pending.
 var ErrTooManyPending = errors.New("too many pending enrollment requests")
 
+// ErrInvalidReason is the error of Deny for a reason that is empty or longer
+// than MaxReasonLength characters.
+var ErrInvalidReason = fmt.Errorf("invalid reason: give a reason of 1 to %d characters", MaxReasonLength)
+
 // ErrUnknownToken is the error for an id no enrollment token has.
 var ErrUnknownToken = errors.New("unknown enrollment token")
 
-// ErrInvalidCursor is the error of ListTokens for an after that is not a
-// key of TokenListKey.
+// ErrInvalidCursor is the error of ListTokens and ListRequests for an after
+// that is not a key of their list.
 var ErrInvalidCursor = errors.New("invalid cursor: not a cursor the fleet service issued for this list")
 
 // TokenStateError is the error of RevokeToken for a token that is not
@@ -83,6 +94,16 @@ type TokenStateError struct {
 
 func (e *TokenStateError) Error() string {
 	return fmt.Sprintf("the enrollment token is %s", e.State)
+}
+
+// RequestStateError is the error of a decision on an enrollment request
+// that is not in the state the decision needs: State is the state it is in.
+type RequestStateError struct {
+	State string
+}
+
+func (e *RequestStateError) Error() string {
+	return fmt.Sprintf("the enrollment request is %s", e.State)
 }
 
 // IssuedToken is an enrollment token as its creation answers it: the only
@@ -109,7 +130,8 @@ type Token struct {
 // state, the device type and architecture it named, the reason of its
 // rejection (nil unless it is Rejected), when it was sent and when an
 // operator decided it (nil while it is Pending). CSR is the PEM certificate
-// signing request it carried, which no answer holds.
+// signing request it carried, and Certificate the PEM certificate issued for
+// it once it is Approved; no list answers either.
 type Request struct {
 	DID          string     `json:"did"`
 	State        string     `json:"state"`
@@ -119,22 +141,36 @@ type Request struct {
 	RequestedAt  time.Time  `json:"requested_at"`
 	DecidedAt    *time.Time `json:"decided_at"`
 	CSR          string     `json:"-"`
+	Certificate  string     `json:"-"`
 }
 
 // Store is the enrollment in the fleet service's database.
 type Store struct {
 	db *apikit.DB
+	// fleets is the device store an approved request adds its device to.
+	fleets *fleets.Store
 	// now is the clock that creation times are taken from and that expiries
 	// are measured against.
 	now func() time.Time
+	// signer issues the certificate of an approved request, and signTimeout
+	// is how long an approval waits for it.
+	signer      Signer
+	signTimeout time.Duration
 }
 
 // NewStore returns the enrollment in db, creating its tables when they do not
-// exist. now is the clock creation times are taken from and expiries
-// measured against, nil for time.Now.
-func NewStore(db *apikit.DB, now func() time.Time) (*Store, error) {
+// exist. fl is the device store in the same database, which an approval adds
+// its device to; the store registers with it to remove the enrollment
+// request of a device that is deleted, so that the DID can enroll again. now
+// is the clock creation times are taken from and expiries measured against,
+// nil for time.Now. signer issues the certificates of approved requests, and
+// an approval waits signTimeout for it, DefaultSignTimeout when 0.
+func NewStore(db *apikit.DB, fl *fleets.Store, now func() time.Time, signer Signer, signTimeout time.Duration) (*Store, error) {
 	if now == nil {
 		now = time.Now
+	}
+	if signTimeout <= 0 {
+		signTimeout = DefaultSignTimeout
 	}
 	if _, err := db.SqlDB.Exec(`CREATE TABLE IF NOT EXISTS enrollment_tokens (
 		id         TEXT PRIMARY KEY,
@@ -159,14 +195,22 @@ func NewStore(db *apikit.DB, now func() time.Time) (*Store, error) {
 		token_id     TEXT NOT NULL,
 		reason       TEXT,
 		requested_ns INTEGER NOT NULL,
-		decided_ns   INTEGER
+		decided_ns   INTEGER,
+		certificate  TEXT
 	)`); err != nil {
 		return nil, fmt.Errorf("creating enrollment request table: %w", err)
 	}
 	if _, err := db.SqlDB.Exec(`CREATE INDEX IF NOT EXISTS enrollment_requests_state ON enrollment_requests (state)`); err != nil {
 		return nil, fmt.Errorf("creating enrollment request index: %w", err)
 	}
-	return &Store{db: db, now: now}, nil
+	if _, err := db.SqlDB.Exec(`CREATE INDEX IF NOT EXISTS enrollment_requests_requested ON enrollment_requests (requested_ns, did)`); err != nil {
+		return nil, fmt.Errorf("creating enrollment request index: %w", err)
+	}
+	s := &Store{db: db, fleets: fl, now: now, signer: signer, signTimeout: signTimeout}
+	if fl != nil {
+		fl.OnDeviceDelete(s.deviceDeleted)
+	}
+	return s, nil
 }
 
 // CreateTokens makes count enrollment tokens at the clock's time, each
@@ -213,7 +257,7 @@ func (s *Store) ListTokens(ctx context.Context, after string, limit int) ([]Toke
 	where := ""
 	args := []any{}
 	if after != "" {
-		createdNS, id, err := parseTokenListKey(after)
+		createdNS, id, err := parseListKey(after)
 		if err != nil {
 			return nil, err
 		}
@@ -384,8 +428,266 @@ func (s *Store) Request(ctx context.Context, did string) (Request, error) {
 	return r, nil
 }
 
+// ListRequests returns at most limit enrollment requests newest first, only
+// those in state when it is not empty, starting after the request whose list
+// key, as RequestListKey gives it, is after; an empty after starts at the
+// newest. An after that is not such a key is ErrInvalidCursor.
+func (s *Store) ListRequests(ctx context.Context, state, after string, limit int) ([]Request, error) {
+	var conds []string
+	args := []any{}
+	if state != "" {
+		conds = append(conds, `state = ?`)
+		args = append(args, state)
+	}
+	if after != "" {
+		requestedNS, did, err := parseListKey(after)
+		if err != nil {
+			return nil, err
+		}
+		conds = append(conds, `(requested_ns < ? OR (requested_ns = ? AND did < ?))`)
+		args = append(args, requestedNS, requestedNS, did)
+	}
+	where := ""
+	if len(conds) > 0 {
+		where = `WHERE ` + strings.Join(conds, ` AND `)
+	}
+	args = append(args, limit)
+	rows, err := s.db.SqlDB.QueryContext(ctx,
+		`SELECT `+requestColumns+` FROM enrollment_requests `+where+` ORDER BY requested_ns DESC, did DESC LIMIT ?`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("listing enrollment requests: %w", err)
+	}
+	defer rows.Close()
+	requests := []Request{}
+	for rows.Next() {
+		r, err := scanRequest(rows)
+		if err != nil {
+			return nil, fmt.Errorf("reading enrollment request: %w", err)
+		}
+		requests = append(requests, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("listing enrollment requests: %w", err)
+	}
+	return requests, nil
+}
+
+// Approve approves the Pending enrollment request of did: it has the signer
+// issue the certificate for the request's key, then, in one transaction,
+// adds the device with the request's device type and labels (nil for none),
+// stores the certificate and sets the request Approved at the clock's time.
+// It returns the request as stored.
+//
+// A DID no request has is ErrUnknownRequest; a request that is not Pending
+// a *RequestStateError naming its state; a label that breaks the rule for
+// labels an error of fleets.ErrInvalidDevice naming it; a device type that
+// does not exist catalog.ErrUnknownDeviceType, checked before the signer is
+// asked; a signer that cannot issue, or does not answer within the store's
+// timeout, an error of ErrSignerUnavailable; and a DID a device has already
+// fleets.ErrDeviceExists. Each leaves the request Pending, with no device and
+// no certificate stored.
+func (s *Store) Approve(ctx context.Context, did string, labels map[string]string) (Request, error) {
+	r, err := s.Request(ctx, did)
+	if err != nil {
+		return Request{}, err
+	}
+	if r.State != StatePending {
+		return Request{}, &RequestStateError{State: r.State}
+	}
+	if err := fleets.CheckLabels(labels); err != nil {
+		return Request{}, err
+	}
+	if err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		return catalog.DeviceTypeExists(ctx, tx, r.DeviceType)
+	}); err != nil {
+		return Request{}, err
+	}
+	csr, err := parseCSR(r.CSR)
+	if err != nil {
+		return Request{}, fmt.Errorf("reading the signing request of %s: %w", did, err)
+	}
+	cert, err := s.sign(ctx, csr, did)
+	if err != nil {
+		return Request{}, err
+	}
+
+	var stored Request
+	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := s.inState(ctx, tx, did, StatePending); err != nil {
+			return err
+		}
+		if _, err := s.fleets.AddDeviceIn(ctx, tx, fleets.Device{DID: did, DeviceType: r.DeviceType, Labels: labels}); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE enrollment_requests SET state = ?, reason = NULL, decided_ns = ?, certificate = ? WHERE did = ?`,
+			StateApproved, s.now().UnixNano(), string(cert), did); err != nil {
+			return fmt.Errorf("approving enrollment request %s: %w", did, err)
+		}
+		stored, err = s.requestIn(ctx, tx, did)
+		return err
+	})
+	if err != nil {
+		return Request{}, err
+	}
+	return stored, nil
+}
+
+// Deny rejects the Pending enrollment request of did with reason, 1 to
+// MaxReasonLength characters, at the clock's time, and returns it as
+// stored. It stays Rejected until it is reopened; its token stays used. A
+// DID no request has is ErrUnknownRequest, a request that is not Pending a
+// *RequestStateError naming its state, and a reason that is empty or too
+// long ErrInvalidReason; each changes nothing.
+func (s *Store) Deny(ctx context.Context, did, reason string) (Request, error) {
+	return s.decide(ctx, did, StatePending, func(tx *sql.Tx) error {
+		if reason == "" || utf8.RuneCountInString(reason) > MaxReasonLength {
+			return ErrInvalidReason
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE enrollment_requests SET state = ?, reason = ?, decided_ns = ? WHERE did = ?`,
+			StateRejected, reason, s.now().UnixNano(), did); err != nil {
+			return fmt.Errorf("rejecting enrollment request %s: %w", did, err)
+		}
+		return nil
+	})
+}
+
+// Reopen sets the Rejected enrollment request of did back to Pending, with
+// no reason and no decision, and returns it as stored; the device needs no
+// new token. A DID no request has is ErrUnknownRequest, and a request that
+// is not Rejected a *RequestStateError naming its state; either changes
+// nothing.
+func (s *Store) Reopen(ctx context.Context, did string) (Request, error) {
+	return s.decide(ctx, did, StateRejected, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE enrollment_requests SET state = ?, reason = NULL, decided_ns = NULL WHERE did = ?`,
+			StatePending, did); err != nil {
+			return fmt.Errorf("reopening enrollment request %s: %w", did, err)
+		}
+		return nil
+	})
+}
+
+// decide runs change on the enrollment request of did in one transaction
+// when the request is in state, and returns the request as stored after it.
+// A DID no request has is ErrUnknownRequest, and a request in another state
+// a *RequestStateError; an error of change is returned as it is. Each
+// changes nothing.
+func (s *Store) decide(ctx context.Context, did, state string, change func(tx *sql.Tx) error) (Request, error) {
+	var stored Request
+	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := s.inState(ctx, tx, did, state); err != nil {
+			return err
+		}
+		if err := change(tx); err != nil {
+			return err
+		}
+		var err error
+		stored, err = s.requestIn(ctx, tx, did)
+		return err
+	})
+	if err != nil {
+		return Request{}, err
+	}
+	return stored, nil
+}
+
+// inState returns nil when the enrollment request of did is in state, read
+// in tx; ErrUnknownRequest when there is none, and a *RequestStateError
+// naming its state when it is in another.
+func (s *Store) inState(ctx context.Context, tx *sql.Tx, did, state string) error {
+	r, err := s.requestIn(ctx, tx, did)
+	if err != nil {
+		return err
+	}
+	if r.State != state {
+		return &RequestStateError{State: r.State}
+	}
+	return nil
+}
+
+// requestIn returns the enrollment request of did, read in tx, or
+// ErrUnknownRequest.
+func (s *Store) requestIn(ctx context.Context, tx *sql.Tx, did string) (Request, error) {
+	r, err := scanRequest(tx.QueryRowContext(ctx,
+		`SELECT `+requestColumns+` FROM enrollment_requests WHERE did = ?`, did))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Request{}, ErrUnknownRequest
+	}
+	if err != nil {
+		return Request{}, fmt.Errorf("reading enrollment request %s: %w", did, err)
+	}
+	return r, nil
+}
+
+// sign has the signer issue the certificate of did for csr's key, waiting
+// at most the store's timeout, also for a signer that does not heed its
+// context, and returns it as PEM. A signer that fails, answers no
+// certificate or does not answer in time is an error of
+// ErrSignerUnavailable.
+func (s *Store) sign(ctx context.Context, csr *x509.CertificateRequest, did string) ([]byte, error) {
+	if s.signer == nil {
+		return nil, fmt.Errorf("%w: no signer is configured", ErrSignerUnavailable)
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.signTimeout)
+	defer cancel()
+	type result struct {
+		cert []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		cert, err := s.signer.Sign(ctx, csr, did)
+		done <- result{cert, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, fmt.Errorf("%w: no certificate within %s", ErrSignerUnavailable, s.signTimeout)
+	case r := <-done:
+		switch {
+		case errors.Is(r.err, ErrSignerUnavailable):
+			return nil, r.err
+		case r.err != nil:
+			return nil, fmt.Errorf("%w: %v", ErrSignerUnavailable, r.err)
+		}
+		if block, _ := pem.Decode(r.cert); block == nil || block.Type != "CERTIFICATE" {
+			return nil, fmt.Errorf("%w: the signer answered no PEM certificate", ErrSignerUnavailable)
+		}
+		return r.cert, nil
+	}
+}
+
+// deviceDeleted removes the enrollment request of did, a device deleted in
+// tx, so that the DID can enroll again with a new token.
+func (s *Store) deviceDeleted(ctx context.Context, tx *sql.Tx, did string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM enrollment_requests WHERE did = ?`, did); err != nil {
+		return fmt.Errorf("removing the enrollment request of %s: %w", did, err)
+	}
+	return nil
+}
+
+// parseCSR parses the PEM signing request text, as SubmitRequest stored it.
+func parseCSR(text string) (*x509.CertificateRequest, error) {
+	block, _ := pem.Decode([]byte(text))
+	if block == nil {
+		return nil, errors.New("stored signing request is not PEM")
+	}
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parsing stored signing request: %w", err)
+	}
+	return csr, nil
+}
+
+// RequestListKey is the key the list of enrollment requests is ordered by,
+// newest first, for a cursor to carry: the time of the request and the DID.
+func RequestListKey(r Request) string {
+	return fmt.Sprintf("%020d:%s", r.RequestedAt.UnixNano(), r.DID)
+}
+
 // requestColumns are the columns scanRequest reads, in its order.
-const requestColumns = `did, state, device_type, architecture, reason, requested_ns, decided_ns, csr`
+const requestColumns = `did, state, device_type, architecture, reason, requested_ns, decided_ns, csr, certificate`
 
 // scanRequest reads an enrollment request of requestColumns.
 func scanRequest(row interface{ Scan(...any) error }) (Request, error) {
@@ -394,10 +696,12 @@ func scanRequest(row interface{ Scan(...any) error }) (Request, error) {
 		reason      sql.NullString
 		requestedNS int64
 		decidedNS   sql.NullInt64
+		certificate sql.NullString
 	)
-	if err := row.Scan(&r.DID, &r.State, &r.DeviceType, &r.Architecture, &reason, &requestedNS, &decidedNS, &r.CSR); err != nil {
+	if err := row.Scan(&r.DID, &r.State, &r.DeviceType, &r.Architecture, &reason, &requestedNS, &decidedNS, &r.CSR, &certificate); err != nil {
 		return Request{}, err
 	}
+	r.Certificate = certificate.String
 	r.RequestedAt = time.Unix(0, requestedNS).UTC()
 	if reason.Valid {
 		r.Reason = &reason.String
@@ -415,9 +719,9 @@ func TokenListKey(t Token) string {
 	return fmt.Sprintf("%020d:%s", t.CreatedAt.UnixNano(), t.ID)
 }
 
-// parseTokenListKey splits a key of TokenListKey into its creation time and
-// id.
-func parseTokenListKey(key string) (int64, string, error) {
+// parseListKey splits a key of TokenListKey or RequestListKey into its time
+// and its id or DID.
+func parseListKey(key string) (int64, string, error) {
 	ns, id, ok := strings.Cut(key, ":")
 	createdNS, err := strconv.ParseInt(ns, 10, 64)
 	if !ok || err != nil || id == "" {

@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleetd"
 )
 
@@ -67,6 +68,11 @@ type Config struct {
 	AdminToken string
 	// Now is the clock of the fleet service's enrollment; time.Now when nil.
 	Now func() time.Time
+	// Signer issues the certificates of approved devices; the signer
+	// FLEETD_SIGNER names when nil.
+	Signer enrollment.Signer
+	// SignTimeout is how long an approval waits for the signer; 30 s when 0.
+	SignTimeout time.Duration
 }
 
 // StartWith starts the fleet service as cfg says on a free loopback port: on
@@ -89,7 +95,9 @@ func StartWith(t testing.TB, cfg Config) *Service {
 			t.Fatalf("first start: %v", err)
 		}
 	}
-	srv, err := fleetd.New(fleetd.Options{DBPath: dbPath, Addr: "127.0.0.1:0", Now: cfg.Now})
+	srv, err := fleetd.New(fleetd.Options{
+		DBPath: dbPath, Addr: "127.0.0.1:0", Now: cfg.Now, Signer: cfg.Signer, SignTimeout: cfg.SignTimeout,
+	})
 	if err != nil {
 		t.Fatalf("fleetd.New: %v", err)
 	}

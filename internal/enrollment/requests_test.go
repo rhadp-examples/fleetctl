@@ -139,19 +139,6 @@ func auditEntryCount(t *testing.T, svc *fleetdtest.Service) int {
 	return len(page.Items)
 }
 
-// setRequestState puts the enrollment request of did in state with reason,
-// as an operator's decision would.
-func setRequestState(t *testing.T, svc *fleetdtest.Service, did, state, reason string) {
-	t.Helper()
-	res, err := svc.Server.DB().SqlDB.Exec(`UPDATE enrollment_requests SET state = ?, reason = ? WHERE did = ?`, state, reason, did)
-	if err != nil {
-		t.Fatalf("set request %s %s: %v", did, state, err)
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		t.Fatalf("set request %s %s: %d rows changed, want 1", did, state, n)
-	}
-}
-
 // addPendingRequests puts n pending enrollment requests in the database, for
 // the DIDs didOf(1000000) on.
 func addPendingRequests(t *testing.T, svc *fleetdtest.Service, n int) {
@@ -214,6 +201,10 @@ func TestEnrollmentRequestWithAnUnusedTokenIsPendingAndUsesTheToken(t *testing.T
 	}
 	if req.Reason != nil || req.DecidedAt != nil {
 		t.Errorf("pending request has reason %v and decided_at %v, want neither", req.Reason, req.DecidedAt)
+	}
+	page := listEnrollments(t, svc, "state=Pending")
+	if len(page.Items) != 1 || page.Items[0].DID != did || page.Items[0].State != "Pending" {
+		t.Errorf("pending list %+v, want the request of %s", page.Items, did)
 	}
 }
 
@@ -284,7 +275,7 @@ func TestEnrollmentRequestForADIDInUseIsRefusedAndLeavesTheTokenUnused(t *testin
 	pending, rejected, device := didOf(1), didOf(2), didOf(3)
 	mustEnroll(t, svc, enrollBody(t, createToken(t, svc, "").Token, pending, newDeviceKey(t)))
 	mustEnroll(t, svc, enrollBody(t, createToken(t, svc, "").Token, rejected, newDeviceKey(t)))
-	setRequestState(t, svc, rejected, "Rejected", "not ours")
+	mustDecide(t, svc, rejected, "deny", map[string]any{"reason": "not ours"})
 	if _, err := svc.Server.Fleets().AddDevice(context.Background(), fleets.Device{DID: device, DeviceType: "demo-a"}); err != nil {
 		t.Fatalf("add device: %v", err)
 	}
@@ -342,7 +333,7 @@ func TestRepeatedEnrollmentRequestIsAnsweredWithItsCurrentStateAndStoresNothingN
 		t.Errorf("%d enrollment requests, want 1", n)
 	}
 
-	setRequestState(t, svc, did, "Rejected", "not ours")
+	mustDecide(t, svc, did, "deny", map[string]any{"reason": "not ours"})
 	status, raw := postEnroll(t, svc, body)
 	if status != http.StatusAccepted {
 		t.Fatalf("post after rejection: status %d, want 202: %s", status, raw)
@@ -443,7 +434,7 @@ func TestEnrollmentRequestIsRefusedWhileAThousandArePending(t *testing.T) {
 		t.Errorf("%d enrollment requests after the refusal, want 1000", n)
 	}
 
-	setRequestState(t, svc, didOf(1000000), "Rejected", "too many")
+	mustDecide(t, svc, didOf(1000000), "deny", map[string]any{"reason": "too many"})
 	status, raw = postEnroll(t, svc, body)
 	if status != http.StatusAccepted {
 		t.Fatalf("with 999 pending: status %d, want 202: %s", status, raw)

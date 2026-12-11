@@ -2,9 +2,14 @@ package local
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
@@ -413,5 +418,95 @@ func TestUpServesPlainHTTPOnLoopbackOnly(t *testing.T) {
 	}
 	if checked == 0 {
 		t.Skip("the machine has no non-loopback address")
+	}
+}
+
+// call sends one request with an optional bearer token and JSON body through
+// client, and returns the status and the body.
+func call(t *testing.T, client *http.Client, method, url, token string, body any) (int, []byte) {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, url, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, url, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return resp.StatusCode, raw
+}
+
+func TestUpGivesTheFleetServiceTheCAKeyToSignDeviceCertificates(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	plain, tlsPort := freePort(t), freePort(t)
+
+	stdout, stderr, exit := localUp(t, fleetdEnv("ADMIN_EMAIL="+testAdminEmail), stateDir, plain, tlsPort)
+	if exit != 0 {
+		t.Fatalf("fleetd local up exit = %d; stderr: %s", exit, stderr)
+	}
+	ep := decodeEndpoint(t, stdout)
+	client := httpsClient(t, ep.CAFile)
+	raw, err := os.ReadFile(ep.AdminTokenFile)
+	if err != nil {
+		t.Fatalf("read admin token: %v", err)
+	}
+	admin := strings.TrimSpace(string(raw))
+
+	if status, body := call(t, client, http.MethodPost, ep.EndpointURL+"/api/v1/device-types", admin, map[string]any{
+		"name": "demo-a", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+	}); status != http.StatusCreated {
+		t.Fatalf("create device type: status %d: %s", status, body)
+	}
+	status, body := call(t, client, http.MethodPost, ep.EndpointURL+"/api/v1/enrollment-tokens", admin, map[string]any{})
+	if status != http.StatusCreated {
+		t.Fatalf("create enrollment token: status %d: %s", status, body)
+	}
+	var tokens struct {
+		Items []struct {
+			Token string `json:"token"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(body, &tokens); err != nil || len(tokens.Items) != 1 {
+		t.Fatalf("enrollment tokens %s: %v", body, err)
+	}
+
+	did := strings.Repeat("ab", 16)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: did}}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, body := call(t, client, http.MethodPost, ep.EndpointURL+"/enroll/requests", "", map[string]any{
+		"token": tokens.Items[0].Token, "did": did, "device_type": "demo-a", "architecture": "aarch64",
+		"csr": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})),
+	}); status != http.StatusAccepted {
+		t.Fatalf("enrollment request: status %d: %s", status, body)
+	}
+
+	status, body = call(t, client, http.MethodPost, ep.EndpointURL+"/api/v1/enrollments/"+did+"/approve", admin, nil)
+	if status != http.StatusOK {
+		t.Fatalf("approve: status %d, want 200 with the CA key of the state directory: %s", status, body)
 	}
 }

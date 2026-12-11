@@ -12,9 +12,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/labstack/echo/v4"
+	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
 )
 
@@ -61,11 +63,15 @@ func newDeviceHandlers(store *Store) (*deviceHandlers, error) {
 }
 
 // outcomeAnswer is the answer to a request for the outcome: the DID, the
-// request's state, and the reason when it is Rejected.
+// request's state, the reason when it is Rejected, and the device's
+// certificate and the CA certificates the fleet service trusts when it is
+// Approved, each as PEM.
 type outcomeAnswer struct {
-	DID    string  `json:"did"`
-	State  string  `json:"state"`
-	Reason *string `json:"reason,omitempty"`
+	DID            string  `json:"did"`
+	State          string  `json:"state"`
+	Reason         *string `json:"reason,omitempty"`
+	Certificate    string  `json:"certificate,omitempty"`
+	CACertificates string  `json:"ca_certificates,omitempty"`
 }
 
 // outcome serves GET /enroll/requests/:did for a device, which has no
@@ -73,9 +79,11 @@ type outcomeAnswer struct {
 // time within 300 s of the store's clock, and X-Fleet-Signature, the base64
 // ASN.1 ECDSA signature over the SHA-256 of "GET /enroll/requests/<did>", a
 // line feed and the timestamp, by the key of the DID's stored signing
-// request. It answers 200 with the request's state, and its reason when it
-// is Rejected. Every refusal, an unknown DID included, is the same 401
-// unauthenticated.
+// request. It answers 200 with the request's state, its reason when it is
+// Rejected, and its certificate with the CA certificates of the file
+// FLEETD_CA_CERT_FILE names when it is Approved; 503 unavailable when that
+// file cannot be read. Every refusal, an unknown DID included, is the same
+// 401 unauthenticated.
 func (h *deviceHandlers) outcome(c echo.Context) error {
 	did := c.Param("did")
 	stamp := c.Request().Header.Get(headerTimestamp)
@@ -119,21 +127,64 @@ func (h *deviceHandlers) outcome(c echo.Context) error {
 	}
 
 	answer := outcomeAnswer{DID: req.DID, State: req.State}
-	if req.State == StateRejected {
+	switch req.State {
+	case StateRejected:
 		answer.Reason = req.Reason
+	case StateApproved:
+		bundle, err := caCertificates()
+		if err != nil {
+			logrus.WithFields(logrus.Fields{
+				"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
+				"error":      err.Error(),
+			}).Error("CA certificates not read")
+			return apikit.WriteAPIErrorWithType(c, http.StatusServiceUnavailable,
+				"the CA certificates cannot be read; try again later", errorTypeUnavailable)
+		}
+		answer.Certificate = req.Certificate
+		answer.CACertificates = bundle
 	}
 	return c.JSON(http.StatusOK, answer)
 }
 
+// caCertificates returns every certificate of the file FLEETD_CA_CERT_FILE
+// names, the CAs the fleet service trusts, as PEM, read at each call so that
+// a changed file is answered without a restart. Its error names the setting
+// and why it gave none.
+func caCertificates() (string, error) {
+	path := os.Getenv(CACertFileEnv)
+	if path == "" {
+		return "", fmt.Errorf("%s is not set", CACertFileEnv)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("reading the file %s names: %w", CACertFileEnv, err)
+	}
+	var bundle []byte
+	for {
+		var block *pem.Block
+		block, data = pem.Decode(data)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return "", fmt.Errorf("the file %s names holds a certificate that cannot be parsed: %w", CACertFileEnv, err)
+		}
+		bundle = append(bundle, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: block.Bytes})...)
+	}
+	if len(bundle) == 0 {
+		return "", fmt.Errorf("the file %s names holds no PEM certificate", CACertFileEnv)
+	}
+	return string(bundle), nil
+}
+
 // csrKey returns the ECDSA key of the PEM signing request text.
 func csrKey(text string) (*ecdsa.PublicKey, error) {
-	block, _ := pem.Decode([]byte(text))
-	if block == nil {
-		return nil, errors.New("stored signing request is not PEM")
-	}
-	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	csr, err := parseCSR(text)
 	if err != nil {
-		return nil, fmt.Errorf("parsing stored signing request: %w", err)
+		return nil, err
 	}
 	key, ok := csr.PublicKey.(*ecdsa.PublicKey)
 	if !ok {

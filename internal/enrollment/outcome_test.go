@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"io"
 	"net/http"
@@ -122,4 +123,47 @@ func TestOutcomeIsRefusedAlikeUnlessSignedInTimeByTheRequestsKey(t *testing.T) {
 			t.Errorf("the refusal %q is %q, want the same body as every other %q", name, raw, wrong)
 		}
 	}
+}
+
+// signedOutcome asks for the outcome of did with a request signed by key at
+// the current time, fails the test unless the fleet service answers 200, and
+// returns the answer.
+func signedOutcome(t *testing.T, svc *fleetdtest.Service, key *ecdsa.PrivateKey, did string) map[string]any {
+	t.Helper()
+	status, raw := getOutcome(t, svc, did, signedHeaders(t, key, did, time.Now()))
+	if status != http.StatusOK {
+		t.Fatalf("outcome of %s: status %d, want 200: %s", did, status, raw)
+	}
+	var answer map[string]any
+	fleetdtest.Decode(t, raw, &answer)
+	return answer
+}
+
+func TestOutcomeAnswersEachStateWithTheCertificateOnceApproved(t *testing.T) {
+	did := didOf(1)
+	svc, keys := pendingWithCA(t, nil, did)
+	key := keys[did]
+
+	if got, want := signedOutcome(t, svc, key, did), map[string]any{"did": did, "state": "Pending"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("pending: answered %v, want %v", got, want)
+	}
+
+	mustDecide(t, svc, did, "deny", map[string]any{"reason": "unknown serial"})
+	if got, want := signedOutcome(t, svc, key, did), map[string]any{"did": did, "state": "Rejected", "reason": "unknown serial"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("rejected: answered %v, want %v", got, want)
+	}
+
+	mustDecide(t, svc, did, "reopen", nil)
+	mustDecide(t, svc, did, "approve", nil)
+	answer := signedOutcome(t, svc, key, did)
+	if len(answer) != 4 || answer["did"] != did || answer["state"] != "Approved" {
+		t.Fatalf("approved: answered %v, want did, state Approved, certificate and ca_certificates", answer)
+	}
+	cert, _ := answer["certificate"].(string)
+	bundle, _ := answer["ca_certificates"].(string)
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM([]byte(bundle)) {
+		t.Fatalf("ca_certificates holds no PEM certificate: %q", bundle)
+	}
+	verifyCertificate(t, cert, key, did, roots)
 }

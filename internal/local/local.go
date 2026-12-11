@@ -140,7 +140,7 @@ func Up(ctx context.Context, opts Options) (*Endpoint, error) {
 	}
 
 	serve, err := o.start("fleetd serve", FleetdLogFile, FleetdPIDFile,
-		[]string{"FLEETD_CA_CERT_FILE=" + o.path(CACertFile)},
+		[]string{"FLEETD_CA_CERT_FILE=" + o.path(CACertFile), "FLEETD_CA_KEY_FILE=" + o.path(CAKeyFile)},
 		"serve", "--db", o.path(DBFile), "--addr", loopbackAddr(o.PlainPort))
 	if err != nil {
 		return nil, err

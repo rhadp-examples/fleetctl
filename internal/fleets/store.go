@@ -13,6 +13,7 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/txsvc/apikit"
@@ -70,6 +71,24 @@ type Store struct {
 	// cat is the catalog, whose device types and releases fleets name.
 	cat *catalog.Store
 	now func() time.Time
+
+	// mu guards deleteHooks, what DeleteDevice tells of every device it
+	// removes.
+	mu          sync.RWMutex
+	deleteHooks []DeviceDeleteHook
+}
+
+// DeviceDeleteHook is told, inside the transaction of a deletion, that the
+// device did was removed. Its error undoes the deletion.
+type DeviceDeleteHook func(ctx context.Context, tx *sql.Tx, did string) error
+
+// OnDeviceDelete adds fn to what DeleteDevice tells of every device it
+// removes. The resources kept for a device elsewhere, such as its enrollment
+// request, register here so that they go with it.
+func (s *Store) OnDeviceDelete(fn DeviceDeleteHook) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deleteHooks = append(s.deleteHooks, fn)
 }
 
 // NewStore returns the fleets and the devices in db, creating their tables
@@ -427,6 +446,23 @@ func validDID(did string) bool { return didPattern.MatchString(did) }
 // catalog.ErrUnknownDeviceType; a DID a device has already is
 // ErrDeviceExists. Each adds nothing.
 func (s *Store) AddDevice(ctx context.Context, d Device) (Device, error) {
+	var dev Device
+	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		dev, err = s.AddDeviceIn(ctx, tx, d)
+		return err
+	})
+	if err != nil {
+		return Device{}, err
+	}
+	return dev, nil
+}
+
+// AddDeviceIn adds the device d as AddDevice does, inside tx, so that a
+// caller can add it in one transaction with a change of its own: an
+// approved enrollment request adds its device so. Its errors are those of
+// AddDevice; on one, the caller rolls tx back.
+func (s *Store) AddDeviceIn(ctx context.Context, tx *sql.Tx, d Device) (Device, error) {
 	if !validDID(d.DID) {
 		return Device{}, invalidDevice(fmt.Errorf("invalid did: %q is not 32 lowercase hexadecimal characters", d.DID))
 	}
@@ -434,10 +470,8 @@ func (s *Store) AddDevice(ctx context.Context, d Device) (Device, error) {
 	if labels == nil {
 		labels = map[string]string{}
 	}
-	for _, k := range slices.Sorted(maps.Keys(labels)) {
-		if err := checkPair("labels", k, labels[k]); err != nil {
-			return Device{}, invalidDevice(err)
-		}
+	if err := CheckLabels(labels); err != nil {
+		return Device{}, err
 	}
 	dev := Device{
 		DID:        d.DID,
@@ -460,43 +494,49 @@ func (s *Store) AddDevice(ctx context.Context, d Device) (Device, error) {
 	if err != nil {
 		return Device{}, fmt.Errorf("encoding the desired state of device %s: %w", dev.DID, err)
 	}
-	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := catalog.DeviceTypeExists(ctx, tx, dev.DeviceType); err != nil {
-			return err
-		}
-		change, err := nextChange(ctx, tx)
-		if err != nil {
-			return err
-		}
-		dev.Change = change
-		res, err := tx.ExecContext(ctx,
-			`INSERT INTO devices (did, device_type, labels, state, fleet, override_release, override_update_mode, conditions, desired, last_change, created_ns)
-			 VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?) ON CONFLICT (did) DO NOTHING`,
-			dev.DID, dev.DeviceType, string(labelsJSON), dev.State, string(conditions), string(desired), dev.Change, dev.CreatedAt.UnixNano())
-		if err != nil {
-			return fmt.Errorf("adding device %s: %w", dev.DID, err)
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("adding device %s: %w", dev.DID, err)
-		}
-		if n == 0 {
-			// The transaction is rolled back, and the change number with it.
-			return ErrDeviceExists
-		}
-		if err := workOutDevice(ctx, tx, change, dev.DID); err != nil {
-			return err
-		}
-		dev, err = scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, dev.DID))
-		if err != nil {
-			return fmt.Errorf("reading device %s: %w", dev.DID, err)
-		}
-		return nil
-	})
+	if err := catalog.DeviceTypeExists(ctx, tx, dev.DeviceType); err != nil {
+		return Device{}, err
+	}
+	change, err := nextChange(ctx, tx)
 	if err != nil {
 		return Device{}, err
 	}
-	return dev, nil
+	dev.Change = change
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO devices (did, device_type, labels, state, fleet, override_release, override_update_mode, conditions, desired, last_change, created_ns)
+		 VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?) ON CONFLICT (did) DO NOTHING`,
+		dev.DID, dev.DeviceType, string(labelsJSON), dev.State, string(conditions), string(desired), dev.Change, dev.CreatedAt.UnixNano())
+	if err != nil {
+		return Device{}, fmt.Errorf("adding device %s: %w", dev.DID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return Device{}, fmt.Errorf("adding device %s: %w", dev.DID, err)
+	}
+	if n == 0 {
+		// The caller rolls the transaction back, and the change number with it.
+		return Device{}, ErrDeviceExists
+	}
+	if err := workOutDevice(ctx, tx, change, dev.DID); err != nil {
+		return Device{}, err
+	}
+	stored, err := scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, dev.DID))
+	if err != nil {
+		return Device{}, fmt.Errorf("reading device %s: %w", dev.DID, err)
+	}
+	return stored, nil
+}
+
+// CheckLabels returns nil when labels may be a device's labels: each key and
+// each value 1 to 63 characters. Its error, of ErrInvalidDevice, names the
+// field labels and the first key, in sorted order, that breaks the rule.
+func CheckLabels(labels map[string]string) error {
+	for _, k := range slices.Sorted(maps.Keys(labels)) {
+		if err := checkPair("labels", k, labels[k]); err != nil {
+			return invalidDevice(err)
+		}
+	}
+	return nil
 }
 
 // Device returns the device did, or ErrUnknownDevice.
@@ -595,21 +635,33 @@ func (s *Store) ClearOverride(ctx context.Context, did string) (Device, error) {
 	})
 }
 
-// DeleteDevice removes the device did. A device that does not exist is
+// DeleteDevice removes the device did, and tells every hook registered with
+// OnDeviceDelete in the same transaction; the error of one undoes the
+// deletion and is returned. A device that does not exist is
 // ErrUnknownDevice.
 func (s *Store) DeleteDevice(ctx context.Context, did string) error {
-	res, err := s.db.SqlDB.ExecContext(ctx, `DELETE FROM devices WHERE did = ?`, did)
-	if err != nil {
-		return fmt.Errorf("deleting device %s: %w", did, err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("deleting device %s: %w", did, err)
-	}
-	if n == 0 {
-		return ErrUnknownDevice
-	}
-	return nil
+	s.mu.RLock()
+	hooks := slices.Clone(s.deleteHooks)
+	s.mu.RUnlock()
+	return s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM devices WHERE did = ?`, did)
+		if err != nil {
+			return fmt.Errorf("deleting device %s: %w", did, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("deleting device %s: %w", did, err)
+		}
+		if n == 0 {
+			return ErrUnknownDevice
+		}
+		for _, fn := range hooks {
+			if err := fn(ctx, tx, did); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // changeDevice reads the device did in one transaction, lets change alter its
