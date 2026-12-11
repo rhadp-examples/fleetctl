@@ -1,0 +1,469 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "08",
+  "spec_name": "device_image",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Building the device image",
+      "rationale": "One command, and nothing installed but Podman, has to give a bootable device; a build that cannot run must say why and leave nothing behind.",
+      "system": "devkit",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "event_driven",
+          "condition": "`make image DEVICE_TYPE=<type>` is run where the builder can run",
+          "action": "run the builder once as `<builder> -d build --target qemu device/manifests/device.aib.yml images/<type>-<arch>.qcow2`, with the device type passed to the manifest as the variable `device_type`, and with the four device programs built for Linux on the machine's architecture",
+          "contract": "exit code 0; the last line of stdout is the image's path, `images/<type>-<arch>.qcow2`, where <arch> is `aarch64` or `x86_64` as the machine is; everything the builder prints goes to stderr",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a temporary working directory holding device/manifests/device.aib.yml",
+              "a `podman` stand-in on PATH that answers `podman machine inspect` as a running rootful machine and builds nothing"
+            ],
+            "pseudocode": "in internal/devkit/image_test.go (new): build cmd/devkit; run `devkit image --device-type demo-a` with DEVKIT_BUILDER set to a script that records its arguments and creates its last argument; assert exit 0, one builder call with the arguments of the contract, stdout's last line == 'images/demo-a-<arch>.qcow2' and that file exists; and assert `make -n image DEVICE_TYPE=demo-a` names `devkit image`"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "ubiquitous",
+          "action": "for any two device types, call the builder with arguments that differ in the device type and the image's name only",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/devkit/image_test.go: a = the builder call for 'demo-a', b = the one for 'demo-b'; replace 'demo-b' by 'demo-a' in b; assert a == b"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "unwanted",
+          "condition": "`podman` is not on PATH, or the machine is macOS and no rootful Podman machine is running, or the command runs inside a container",
+          "action": "refuse to build",
+          "contract": "exit code 1; stderr is `devkit: missing-tool: ...` naming podman, `devkit: no-rootful-podman: ...` or `devkit: inside-container: ...`; the builder is not called and no file is written under `images/`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/devkit/image_test.go, a table over {PATH without podman, a podman stand-in whose `machine inspect` reports rootful false, one that reports no running machine, the container marker file present}: run `devkit image --device-type demo-a`; assert exit 1, the type on stderr, no builder call and an empty images/"
+          }
+        },
+        {
+          "id": "REQ-1.4",
+          "pattern": "unwanted",
+          "condition": "the builder exits non-zero",
+          "action": "delete what the build wrote and report the failure",
+          "contract": "exit code 1; stderr ends with `devkit: build-failed: ...` after the builder's own output; no file for that device type is left under `images/`, an image of an earlier successful build included",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/devkit/image_test.go: DEVKIT_BUILDER is a script that writes half an image to its last argument and exits 3; assert exit 1, 'build-failed' on stderr and that images/ holds no demo-a file"
+          }
+        },
+        {
+          "id": "REQ-1.5",
+          "pattern": "unwanted",
+          "condition": "`DEVICE_TYPE` is not given, or is not a name of the catalog (1 to 63 characters of a-z, 0-9, `.`, `_` and `-`, starting with a letter or a digit)",
+          "action": "refuse the call",
+          "contract": "exit code 2; stderr is `devkit: invalid-device-type: ...`; nothing is run",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/devkit/image_test.go, a table over {'', 'Demo', '-a', 'a b', 64 characters}: assert exit 2 and 'invalid-device-type'; and that 'demo-a', 'a' and 63 characters are accepted"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "What the device image holds",
+      "rationale": "The partition split, the shared socket and the device type have to be in the image as the later packages assume them; what can be read from the repository's files is checked without building.",
+      "system": "device image",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "ubiquitous",
+          "action": "run `device-state serve` and `host-agent` on the host as the systemd services `device-state.service` and `host-agent.service`, enabled at boot, with the shared socket at `/run/hostlink/hostlink.sock` and the device-state socket at `/run/device-state/device-state.sock`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/devkit/manifest_test.go (new): parse device/manifests/device.aib.yml and the unit files it adds; assert content.add_files holds both binaries under /usr/bin and both units, that each unit's ExecStart names its program and that both are enabled"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "ubiquitous",
+          "action": "hold `ticker` and `qm-agent` in the QM partition as container images of the manifest's `qm.content.container_images`, each started by a quadlet unit of `qm.content.add_files`, `ticker` with the config `/etc/ticker/config.toml` and the health check `ticker health`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/devkit/manifest_test.go: assert qm.content.container_images names ticker and qm-agent, qm.content.add_files holds ticker.container and qm-agent.container under /etc/containers/systemd, ticker's unit has HealthCmd 'ticker health' and mounts its config, and the host's content holds neither"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "ubiquitous",
+          "action": "share `/run/hostlink` of the host into QM through a drop-in under `/etc/qmc.conf.d`, and nothing else of the host's `/run`: the device-state socket stays on the host",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/devkit/manifest_test.go: read the qmc drop-in the manifest adds; assert it mounts /run/hostlink at /run/hostlink and names no other path under /run; and assert qm-agent.container mounts /run/hostlink and /etc/fleet/seed and no other host path"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "ubiquitous",
+          "action": "carry the device type twice, as the image label `device.type=<type>` and as the one line of `/usr/lib/fleet/device-type`, both from the variable `device_type`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/devkit/manifest_test.go: assert the manifest sets the label device.type and the content of /usr/lib/fleet/device-type from the variable device_type, and names no device type literally"
+          }
+        },
+        {
+          "id": "REQ-2.5",
+          "pattern": "ubiquitous",
+          "action": "allow a root login with one fixed password on the serial console and over SSH, the password being the one `docs/device.md` documents",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/devkit/manifest_test.go: p = auth.root_password of the manifest; assert docs/device.md contains p in its section on logging in, and that the manifest enables sshd with root login"
+          }
+        },
+        {
+          "id": "REQ-2.6",
+          "pattern": "event_driven",
+          "condition": "the device boots",
+          "action": "write the line `fleet-device did=<machine id>` to the serial console, the machine id being the one systemd made at the first boot of this disk",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/devkit/manifest_test.go: assert the manifest adds no /etc/machine-id, and adds an enabled unit that runs after systemd-machine-id-commit, reads /etc/machine-id and writes the line to /dev/console; the booted behaviour is PATH-1's"
+          }
+        },
+        {
+          "id": "REQ-2.7",
+          "pattern": "event_driven",
+          "condition": "the device boots with a shared directory that holds `endpoint`, `ca.crt` and `token`",
+          "action": "copy the three files to `/var/lib/fleet/seed` on the host, once, and show that directory read-only in QM at `/etc/fleet/seed`",
+          "check": {
+            "same_as": "PATH-1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "The images a release names",
+      "rationale": "A release names an OS image digest and app images by digest; the command that builds and pushes them has to print exactly what `fleetctl release create` takes.",
+      "system": "devkit",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "event_driven",
+          "condition": "`make device-images DEVICE_TYPE=<type> VERSION=<v> NAMESPACE=<ns>` is run",
+          "action": "build the OS image as a bootc container image `<registry>/<ns>/<type>-os:<v>` with the labels `device.type=<type>` and `version=<v>`, build `<registry>/<ns>/ticker:<v>`, push both, and print one JSON object",
+          "contract": "exit code 0; stdout is one JSON object and nothing else: `{\"device_type\": <type>, \"version\": <v>, \"os_image\": {\"repository\": \"<registry>/<ns>/<type>-os\", \"digest\": \"sha256:<64 hex>\"}, \"apps\": [{\"name\": \"ticker\", \"image\": \"<registry>/<ns>/ticker@sha256:<64 hex>\"}]}`; each digest is the one the registry reported for the push",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "DEVKIT_BUILDER set to a stand-in that records its arguments"
+            ],
+            "pseudocode": "in internal/devkit/images_test.go (new): a `podman` stand-in records its calls and writes a digest file on push; run `devkit device-images --device-type demo-a --version 1 --namespace ns`; assert exit 0, stdout parses as the object of the contract with the stand-in's digests, and both pushes were made after both builds"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "ubiquitous",
+          "action": "push to `quay.io` unless `REGISTRY` is set, and to the registry `REGISTRY` names otherwise, with the login Podman already holds",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/devkit/images_test.go, a table over REGISTRY in {unset, 'ghcr.io', 'default-route-openshift-image-registry.apps.example.com'}: assert the two image names start with 'quay.io/ns/', 'ghcr.io/ns/' and the route's host, and that devkit runs no `podman login`"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "unwanted",
+          "condition": "`NAMESPACE` or `VERSION` is not given",
+          "action": "refuse the call",
+          "contract": "exit code 2; stderr is `devkit: missing-variable: ...` naming NAMESPACE or VERSION; nothing is built or pushed and stdout is empty",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/devkit/images_test.go, for each of the two: run through `make device-images` with the variable unset; assert exit != 0, the variable's name on stderr, no stand-in call, empty stdout"
+          }
+        },
+        {
+          "id": "REQ-3.4",
+          "pattern": "unwanted",
+          "condition": "the registry refuses a push",
+          "action": "report the refusal",
+          "contract": "exit code 1; stderr holds what Podman printed and ends with `devkit: push-refused: ...` naming the image; stdout is empty, also when the other image was pushed",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/devkit/images_test.go: the stand-in exits 125 with 'unauthorized' on the second push; assert exit 1, 'unauthorized' and 'push-refused' on stderr, empty stdout"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Starting QEMU devices",
+      "rationale": "A demo needs several devices at once, each a device of its own, and each able to find the fleet service on the machine that runs it.",
+      "system": "devkit",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "event_driven",
+          "condition": "`make vm-up N=<count> DEVICE_TYPE=<type>` is run with a built image, a running local fleet service and a credential that carries `enrollments:write`",
+          "action": "create one enrollment token per device with `fleetctl enrollment token create`, and start each device through `air` with its own copy of the image, its own serial log, its own forwarded SSH port from 2222 up, and a shared directory that holds `endpoint` (`https://10.0.2.2:<TLS port>`), `ca.crt` (the local CA certificate) and `token`",
+          "contract": "exit code 0; stdout is the JSON `make vm-list` prints; the devices keep running after the command returns; each device's files are under `.vms/<index>/`, the index counting from 1",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "images/demo-a-<arch>.qcow2 as a small file",
+              "a `qemu-system-<arch>` stand-in and the built fleetctl on PATH, with a token that carries enrollments:write"
+            ],
+            "pseudocode": "in internal/devkit/vm_test.go (new): start a fleet service with internal/fleetd/fleetdtest behind a state directory with a CA; DEVKIT_AIR is a script that records its arguments and sleeps; run `devkit vm up --count 2 --device-type demo-a`; assert exit 0, two air calls with --ssh-port 2222 and 2223, --nographics and a --sharedir each, that .vms/1 and .vms/2 each hold disk.qcow2, serial.log and seed/{endpoint,ca.crt,token}, that endpoint == 'https://10.0.2.2:<port>', that the two tokens differ and that the fleet service lists two unused tokens"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "ubiquitous",
+          "action": "for any two devices of one `vm-up`, give them different disks, serial logs, SSH ports and tokens, and leave the built image unchanged",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/devkit/vm_test.go, after a vm-up of 8: assert 8 distinct disk paths, logs, ports 2222..2229 and tokens, and that the image file's bytes and modification time are as before"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "unwanted",
+          "condition": "`N` is above 8, below 1 or not a whole number",
+          "action": "refuse the call",
+          "contract": "exit code 2; stderr is `devkit: too-many-devices: ...` for an N above 8 and `devkit: invalid-count: ...` otherwise; no token is created and nothing is started",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/devkit/vm_test.go, a table over N in {9, 100, 0, -1, 'x'}: assert exit 2, the type, no air call and no token in the fleet service; and that N = 8 and N = 1 are accepted"
+          }
+        },
+        {
+          "id": "REQ-4.4",
+          "pattern": "unwanted",
+          "condition": "`qemu-system-<arch>` is not on PATH, or no image is built for the device type, or the local fleet service does not answer `/readyz`, or devices of an earlier `vm-up` exist",
+          "action": "refuse to start",
+          "contract": "exit code 1; stderr is `devkit: missing-tool: ...` naming the QEMU binary, `devkit: no-image: ...` naming the image's path and `make image`, `devkit: no-fleet-service: ...` naming `make cloud-up`, or `devkit: devices-exist: ...` naming `make vm-down`; no token is created, nothing is started and `.vms/` is as before",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/devkit/vm_test.go, one case per condition: assert exit 1, the type and the named remedy on stderr, no air call, the fleet service's token list unchanged"
+          }
+        },
+        {
+          "id": "REQ-4.5",
+          "pattern": "unwanted",
+          "condition": "the credential lacks `enrollments:write`",
+          "action": "pass on the fleet service's refusal",
+          "contract": "exit code 1; stderr holds the fleet service's error type `forbidden`; nothing is started and `.vms/` does not exist afterwards",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/devkit/vm_test.go: the token carries devices:read only; assert exit 1, 'forbidden' on stderr, no air call, no .vms/"
+          }
+        },
+        {
+          "id": "REQ-4.6",
+          "pattern": "unwanted",
+          "condition": "a device's `air` ends within 5 s of its start",
+          "action": "stop the devices this `vm-up` started and delete their files",
+          "contract": "exit code 1; stderr is `devkit: start-failed: ...` with the device's index and the last lines of its serial log; no process of this `vm-up` is left and `.vms/` does not exist",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/devkit/vm_test.go: DEVKIT_AIR exits 1 for the second device; run vm up --count 3; assert exit 1, 'start-failed', the first device's process gone and no .vms/"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "Listing and stopping QEMU devices",
+      "rationale": "The operator and the tests need each device's DID, port and log without logging in, and a way to remove every trace.",
+      "system": "devkit",
+      "criteria": [
+        {
+          "id": "REQ-5.1",
+          "pattern": "event_driven",
+          "condition": "`make vm-list` is run",
+          "action": "print one JSON array with, per device, its index, its DID, its state, its SSH port and the path of its serial log",
+          "contract": "exit code 0; stdout is `[{\"index\": 1, \"did\": <32 hex or null>, \"state\": \"Running\" | \"Stopped\", \"ssh_port\": 2222, \"log\": \".vms/1/serial.log\"}, ...]` in index order; `did` is the one of the last `fleet-device did=` line of the serial log, null while there is none; `state` is `Running` while the device's process lives",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/devkit/vm_test.go: after a vm-up of 2, append 'fleet-device did=0123456789abcdef0123456789abcdef' to the first serial log and end the second device's process; run `devkit vm list`; assert the array of the contract: device 1 Running with that did, device 2 Stopped with did null"
+          }
+        },
+        {
+          "id": "REQ-5.2",
+          "pattern": "state_driven",
+          "condition": "no device exists",
+          "action": "print `[]` for `make vm-list` and do nothing for `make vm-down`, both with exit code 0",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/devkit/vm_test.go, in an empty directory: assert `devkit vm list` prints [] and exits 0, and `devkit vm down` exits 0 and creates nothing"
+          }
+        },
+        {
+          "id": "REQ-5.3",
+          "pattern": "event_driven",
+          "condition": "`make vm-down` is run",
+          "action": "stop every device, with SIGKILL for one that has not ended 10 s after SIGTERM, and delete `.vms/` with every disk, log and seed",
+          "contract": "exit code 0; no process of a device is left; `.vms/` does not exist; the built images and the enrollment tokens are untouched",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/devkit/vm_test.go: after a vm-up of 2 where the second stand-in ignores SIGTERM, run `devkit vm down`; assert exit 0 within 15 s, both processes gone, no .vms/, the image under images/ still there and the fleet service's tokens untouched"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-6",
+      "title": "Reaching the local fleet service from a device",
+      "rationale": "A QEMU device sees the machine that runs it as 10.0.2.2, and it trusts only a certificate that names the address it called.",
+      "system": "fleetd local",
+      "criteria": [
+        {
+          "id": "REQ-6.1",
+          "pattern": "ubiquitous",
+          "action": "issue the local server certificate for the address 10.0.2.2 besides the names and addresses it holds today",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/local/local_test.go, extending the test of the server certificate's names: after Up in an empty state directory assert the certificate's IP addresses include 10.0.2.2 and it verifies under ca.crt for that address"
+          }
+        },
+        {
+          "id": "REQ-6.2",
+          "pattern": "event_driven",
+          "condition": "`fleetd local up` finds a server certificate in the state directory that does not name 10.0.2.2",
+          "action": "issue a new server certificate under the same CA, as it does for one about to expire",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/local/local_test.go: write a server certificate without 10.0.2.2 under the state directory's CA; run Up; assert ca.crt is unchanged, server.crt is new and names 10.0.2.2"
+          }
+        },
+        {
+          "id": "REQ-6.3",
+          "pattern": "ubiquitous",
+          "action": "keep the checks that build an image and boot a device out of `make check`: `make e2e-device DEVICE_TYPE=<type>` runs them, and without `FLEETD_E2E_DEVICE_TYPE` they are skipped",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in test/check/check_test.go, beside the test of what `make -n check` names: assert `make -n e2e-device DEVICE_TYPE=demo-a` runs `go test ./test/e2e/` with FLEETD_E2E_DEVICE_TYPE=demo-a, and that `make -n check` does not name e2e-device"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "An operator builds the image and starts two devices that boot with their seed",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "runs `make image DEVICE_TYPE=demo-a`, `make cloud-up` and `make vm-up N=2 DEVICE_TYPE=demo-a`"
+        },
+        {
+          "actor": "devkit",
+          "action": "builds the image through the builder, creates two enrollment tokens with `fleetctl` at the fleet service and starts two devices through `air`, each with its disk, log, port and seed"
+        },
+        {
+          "actor": "fleet service",
+          "action": "creates the two one-time enrollment tokens"
+        },
+        {
+          "actor": "device image",
+          "action": "boots in each device: systemd makes a machine id, the host copies the seed, and the console shows `fleet-device did=<machine id>`"
+        },
+        {
+          "actor": "host agent",
+          "action": "listens on the shared socket and answers the QM agent's read status with the machine id"
+        },
+        {
+          "actor": "QM agent",
+          "action": "starts in QM, reaches the host agent over the shared socket and logs the DID"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `make vm-list`, sees two running devices with different DIDs, and runs `make vm-down`"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the builder under rootful Podman, with the manifest and the units of device/",
+          "the built QCOW2 image booted by QEMU through device/bin/air",
+          "the local fleet service started by `fleetd local up`",
+          "the built fleetctl and devkit",
+          "the host agent, the device-state service, the QM agent and ticker inside the device"
+        ],
+        "setup": [
+          "FLEETD_E2E_DEVICE_TYPE=demo-a, rootful Podman and qemu-system-<arch> on the machine",
+          "an empty state directory and an admin credential for fleetctl"
+        ],
+        "end_state": [
+          "within 180 s of vm-up returning, `make vm-list` shows two devices in state Running with two different 32-hex DIDs",
+          "over SSH as root with the documented password, each device's /var/lib/fleet/seed holds endpoint, ca.crt and token, and `podman exec qm cat /etc/fleet/seed/endpoint` prints https://10.0.2.2:8443",
+          "each device's journal in QM holds the QM agent's `host-status` line with the DID of vm-list, and `curl --cacert /var/lib/fleet/seed/ca.crt https://10.0.2.2:8443/readyz` from the device answers 200",
+          "after `make vm-down` no QEMU process of a device is left and .vms/ does not exist"
+        ],
+        "pseudocode": "in test/e2e/device_test.go (new), skipped without FLEETD_E2E_DEVICE_TYPE: run `make image`, `fleetd local up` in a temporary state directory, `make vm-up N=2`; poll `make vm-list` for at most 180 s; assert the end state, logging in over the forwarded SSH ports; always run `make vm-down` and `fleetd local down`"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "github.com/rhadp-examples/autosd-example",
+      "version": "77bc8fd",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "auto-image-builder.sh",
+          "import_path": "bin/auto-image-builder.sh",
+          "signature": "auto-image-builder.sh -d build --target qemu <manifest.aib.yml> <image.qcow2>"
+        },
+        {
+          "name": "air",
+          "import_path": "bin/air",
+          "signature": "air <image> [--nographics] [--memory 2G] [--ssh-port 2222] [--port-forward ...] [--snapshot] [--serial-socket <path>] [--sharedir <dir>] [--arch <arch>] [--noaccel] [--watchdog]"
+        },
+        {
+          "name": "manifest keys",
+          "import_path": "manifests/examples/qm-container.aib.yml",
+          "signature": "name, content.rpms, content.repos, content.container_images (source, tag, name), content.add_files (path, source_path), the same under qm.content, auth.root_password"
+        }
+      ]
+    },
+    {
+      "package": "automotive-image-builder (aib)",
+      "version": "latest",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "manifest variable",
+          "import_path": "aib build",
+          "signature": "aib build --define device_type=<type> ... (how a manifest reads a variable, how the image gets a label)"
+        },
+        {
+          "name": "bootc container image",
+          "import_path": "aib build",
+          "signature": "the call that builds the manifest as a bootc container image in Podman's storage, and the QCOW2 image as a bootc system"
+        },
+        {
+          "name": "shared directory",
+          "import_path": "bin/air --sharedir",
+          "signature": "the mount tag and file system under which a guest sees the directory `--sharedir` names"
+        }
+      ]
+    },
+    {
+      "package": "podman",
+      "version": "5",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "push with digest",
+          "import_path": "podman push",
+          "signature": "podman push --digestfile <file> <image>"
+        },
+        {
+          "name": "machine state",
+          "import_path": "podman machine inspect",
+          "signature": "podman machine inspect --format '{{.State}} {{.Rootful}}'"
+        }
+      ]
+    }
+  ]
+}

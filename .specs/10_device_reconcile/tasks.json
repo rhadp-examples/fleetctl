@@ -1,0 +1,148 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "10",
+  "spec_name": "device_reconcile",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "evidence_tests": "go run ./internal/evidencetests {tests}"
+  },
+  "dependencies": [
+    {
+      "spec": "03",
+      "reason": "reads each device's desired state and its change number, follows changes of it, and extends the device's `state` and `device show`"
+    },
+    {
+      "spec": "05",
+      "reason": "adds the MCP tools of the three new commands through the registry"
+    },
+    {
+      "spec": "09",
+      "reason": "sends and receives over the broker connections it set up, and builds on `test/device`"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Write uProtocol's MQTT mapping in Go and keep each device's last report",
+      "criteria": [
+        "REQ-1",
+        "REQ-3"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the mapping's table, the dropped messages, a stored report and its refusals, the three states with a clock in the test's hand, `device show`, and the status endpoint with its refusal",
+        "Add `internal/uplink`: the three message types with their attributes, the translation to and from a paho publication exactly as REQ-1.1 lists it, UUIDs of version 7, and the entities `//fleet/1/1/<resource>` and `//<did>/2/1/<resource>`",
+        "Subscribe the fleet service's broker client to `+/fleet` and dispatch by sink resource; drop and log what REQ-1.2 names",
+        "Keep each device's last report and its arrival time in the device store (a migration adds the two columns), refuse what REQ-3.2 names, and compute `state` from the arrival time wherever a device is read, listed or filtered",
+        "Add `actual` and `last_seen` to the device's JSON, `GET /api/v1/status`, the command `fleetctl status` and its MCP tool",
+        "Update `api/openapi.yaml`, `docs/api.md`, `docs/cli.md` and `docs/mcp.md`"
+      ],
+      "touches": [
+        "go.mod",
+        "go.sum",
+        "internal/uplink",
+        "internal/fleetd/broker.go",
+        "internal/fleetd/uplink_test.go",
+        "internal/fleetd/inventory_test.go",
+        "internal/fleetd/status_test.go",
+        "internal/fleets/store.go",
+        "internal/fleets/devices.go",
+        "internal/cli/device.go",
+        "internal/cli/device_test.go",
+        "internal/cli/status.go",
+        "internal/cli/root.go",
+        "internal/mcpserver",
+        "api/openapi.yaml",
+        "docs/api.md",
+        "docs/cli.md",
+        "docs/mcp.md"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Report the OS images and QM from the host agent and send the inventory",
+      "criteria": [
+        "REQ-2"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: `os` and `qm` in read status with stand-ins for bootc and systemctl, the unknown OS part, the inventory after connecting and after a changed signal, the repeated inventory, the unknown parts, and the inventory's keys",
+        "Add `--bootc` and `--systemctl` to the host agent, read `bootc status --json` and `systemctl is-active qm.service` for each read status with a limit of 3 s, and add `os` and `qm` to `hostlink::Status`; confirm the status output's shape against a booted device image where one is at hand and say in the commit what was found",
+        "Add to the QM agent a module that builds the inventory from the last answers of the host agent and the desired state it holds, and sends it as a notification from resource 0x8001 to `//fleet/1/1/0` on connecting, on a change of its content and every `--inventory-interval-seconds`",
+        "Ask the host agent for status and signals every `--poll-interval-seconds` (default 2) with a limit of 5 s, and mark what did not come as unknown with its reason",
+        "Extend `testkit::Device` and `test/device` with the two stand-ins, and document the inventory's JSON and the new options in `docs/device.md`"
+      ],
+      "touches": [
+        "crates/hostlink",
+        "crates/host-agent",
+        "crates/host-agent/tests/boundary.rs",
+        "crates/qm-agent",
+        "crates/qm-agent/src/inventory.rs",
+        "crates/testkit",
+        "test/device",
+        "test/device/inventory_test.go",
+        "docs/device.md"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Deliver the desired state: answer it, nudge on a change, and reconcile",
+      "criteria": [
+        "REQ-4"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the desired state's answer with revisions that change with image and config only, the nudge after a change, the reconcile on a nudge, on connecting and on the interval, the response the device cannot parse, and a change made while the broker is away",
+        "In `internal/fleets`, work out each app's `revision` and `config_digest` and the OS image reference where the desired state is given to a device, without changing what is stored",
+        "Answer requests to `//fleet/1/1/1` with the desired state of the source's DID, NOT_FOUND for a DID without a device",
+        "Send a nudge, a request to `//<did>/2/1/1` with a time-to-live of 300 s, whenever a device's change number changes; do nothing while disconnected",
+        "In the QM agent, register the method 1, answer a nudge at once, and reconcile on a nudge, on connecting and every `--reconcile-interval-seconds`: request the desired state with a limit of 5 s, parse it strictly, keep it in memory and in `desired.json` of the state directory, and report a parse failure in `changes`",
+        "Document the desired state a device receives and the reconcile's triggers in `docs/desired-state.md` and `docs/device.md`"
+      ],
+      "touches": [
+        "internal/fleets/desired.go",
+        "internal/fleets/reconcile.go",
+        "internal/fleetd/broker.go",
+        "internal/fleetd/desired_test.go",
+        "crates/qm-agent",
+        "test/device/reconcile_test.go",
+        "docs/desired-state.md",
+        "docs/device.md"
+      ],
+      "depends_on": [
+        2
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Update on demand from fleetctl, the REST API and the MCP server",
+      "criteria": [
+        "REQ-5"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the nudge's three outcomes with the device played by a paho client, a fleet's members, the broker away, unknown names, the refused values, the missing permissions, and the three tools",
+        "Add `POST /api/v1/devices/:did/update` and `POST /api/v1/fleets/:name/update`: check the permission and the body strictly, send the nudges, collect the responses by correlation data until every nudge is settled or `wait_seconds` passed, and record the action in the audit log",
+        "Add `fleetctl device update <did> --now` and `fleetctl fleet update <fleet> --now` with `--ttl` and `--wait`, checked before any request, and their MCP tools `device_update` and `fleet_update`",
+        "Update `api/openapi.yaml`, `docs/api.md`, `docs/cli.md` and `docs/mcp.md`"
+      ],
+      "touches": [
+        "internal/fleetd/update.go",
+        "internal/fleetd/update_test.go",
+        "internal/fleetd/server.go",
+        "internal/cli/device.go",
+        "internal/cli/fleet.go",
+        "internal/mcpserver",
+        "test/device/update_test.go",
+        "api/openapi.yaml",
+        "docs/api.md",
+        "docs/cli.md",
+        "docs/mcp.md"
+      ],
+      "depends_on": [
+        3
+      ]
+    }
+  ]
+}

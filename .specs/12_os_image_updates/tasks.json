@@ -1,0 +1,109 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "12",
+  "spec_name": "os_image_updates",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "evidence_tests": "go run ./internal/evidencetests {tests}"
+  },
+  "dependencies": [
+    {
+      "spec": "10",
+      "reason": "extends the read status it defined and reacts to the desired state's `os_image`"
+    },
+    {
+      "spec": "11",
+      "reason": "uses its stand-in programs and the health of the platform-bound apps, fills `os_update` beside its app states and extends its wait"
+    },
+    {
+      "spec": "08",
+      "reason": "adds skopeo to the device image and a boot check to `make e2e-device`"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Stage an OS image after the host agent's own checks",
+      "criteria": [
+        "REQ-1"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: a staged image with the booted one untouched, the references that are not pinned, the type mismatch, the three attempts, and requests while staging",
+        "Add `--skopeo`, `--state-dir` and `--pull-retry-seconds` to the host agent and the module `os`",
+        "Replace the `not-implemented` answer of stage: parse the JSON payload `{\"image\"}`, check the reference's form, read the label with `skopeo inspect` and compare it with the device-type file, answer, and run `bootc switch` in the background with the retries",
+        "Report the progress as `os_update` in read status and add it to `hostlink::Status`",
+        "Add skopeo to `device/manifests/device.aib.yml` and its static check"
+      ],
+      "touches": [
+        "crates/hostlink",
+        "crates/host-agent",
+        "crates/host-agent/src/os.rs",
+        "crates/host-agent/tests/os.rs",
+        "device/manifests/device.aib.yml",
+        "internal/devkit/manifest_test.go"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Activate, check after the reboot, and roll back",
+      "criteria": [
+        "REQ-2",
+        "REQ-3.1",
+        "REQ-3.2",
+        "REQ-3.4",
+        "REQ-3.5"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the state file before the reboot, the refused activations, the passed check, each failed check with its rollback, a boot that fell back, the rolled-back digest told and refused, and the roll back request",
+        "Replace the `not-implemented` answer of activate: write `os-update.json` atomically, answer, then `systemctl reboot`",
+        "At the start, read the state file and `bootc status`: a pending digest that is booted starts the post-boot check, one that is not booted is `RolledBack` with `boot-failed`",
+        "Run the post-boot check every 2 s until it passes or `--post-boot-timeout-seconds` ends: `systemctl is-active qm.service`, a request since the start, and the last `platform_apps` payload of a read status; on a pass report `Updated` and clear the pending digest; else record the failed checks, `bootc rollback` and reboot",
+        "Accept the optional payload of read status, keep `rolled_back_digest` until another digest is `Updated`, and refuse to stage it",
+        "Replace the `not-implemented` answer of roll back: `bootc rollback`, then `ReadyToActivate` with the rollback image's digest"
+      ],
+      "touches": [
+        "crates/hostlink",
+        "crates/host-agent",
+        "crates/host-agent/src/os.rs",
+        "crates/host-agent/tests/os.rs",
+        "crates/host-agent/tests/boundary.rs"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Drive the OS update from the QM agent and show it",
+      "criteria": [
+        "REQ-4",
+        "REQ-3.3"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the one stage request, the roll back request, the reference that is not sent, the activation in automatic mode and the hold in safe mode, the inventory's `os_update` for every state, the payload of read status, and the wait's rule",
+        "In the QM agent's reconcile compare the desired `os_image` with the booted, staged, rollback and rolled-back digests of the last status and send stage or roll back; send activate when the desired digest is `ReadyToActivate` and the mode is automatic",
+        "Fill the inventory's `os_update` and send the platform-bound apps' health with every read status",
+        "Extend the two waits with the target `os`",
+        "Add the boot-failure check to `test/e2e/device_test.go`, and document the OS update's states, the host agent's options and state file, and the checks in `docs/device.md`, with the wait's rule in `docs/cli.md` and `docs/mcp.md`"
+      ],
+      "touches": [
+        "crates/qm-agent",
+        "crates/qm-agent/tests/os.rs",
+        "internal/cli/wait.go",
+        "internal/cli/wait_test.go",
+        "internal/mcpserver/wait.go",
+        "internal/mcpserver",
+        "test/device/os_test.go",
+        "test/e2e/device_test.go",
+        "docs/device.md",
+        "docs/cli.md",
+        "docs/mcp.md"
+      ],
+      "depends_on": [
+        2
+      ]
+    }
+  ]
+}

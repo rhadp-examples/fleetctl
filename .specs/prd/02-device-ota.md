@@ -253,13 +253,14 @@ The host agent accepts requests only over the local socket shared with QM, and a
 ## Sequencing
 
 1. **device_components**: `ticker`, the first version of the host and QM agents and the device-state service with the boundary rules, and the Rust workspace under `make check`. Written as the package `07_device_components`.
-1a. **device_image**: The AutoSD image, `make image`, `make device-images` and the `vm-` commands. After: device_components.
-2. **device_link**: The MQTT broker, the device's enrollment and connection, inventory, delivering desired state and "update now" without force. After: device_image.
-3. **qm_app_updates**: Image and config revisions, activation, health and rollback. After: device_link.
-4. **os_image_updates**: Staging, activation, post-boot check and rollback. After: device_link.
-5. **safe_mode_approval**: The two modes, `safe-to-update`, operator approval and `--force`. After: qm_app_updates, os_image_updates.
-6. **features_on_demand**: Features, entitlements, pre-staging, signal activation and removal. After: qm_app_updates, safe_mode_approval.
-7. **certificate_renewal**: Renewing device certificates and the overlap while the CA is replaced. After: device_link.
+1a. **device_image**: The AutoSD image, `make image`, `make device-images` and the `vm-` commands. After: device_components. Written as the package `08_device_image`.
+2. **device_link**: The MQTT broker and the device's enrollment and connection. After: device_image. Written as the package `09_device_link`.
+2a. **device_reconcile**: Inventory, delivering desired state, `fleetctl status` and "update now" without force. After: device_link. Written as the package `10_device_reconcile`.
+3. **qm_app_updates**: Image and config revisions, activation, health and rollback. After: device_reconcile. Written as the package `11_qm_app_updates`.
+4. **os_image_updates**: Staging, activation, post-boot check and rollback. After: device_reconcile, qm_app_updates. Written as the package `12_os_image_updates`.
+5. **safe_mode_approval**: The two modes, `safe-to-update`, operator approval and `--force`. After: qm_app_updates, os_image_updates. Written as the package `13_safe_mode_approval`.
+6. **features_on_demand**: Features, entitlements, pre-staging, signal activation and removal. After: qm_app_updates, safe_mode_approval. Written as the package `14_features_on_demand`.
+7. **certificate_renewal**: Renewing device certificates and the overlap while the CA is replaced. After: device_link, device_reconcile. Written as the package `15_certificate_renewal`.
 
 ## Dependencies
 

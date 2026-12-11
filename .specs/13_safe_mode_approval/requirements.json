@@ -1,0 +1,329 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "13",
+  "spec_name": "safe_mode_approval",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Pending changes and the device's approval",
+      "rationale": "The device knows when it is safe to be disturbed and the operator knows whether the change is wanted; neither alone is enough, and a device that cannot tell must not be taken for one that agrees.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "state_driven",
+          "condition": "the device's update mode is `safe` and a disruptive change is staged",
+          "action": "hold it and list it in the inventory's `changes` with its id, its kind, its target, what it would do, its state and the reason it waits",
+          "contract": "an entry is `{\"id\", \"kind\": \"app\" | \"os\", \"target\": <app name or \"os\">, \"summary\": \"restart <app> for revision <12 hex>\" | \"reboot into <12 hex>\", \"state\": \"AwaitingApproval\" | \"Denied\", \"reason\", \"operator\": \"approved\" | \"denied\" | \"none\", \"device\": \"approved\" | \"not-safe\" | \"unavailable\"}`; the id is `app-<name>-<first 12 hex of the revision>` or `os-<first 12 hex of the digest>`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/approval.rs (new), with the stand-ins of qm_app_updates and a host agent on stand-ins: in safe mode stage an image change of ticker-extra and an OS image; build the inventory; assert two entries with ids app-ticker-extra-<12 hex> and os-<12 hex>, the summaries, state AwaitingApproval, and that the app's update.state and os_update.state are AwaitingApproval too"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "ubiquitous",
+          "action": "take the device's approval from the signal `safe-to-update` alone: the device approves while its value is `true`, read when a change is staged and again whenever the signals change",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/approval.rs: with the operator's approval given, a table over signal sets {safe-to-update=true, =false, =TRUE, =1, other signals only}: assert device == approved for the first alone; set it to true later and assert the change is activated within 10 s; and assert no other signal's name or value changes the outcome"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "unwanted",
+          "condition": "the signals are unknown (the host agent or the device-state service does not answer) or `safe-to-update` was never set",
+          "action": "keep the change waiting",
+          "contract": "the entry's `device` is `unavailable` and its reason `device-state-unavailable`; the change is not activated however long that lasts and whatever the operator approved",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/approval.rs: with the operator's approval given, stop the device-state service, and separately start one with no signals; assert over 6 s no restart, reason device-state-unavailable; then set safe-to-update=true and assert the activation"
+          }
+        },
+        {
+          "id": "REQ-1.4",
+          "pattern": "event_driven",
+          "condition": "a pending change has the operator's approval and the device's, whichever came first",
+          "action": "activate it",
+          "contract": "the restart or the activate request is issued within 10 s of the moment the second approval took effect: the nudge's arrival for the operator's, the signal's change for the device's; the change leaves `changes` and follows the usual course to `Updated`, `RolledBack` or `Failed`",
+          "check": {
+            "same_as": "PATH-1"
+          }
+        },
+        {
+          "id": "REQ-1.5",
+          "pattern": "state_driven",
+          "condition": "a pending change waits",
+          "action": "give as its reason `device-state-unavailable` when the device's approval cannot be read, else `device-not-safe` when the signal is not `true`, else `operator-approval-missing`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in crates/qm-agent/src/approval.rs tests (new), a table over operator in {none, approved, denied} x device in {approved, not-safe, unavailable}: assert the state (Denied when the operator denied, else AwaitingApproval, none pending when both approved) and the reason of the contract's order"
+          }
+        },
+        {
+          "id": "REQ-1.6",
+          "pattern": "event_driven",
+          "condition": "the desired state the device fetched carries the decision `denied` for a pending change",
+          "action": "keep the change staged in `Denied` and not activate it, until a later desired state carries `approved` for it or no longer asks for it",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/approval.rs: deny the app change with safe-to-update=true; assert state Denied in changes and in the app's update, no restart over 5 s; approve and assert the restart; deny again, then change the desired state to another revision and assert the old entry is gone and the new one is AwaitingApproval with operator none"
+          }
+        },
+        {
+          "id": "REQ-1.7",
+          "pattern": "state_driven",
+          "condition": "the device's update mode is `automatic`, or the change is not disruptive, or it returns to an earlier revision or image",
+          "action": "ask for no approval",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/approval.rs: in automatic mode with safe-to-update=false assert an image change restarts at once and `changes` stays empty; in safe mode assert a `reload` config change and a roll-back after a failed health check proceed with `changes` empty"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "The operator's approval",
+      "rationale": "The operator, a person or an AI agent, releases a change for a device; that decision has to be attributable, has to outlive the device being offline, and must not apply to a change that is already over.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "`GET /api/v1/approvals` is called with a credential that carries `approvals:read`, optionally with `did`",
+          "action": "list the pending changes of the devices' last reports, each with its id, its device, what it would do, its state and the decision stored for it",
+          "contract": "200 with `{\"approvals\": [{\"did\", \"id\", \"kind\", \"target\", \"summary\", \"state\", \"reason\", \"decision\": \"approved\" | \"denied\" | null, \"decided_by\", \"decided_at\"}]}` in the order of DID and id; a device that is `Offline` is listed with what its last report held",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/approvals_test.go (new): two devices whose reports the test publishes, with three pending changes; assert the list of the contract in order, the filter did, the paging of the other lists, and that a change gone from a later report is no longer listed"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "event_driven",
+          "condition": "`POST /api/v1/approvals/<did>/<change>/approve` or `.../deny` is called with a credential that carries `approvals:write` for a change that is pending",
+          "action": "store the decision with who made it and when, replacing an earlier one, record it in the audit log, and nudge the device",
+          "contract": "200 with the entry of REQ-2.1 for that change; the audit log records `approval.approve` or `approval.deny` with the device, the change id and the credential; the desired state the device fetches from then on carries `\"approvals\": [{\"id\", \"decision\"}]` for every stored decision of the device",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/approvals_test.go: approve a pending change with a personal access token and then deny it with an API key; assert each answer, the audit entries approval.approve and approval.deny with the device, the change and the credential's name, one nudge per decision to the device, and that the desired state the device then fetches carries approvals [{id, decision}]"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "ubiquitous",
+          "action": "keep a stored decision until a report of the device no longer lists the change, and for no shorter or longer",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/approvals_test.go, with the clock in the test's hand: approve a change; advance 400 days and restart the fleet service; assert the decision is still delivered; publish a report without the change; assert the desired state carries no decision for it and a new report listing the same id again shows decision null"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "unwanted",
+          "condition": "the change was listed by an earlier report of the device and is not pending in its last one",
+          "action": "refuse the decision",
+          "contract": "409 with the error type `wrong-state`; nothing is stored, recorded or sent",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/approvals_test.go: after the change left the report POST approve and deny; assert 409 wrong-state, no audit entry and no nudge"
+          }
+        },
+        {
+          "id": "REQ-2.5",
+          "pattern": "unwanted",
+          "condition": "the device never listed a change of that id, or the DID is of no device",
+          "action": "refuse the decision",
+          "contract": "404 with the error type `unknown-change`, or `unknown-device` for the DID; nothing is stored, recorded or sent",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/approvals_test.go: POST approve for an id never reported and for an unknown DID; assert the two error types and no side effect; delete a device and assert its change ids are forgotten"
+          }
+        },
+        {
+          "id": "REQ-2.6",
+          "pattern": "unwanted",
+          "condition": "the credential lacks `approvals:read` for the list or `approvals:write` for a decision",
+          "action": "refuse it",
+          "contract": "403 with the error type `forbidden`; a decision is neither stored nor sent",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/approvals_test.go: tokens with devices:write only, and with approvals:read only for a decision; assert 403 for each and that the change's decision stays null; assert the admin token and an API key are accepted for all three"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "Forcing a change",
+      "rationale": "Sometimes an operator has to act although the device has not cleared it; that power is a permission of its own and leaves a trace for every change it touched.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "event_driven",
+          "condition": "an update on demand for a device or a fleet is sent with `force` true by a credential that carries `approvals:force` besides `devices:write` or `fleets:write`",
+          "action": "tell each device concerned to activate every disruptive change of its current desired state without either approval, and nudge it",
+          "contract": "the desired state the device fetches carries `\"force\": true` until the device's desired state gets another change number; the answer is the nudges list of the command without force; the audit log records `approval.force` once per device with the ids of the changes pending in its last report",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/approvals_test.go: POST the device's update with force true; assert the desired state the device fetches next carries force true with the current change number, an audit entry approval.force with the device and its pending change ids, and after the fleet's release changes a desired state without force"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "event_driven",
+          "condition": "the desired state the device fetched carries `force` true",
+          "action": "activate every change it holds in `AwaitingApproval`, and every disruptive change of that desired state it stages later, without the operator's approval and whatever `safe-to-update` says, and mark each as forced in its inventory",
+          "contract": "the activation is issued within 10 s of the nudge; the app's `update`, or `os_update`, carries `\"forced\": true` from then on; a change in `Denied` stays denied",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/approval.rs: in safe mode with safe-to-update=false and no decision, hold an app change; deliver the desired state with force true; assert the restart within 10 s and update.forced == true; stage a second app's change under the same desired state and assert it restarts without waiting; deliver a new desired state without force and assert its change waits"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "event_driven",
+          "condition": "a report shows a change as forced that the audit log does not hold yet for that device",
+          "action": "record it in the audit log with the device and the change",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/approvals_test.go: after a forced update publish a report whose app update has forced true for an id that was not pending at the command's time; assert one audit entry approval.forced with the device and that id, and none added by the next identical report"
+          }
+        },
+        {
+          "id": "REQ-3.4",
+          "pattern": "unwanted",
+          "condition": "`force` is true and the credential lacks `approvals:force`",
+          "action": "refuse the whole command",
+          "contract": "403 with the error type `forbidden`; no nudge is sent, with or without force, nothing is stored and nothing is recorded",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/approvals_test.go: a personal access token with devices:write and fleets:write only; POST both updates with force true; assert 403, no publication on the broker and no audit entry; the same token without force is answered 200"
+          }
+        },
+        {
+          "id": "REQ-3.5",
+          "pattern": "unwanted",
+          "condition": "`force` is given and is not a JSON boolean",
+          "action": "refuse it",
+          "contract": "400 with the error type `invalid-request` naming `force`; no nudge is sent",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/approvals_test.go, a table over force in {'yes', 1, null}: assert 400 and the field's name"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Commands, tools and permissions",
+      "rationale": "Everything an operator can do here has to be there for a person at a shell and for an AI agent alike, under the rules every other command follows.",
+      "system": "fleetctl",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "ubiquitous",
+          "action": "offer `fleetctl approval list [--did <did>]`, `fleetctl approval approve <did> <change>` and `fleetctl approval deny <did> <change>`, each printing the REST answer as JSON, and `--force` on `device update --now` and `fleet update --now`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/cli/approval_test.go (new), against a fleet service whose devices' reports the test writes: assert the three commands' output and exit codes, a refused decision's error envelope and exit code, and that `device update <did> --now --force` sends force true"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "ubiquitous",
+          "action": "offer each of the three approval commands as one MCP tool, and `force` as an argument of the two update tools",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver's test of the registry and the write tools: assert approval_list, approval_approve and approval_deny are listed, the registry's check passes, approval_approve stores a decision recorded with the caller's credential, and device_update with force true by a token without approvals:force returns the forbidden error"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "ubiquitous",
+          "action": "add the permissions `approvals:read`, `approvals:write` and `approvals:force` to the ones a personal access token may carry; an API key and the admin token carry them all",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleetd's test of Permissions: assert the three are listed, and in internal/fleetd/approvals_test.go that a token can be created with each"
+          }
+        },
+        {
+          "id": "REQ-4.4",
+          "pattern": "event_driven",
+          "condition": "a wait of `fleetctl` or of an MCP tool looks at a device's report",
+          "action": "count `Denied` among the resting states",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/cli/wait_test.go, extending the table of resting states: a report whose app update is Denied ends the wait and is printed with that state; the same in internal/mcpserver's wait test"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "A device in safe mode waits with an app restart until the operator and the device approve",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "sets a release with a new image of ticker-extra for a fleet in safe mode"
+        },
+        {
+          "actor": "fleet service",
+          "action": "delivers the desired state and nudges the device"
+        },
+        {
+          "actor": "QM agent",
+          "action": "stages the revision, holds the restart and reports the pending change, reason `device-not-safe`"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl approval list` and `fleetctl approval approve <did> <change>`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "stores the decision, records it and nudges the device, whose next desired state carries it"
+        },
+        {
+          "actor": "QM agent",
+          "action": "still waits, because `safe-to-update` is not `true`"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `device-state set safe-to-update=true` on the device"
+        },
+        {
+          "actor": "host agent",
+          "action": "answers read signals with the new value"
+        },
+        {
+          "actor": "QM agent",
+          "action": "restarts the app within 10 s, sees it healthy and reports `Updated` with no pending change"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the fleet service with its approvals, the broker and the built fleetctl",
+          "the built qm-agent, host-agent and device-state with the real signal path",
+          "the stand-ins for podman and systemctl of qm_app_updates"
+        ],
+        "setup": [
+          "the set-up of qm_app_updates' path with the device's fleet in safe mode and safe-to-update=false",
+          "a credential with approvals:read and approvals:write"
+        ],
+        "end_state": [
+          "after `fleetctl fleet set <fleet> --release r2 --wait 30` the device is printed with ticker-extra in AwaitingApproval and the stand-ins' record holds no restart",
+          "`fleetctl approval list --did <did>` prints one change with id app-ticker-extra-<12 hex>, summary 'restart ticker-extra for revision <12 hex>' and reason device-not-safe",
+          "after `fleetctl approval approve` the list shows decision approved and, 5 s later, still no restart",
+          "within 10 s of `device-state set safe-to-update=true` the record holds the restart; `fleetctl device show` then shows the app Updated and `fleetctl approval list` prints no change; the audit log holds approval.approve with the device and the change",
+          "`fleetctl approval approve` for the same change now exits with the error type wrong-state"
+        ],
+        "pseudocode": "in test/device/approval_test.go (new), with the helpers of test/device: drive the path with the built fleetctl and device-state; assert the end state from fleetctl's output, the audit log and the stand-ins' record"
+      }
+    }
+  ]
+}

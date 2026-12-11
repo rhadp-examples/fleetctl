@@ -1,0 +1,184 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "09",
+  "spec_name": "device_link",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "evidence_tests": "go run ./internal/evidencetests {tests}"
+  },
+  "dependencies": [
+    {
+      "spec": "01",
+      "reason": "adds the subcommand `fleetd broker`, extends `fleetd local up` and `down`, and uses fleetctl"
+    },
+    {
+      "spec": "03",
+      "reason": "publishes the DIDs of the device store and follows a device's deletion"
+    },
+    {
+      "spec": "04",
+      "reason": "adds the broker's address to the approved outcome and speaks its two enrollment endpoints from the device"
+    },
+    {
+      "spec": "06",
+      "reason": "adds the broker to the Kustomize manifests and to the cluster checks"
+    },
+    {
+      "spec": "07",
+      "reason": "extends the host agent's read status and the QM agent, and uses testkit"
+    },
+    {
+      "spec": "08",
+      "reason": "reads the seed and the device-type file the image provides, and extends the device checks of `make e2e-device`"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Add the broker as fleetd broker",
+      "criteria": [
+        "REQ-1"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: admission, each refusal with its reason, a device's own topics, the refused topics, the list that drops a device, and the subcommand's refusals",
+        "Add github.com/mochi-mqtt/server/v2 and github.com/eclipse/paho.golang to go.mod",
+        "Add `internal/broker`: a server with one TLS listener that requires a client certificate under the CAs of a file, read anew for each connection, and logs one JSON object per line",
+        "Add the admission hook: the common name `fleet-service` is the fleet service; any other common name must be in the list last received on `fleet/broker`, and no device is admitted before the first list",
+        "Add the limit hook: the fleet service may publish and subscribe everywhere; a device D may publish on `D/fleet` and subscribe to `fleet/D` only; every refusal is logged with its reason",
+        "Read the retained list from `fleet/broker`, accepted from the fleet service only, and disconnect every connected device that is not in it",
+        "Add the subcommand `fleetd broker` with `FLEETD_BROKER_ADDR` (default `:8883`), `FLEETD_BROKER_CERT_FILE`, `FLEETD_BROKER_KEY_FILE` and `FLEETD_CA_CERT_FILE`, ending with exit 0 on SIGTERM"
+      ],
+      "touches": [
+        "go.mod",
+        "go.sum",
+        "internal/broker",
+        "internal/broker/broker_test.go",
+        "cmd/fleetd/main.go",
+        "cmd/fleetd/main_test.go"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Connect the fleet service to the broker and tell it and the device what they need",
+      "criteria": [
+        "REQ-3.1",
+        "REQ-3.2",
+        "REQ-3.4",
+        "REQ-3.5"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: `broker_url` in the approved outcome, the retained lists after connect, approval and deletion, the fleet service without a broker, and the refused start",
+        "Give `fleetd serve` the settings `FLEETD_BROKER_URL`, `FLEETD_BROKER_CLIENT_CERT_FILE`, `FLEETD_BROKER_CLIENT_KEY_FILE` and `FLEETD_BROKER_PUBLIC_URL`, and `internal/fleetd` a broker client on autopaho that connects in the background with a back-off capped at 60 s and logs `broker-connected` and `broker-unreachable`",
+        "Publish the list of the device store's DIDs, retained, on every connect and after every approval and deletion; a change made while disconnected is covered by the list of the next connect",
+        "Add `broker_url` to the approved outcome in `internal/enrollment`",
+        "Extend `internal/fleetd/fleetdtest` so that a test can start the fleet service with a broker of `internal/broker` under one CA",
+        "Add the settings to `docs/api.md` and `api/openapi.yaml` where the outcome's answer is described"
+      ],
+      "touches": [
+        "internal/fleetd/server.go",
+        "internal/fleetd/broker.go",
+        "internal/fleetd/broker_test.go",
+        "internal/fleetd/fleetdtest/fleetdtest.go",
+        "internal/enrollment/outcome.go",
+        "internal/enrollment/outcome_test.go",
+        "cmd/fleetd/main.go",
+        "cmd/fleetd/main_test.go",
+        "api/openapi.yaml",
+        "docs/api.md"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Start the broker with the local fleet service and deploy it on OpenShift",
+      "criteria": [
+        "REQ-2"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the broker's process, certificate and printed address after `fleetd local up`, its end after `down`, the taken port, and what the manifests declare",
+        "In `internal/local`, issue the broker's server certificate and the fleet service's client certificate under the state directory's CA, start `fleetd broker` before the fleet service, pass the fleet service its four settings with `tls://10.0.2.2:<port>` as the public address unless `--device-address` says otherwise, wait for the broker's TLS listener, and stop it in `Down` and when a later step fails",
+        "Add `broker_url` to the printed endpoint and `--broker-port` to `fleetd local up`",
+        "Add `deploy/openshift/base/broker.yaml` (Deployment, Service, Route) and the two Certificates to `certificates.yaml`, list them in `kustomization.yaml`, and give the fleet service's Deployment its settings; the example and e2e overlays set the route's host",
+        "Extend the cluster check to connect through the route, and `docs/openshift.md` and the README's section on the local fleet service with the broker"
+      ],
+      "touches": [
+        "internal/local/local.go",
+        "internal/local/local_test.go",
+        "cmd/fleetd/main.go",
+        "deploy/openshift/base",
+        "deploy/openshift/overlays",
+        "test/check/manifests_test.go",
+        "test/e2e/openshift_test.go",
+        "docs/openshift.md",
+        "README.md"
+      ],
+      "depends_on": [
+        2
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Tell the device type in read status and enroll from the seed",
+      "criteria": [
+        "REQ-4",
+        "REQ-5"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first, the device's side in `test/device` with the fleet service in the test's process: the device type in read status, the request, the polling, the three outcomes, the refused token, the back-off and the resumed request",
+        "Add `test/device` with what its tests share: a CA, a fleet service and a broker behind TLS in the test's process, the device programs built once by `cargo build --workspace` and started from `target/debug`, their log lines read as JSON, and a skip when cargo is not on PATH",
+        "Add `--device-type-file` to the host agent and `device_type` to `hostlink::Status`; a file that exists and does not hold one catalog name on one line ends the start with exit 1",
+        "Add to the QM agent `--seed-dir`, `--state-dir` and the three interval options, and a module for enrollment: read the seed, make and store the key, send the request over HTTPS trusting only the seed's CA, poll the outcome with the signed headers, store the certificate, the CA certificates, the broker's address and the token's SHA-256, and handle `Rejected`, 401 and the back-off as the criteria say",
+        "Keep the QM agent's behaviour of `07_device_components` when it has no seed or no device type, with the `not-enrolled` line, and extend `testkit::Device` with a device-type file and a seed",
+        "Extend the device check of `make e2e-device` to wait for `Pending`, and `docs/device.md` and `docs/enrollment.md` with the device's side"
+      ],
+      "touches": [
+        "crates/hostlink",
+        "crates/host-agent",
+        "crates/host-agent/tests/boundary.rs",
+        "crates/qm-agent",
+        "crates/qm-agent/tests/link.rs",
+        "crates/testkit",
+        "Cargo.toml",
+        "Cargo.lock",
+        "test/device",
+        "test/device/enroll_test.go",
+        "test/e2e/device_test.go",
+        "docs/device.md",
+        "docs/enrollment.md"
+      ],
+      "depends_on": [
+        2
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Connect the QM agent to the broker and keep the connection",
+      "criteria": [
+        "REQ-6",
+        "REQ-3.3"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the connection after approval, the broker away and back, the deleted device refused, enrolling again with a new token, and the agent's sockets",
+        "Add up-transport-mqtt5 to the workspace and a module of the QM agent that builds the transport in its off-vehicle mode with the DID as authority, the stored certificate and key and the stored CA certificates, connects, and connects again with the back-off of the enrollment",
+        "Tell a refusal as not authorized apart from an unreachable broker and log `broker-refused`",
+        "Check the seed's token against `token.sha256` at the start and every 10 s while refused, and enroll anew with a new key when it differs",
+        "Document the connection, the state directory's files and the log lines in `docs/device.md`, and the build's need of a C compiler, CMake and Perl in the README"
+      ],
+      "touches": [
+        "crates/qm-agent",
+        "Cargo.toml",
+        "Cargo.lock",
+        "test/device/link_test.go",
+        "docs/device.md",
+        "README.md"
+      ],
+      "depends_on": [
+        4
+      ]
+    }
+  ]
+}

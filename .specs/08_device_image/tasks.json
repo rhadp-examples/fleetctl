@@ -1,0 +1,138 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "08",
+  "spec_name": "device_image",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "evidence_tests": "go run ./internal/evidencetests {tests}"
+  },
+  "dependencies": [
+    {
+      "spec": "01",
+      "reason": "extends the Makefile and `fleetd local up`'s server certificate, and calls the built fleetctl"
+    },
+    {
+      "spec": "04",
+      "reason": "creates enrollment tokens and relies on the permission `enrollments:write`"
+    },
+    {
+      "spec": "07",
+      "reason": "puts the four device programs, their sockets and their units into the image"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Copy the helpers, write the manifest and its units, and build the image with make image",
+      "criteria": [
+        "REQ-1",
+        "REQ-2"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: the builder call, the refusals, the failed build, the device type's rule, and what the manifest and its units hold",
+        "Copy `bin/auto-image-builder.sh` and `bin/air` of github.com/rhadp-examples/autosd-example at commit 77bc8fd to `device/bin/`, unchanged, with a line in `docs/device.md` on where they come from; read both before use and confirm the three entries of the package's external API that are not verified, noting in the commit what was found",
+        "Add `device/manifests/device.aib.yml`: a minimal AutoSD bootc image with a QM partition, no `/etc/machine-id`, the root password of the docs, sshd, the label and the file of the device type from the variable `device_type`",
+        "Add the units under `device/units/`: `device-state.service`, `host-agent.service` (after device-state, with its three paths), the console unit that writes `fleet-device did=`, the seed unit that mounts the shared directory when there is one and copies its three files once to `/var/lib/fleet/seed`, the qmc drop-in that shares `/run/hostlink` and shows `/var/lib/fleet/seed` at `/etc/fleet/seed` read-only, and the quadlets `ticker.container` and `qm-agent.container` with ticker's config",
+        "Add `device/Containerfile`, which builds the four device programs for Linux on the build's architecture from the workspace, and the container images of `ticker` and `qm-agent` from it; the manifest takes the host's binaries and QM's images from that build",
+        "Add `cmd/devkit` and `internal/devkit` with `devkit image --device-type <type>`: check the device type, the tools and the place it runs in, build the programs' images with Podman, call the builder, send its output to stderr, delete the image on failure and print the path",
+        "Add the targets `image` and `e2e-device` to the Makefile, and `images/` and `.vms/` to `.gitignore`",
+        "Update `docs/device.md` with a section on the image: what it holds, the root password, the build's prerequisites on Linux and macOS, and the refusals"
+      ],
+      "touches": [
+        "device/bin/auto-image-builder.sh",
+        "device/bin/air",
+        "device/manifests/device.aib.yml",
+        "device/units",
+        "device/Containerfile",
+        "cmd/devkit",
+        "internal/devkit",
+        "internal/devkit/image_test.go",
+        "internal/devkit/manifest_test.go",
+        "Makefile",
+        ".gitignore",
+        "test/check/check_test.go",
+        "docs/device.md"
+      ],
+      "done_when": [
+        "`make -n image DEVICE_TYPE=demo-a` names `devkit image`"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Build and push the images a release names with make device-images",
+      "criteria": [
+        "REQ-3"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the JSON, the registry's default and override, the missing variables and the refused push",
+        "Add `devkit device-images --device-type <type> --version <v> --namespace <ns> [--registry <r>]`: build the OS image as a bootc container image with its two labels, build the ticker image, push both with a digest file each, and print the JSON only when both pushes succeeded",
+        "Add the target `device-images` to the Makefile with `REGISTRY`, `NAMESPACE`, `DEVICE_TYPE` and `VERSION`, leaving `images` as it is",
+        "Document the command and its JSON in `docs/device.md`, with the `fleetctl release create` file it feeds"
+      ],
+      "touches": [
+        "internal/devkit",
+        "internal/devkit/images_test.go",
+        "cmd/devkit",
+        "Makefile",
+        "docs/device.md"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Name 10.0.2.2 in the local server certificate and start devices with make vm-up",
+      "criteria": [
+        "REQ-6",
+        "REQ-4"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the certificate's addresses and its reissue, what `make -n e2e-device` runs, the devices' files and `air` calls, and every refusal of vm-up",
+        "In `internal/local`, add 10.0.2.2 to the addresses the server certificate is issued for, so that a certificate without it is replaced under the same CA at the next `fleetd local up`",
+        "Add `devkit vm up --count <n> --device-type <type>` with `--state-dir` (default `.fleetd`), `--vm-dir` (default `.vms`) and `--tls-port` (default 8443): check the count, QEMU, the image, `/readyz` under the state directory's CA and that no device exists, before anything is created",
+        "Create the tokens by running the built `fleetctl enrollment token create` with the caller's credential and environment, passing its refusal on unchanged",
+        "For each device copy the image, write the seed directory, start `air` detached with `--nographics`, `--ssh-port`, `--sharedir` and the serial console appended to `serial.log`, and record its process id; a device whose `air` ends within 5 s undoes the whole run",
+        "Add the target `vm-up` to the Makefile with `N` and `DEVICE_TYPE`; document it in `docs/device.md`"
+      ],
+      "touches": [
+        "internal/local/local.go",
+        "internal/local/local_test.go",
+        "internal/devkit",
+        "internal/devkit/vm_test.go",
+        "cmd/devkit",
+        "Makefile",
+        "test/check/check_test.go",
+        "docs/device.md"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "id": 4,
+      "title": "List and stop the devices with make vm-list and make vm-down",
+      "criteria": [
+        "REQ-5"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the list's JSON with a DID read from the serial log, the empty list, and vm-down with a device that ignores SIGTERM",
+        "Add `devkit vm list`: read `.vms/`, the recorded process ids and each serial log's last `fleet-device did=` line",
+        "Add `devkit vm down`: SIGTERM every device, SIGKILL after 10 s, delete `.vms/`",
+        "Make `devkit vm up` print the list, add the targets `vm-list` and `vm-down`, and document both"
+      ],
+      "touches": [
+        "internal/devkit",
+        "internal/devkit/vm_test.go",
+        "cmd/devkit",
+        "Makefile",
+        "docs/device.md"
+      ],
+      "depends_on": [
+        3
+      ]
+    }
+  ]
+}

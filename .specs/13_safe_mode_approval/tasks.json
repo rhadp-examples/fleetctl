@@ -1,0 +1,141 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "13",
+  "spec_name": "safe_mode_approval",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "evidence_tests": "go run ./internal/evidencetests {tests}"
+  },
+  "dependencies": [
+    {
+      "spec": "11",
+      "reason": "decides when the app restarts it holds in `AwaitingApproval` are activated, and uses its stand-ins"
+    },
+    {
+      "spec": "12",
+      "reason": "decides when the reboot it holds in `AwaitingApproval` is activated"
+    },
+    {
+      "spec": "10",
+      "reason": "carries decisions and force in the desired state, lists what the inventory's `changes` hold, and extends the update on demand"
+    },
+    {
+      "spec": "05",
+      "reason": "adds the MCP tools of the new commands and an argument to two existing ones"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "List pending changes on the device and take the device's approval from safe-to-update",
+      "criteria": [
+        "REQ-1"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the entries of `changes` with their ids, the signal's table, the unknown signals, the reasons' order, a denial and its end, and what needs no approval",
+        "Add the module `approval` to the QM agent: the id of a change, the decision table of operator and device, and the reason's order",
+        "Accept `approvals` (a list of `{id, decision}`) in the desired state, strictly parsed, defaulting to none",
+        "Where the app reconciler and the OS update hold a change in safe mode, ask the module: activate when the operator approved and `safe-to-update` is `true`; else list the change in the inventory's `changes` with state, reason, `operator` and `device`",
+        "Look at held changes again whenever the signals or the desired state change, so that the second approval activates within 10 s"
+      ],
+      "touches": [
+        "crates/qm-agent",
+        "crates/qm-agent/src/approval.rs",
+        "crates/qm-agent/tests/approval.rs"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Store the operator's decisions and deliver them",
+      "criteria": [
+        "REQ-2",
+        "REQ-4.3"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the list from reports the test publishes, a decision's answer, audit entry, nudge and delivery, a decision that holds for 400 days and ends with the change, the two refusals, and the permissions",
+        "Add the three permissions to `internal/fleetd/permissions.go`",
+        "Add `internal/approvals` with a store (a migration adds its table): per device the change ids seen in its reports, and per id the decision, who made it and when; a report without a change drops its decision and marks the id closed; a deleted device's rows go with it",
+        "Feed the store from every inventory the fleet service keeps",
+        "Add `GET /api/v1/approvals`, `POST /api/v1/approvals/:did/:change/approve` and `.../deny` with their permissions, the two refusals, the audit entries and a nudge to the device",
+        "Add the stored decisions of a device to the desired state it fetches",
+        "Update `api/openapi.yaml` and `docs/api.md`"
+      ],
+      "touches": [
+        "internal/fleetd/permissions.go",
+        "internal/approvals",
+        "internal/fleetd/server.go",
+        "internal/fleetd/broker.go",
+        "internal/fleetd/approvals_test.go",
+        "internal/fleets/desired.go",
+        "api/openapi.yaml",
+        "docs/api.md"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Force changes with update now",
+      "criteria": [
+        "REQ-3"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: force in the desired state bound to a change number, its audit entries, the device activating held and later changes and marking them, the missing permission, and a force that is not a boolean",
+        "Accept `force` in the two update endpoints; require `approvals:force` before anything is sent; store per device the change number the force applies to; record `approval.force` with the pending ids",
+        "Add `force` to the desired state a device fetches while its change number is the stored one",
+        "In the QM agent accept `force`, activate every held change but the denied ones and every later disruptive change of that desired state, and mark `forced` in the app's `update` and in `os_update`",
+        "Record `approval.forced` for a forced change a report shows and the audit log does not hold yet"
+      ],
+      "touches": [
+        "internal/fleetd/update.go",
+        "internal/approvals",
+        "internal/fleets/desired.go",
+        "internal/fleetd/approvals_test.go",
+        "crates/qm-agent",
+        "crates/qm-agent/tests/approval.rs",
+        "api/openapi.yaml",
+        "docs/api.md"
+      ],
+      "depends_on": [
+        2
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Add the approval commands, their tools and the Denied resting state",
+      "criteria": [
+        "REQ-4.1",
+        "REQ-4.2",
+        "REQ-4.4"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the three commands, `--force`, the tools and the wait's table",
+        "Add `fleetctl approval list|approve|deny` in `internal/cli/approval.go` and `--force` to the two update commands",
+        "Add the tools `approval_list`, `approval_approve` and `approval_deny` and the argument `force` to `device_update` and `fleet_update`",
+        "Add `Denied` to the resting states of the two waits",
+        "Document the modes, the two approvals, the reasons, force and the commands in `docs/desired-state.md`, `docs/device.md`, `docs/cli.md` and `docs/mcp.md`"
+      ],
+      "touches": [
+        "internal/cli/approval.go",
+        "internal/cli/approval_test.go",
+        "internal/cli/device.go",
+        "internal/cli/fleet.go",
+        "internal/cli/root.go",
+        "internal/cli/wait.go",
+        "internal/cli/wait_test.go",
+        "internal/mcpserver",
+        "test/device/approval_test.go",
+        "docs/desired-state.md",
+        "docs/device.md",
+        "docs/cli.md",
+        "docs/mcp.md"
+      ],
+      "depends_on": [
+        3
+      ]
+    }
+  ]
+}

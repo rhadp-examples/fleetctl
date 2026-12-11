@@ -1,0 +1,166 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "14",
+  "spec_name": "features_on_demand",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "evidence_tests": "go run ./internal/evidencetests {tests}"
+  },
+  "dependencies": [
+    {
+      "spec": "02",
+      "reason": "adds `signal` to a release's apps of class feature-on-demand"
+    },
+    {
+      "spec": "10",
+      "reason": "extends the desired state it delivers and the inventory's `features`, and adds a method beside its desired-state request"
+    },
+    {
+      "spec": "11",
+      "reason": "installs, checks and removes features with its app reconciler and its stand-ins"
+    },
+    {
+      "spec": "13",
+      "reason": "holds the stop of a running feature as a pending change under its rules"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Give features a signal and put them into the desired state",
+      "criteria": [
+        "REQ-1"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the release's `signal` and its refusals, the desired state's `features` and `available_features` from adds and entitlements written straight into the stores, and the new change number with its nudge, the entitlement's end included",
+        "Add `signal` to `catalog.App`, accepted on apps of class feature-on-demand only and checked as a `name=value` pair; a migration keeps existing releases readable",
+        "Add `internal/features` with a store for the adds (per fleet and per device: feature, prestage) and the entitlements (per device: feature, until, who, when)",
+        "In `internal/fleets`, split a release's apps of class feature-on-demand out of `apps` and work out `features` and `available_features` from the stores, with the condition `UnknownFeature`",
+        "Work the desired state out again when the stores change and, once a minute, for devices with an entitlement that has ended since the last pass",
+        "Update `api/openapi.yaml`, `docs/api.md` and `docs/desired-state.md`"
+      ],
+      "touches": [
+        "internal/catalog/releases.go",
+        "internal/catalog/store.go",
+        "internal/catalog/releases_test.go",
+        "internal/features",
+        "internal/fleets/desired.go",
+        "internal/fleets/reconcile.go",
+        "internal/fleets/store.go",
+        "internal/fleetd/server.go",
+        "internal/fleetd/features_test.go",
+        "api/openapi.yaml",
+        "docs/api.md",
+        "docs/desired-state.md"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Add and remove features, grant and revoke entitlements",
+      "criteria": [
+        "REQ-2",
+        "REQ-3"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: every endpoint's answer and audit entry, the refusals, the list, the permissions, the commands' flags and the tools",
+        "Add the permissions `entitlements:read` and `entitlements:write`",
+        "Add the endpoints `PUT` and `DELETE /api/v1/fleets/:name/features/:feature`, the same under `/devices/:did`, `PUT` and `DELETE /api/v1/devices/:did/entitlements/:feature` and `GET /api/v1/entitlements`, with their checks and audit entries, and `features` in the fleet's and the device's JSON",
+        "Add `fleetctl feature add|remove` and `fleetctl entitlement grant|revoke|list`, and their five MCP tools",
+        "Update `api/openapi.yaml`, `docs/api.md`, `docs/cli.md` and `docs/mcp.md`"
+      ],
+      "touches": [
+        "internal/fleetd/permissions.go",
+        "internal/features",
+        "internal/fleetd/server.go",
+        "internal/fleetd/features_test.go",
+        "internal/cli/feature.go",
+        "internal/cli/feature_test.go",
+        "internal/cli/entitlement.go",
+        "internal/cli/root.go",
+        "internal/mcpserver",
+        "api/openapi.yaml",
+        "docs/api.md",
+        "docs/cli.md",
+        "docs/mcp.md"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Install and stage features on the device",
+      "criteria": [
+        "REQ-4"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: a feature without signal installed and started in safe mode, the two staged features and the one left alone, the inventory's entries, and a feature that fails its health check",
+        "Accept `features` and `available_features` in the desired state, strictly parsed, defaulting to none",
+        "Add the module `features` to the QM agent: for each desired feature decide install-and-start, install-only or nothing, and run it through the app reconciler with a flag that keeps a staged feature stopped",
+        "Fill the inventory's `features`"
+      ],
+      "touches": [
+        "crates/qm-agent",
+        "crates/qm-agent/src/features.rs",
+        "crates/qm-agent/src/apps.rs",
+        "crates/qm-agent/tests/features.rs"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Start and stop features by signal and ask the fleet service for the rest",
+      "criteria": [
+        "REQ-5"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the start within 10 s with and without a connection, the stop that keeps the feature staged, the request and the install after it, the refusal, the offline wait, and the signal's comparison",
+        "On every change of the signals read from the host agent, compare each feature's `signal` with the pairs and start or stop the installed ones with `systemctl start` and `stop`, off the broker's thread",
+        "Answer requests to `//fleet/1/1/2` in the fleet service: `granted` when the feature is in the source's desired state, else PERMISSION_DENIED `not-entitled`",
+        "In the QM agent, send that request for a feature that is not installed when its signal turns on and the device is connected, reconcile on `granted`, list `NotEntitled` on the refusal, and `Pending` with `offline` until the next connection otherwise"
+      ],
+      "touches": [
+        "crates/qm-agent/src/features.rs",
+        "crates/qm-agent",
+        "crates/qm-agent/tests/features.rs",
+        "internal/fleetd/broker.go",
+        "internal/features",
+        "internal/fleetd/features_test.go",
+        "test/device/features_test.go"
+      ],
+      "depends_on": [
+        2,
+        3
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Remove features that left the desired state",
+      "criteria": [
+        "REQ-6"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the removal of a staged and of a running feature, the held stop in safe mode with its approvals and with force, and the path's end",
+        "Remove an installed feature that the desired state no longer names with the app reconciler's removal; in safe mode hold the stop of a running one through the approval module as `feature-<name>-stop`",
+        "Accept the kind `feature` wherever the fleet service lists and decides pending changes",
+        "Document features, signals, entitlements, the device's states and the demo's `ticker-ondemand` in `docs/device.md` and `docs/desired-state.md`"
+      ],
+      "touches": [
+        "crates/qm-agent/src/features.rs",
+        "crates/qm-agent/src/approval.rs",
+        "crates/qm-agent/tests/features.rs",
+        "internal/approvals",
+        "test/device/features_test.go",
+        "docs/device.md",
+        "docs/desired-state.md"
+      ],
+      "depends_on": [
+        4
+      ]
+    }
+  ]
+}
