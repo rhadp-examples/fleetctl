@@ -1,0 +1,45 @@
+# The overlay of `make e2e-openshift`. The cluster checks in
+# test/e2e/openshift_test.go copy deploy/openshift, fill each placeholder
+# below with the environment variable of its name (FLEETD_E2E_NAMESPACE,
+# FLEETD_E2E_IMAGE and the defaults the checks give the others) and apply the
+# copy. Otherwise it is the example overlay.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: ${FLEETD_E2E_NAMESPACE}
+
+resources:
+  - ../../base
+
+images:
+  - name: fleetd
+    newName: ${FLEETD_E2E_IMAGE}
+  - name: fleetd-bootstrap
+    newName: ${FLEETD_E2E_BOOTSTRAP_IMAGE}
+
+configMapGenerator:
+  - name: fleetd-bootstrap
+    behavior: merge
+    literals:
+      - ADMIN_EMAIL=${FLEETD_E2E_ADMIN_EMAIL}
+
+patches:
+  - target:
+      kind: Route
+      name: fleetd
+    patch: |-
+      - op: replace
+        path: /spec/host
+        value: ${FLEETD_E2E_ROUTE_HOST}
+
+replacements:
+  - source:
+      kind: Route
+      name: fleetd
+      fieldPath: spec.host
+    targets:
+      - select:
+          kind: Certificate
+          name: fleetd-tls
+        fieldPaths:
+          - spec.dnsNames.0

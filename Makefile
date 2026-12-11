@@ -18,12 +18,43 @@ FLEETD_LDFLAGS = -X github.com/txsvc/apikit.Version=$(VERSION) \
 
 .PHONY: help
 help: ## Show this help
-	@grep -hE '^[a-zA-Z_-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*##"}; {printf "  %-12s %s\n", $$1, $$2}'
+	@grep -hE '^[a-zA-Z0-9_-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*##"}; {printf "  %-14s %s\n", $$1, $$2}'
 
 .PHONY: build
 build: ## Build bin/fleetd and bin/fleetctl
 	go build -ldflags "$(FLEETD_LDFLAGS)" -o bin/fleetd ./cmd/fleetd
 	go build -ldflags "$(FLEETCTL_LDFLAGS)" -o bin/fleetctl ./cmd/fleetctl
+
+# The fleet service's image: `make images NAMESPACE=<namespace>` builds it
+# with CONTAINER_TOOL for PLATFORM, the platform of the cluster's nodes, pushes
+# it to IMAGE and prints IMAGE as the last line of stdout; everything the tool
+# prints goes to stderr.
+REGISTRY       ?= quay.io
+TAG            ?= $(COMMIT)
+CONTAINER_TOOL ?= podman
+PLATFORM       ?= linux/amd64
+IMAGE           = $(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)
+
+.PHONY: images
+images: ## Build the fleet service's image and push it to REGISTRY/NAMESPACE (NAMESPACE=... required)
+	$(if $(strip $(NAMESPACE)),,$(error NAMESPACE is not set: make images NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/fleetd:$(TAG)))
+	$(CONTAINER_TOOL) build --platform $(PLATFORM) -f deploy/Containerfile \
+		--build-arg "FLEETD_LDFLAGS=$(FLEETD_LDFLAGS)" \
+		--build-arg "FLEETCTL_LDFLAGS=$(FLEETCTL_LDFLAGS)" \
+		-t $(IMAGE) . >&2
+	$(CONTAINER_TOOL) push $(IMAGE) >&2
+	@echo $(IMAGE)
+
+# The checks that need a cluster: they apply deploy/openshift/overlays/e2e to
+# the empty namespace FLEETD_E2E_NAMESPACE of the cluster `oc` is logged in
+# to, with the image FLEETD_E2E_IMAGE that `make images` pushed, and delete
+# what they applied afterwards. `make check` skips them.
+.PHONY: e2e-openshift
+e2e-openshift: ## Run the OpenShift checks in FLEETD_E2E_NAMESPACE (FLEETD_E2E_IMAGE=... too)
+	$(if $(strip $(FLEETD_E2E_NAMESPACE)),,$(error FLEETD_E2E_NAMESPACE is not set: make e2e-openshift FLEETD_E2E_NAMESPACE=<empty namespace> FLEETD_E2E_IMAGE=<image>))
+	go build -ldflags "$(FLEETCTL_LDFLAGS)" -o bin/fleetctl ./cmd/fleetctl
+	FLEETD_E2E_NAMESPACE=$(FLEETD_E2E_NAMESPACE) FLEETD_E2E_FLEETCTL=$(CURDIR)/bin/fleetctl \
+		go test ./test/e2e/ -count=1 -v -timeout 30m
 
 .PHONY: check
 check: fmt-check vet test ## Check formatting, vet and run every test

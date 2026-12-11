@@ -1,0 +1,77 @@
+# The one-time first start: `fleetd bootstrap` makes the database and the
+# admin token and stores the token in the Secret fleetd-admin-token. Run
+# again, it does nothing while that Secret exists.
+#
+# Its pod template cannot change once the Job exists, so nothing an upgrade
+# changes is in it: its image is fleetd-bootstrap, which an overlay sets once,
+# and ADMIN_EMAIL comes from the ConfigMap fleetd-bootstrap. The Job is kept
+# after it completed (no ttlSecondsAfterFinished), so the next apply finds it
+# unchanged and it does not run again
+# (docs/adr/07-give-the-bootstrap-job-an-image-of-its-own.md).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fleetd-bootstrap
+  labels:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: bootstrap
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fleetd
+        app.kubernetes.io/component: bootstrap
+    spec:
+      serviceAccountName: fleetd-bootstrap
+      restartPolicy: Never
+      enableServiceLinks: false
+      # The volume is ReadWriteOnce: the Job runs on the node of the fleet
+      # service's pod, which holds it while it waits for the Secret.
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: fleetd
+                  app.kubernetes.io/component: server
+              topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: fleetd
+          image: fleetd-bootstrap
+          args: ["bootstrap"]
+          env:
+            - name: FLEETD_DB
+              value: /var/lib/fleetd/fleetd.db
+            - name: XDG_CONFIG_HOME
+              value: /var/lib/fleetd
+            - name: TMPDIR
+              value: /var/lib/fleetd
+            - name: ADMIN_EMAIL
+              valueFrom:
+                configMapKeyRef:
+                  name: fleetd-bootstrap
+                  key: ADMIN_EMAIL
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/fleetd
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: fleetd-data

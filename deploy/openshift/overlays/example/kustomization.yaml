@@ -1,0 +1,52 @@
+# The overlay an operator copies and edits: the namespace, the images, the
+# admin email and the route's host. `oc apply -k` on the copy brings the
+# fleet service up.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# The namespace to run in; it must exist.
+namespace: fleet
+
+resources:
+  - ../../base
+
+# The image `make images NAMESPACE=<namespace>` pushed, as fleetd. An upgrade
+# changes fleetd only. fleetd-bootstrap is the one-time Job's image: set it to
+# the same image at the first apply and leave it as it is afterwards, since a
+# Job cannot change (docs/adr/07-give-the-bootstrap-job-an-image-of-its-own.md).
+images:
+  - name: fleetd
+    newName: quay.io/example/fleetd
+    newTag: "0123abc"
+  - name: fleetd-bootstrap
+    newName: quay.io/example/fleetd
+    newTag: "0123abc"
+
+# The admin email of the first start.
+configMapGenerator:
+  - name: fleetd-bootstrap
+    behavior: merge
+    literals:
+      - ADMIN_EMAIL=admin@example.com
+
+# The route's host; it becomes the server certificate's name too.
+patches:
+  - target:
+      kind: Route
+      name: fleetd
+    patch: |-
+      - op: replace
+        path: /spec/host
+        value: fleetd.apps.cluster.example.com
+
+replacements:
+  - source:
+      kind: Route
+      name: fleetd
+      fieldPath: spec.host
+    targets:
+      - select:
+          kind: Certificate
+          name: fleetd-tls
+        fieldPaths:
+          - spec.dnsNames.0

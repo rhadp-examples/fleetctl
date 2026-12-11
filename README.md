@@ -11,18 +11,32 @@ v0.5.0:
   releases, fleets and devices with each device's desired state, and the
   enrollment of devices with one-time tokens and operator approval, the
   MCP server at `/mcp` with one tool for every action, plus the commands
-  that run it locally behind a TLS proxy.
+  that run it locally behind a TLS proxy and do its first start on
+  OpenShift.
 - `fleetctl`, the CLI people and AI agents drive the fleet service with. It
   prints JSON only on stdout and never prompts.
 
 ## Building and checking
 
-Go 1.27 is the only tool needed.
+Go 1.27 is the only tool `make build` and `make check` need.
 
 ```sh
 make build   # bin/fleetd and bin/fleetctl
 make check   # gofmt check, go vet ./..., go test ./... -count=1
+make images NAMESPACE=<registry namespace>   # build and push the fleet service's image
 ```
+
+`make images` pushes to `$(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)`
+(`REGISTRY` is `quay.io` and `TAG` the short commit id unless set) with
+`CONTAINER_TOOL` (`podman` unless set), for `PLATFORM` (`linux/amd64`
+unless set), and prints the image reference as the last line of stdout.
+
+## Running the fleet service on OpenShift
+
+Copy `deploy/openshift/overlays/example`, set the namespace, the image, the
+admin email and the route's host, and run `oc apply -k` on it, on a cluster
+with cert-manager. The admin token ends up in the Secret
+`fleetd-admin-token`; [docs/openshift.md](docs/openshift.md) says the rest.
 
 ## Running the fleet service locally
 
@@ -72,4 +86,7 @@ put `endpoint_url`, `api_key` and `ca_file` in `~/.fleetctl/config.toml`.
   each device's desired state is worked out.
 - [docs/enrollment.md](docs/enrollment.md): how a device enrolls, its
   endpoints, the signed request for the outcome, and the signer.
+- [docs/openshift.md](docs/openshift.md): the image, the manifests, the
+  first start as a Job, cert-manager's certificates and the checks on a
+  cluster.
 - [docs/adr/](docs/adr/): the decisions the code alone does not show.

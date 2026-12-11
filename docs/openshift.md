@@ -1,0 +1,203 @@
+# Running the fleet service on OpenShift
+
+The fleet service runs in one namespace of an OpenShift cluster from the
+Kustomize manifests in `deploy/openshift`: one `oc apply -k` brings it up,
+and nothing is done by hand afterwards. cert-manager makes and renews the
+certificate authority and the server certificate, an edge route presents the
+server certificate, and device certificates are signed by cert-manager, so
+the CA's private key never enters the fleet service.
+
+## Prerequisites
+
+- An OpenShift cluster with cert-manager (`cert-manager.io/v1`: `Issuer`,
+  `Certificate`, `CertificateRequest`) and a storage class that gives a
+  `ReadWriteOnce` volume.
+- `oc`, logged in to that cluster, and an existing namespace.
+- A container registry the cluster can pull from (`quay.io` by default), and
+  `podman` (or another tool, `CONTAINER_TOOL`) logged in to it.
+
+## The image
+
+```sh
+make images NAMESPACE=<registry namespace>
+```
+
+builds the fleet service's image from `deploy/Containerfile` and pushes it to
+`$(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)`. Everything the container tool
+prints goes to stderr; the last line of stdout is the image reference.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NAMESPACE` | none, required | The registry namespace; without it `make images` exits non-zero naming `NAMESPACE` and runs nothing. |
+| `REGISTRY` | `quay.io` | The registry. |
+| `TAG` | the short commit id | The image's tag. |
+| `CONTAINER_TOOL` | `podman` | The tool that builds and pushes. |
+| `PLATFORM` | `linux/amd64` | The platform of the cluster's nodes; the binaries are cross-compiled for it. |
+
+The image holds `fleetd` and `fleetctl` in `/usr/local/bin`, runs
+`fleetd serve` as any user id in group 0, and sets
+`FLEETD_ADDR=0.0.0.0:8080`, `FLEETD_DB=/var/lib/fleetd/fleetd.db` and
+`XDG_CONFIG_HOME=/var/lib/fleetd`. `/var/lib/fleetd`, the volume, is its one
+writable path.
+
+## The overlay
+
+`deploy/openshift/base` holds the manifests; an operator copies
+`deploy/openshift/overlays/example` and edits its four values:
+
+- `namespace`: the namespace to run in, which must exist.
+- `images`: the image `make images` pushed, under both names, `fleetd` (the
+  Deployment's) and `fleetd-bootstrap` (the one-time Job's). An upgrade
+  changes `fleetd` only, because a Job cannot change once it exists ([ADR
+  07](adr/07-give-the-bootstrap-job-an-image-of-its-own.md)).
+- `ADMIN_EMAIL` in the ConfigMap `fleetd-bootstrap`: the admin's email for
+  the first start.
+- The route's host, in the patch of the Route `fleetd`; a replacement copies
+  it into the server certificate's `dnsNames`.
+
+Then:
+
+```sh
+oc apply -k <copy of the overlay>
+```
+
+## What the manifests make
+
+| Object | Name | Purpose |
+|---|---|---|
+| `Issuer` | `fleetd-selfsigned` | Self-signed issuer that signs the CA. |
+| `Certificate`, `Secret` | `fleetd-ca` | The CA: ECDSA P-256, valid for 10 years (`87600h`), renewed by cert-manager 60 days (`1440h`) before it expires. |
+| `Issuer` | `fleetd-ca` | CA issuer over `fleetd-ca`; signs the server certificate and the device certificates. |
+| `Certificate`, `Secret` | `fleetd-tls` | The server certificate for the route's host, a `kubernetes.io/tls` Secret whose `ca.crt` is the CA. |
+| `PersistentVolumeClaim` | `fleetd-data` | The database and the admin token's file of an unfinished first start, at `/var/lib/fleetd`. |
+| `Job` | `fleetd-bootstrap` | Runs `fleetd bootstrap` once (below). |
+| `Deployment` | `fleetd` | One pod running `fleetd serve` on plain HTTP, port 8080, strategy `Recreate`. |
+| `Service` | `fleetd` | `ClusterIP`, port 8080. |
+| `Route` | `fleetd` | Edge termination with no insecure policy; its certificate is the Secret `fleetd-tls` (`spec.tls.externalCertificate`). |
+| `ServiceAccount`, `Role`, `RoleBinding` | `fleetd`, `fleetd-bootstrap`, `fleetd-route-certificate` | The rights below. |
+
+The fleet service's pod mounts the Secret `fleetd-admin-token` and the
+`ca.crt` key alone of `fleetd-ca` (as `FLEETD_CA_CERT_FILE`,
+`/etc/fleetd/ca/ca.crt`), so it starts only after the Job and cert-manager
+have done their part. It is ready when `GET /readyz` answers 200, that is
+when the database can be written. The Job's pod has a required pod affinity
+to the fleet service's pod's node, so that a `ReadWriteOnce` volume serves
+both.
+
+Both pods run under `restricted-v2`: no user id set, `runAsNonRoot`, every
+capability dropped, no privilege escalation, `seccompProfile: RuntimeDefault`,
+a read-only root filesystem with the volume as the only writable path
+(`TMPDIR` points at it), and requests and limits.
+
+The route reads its certificate from the Secret `fleetd-tls`, which
+cert-manager creates after the apply has begun. Not yet tried on a cluster:
+whether OpenShift refuses a route whose `externalCertificate` Secret does not
+exist yet. If it does, the first `oc apply -k` exits non-zero on the Route
+alone, and applying again once `fleetd-tls` exists creates it.
+
+TLS ends at the route. From the route to the pod, inside the cluster, the
+request is plain HTTP; the pod's port is reached only through the Service and
+the route (no `NodePort`, `LoadBalancer` or `hostPort`).
+
+## Rights
+
+| Service account | Rights, in its own namespace |
+|---|---|
+| `fleetd` (the fleet service) | `create`, `get` and `delete` on `certificaterequests.cert-manager.io`, and nothing else. |
+| `fleetd-bootstrap` (the Job) | `create` on `secrets`, and `get` on the Secret `fleetd-admin-token`. |
+| `router` of `openshift-ingress` | `get`, `list` and `watch` on the Secret `fleetd-tls`, which the route reads its certificate from. |
+
+The fleet service never holds the CA's private key.
+
+## The first start: `fleetd bootstrap`
+
+The Job runs `fleetd bootstrap [--db path] [--admin-email email]` (defaults
+`FLEETD_DB` and `ADMIN_EMAIL`). It reaches the Kubernetes API with the pod's
+service account (token, CA and namespace from
+`/var/run/secrets/kubernetes.io/serviceaccount/`, the address from
+`KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`), each request bounded
+to 30 s. It never prints the admin token. Its outcomes, in the order it
+checks them:
+
+1. **The Secret `fleetd-admin-token` exists:** it writes nothing at the API,
+   leaves the database alone and exits 0. When the admin token's file of an
+   earlier run is still on the volume (its Secret was stored but the answer
+   was lost, or the file could not be removed), it removes the file if the
+   Secret holds the same token, so that `fleetd serve` can start; if they
+   differ, it leaves both and exits 1 with
+   `the admin token in <file> and the Secret fleetd-admin-token of namespace <ns> disagree: …`.
+2. **The admin token's file of an earlier, unfinished run is on the volume**
+   (`admin_token` in `$XDG_CONFIG_HOME`): it stores that token in the Secret,
+   removes the file and exits 0.
+3. **The database went through its first start and the Secret is missing:**
+   it makes no token, writes nothing and exits 1 with
+   `the database <path> went through its first start and the Secret fleetd-admin-token is missing in namespace <ns>: no second admin token is made; rotate the admin token deliberately and store it in the Secret`.
+4. **A first start:** without `ADMIN_EMAIL` it exits 1 with
+   `ADMIN_EMAIL is not set: the first start needs the admin's email` and
+   creates no database. Otherwise it does apikit's first start, keeps the
+   token in `admin_token` (mode 0600) on the volume, creates the Secret
+   `fleetd-admin-token` with the one key `admin-token`, and removes the file
+   only after the Secret exists. When the Kubernetes API refuses the Secret or
+   does not answer within 30 s, it exits 1 with
+   `storing the admin token in the Secret fleetd-admin-token: <why>; the token stays in <file> for the next run`,
+   and the Job's next attempt publishes that same token (outcome 2).
+
+While the token's file is on the volume, `fleetd serve` does not serve.
+
+## Reaching the fleet service
+
+```sh
+oc get secret fleetd-admin-token -o jsonpath='{.data.admin-token}' | base64 -d > admin-token
+oc get secret fleetd-tls -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
+fleetctl version --endpoint-url https://<route host> --api-key "$(cat admin-token)" --ca-file ca.crt
+fleetctl ca show --endpoint-url https://<route host> --api-key "$(cat admin-token)" --ca-file ca.crt
+```
+
+`fleetctl ca show` prints the CA certificate of `FLEETD_CA_CERT_FILE`, the
+`ca.crt` cert-manager keeps in its Secret.
+
+## Applying again
+
+Applying the manifests again, unchanged or with another `fleetd` image,
+changes only what differs: the database on the volume, the CA, the Secret
+`fleetd-admin-token` (which the manifests do not hold) and the completed Job
+are left as they were, and no second admin token is made. Deleting the
+fleet service's pod brings a new one up on the same volume.
+
+When the Secret `fleetd-admin-token` is lost, a new pod of the fleet service
+cannot start, and a new run of the Job fails (outcome 3): the operator rotates the
+admin token deliberately and stores it in the Secret. To run the Job again
+(another `fleetd-bootstrap` image or setting), delete it first; while the
+Secret exists the new Job does nothing.
+
+Without cert-manager, `oc apply -k` exits non-zero naming the unknown kinds
+`Issuer` and `Certificate`, and the fleet service's pod never starts, since
+it mounts Secrets only cert-manager makes.
+
+## Device certificates through cert-manager
+
+The Deployment sets `FLEETD_SIGNER=cert-manager` and
+`FLEETD_SIGNER_ISSUER=fleetd-ca`. On approval the fleet service creates a
+`CertificateRequest` in its own namespace (`generateName: fleetd-<did>-`)
+with the device's signing request, `duration: 8760h`, the usages
+`client auth` and `digital signature` and the issuer `fleetd-ca`; reads it
+once a second until it is issued, denied or failed, at most 30 s; and deletes
+it in every case. See [enrollment.md](enrollment.md#approval-and-the-signer).
+
+## Checks on a cluster
+
+```sh
+make e2e-openshift FLEETD_E2E_NAMESPACE=<empty namespace> FLEETD_E2E_IMAGE=<image>
+```
+
+builds `bin/fleetctl` and runs `go test ./test/e2e/` against the cluster `oc`
+is logged in to: it applies `deploy/openshift/overlays/e2e` to the namespace,
+runs the checks and deletes what it applied. Without `FLEETD_E2E_NAMESPACE`
+it exits non-zero naming it and runs nothing. The overlay's other values come
+from `FLEETD_E2E_BOOTSTRAP_IMAGE` (default: the image),
+`FLEETD_E2E_ROUTE_HOST` (default `fleetd-<namespace>.<the cluster's apps
+domain>`) and `FLEETD_E2E_ADMIN_EMAIL` (default `fleetd-e2e@example.com`);
+`FLEETD_E2E_NO_CERT_MANAGER_KUBECONFIG` names a second cluster without
+cert-manager for the check of that case. `make check` skips the cluster
+checks; it renders the overlays offline and checks their structure wherever
+`oc` or `kubectl` is on `PATH`.

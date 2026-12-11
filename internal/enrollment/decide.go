@@ -198,13 +198,18 @@ func decisionFailed(c echo.Context, did, verb, want string, err error) error {
 }
 
 // signerUnavailable logs err, a signer that could not issue, and answers 503
-// unavailable.
+// unavailable, with the signer's reason when it refused with one.
 func signerUnavailable(c echo.Context, err error) error {
 	logrus.WithFields(logrus.Fields{
 		"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
 		"error":      err.Error(),
 	}).Error("device certificate not issued")
+	why := "the signer is not configured, cannot read the CA or did not answer in time"
+	var refused *SignerRefusedError
+	if errors.As(err, &refused) && refused.Reason != "" {
+		why = refused.Reason
+	}
 	return apikit.WriteAPIErrorWithType(c, http.StatusServiceUnavailable,
-		"the device certificate could not be issued: the signer is not configured, cannot read the CA or did not answer in time; the request stays Pending, try again later",
+		"the device certificate could not be issued: "+why+"; the request stays Pending, try again later",
 		errorTypeUnavailable)
 }

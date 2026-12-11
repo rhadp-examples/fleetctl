@@ -27,11 +27,20 @@ const (
 	// service runs under: the first is the one the local signer signs
 	// under, and every one is answered to an approved device.
 	CACertFileEnv = "FLEETD_CA_CERT_FILE"
+	// SignerIssuerEnv names the cert-manager Issuer, in the fleet service's
+	// own namespace, that the cert-manager signer asks for certificates.
+	SignerIssuerEnv = "FLEETD_SIGNER_ISSUER"
 )
 
-// SignerLocal is the one signer there is: the fleet service signs with the
-// CA key it is given.
-const SignerLocal = "local"
+// The signers there are.
+const (
+	// SignerLocal is the signer by which the fleet service signs with the
+	// CA key it is given.
+	SignerLocal = "local"
+	// SignerCertManager is the signer that asks cert-manager for each
+	// certificate, so that the CA key never enters the fleet service.
+	SignerCertManager = "cert-manager"
+)
 
 // DefaultSignTimeout is how long an approval waits for the signer.
 const DefaultSignTimeout = 30 * time.Second
@@ -49,6 +58,21 @@ const deviceCertBackdate = 30 * time.Second
 // again later.
 var ErrSignerUnavailable = errors.New("the signer cannot issue a certificate")
 
+// SignerRefusedError is the error of a signer that was asked and refused to
+// issue, with the reason it gave. errors.Is finds ErrSignerUnavailable in it,
+// and the reason is fit to show to the operator who approved.
+type SignerRefusedError struct {
+	// Reason is why the signer refused, in its own words.
+	Reason string
+}
+
+func (e *SignerRefusedError) Error() string {
+	return ErrSignerUnavailable.Error() + ": " + e.Reason
+}
+
+// Unwrap makes the error one of ErrSignerUnavailable.
+func (e *SignerRefusedError) Unwrap() error { return ErrSignerUnavailable }
+
 // Signer issues device certificates under the fleet service's CA.
 type Signer interface {
 	// Sign returns, as PEM, a client certificate for the key of csr, which
@@ -59,14 +83,18 @@ type Signer interface {
 }
 
 // NewSigner returns the signer name names: SignerLocal, or the empty name
-// for it. now is the clock certificates are issued at, nil for time.Now.
-// Any other name is an error naming SignerEnv.
+// for it, or SignerCertManager, which asks the Issuer SignerIssuerEnv names
+// from inside a pod. now is the clock the local signer issues certificates
+// at, nil for time.Now. Any other name is an error naming SignerEnv, and
+// SignerCertManager without an issuer one naming SignerIssuerEnv.
 func NewSigner(name string, now func() time.Time) (Signer, error) {
 	switch name {
 	case "", SignerLocal:
 		return NewLocalSigner(now), nil
+	case SignerCertManager:
+		return NewCertManagerSigner(CertManagerConfig{Issuer: os.Getenv(SignerIssuerEnv)})
 	}
-	return nil, fmt.Errorf("%s=%q names no signer; the one signer is %q", SignerEnv, name, SignerLocal)
+	return nil, fmt.Errorf("%s=%q names no signer; the signers are %q and %q", SignerEnv, name, SignerLocal, SignerCertManager)
 }
 
 // NewLocalSigner returns the signer that signs with the CA key in the file

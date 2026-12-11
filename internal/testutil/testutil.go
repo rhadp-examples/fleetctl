@@ -1,6 +1,6 @@
 // Package testutil holds what the tests of several packages share: building
-// the repository's binaries, running them, and reading what they print. Only
-// tests import it.
+// the repository's binaries, running them and make, and reading what they
+// print. Only tests import it.
 package testutil
 
 import (
@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -94,6 +95,53 @@ func Run(t testing.TB, bin string, env []string, stdin io.Reader, timeout time.D
 		return out.String(), errOut.String(), exitErr.ExitCode()
 	}
 	return out.String(), errOut.String(), 0
+}
+
+// RepoRoot is the directory that holds go.mod, found by walking up from the
+// test's working directory.
+func RepoRoot(t testing.TB) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("working directory: %v", err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatal("no go.mod above the working directory")
+		}
+		dir = parent
+	}
+}
+
+// MakeEnv is the test process's environment without the variables named in
+// drop, with extra added. A test drops the settings of make and of the
+// Makefile that would change what it checks, and sets the ones it means.
+func MakeEnv(drop []string, extra ...string) []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if !slices.Contains(drop, name) {
+			env = append(env, kv)
+		}
+	}
+	return append(env, extra...)
+}
+
+// RunMake runs make with args in the repository's root, in env, and returns
+// its stdout, stderr and exit code. It skips the test when make is not on
+// PATH; a run that has not returned after timeout fails the test.
+func RunMake(t testing.TB, env []string, timeout time.Duration, args ...string) (stdout, stderr string, exit int) {
+	t.Helper()
+	makeBin, err := exec.LookPath("make")
+	if err != nil {
+		t.Skip("make is not on PATH")
+	}
+	args = append([]string{"--no-print-directory", "-C", RepoRoot(t)}, args...)
+	return Run(t, makeBin, env, nil, timeout, args...)
 }
 
 // FleetctlEnv is the test process's environment without the settings fleetctl
