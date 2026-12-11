@@ -511,6 +511,21 @@ func (s *Store) Device(ctx context.Context, did string) (Device, error) {
 	return d, nil
 }
 
+// DeviceExists reports whether a device has the DID did. It reads through
+// tx, so that the answer holds until tx ends; enrollment checks a DID here
+// before it accepts a request for it.
+func DeviceExists(ctx context.Context, tx *sql.Tx, did string) (bool, error) {
+	var one int
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM devices WHERE did = ?`, did).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading device %s: %w", did, err)
+	}
+	return true, nil
+}
+
 // LabelDevice changes the labels of the device did under a new change number:
 // each key of labels with a value sets that label, each with nil removes it,
 // and the device's other labels are left as they are. It returns the device

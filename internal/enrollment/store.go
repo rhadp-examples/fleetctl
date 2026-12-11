@@ -1,7 +1,8 @@
 // Package enrollment is how a device joins the fleet: the one-time
 // enrollment tokens an operator issues, each of which admits one enrollment
-// request. It keeps its tables in the fleet service's database and serves
-// them under /api/v1.
+// request, and the enrollment requests devices send with them. It keeps its
+// tables in the fleet service's database, serves the operator's side under
+// /api/v1 and the device's side under /enroll.
 package enrollment
 
 import (
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/fleets"
 )
 
 // The states of an enrollment token. A token is used once an enrollment
@@ -31,6 +33,18 @@ const (
 	TokenExpired = "expired"
 )
 
+// The states of an enrollment request: Pending until an operator decides,
+// then Approved or Rejected.
+const (
+	StatePending  = "Pending"
+	StateApproved = "Approved"
+	StateRejected = "Rejected"
+)
+
+// MaxPending is how many enrollment requests may be Pending at once; a
+// request beyond them is ErrTooManyPending.
+const MaxPending = 1000
+
 // tokenPrefix starts every plaintext, so that a person or a secret scanner
 // can tell an enrollment token from other secrets.
 const tokenPrefix = "fet_"
@@ -42,6 +56,17 @@ const tokenBytes = 32
 // enrollment request: no token has it, or the token is used, revoked or
 // expired.
 var ErrInvalidToken = errors.New("invalid enrollment token")
+
+// ErrUnknownRequest is the error for a DID no enrollment request has.
+var ErrUnknownRequest = errors.New("unknown enrollment request")
+
+// ErrDIDInUse is the error of SubmitRequest for a DID that an enrollment
+// request or a device has already.
+var ErrDIDInUse = errors.New("did in use")
+
+// ErrTooManyPending is the error of SubmitRequest while MaxPending
+// enrollment requests are Pending.
+var ErrTooManyPending = errors.New("too many pending enrollment requests")
 
 // ErrUnknownToken is the error for an id no enrollment token has.
 var ErrUnknownToken = errors.New("unknown enrollment token")
@@ -80,6 +105,22 @@ type Token struct {
 	UsedBy    *string   `json:"used_by"`
 }
 
+// Request is an enrollment request: the DID of the device that sent it, its
+// state, the device type and architecture it named, the reason of its
+// rejection (nil unless it is Rejected), when it was sent and when an
+// operator decided it (nil while it is Pending). CSR is the PEM certificate
+// signing request it carried, which no answer holds.
+type Request struct {
+	DID          string     `json:"did"`
+	State        string     `json:"state"`
+	DeviceType   string     `json:"device_type"`
+	Architecture string     `json:"architecture"`
+	Reason       *string    `json:"reason"`
+	RequestedAt  time.Time  `json:"requested_at"`
+	DecidedAt    *time.Time `json:"decided_at"`
+	CSR          string     `json:"-"`
+}
+
 // Store is the enrollment in the fleet service's database.
 type Store struct {
 	db *apikit.DB
@@ -108,6 +149,22 @@ func NewStore(db *apikit.DB, now func() time.Time) (*Store, error) {
 	}
 	if _, err := db.SqlDB.Exec(`CREATE INDEX IF NOT EXISTS enrollment_tokens_created ON enrollment_tokens (created_ns, id)`); err != nil {
 		return nil, fmt.Errorf("creating enrollment token index: %w", err)
+	}
+	if _, err := db.SqlDB.Exec(`CREATE TABLE IF NOT EXISTS enrollment_requests (
+		did          TEXT PRIMARY KEY,
+		state        TEXT NOT NULL,
+		device_type  TEXT NOT NULL,
+		architecture TEXT NOT NULL,
+		csr          TEXT NOT NULL,
+		token_id     TEXT NOT NULL,
+		reason       TEXT,
+		requested_ns INTEGER NOT NULL,
+		decided_ns   INTEGER
+	)`); err != nil {
+		return nil, fmt.Errorf("creating enrollment request table: %w", err)
+	}
+	if _, err := db.SqlDB.Exec(`CREATE INDEX IF NOT EXISTS enrollment_requests_state ON enrollment_requests (state)`); err != nil {
+		return nil, fmt.Errorf("creating enrollment request index: %w", err)
 	}
 	return &Store{db: db, now: now}, nil
 }
@@ -241,6 +298,115 @@ func (s *Store) UseToken(ctx context.Context, tx *sql.Tx, plaintext, did string)
 		return "", ErrInvalidToken
 	}
 	return id, nil
+}
+
+// SubmitRequest stores r, an enrollment request that carries the token
+// plaintext, as Pending at the clock's time and uses the token up for it, in
+// one transaction, and returns the request as stored. r.CSR is the PEM
+// signing request, which the caller has checked.
+//
+// A request with the token, DID and signing request of one stored before is
+// a repeat: it returns the stored request, in whatever state it is now, and
+// changes nothing. Otherwise a plaintext that admits no request is
+// ErrInvalidToken, a DID that an enrollment request or a device has is
+// ErrDIDInUse, and a request while MaxPending are Pending is
+// ErrTooManyPending, in that order; each stores nothing and uses no token.
+func (s *Store) SubmitRequest(ctx context.Context, token string, r Request) (Request, error) {
+	var stored Request
+	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		repeat, err := scanRequest(tx.QueryRowContext(ctx,
+			`SELECT `+requestColumns+` FROM enrollment_requests
+			 WHERE did = ? AND csr = ? AND token_id = (SELECT id FROM enrollment_tokens WHERE token_hash = ?)`,
+			r.DID, r.CSR, hashToken(token)))
+		if err == nil {
+			stored = repeat
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("reading enrollment request %s: %w", r.DID, err)
+		}
+
+		tokenID, err := s.UseToken(ctx, tx, token, r.DID)
+		if err != nil {
+			return err
+		}
+		var requested int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM enrollment_requests WHERE did = ?`, r.DID).Scan(&requested); err != nil {
+			return fmt.Errorf("reading enrollment request %s: %w", r.DID, err)
+		}
+		if requested > 0 {
+			return ErrDIDInUse
+		}
+		if exists, err := fleets.DeviceExists(ctx, tx, r.DID); err != nil {
+			return err
+		} else if exists {
+			return ErrDIDInUse
+		}
+		var pending int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM enrollment_requests WHERE state = ?`, StatePending).Scan(&pending); err != nil {
+			return fmt.Errorf("counting pending enrollment requests: %w", err)
+		}
+		if pending >= MaxPending {
+			return ErrTooManyPending
+		}
+
+		stored = Request{
+			DID: r.DID, State: StatePending, DeviceType: r.DeviceType, Architecture: r.Architecture,
+			RequestedAt: s.now().UTC(), CSR: r.CSR,
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO enrollment_requests (did, state, device_type, architecture, csr, token_id, requested_ns)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			stored.DID, stored.State, stored.DeviceType, stored.Architecture, stored.CSR, tokenID,
+			stored.RequestedAt.UnixNano()); err != nil {
+			return fmt.Errorf("adding enrollment request %s: %w", r.DID, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return Request{}, err
+	}
+	return stored, nil
+}
+
+// Request returns the enrollment request of did, or ErrUnknownRequest.
+func (s *Store) Request(ctx context.Context, did string) (Request, error) {
+	r, err := scanRequest(s.db.SqlDB.QueryRowContext(ctx,
+		`SELECT `+requestColumns+` FROM enrollment_requests WHERE did = ?`, did))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Request{}, ErrUnknownRequest
+	}
+	if err != nil {
+		return Request{}, fmt.Errorf("reading enrollment request %s: %w", did, err)
+	}
+	return r, nil
+}
+
+// requestColumns are the columns scanRequest reads, in its order.
+const requestColumns = `did, state, device_type, architecture, reason, requested_ns, decided_ns, csr`
+
+// scanRequest reads an enrollment request of requestColumns.
+func scanRequest(row interface{ Scan(...any) error }) (Request, error) {
+	var (
+		r           Request
+		reason      sql.NullString
+		requestedNS int64
+		decidedNS   sql.NullInt64
+	)
+	if err := row.Scan(&r.DID, &r.State, &r.DeviceType, &r.Architecture, &reason, &requestedNS, &decidedNS, &r.CSR); err != nil {
+		return Request{}, err
+	}
+	r.RequestedAt = time.Unix(0, requestedNS).UTC()
+	if reason.Valid {
+		r.Reason = &reason.String
+	}
+	if decidedNS.Valid {
+		at := time.Unix(0, decidedNS.Int64).UTC()
+		r.DecidedAt = &at
+	}
+	return r, nil
 }
 
 // TokenListKey is the key the list of enrollment tokens is ordered by,

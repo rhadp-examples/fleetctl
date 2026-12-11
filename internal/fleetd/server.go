@@ -78,7 +78,8 @@ type Server struct {
 // permissions, the probes, an error_type on every error answer, and the
 // audit log: every change an operator makes is recorded, and GET /api/v1/audit
 // lists the entries; the catalog of device types and releases under /api/v1;
-// the fleets under /api/v1; and the enrollment tokens under /api/v1.
+// the fleets under /api/v1; the enrollment tokens under /api/v1; and the
+// device's enrollment endpoints under /enroll.
 func New(opts Options) (*Server, error) {
 	cfg, err := apikit.LoadConfig()
 	if err != nil {
@@ -155,6 +156,11 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	catalog.Register(api.APIGroup(), cat)
 	fleets.Register(api.APIGroup(), fl)
 	enrollment.Register(api.APIGroup(), enroll)
+	// The device's endpoints are outside /api/v1: a device has no operator
+	// credential.
+	if err := enrollment.RegisterDevice(api.Echo(), enroll); err != nil {
+		return nil, err
+	}
 	return &Server{
 		api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store, purgeInterval),
 		catalog: cat, fleets: fl, enrollment: enroll,
@@ -228,7 +234,8 @@ func (s *Server) Catalog() *catalog.Store { return s.catalog }
 // catalog.
 func (s *Server) Fleets() *fleets.Store { return s.fleets }
 
-// Enrollment is the fleet service's enrollment: the enrollment tokens.
+// Enrollment is the fleet service's enrollment: the enrollment tokens and
+// requests.
 func (s *Server) Enrollment() *enrollment.Store { return s.enrollment }
 
 // DB is the fleet service's database.
