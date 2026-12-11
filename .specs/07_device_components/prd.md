@@ -7,7 +7,7 @@ created_at: "2026-12-11T16:39:48Z"
 intent_hash: "b5d31c78af6a4050f89f87959b31037cfbaeaaeed18aeae91481bb1a1639880e"
 contract_hash:
   requirements.json: "364eca4ab2016ace2d8c5f7531dc578b4fa2772d751468ddcffeb7325f7c93a9"
-  tasks.json: "2ff416d4f66bebc29a5d0bce3318a3133d77b0cff898023be7ba3036421fad44"
+  tasks.json: "09954e77ce96c6af6d842e02e20fbea5370ffcdd01b3bfd80d6abbf3df7ddfb4"
 schema_version: 3
 source: ".specs/prd/02-device-ota.md"
 ---
@@ -128,6 +128,7 @@ Decisions of this run:
 42. **How do the device programs log, and with which exit codes?** `ticker` writes its message lines to stdout; the agents and the device-state service write one JSON object per line to stderr, with `level`, `event` and the event's fields. Exit 2 is a mistake in how the program was called or configured, exit 1 a failure. Why: The lines are read by tests and by the journal; the exit codes follow `fleetctl`.
 43. **How often does the QM agent ask again when the host agent is silent?** Every 10 s, after waiting 5 s for an answer. Why: 5 s is the PRD's limit for the host agent's answer; a fixed pause is enough on a local socket.
 44. **Where are the checks that need an image?** Nowhere in this package: every check runs the programs on the machine `make check` runs on. Why: The image and QEMU come with the next package.
+45. **How does `speca` run a Rust test as evidence?** Through `go run ./internal/evidencetests {tests}`, the package's `evidence_tests` command, which task 1 adds: an identifier that starts with `cargo:` is `cargo:<crate>:<target>:<test>`, the target being `lib`, `bin` or the name of a file under the crate's `tests/`, and is run with `cargo test`; any other identifier is a Go test, `<package>:<Test>[/<subtest>]`, run with `go test`. It prints one JSON line per test with its status. Why: Without such a command the format's tools can run Go tests only, and nearly every test of this package is a Rust test. Added when the package was repaired in place before its first task, by the person's decision.
 
 ## Dependencies
 
