@@ -19,6 +19,7 @@ import (
 	"github.com/txsvc/fleetctl/internal/catalog"
 	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleets"
+	"github.com/txsvc/fleetctl/internal/mcpserver"
 )
 
 // DefaultAddr is where the fleet service listens when neither Options.Addr
@@ -88,8 +89,9 @@ type Server struct {
 // audit log: every change an operator makes is recorded, and GET /api/v1/audit
 // lists the entries; the catalog of device types and releases under /api/v1;
 // the fleets under /api/v1; the enrollment tokens and the operator's
-// decisions on enrollment requests under /api/v1; and the device's
-// enrollment endpoints under /enroll.
+// decisions on enrollment requests under /api/v1; the device's
+// enrollment endpoints under /enroll; and the MCP server at /mcp, with a
+// tool for each action.
 func New(opts Options) (*Server, error) {
 	cfg, err := apikit.LoadConfig()
 	if err != nil {
@@ -179,6 +181,11 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	if err := enrollment.RegisterDevice(api.Echo(), enroll); err != nil {
 		return nil, err
 	}
+	// The MCP server is outside /api/v1 and checks the credential itself; its
+	// tools send their REST requests to this server's own handlers.
+	api.Echo().Any("/mcp", echo.WrapHandler(mcpserver.NewHandler(mcpserver.Config{
+		API: api.Echo(), DB: db, Version: apikit.Version,
+	})))
 	return &Server{
 		api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store, purgeInterval),
 		catalog: cat, fleets: fl, enrollment: enroll,

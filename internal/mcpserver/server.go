@@ -1,0 +1,162 @@
+package mcpserver
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/apierr"
+)
+
+// serverName is the name initialize answers.
+const serverName = "fleetd"
+
+// Config is what the MCP server takes from the fleet service.
+type Config struct {
+	// API is the fleet service's own HTTP handler. Every tool sends its
+	// action's REST request to it, in process, with the caller's
+	// credential.
+	API http.Handler
+	// DB is the database the credential of each request to /mcp is checked
+	// against.
+	DB *apikit.DB
+	// Version is the version initialize answers.
+	Version string
+}
+
+// NewHandler returns the handler of /mcp: the Model Context Protocol over
+// streamable HTTP, stateless and with JSON responses, offering a tool for
+// each action. Every request needs a valid bearer credential, checked
+// before the protocol is: none or an unknown one is answered 401
+// unauthenticated, a blocked user's 403 forbidden, with the error envelope.
+func NewHandler(cfg Config) http.Handler {
+	server := mcp.NewServer(&mcp.Implementation{Name: serverName, Version: cfg.Version}, nil)
+	for _, a := range actions() {
+		server.AddTool(a.tool(), a.handle(cfg.API))
+	}
+	streamable := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+		// The local TLS proxy forwards the client's Host to the fleet
+		// service on the loopback interface, which the SDK's protection
+		// against DNS rebinding would refuse. Every request carries a bearer
+		// credential, checked below, which a rebinding page does not hold.
+		DisableLocalhostProtection: true,
+	})
+	return &authenticated{db: cfg.DB, next: streamable}
+}
+
+// authenticated passes a request on to next only when its Authorization
+// header carries a valid bearer credential, and answers it with the error
+// envelope otherwise, as the REST API does.
+type authenticated struct {
+	db   *apikit.DB
+	next http.Handler
+}
+
+func (h *authenticated) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	header := r.Header.Get("Authorization")
+	token, isBearer := strings.CutPrefix(header, "Bearer ")
+	switch {
+	case header == "":
+		refuse(w, http.StatusUnauthorized, "missing authorization header")
+		return
+	case !isBearer:
+		refuse(w, http.StatusUnauthorized, "invalid authorization header format")
+		return
+	case token == "":
+		refuse(w, http.StatusUnauthorized, "missing token")
+		return
+	}
+	if _, err := apikit.ValidateCredential(r.Context(), h.db, header); err != nil {
+		var authErr *apikit.AuthError
+		if errors.As(err, &authErr) {
+			refuse(w, authErr.Code, authErr.Message)
+			return
+		}
+		refuse(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	h.next.ServeHTTP(w, r)
+}
+
+// refuse answers status with the error envelope and the error_type of status.
+func refuse(w http.ResponseWriter, status int, message string) {
+	apierr.Write(w, status, message, apierr.TypeFor(status))
+}
+
+// handle is the tool handler of the action: it checks the call's arguments,
+// sends the action's REST request to api with the caller's Authorization
+// header, and returns the answer as the tool's result.
+func (a action) handle(api http.Handler) mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, err := a.checkArguments(req.Params.Arguments)
+		if err != nil {
+			return toolError(http.StatusBadRequest, err.Error(), "invalid-request"), nil
+		}
+		var authorization string
+		if req.Extra != nil {
+			authorization = req.Extra.Header.Get("Authorization")
+		}
+		r, err := a.request(ctx, args, authorization)
+		if err != nil {
+			return toolError(http.StatusInternalServerError, err.Error(), "internal"), nil
+		}
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, r)
+		return toolResult(rec.Code, rec.Body.Bytes()), nil
+	}
+}
+
+// toolResult turns the REST answer of status and body into a tool result: on
+// success the answer's JSON as structured content and as text, {} for an
+// answer without a body; on a refusal a tool error whose content is the
+// error envelope.
+func toolResult(status int, body []byte) *mcp.CallToolResult {
+	body = bytes.TrimSpace(body)
+	if status >= http.StatusBadRequest {
+		if !isErrorEnvelope(body) {
+			return toolError(status, http.StatusText(status), apierr.TypeFor(status))
+		}
+		return &mcp.CallToolResult{
+			IsError:           true,
+			Content:           []mcp.Content{&mcp.TextContent{Text: string(body)}},
+			StructuredContent: json.RawMessage(body),
+		}
+	}
+	if len(body) == 0 {
+		body = []byte("{}")
+	}
+	if !json.Valid(body) {
+		return toolError(http.StatusInternalServerError, "the fleet service answered with a body that is not JSON", "internal")
+	}
+	return &mcp.CallToolResult{
+		Content:           []mcp.Content{&mcp.TextContent{Text: string(body)}},
+		StructuredContent: json.RawMessage(body),
+	}
+}
+
+// toolError is a tool result that is a tool error whose content is the error
+// envelope of status, message and errorType.
+func toolError(status int, message, errorType string) *mcp.CallToolResult {
+	rec := httptest.NewRecorder()
+	apierr.Write(rec, status, message, errorType)
+	return toolResult(status, rec.Body.Bytes())
+}
+
+// isErrorEnvelope reports whether body is the error envelope, {"error":
+// {"code": …, …}}.
+func isErrorEnvelope(body []byte) bool {
+	var envelope struct {
+		Error *struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	return json.Unmarshal(body, &envelope) == nil && envelope.Error != nil && envelope.Error.Code != 0
+}
