@@ -1,0 +1,367 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "12",
+  "spec_name": "os_image_updates",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Staging an OS image",
+      "rationale": "The host accepts an image only after checks of its own, and prepares it without touching what runs.",
+      "system": "host agent",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "event_driven",
+          "condition": "the host agent receives a stage request for a reference pinned by digest whose `device.type` label is the booted image's device type",
+          "action": "answer that it accepted, read the image's label, stage the image with `bootc switch <reference>` beside the booted one, and report `ReadyToActivate` in read status once it is staged",
+          "contract": "the answer is `{\"state\": \"Staging\", \"digest\": <digest>}` within 5 s; read status's `os_update` is `{\"state\": \"Staging\" | \"ReadyToActivate\", \"digest\"}`; the booted image and its digest in read status are unchanged; no reboot is asked for",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a host agent with a device-type file holding demo-a and a temporary state directory"
+            ],
+            "pseudocode": "in crates/host-agent/tests/os.rs (new): stand-ins for skopeo (label demo-a), bootc (switch succeeds after 1 s, status then shows the staged image) and systemctl; send stage for R@sha256:b; assert the answer, os_update Staging and then ReadyToActivate with the digest, one `bootc switch R@sha256:b`, no reboot, and os.booted unchanged"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "unwanted",
+          "condition": "the reference of a stage request is not `<repository>@sha256:<64 hex>`",
+          "action": "refuse it and stage nothing",
+          "contract": "the response's status is INVALID_ARGUMENT with the message `not-pinned`; neither skopeo nor bootc is run; `os_update` is unchanged; the host agent logs `refused` with the reason",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs, a table over {'R:latest', 'R', 'R@sha256:abc', 'R@md5:...', ''}: assert the status and message, an empty record of the stand-ins and an unchanged read status"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "unwanted",
+          "condition": "the image's `device.type` label is missing or is not the booted image's device type, or the booted device type is unknown",
+          "action": "refuse it and stage nothing",
+          "contract": "`os_update` becomes `{\"state\": \"Failed\", \"reason\": \"type-mismatch\", \"digest\"}`; bootc is not run; the host agent logs `refused` with both types; the same digest is not looked at again until a stage request names another",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs, a table over skopeo answers {label demo-b, no label} and a host agent without a device-type file: assert os_update Failed with type-mismatch, no bootc call and the log line"
+          }
+        },
+        {
+          "id": "REQ-1.4",
+          "pattern": "unwanted",
+          "condition": "the label cannot be read or `bootc switch` fails",
+          "action": "retry and then give up",
+          "contract": "3 attempts in all with waits of `--pull-retry-seconds` and twice that; then `os_update` is `{\"state\": \"Failed\", \"reason\": \"pull-failed\", \"digest\"}`; the booted, staged and rollback images are as before; a later stage request for the same digest starts anew",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs, with --pull-retry-seconds 1: bootc switch exits 1; assert 3 switch calls 1 s and 2 s apart and the Failed state; the same with skopeo exiting 1 three times and no bootc call; then let both succeed and stage again to ReadyToActivate"
+          }
+        },
+        {
+          "id": "REQ-1.5",
+          "pattern": "state_driven",
+          "condition": "an image is being staged or is staged",
+          "action": "answer a stage request for the same digest with the current state, and refuse one for another digest while the first is still `Staging`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs: while switch runs send stage for the same digest twice and for another once; assert one switch call, two answers with state Staging and one response ABORTED with the message `busy`; once ReadyToActivate a stage for another digest is accepted and replaces it"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "Activating a staged image and checking it after the reboot",
+      "rationale": "The reboot is the one moment the device is at risk, so the host agent has to know afterwards what it meant to boot and whether that worked.",
+      "system": "host agent",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "the host agent receives an activate request for the digest that is `ReadyToActivate`",
+          "action": "record the digest it is about to boot, answer, and reboot",
+          "contract": "`os-update.json` in the state directory holds the digest and the booted digest before `systemctl reboot` runs; the answer `{\"state\": \"Activating\"}` is sent before the reboot is asked for",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs: after ReadyToActivate send activate with the digest; assert the answer, the state file's content, and one `systemctl reboot` after both"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "unwanted",
+          "condition": "an activate request names a digest that is not `ReadyToActivate`, or none is",
+          "action": "refuse it",
+          "contract": "the response's status is FAILED_PRECONDITION with the message `not-staged`; no reboot is asked for and no file is written",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs, a table over {nothing staged, another digest, a digest still Staging}: assert the status, no systemctl call and no state file"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "event_driven",
+          "condition": "the host agent starts, its state file names a digest it was about to boot, and that digest is the booted one",
+          "action": "check, for at most `--post-boot-timeout-seconds` (default 300) from its start, that `qm.service` is active, that the QM agent has sent it a request since the start, and that the QM agent's last read status lists every platform-bound app as healthy; when all three hold report `Updated`",
+          "contract": "`os_update` is `Activating` until the check passes, then `{\"state\": \"Updated\", \"digest\"}`; the pending digest is removed from the state file; the previous image is the rollback image",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs, with --post-boot-timeout-seconds 5: restart the host agent with bootc's status showing the new digest booted and the old one as rollback; send a read status whose payload lists ticker healthy; assert os_update == {state: Updated, digest} within 5 s, the state file cleared of the pending digest, os.rollback the old image, and no bootc rollback"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "ubiquitous",
+          "action": "accept, in a read status request, an optional JSON payload `{\"platform_apps\": [{\"name\", \"healthy\"}]}`, use it for the post-boot check and for nothing else, and answer a read status without a payload as before",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs: send read status with no payload, with the list, and with a payload of other keys; assert all three are answered with the same status keys, that no file but the state file changes, and in crates/host-agent/tests/boundary.rs that the five operations and the refusal of every other resource are as before"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "Rolling back",
+      "rationale": "A device that came up wrong must go back by itself, and must not walk into the same image again.",
+      "system": "host agent",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "unwanted",
+          "condition": "the post-boot check has not passed when its time ends",
+          "action": "queue the previous image with `bootc rollback`, record the failure and reboot",
+          "contract": "the state file holds the digest as rolled back with the reason `health-check-failed` and the checks that failed (`qm-not-running`, `qm-agent-not-connected`, `app-unhealthy:<name>`) before `systemctl reboot` runs; after the reboot read status's `os_update` is `{\"state\": \"RolledBack\", \"reason\": \"health-check-failed\", \"digest\", \"failed_checks\"}`; none of it needs QM, the cloud or an approval",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs, with --post-boot-timeout-seconds 2, one case per failed check (systemctl is-active prints 'failed'; no request arrives; the read status lists ticker unhealthy): assert `bootc rollback` then `systemctl reboot`, and after a restart with the old digest booted the RolledBack state with exactly that check"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "event_driven",
+          "condition": "the host agent starts, its state file names a digest it was about to boot, and the booted digest is the one from before",
+          "action": "report `RolledBack`, reason `boot-failed`, for that digest",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs: write the state file as REQ-2.1 leaves it; start the host agent with bootc's status still showing the old digest booted; assert os_update == {state: RolledBack, reason: boot-failed, digest} at once and no bootc or reboot call"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "ubiquitous",
+          "action": "have the device image boot the previous image by itself after the new one failed to boot 3 times",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/e2e/device_test.go, skipped without FLEETD_E2E_DEVICE_TYPE: build a second OS image whose host cannot reach its default target, assign it to the device, and assert within 15 min that the device reports RolledBack with reason boot-failed and its first image booted"
+          }
+        },
+        {
+          "id": "REQ-3.4",
+          "pattern": "state_driven",
+          "condition": "a digest is recorded as rolled back",
+          "action": "tell it in read status as `rolled_back_digest`, and refuse a stage request for it",
+          "contract": "the refusal's status is FAILED_PRECONDITION with the message `rolled-back`; the record is cleared when another digest reaches `Updated`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs: after REQ-3.1 assert read status carries rolled_back_digest across a restart; a stage for that digest is refused FAILED_PRECONDITION `rolled-back` with no skopeo or bootc call; a stage for another digest is accepted and, once it is Updated, the record is gone"
+          }
+        },
+        {
+          "id": "REQ-3.5",
+          "pattern": "event_driven",
+          "condition": "the host agent receives a roll back request while a rollback image exists and nothing is being staged",
+          "action": "queue the rollback image with `bootc rollback` and report it `ReadyToActivate` with that image's digest, to be booted by an activate request",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs: bootc's status has a rollback image with digest o; send roll back; assert one `bootc rollback`, os_update == {state: ReadyToActivate, digest: o}, no reboot; then activate o reboots; and without a rollback image the request is refused FAILED_PRECONDITION `no-rollback-image`"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "What the QM agent asks for and reports",
+      "rationale": "The QM agent is the only one who knows the desired state, and the only way the operator sees what the host did.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "event_driven",
+          "condition": "a reconcile finds that the desired `os_image` names a digest that is neither booted, nor staged, nor the rolled-back one",
+          "action": "ask the host agent to stage it, or to roll back when it is the rollback image's digest, after checking that the reference is pinned",
+          "contract": "one request per reconcile at most; a desired state without an OS image, or with the booted digest, asks for nothing; a reference that is not pinned is not sent and is reported `Failed`, reason `not-pinned`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/os.rs (new), with a host agent on stand-ins: reconcile a desired state with os_image R@sha256:b; assert the host agent received one stage with that reference; reconcile again and assert none; with the rollback image's digest assert a roll back request; with 'R:latest' assert no request and os_update == {state: Failed, reason: not-pinned}; with the rolled-back digest assert no request"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "event_driven",
+          "condition": "the host agent reports `ReadyToActivate` for the desired digest and the device's update mode is `automatic`",
+          "action": "ask the host agent to activate it",
+          "check": {
+            "same_as": "PATH-1"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "state_driven",
+          "condition": "the device's update mode is `safe`",
+          "action": "leave a staged image staged and report it `AwaitingApproval`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/os.rs: in safe mode let the host agent reach ReadyToActivate; assert no activate request over 5 s and the inventory's os_update.state == AwaitingApproval; switch to automatic and assert the activate request"
+          }
+        },
+        {
+          "id": "REQ-4.4",
+          "pattern": "ubiquitous",
+          "action": "report the OS update in the inventory as `os_update`: null, or the state the host agent tells with its reason, digest and failed checks, with `AwaitingApproval` in place of `ReadyToActivate` while the device holds the reboot",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/os.rs, a table over the host agent's states {none, Staging, ReadyToActivate in automatic, Failed pull-failed, RolledBack with failed_checks, Updated}: assert the inventory's os_update for each, and that a refused stage shows as Failed with the refusal's message as reason"
+          }
+        },
+        {
+          "id": "REQ-4.5",
+          "pattern": "ubiquitous",
+          "action": "send, with every read status request, the platform-bound apps and whether each is healthy",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/os.rs: with the app stand-ins of qm_app_updates reporting ticker healthy, then unhealthy, capture the read status requests at the host agent; assert the payload {platform_apps: [{name: ticker, healthy: true}]} and then false"
+          }
+        },
+        {
+          "id": "REQ-4.6",
+          "pattern": "event_driven",
+          "condition": "a wait of `fleetctl` or of an MCP tool looks at a device's report",
+          "action": "count the OS update with the apps: the device rests when `os_update` is null, `Updated`, `RolledBack`, `Failed` or `AwaitingApproval` and every app rests, and its `updates` lists the OS as the target `os`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/cli/wait_test.go, extending the table of resting states: a report with os_update Staging keeps the wait going, Activating too; Updated, RolledBack, Failed and AwaitingApproval end it; assert the entry {target: os, state, reason}; and the same in internal/mcpserver's wait test"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "An operator assigns a release with a new OS image and the device reboots into it",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "creates a release with a new OS image digest and sets it for the device's fleet in automatic mode with `--wait`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "delivers the desired state with the OS image reference and nudges the device"
+        },
+        {
+          "actor": "QM agent",
+          "action": "sees that the digest is not booted, checks that the reference is pinned and asks the host agent to stage it"
+        },
+        {
+          "actor": "host agent",
+          "action": "checks the pinning and the device type itself, stages the image with bootc and reports `ReadyToActivate`"
+        },
+        {
+          "actor": "QM agent",
+          "action": "asks the host agent to activate"
+        },
+        {
+          "actor": "host agent",
+          "action": "records the digest and reboots; after the reboot it finds the digest booted, passes the post-boot check and reports `Updated`"
+        },
+        {
+          "actor": "QM agent",
+          "action": "connects again and sends an inventory with the new booted image, the old one as rollback and `os_update` `Updated`"
+        },
+        {
+          "actor": "operator",
+          "action": "sees the wait end with the target `os` `Updated`"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the fleet service, the broker and the built fleetctl",
+          "the built host-agent with its checks and its state file, qm-agent and device-state",
+          "the uProtocol requests stage and activate over the shared socket"
+        ],
+        "setup": [
+          "the set-up of device_reconcile's path with a connected device of device type demo-a in a fleet in automatic mode",
+          "stand-ins given to the host agent: skopeo answers the label demo-a; bootc keeps its status in a file, where switch sets the staged image and the test's reboot hook moves staged to booted and booted to rollback; systemctl reboot ends both agents, which the test starts again",
+          "host-agent started with --post-boot-timeout-seconds 10"
+        ],
+        "end_state": [
+          "`fleetctl fleet set <fleet> --release r2 --wait 60` exits 0 and prints the device with the target os in state Updated",
+          "`fleetctl device show <did>` shows actual.os.booted.digest == r2's digest, actual.os.rollback.digest == the first digest and actual.os_update.state == Updated",
+          "the stand-ins' record holds, in order, skopeo inspect, bootc switch with the pinned reference and systemctl reboot, and no bootc rollback",
+          "a second release named by a digest whose label is demo-b ends with os_update Failed, reason type-mismatch, and the booted image unchanged"
+        ],
+        "pseudocode": "in test/device/os_test.go (new), with the helpers of test/device: write the stand-ins with a status file; drive the path with the built fleetctl; when the reboot stand-in is called apply the hook and restart host-agent and qm-agent; assert the end state"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "bootc",
+      "version": "as AutoSD ships it",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "switch",
+          "import_path": "bootc switch",
+          "signature": "bootc switch <repository>@sha256:<digest>: pulls and stages the image for the next boot without rebooting; non-zero exit when the pull fails"
+        },
+        {
+          "name": "rollback",
+          "import_path": "bootc rollback",
+          "signature": "bootc rollback: queues the rollback image for the next boot"
+        },
+        {
+          "name": "status",
+          "import_path": "bootc status --json",
+          "signature": "status.booted, status.staged, status.rollback, each with image.image.image, image.imageDigest and image.version"
+        }
+      ]
+    },
+    {
+      "package": "skopeo",
+      "version": "as AutoSD ships it",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "inspect",
+          "import_path": "skopeo inspect",
+          "signature": "skopeo inspect docker://<repository>@sha256:<digest> prints JSON with Labels, read without pulling the layers and without credentials"
+        }
+      ]
+    },
+    {
+      "package": "boot counting of an aib-built bootc image",
+      "version": "automotive-image-builder latest",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "fallback",
+          "import_path": "the image's bootloader configuration",
+          "signature": "after 3 failed boots of a new deployment the bootloader boots the previous one"
+        }
+      ]
+    },
+    {
+      "package": "up-rust",
+      "version": "0.9.0",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "UCode",
+          "import_path": "up_rust::UCode",
+          "signature": "INVALID_ARGUMENT, FAILED_PRECONDITION, ABORTED, UNAVAILABLE, UNIMPLEMENTED, PERMISSION_DENIED"
+        }
+      ]
+    }
+  ]
+}

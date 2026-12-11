@@ -1,0 +1,118 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "11",
+  "spec_name": "qm_app_updates",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "evidence_tests": "go run ./internal/evidencetests {tests}"
+  },
+  "dependencies": [
+    {
+      "spec": "10",
+      "reason": "applies the desired state it delivers, fills the inventory's `apps`, and extends the wait of the device's reports; builds on `test/device`"
+    },
+    {
+      "spec": "07",
+      "reason": "teaches `ticker` to read its config again and extends testkit with stand-in programs"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Stage and activate app revisions from the desired state",
+      "criteria": [
+        "REQ-1",
+        "REQ-2"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: staging with one pull, the failed pull's three attempts, the two kept revisions, apps decided one by one, the image change's unit and restart, the three activation modes for a baked and a pulled app, safe mode's hold, and ticker's SIGHUP with a good and a bad config",
+        "Give testkit stand-in programs: a directory to put first on PATH with scripts that append each call to a record file and answer (exit code, output, delay) from a table the test writes, keyed by the leading arguments",
+        "Give the crate `qm-agent` a library target and move the agent's parts into it; add the module `apps` with a reconciler that takes the desired state, the last status and the directories, and returns each app's entry for the inventory",
+        "Keep each app's revisions in `<state-dir>/apps/<name>/state.json`: the running one, the one before, the failed ones, and the images to remove",
+        "Stage: pull with `podman pull` (3 attempts, back-off from `--pull-retry-seconds`), write the config files atomically; activate: write `<name>.container` for an independent app or the drop-in `10-fleet.conf` for a platform-bound one, then `daemon-reload` and `restart`, or SIGHUP, or nothing, as the change and the activation mode say; in safe mode hold a restart in `AwaitingApproval`",
+        "Make `ticker` read its config again on SIGHUP, keeping the old one and its health address when the new one cannot be used",
+        "Run the reconciler from the agent's reconcile, off the thread that answers the broker, and send an inventory whenever an app's entry changes"
+      ],
+      "touches": [
+        "crates/testkit",
+        "crates/qm-agent",
+        "crates/qm-agent/src/apps.rs",
+        "crates/qm-agent/tests/apps.rs",
+        "crates/ticker/src/main.rs",
+        "crates/ticker/tests/run.rs",
+        "Cargo.toml",
+        "Cargo.lock"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Check health and return to the last working revision",
+      "criteria": [
+        "REQ-3"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: Updated after a slow start, with and without a health check; the return to the previous revision in both update modes; the return to the baked revision and the stopped app; and a failed revision that is not tried again, also after a restart",
+        "After an activation poll `systemctl is-active` and `podman healthcheck run` every 2 s until both pass or `--health-timeout-seconds` ends, with the app's update state `Activating` meanwhile",
+        "On a failure restore the previous revision's unit and config and restart, then check again; on a second failure remove the drop-in of a platform-bound app or stop and remove an independent one; record the failed revision in `state.json`",
+        "Skip a revision recorded as failed while the desired state names it"
+      ],
+      "touches": [
+        "crates/qm-agent/src/apps.rs",
+        "crates/qm-agent/tests/apps.rs"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Remove apps that left and hold apps that need a newer OS",
+      "criteria": [
+        "REQ-4"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the removed app with every trace gone, the baked app that returns to its baked config, the blocked app applied once the version is high enough, the comparison's table, and the unknown version",
+        "Remove an installed independent app that the desired state no longer names: stop, delete unit and state directory, `podman rmi` its images, `podman volume rm <name>-data`",
+        "Compare `min_os_version` with the booted version field by field as whole numbers before staging, and report `Blocked` with `os-too-old` or `os-version-unknown`"
+      ],
+      "touches": [
+        "crates/qm-agent/src/apps.rs",
+        "crates/qm-agent/tests/apps.rs"
+      ],
+      "depends_on": [
+        2
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Show app updates in the inventory and let --wait rest on them",
+      "criteria": [
+        "REQ-5"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: an app's inventory entry, the wait's rule with reports the test writes, and the waiting tools",
+        "Fill the inventory's `apps` from the reconciler's entries, reading `image_digest` and `image_revision` with `podman image inspect`",
+        "In `internal/cli/wait.go` and `internal/mcpserver/wait.go`, call a device done when it is Offline or Enrolled, or when its report carries the desired change number and every entry of `apps[].update` is a resting state; print `updates`",
+        "Document the app states, the directories and the options in `docs/device.md`, and the wait's rule in `docs/cli.md`, `docs/mcp.md` and `docs/desired-state.md`"
+      ],
+      "touches": [
+        "crates/qm-agent",
+        "crates/qm-agent/tests/apps.rs",
+        "internal/cli/wait.go",
+        "internal/cli/wait_test.go",
+        "internal/mcpserver/wait.go",
+        "internal/mcpserver",
+        "test/device/apps_test.go",
+        "docs/device.md",
+        "docs/cli.md",
+        "docs/mcp.md",
+        "docs/desired-state.md"
+      ],
+      "depends_on": [
+        3
+      ]
+    }
+  ]
+}

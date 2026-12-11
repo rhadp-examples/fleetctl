@@ -1,0 +1,571 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "09",
+  "spec_name": "device_link",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "The broker admits by certificate and keeps each device under its own DID",
+      "rationale": "Everything a device and the fleet service exchange goes through the broker, so who gets in and what they may touch is decided there.",
+      "system": "broker",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "event_driven",
+          "condition": "a client connects with a certificate under a CA of the file `FLEETD_CA_CERT_FILE` names, whose common name is `fleet-service` or an enrolled DID",
+          "action": "admit it and log one JSON line with the event `connected` and the common name",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/broker/broker_test.go (new): start the broker on a free port with a CA of internal/pki; connect a paho client with a certificate for 'fleet-service' and publish the retained list {devices: [D]} on fleet/broker; connect a client with a certificate for D; assert both CONNACKs succeed and the log holds two `connected` lines"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "unwanted",
+          "condition": "a client connects without a certificate, with one under another CA, with an expired one, or with a common name that is neither `fleet-service` nor an enrolled DID, or any device connects before the fleet service has published a list",
+          "action": "refuse the connection",
+          "contract": "the TLS handshake fails, or the CONNACK carries the reason Not authorized (0x87); the client receives no message and nothing it sent is delivered; the log holds a line with the event `refused`, the common name where there is one and a `reason` of `no-certificate`, `untrusted`, `expired`, `not-enrolled` or `no-device-list`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/broker/broker_test.go, one case per reason: assert the connect fails as the contract says, a subscriber of '#' with the fleet service's certificate saw nothing, and the log line's reason"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "state_driven",
+          "condition": "a device is connected as the DID D",
+          "action": "accept its publications on `D/fleet` and its subscription to `fleet/D`, and deliver to it what the fleet service publishes on `fleet/D`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/broker/broker_test.go: device D subscribes to fleet/D and publishes 'a' on D/fleet; the fleet client, subscribed to +/fleet, publishes 'b' on fleet/D; assert the fleet client received 'a' on D/fleet and the device received 'b'"
+          }
+        },
+        {
+          "id": "REQ-1.4",
+          "pattern": "unwanted",
+          "condition": "a device connected as D publishes on a topic other than `D/fleet` or subscribes to a filter other than `fleet/D`",
+          "action": "refuse it and change nothing else",
+          "contract": "the publication reaches no subscriber and, sent with QoS 1, is answered with the reason Not authorized; the subscription is answered with Not authorized and delivers nothing; the device stays connected; the log holds a line with the event `refused`, the DID, the topic and the reason `not-your-topic`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/broker/broker_test.go, a table over publications on {E/fleet, fleet/D, fleet/broker, D/other} and subscriptions to {fleet/E, #, +/fleet, fleet/+}: assert the reason codes, that device E and the fleet client received nothing, that D can still publish on D/fleet, and the log lines"
+          }
+        },
+        {
+          "id": "REQ-1.5",
+          "pattern": "event_driven",
+          "condition": "the fleet service publishes a list on `fleet/broker` that no longer holds the DID of a connected device",
+          "action": "disconnect that device and refuse it from then on",
+          "contract": "the device's connection is closed within 2 s of the list's arrival with the reason Not authorized; a later connect is refused as REQ-1.2 says",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/broker/broker_test.go: with D connected, publish {devices: []}; assert D's connection is closed within 2 s, a new connect of D gets Not authorized, and a later list holding D admits it again"
+          }
+        },
+        {
+          "id": "REQ-1.6",
+          "pattern": "unwanted",
+          "condition": "`fleetd broker` is started without `FLEETD_BROKER_CERT_FILE`, `FLEETD_BROKER_KEY_FILE` or `FLEETD_CA_CERT_FILE`, with a file among them that cannot be read as PEM, or with an address it cannot listen on",
+          "action": "refuse to start",
+          "contract": "exit code 2 for a missing setting and 1 otherwise; one line on stderr naming the setting or the address; nothing listens",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetd/main_test.go, beside the tests of the other subcommands: a table over the three missing settings, an empty certificate file and a taken port; run the built fleetd with `broker`; assert the exit code and the name on stderr"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "Running the broker locally and on OpenShift",
+      "rationale": "The broker has to be there wherever the fleet service is, under the same CA, without a step of its own.",
+      "system": "fleetd local",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "`fleetd local up` is run",
+          "action": "start `fleetd broker` beside the fleet service and its TLS proxy, on port 8883 of every interface unless `--broker-port` says otherwise, with a server certificate under the state directory's CA for the names and addresses of the proxy's certificate, give the fleet service a client certificate with the common name `fleet-service`, and add the broker's address to what it prints",
+          "contract": "the printed JSON gains `\"broker_url\": \"tls://<host>:<broker port>\"`; `broker.pid` and `broker.log` are in the state directory; the command returns only once the broker accepts a TLS connection",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/local/local_test.go, extending the test of Up: assert broker.pid names a live process, a TLS dial to the broker's port verifies under ca.crt for 127.0.0.1 and 10.0.2.2, the printed JSON has broker_url, and the fleet service's log shows it connected to the broker within 10 s"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "event_driven",
+          "condition": "`fleetd local down` is run",
+          "action": "stop the broker with the fleet service and the proxy, keeping the state directory",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/local/local_test.go, extending the test of Down: assert the broker's process is gone, its port is free and broker.pid is removed"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "unwanted",
+          "condition": "the broker's port is in use when `fleetd local up` starts",
+          "action": "start nothing",
+          "contract": "non-zero exit; the error names the port and what it is for; neither the fleet service nor the proxy nor the broker runs afterwards",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/local/local_test.go, beside the test of a taken TLS port: listen on the broker's port; run Up; assert the error names it and no child process is left"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "ubiquitous",
+          "action": "deploy the broker on OpenShift with the manifests of `deploy/openshift/base`: a Deployment that runs `fleetd broker` from the fleet service's image under `restricted-v2`, a Service, cert-manager Certificates for its server certificate and for the fleet service's client certificate under the fleet service's issuer, and a passthrough Route, with the fleet service's Deployment given the broker's address and the route's host as the address devices use",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in test/check/manifests_test.go (new): read the YAML documents of deploy/openshift/base that kustomization.yaml lists; assert a Deployment fleetd-broker with args ['broker'], no root user and the three FLEETD_ settings from a secret volume; a Service on 8883; two Certificates whose issuerRef is the fleet service's; a Route with tls.termination passthrough to that Service; and FLEETD_BROKER_URL, the client certificate files and FLEETD_BROKER_PUBLIC_URL in the fleet service's Deployment"
+          }
+        },
+        {
+          "id": "REQ-2.5",
+          "pattern": "event_driven",
+          "condition": "the manifests are applied to a cluster",
+          "action": "have the broker admit the fleet service through the Service and a device through the Route",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/e2e/openshift_test.go, skipped without FLEETD_E2E_NAMESPACE as its other tests: after the overlay is applied and a device's request is approved, connect to the route's host on 443 with the device's certificate and SNI; assert the CONNACK succeeds and the fleet service's pod log shows `broker-connected`"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "What the fleet service tells the broker and the device",
+      "rationale": "The broker admits whom the fleet service holds, and a device connects where the fleet service says; neither may make the fleet service depend on the broker being there.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "event_driven",
+          "condition": "a device asks for the outcome of an approved request",
+          "action": "add the broker's address to the answer, as `broker_url`, the value of `FLEETD_BROKER_PUBLIC_URL`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/enrollment/outcome_test.go, extending the test of an approved outcome: with FLEETD_BROKER_PUBLIC_URL=tls://broker.example:8883 assert the answer's broker_url; and that a Pending and a Rejected answer have none"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "event_driven",
+          "condition": "the fleet service connects to the broker, a request is approved, or a device is deleted",
+          "action": "publish the DIDs of all devices it holds on `fleet/broker`, retained, with QoS 1, as `{\"devices\": [<did>, ...]}` in ascending order",
+          "contract": "the list is published within 5 s of the change; it holds exactly the DIDs `fleetctl device list` would print",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/broker_test.go (new): start a fleet service with a broker (fleetdtest, extended by a broker of internal/broker); subscribe to fleet/broker; approve D1 and D2, delete D1; assert the retained payloads in turn: [], [D1], [D1, D2], [D2], each within 5 s of its cause"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "event_driven",
+          "condition": "`fleetctl device delete <did> --confirm` succeeds for a device that is connected to the broker",
+          "action": "have the broker close that device's connection and refuse it",
+          "contract": "within 60 s of the command's answer the device's connection is closed, and it is not admitted again",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/link_test.go (new): with a device connected as PATH-1 leaves it, run the built `fleetctl device delete <did> --confirm`; assert the broker logs the device's disconnection within 60 s and every connect of the QM agent after it is refused with `not-enrolled`"
+          }
+        },
+        {
+          "id": "REQ-3.4",
+          "pattern": "state_driven",
+          "condition": "the broker cannot be reached, or `FLEETD_BROKER_URL` is not set",
+          "action": "keep answering the REST API and the MCP server, keep `/readyz` at 200, and connect or connect again with a back-off capped at 60 s, publishing the list once connected",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/broker_test.go: start the fleet service with FLEETD_BROKER_URL naming a closed port; assert /readyz is 200, an approval answers 200 and the log holds `broker-unreachable`; start a broker on that port; assert the list with the approved DID arrives within 70 s of the broker's start (with the back-off's cap set to 2 s for the test, within 5 s)"
+          }
+        },
+        {
+          "id": "REQ-3.5",
+          "pattern": "unwanted",
+          "condition": "`FLEETD_BROKER_URL` is set and `FLEETD_BROKER_CLIENT_CERT_FILE` or `FLEETD_BROKER_CLIENT_KEY_FILE` is missing or cannot be read",
+          "action": "refuse to start",
+          "contract": "`fleetd serve` exits 1 with one line naming the setting; nothing listens",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetd/main_test.go: a table over the two settings, unset and naming an empty file; assert exit 1 and the setting's name on stderr"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "The host agent tells the device's type",
+      "rationale": "The QM agent enrolls under the device type of the booted image, which only the host can read.",
+      "system": "host agent",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "event_driven",
+          "condition": "the host agent receives a read status request",
+          "action": "answer, besides the DID and the architecture, `device_type`: the one line of the file `--device-type-file` names (default `/usr/lib/fleet/device-type`), or null when that file does not exist",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/boundary.rs, extending answers_read_status_with_the_did_and_the_architecture: with a device-type file holding 'demo-a\\n' assert device_type == 'demo-a'; without the file assert it is null; and assert the QM agent's `host-status` line carries it"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "unwanted",
+          "condition": "the device-type file exists and its content is not one name of the catalog on one line",
+          "action": "refuse to start",
+          "contract": "exit code 1; one line on stderr naming the file; the shared socket is not created",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/boundary.rs, beside refuses_to_start_on_a_machine_id_file_it_cannot_use: a table over {'', 'Demo A', two lines}; assert exit 1, the path on stderr and no socket file"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "The QM agent enrolls",
+      "rationale": "A device joins the fleet by itself from what it was given at first boot, and must neither give up while the cloud is away nor keep knocking with a token that was refused.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-5.1",
+          "pattern": "event_driven",
+          "condition": "the QM agent starts with a seed (`endpoint`, `ca.crt`, `token` in `--seed-dir`, default `/etc/fleet/seed`), without a certificate in its state directory, and the host agent answers read status with a device type",
+          "action": "generate an ECDSA P-256 key pair, store the key, and send `POST <endpoint>/enroll/requests` with the token, the DID, the device type, the architecture and a certificate request for that key, trusting only the seed's CA",
+          "contract": "the request is sent within 10 s of the start; the key is in `device.key` before the request is sent; the QM agent logs `enrollment-requested` with the DID",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/enroll_test.go (new): start a fleet service behind TLS under a test CA, create a token, write the seed, start device-state, host-agent with a device-type file and qm-agent; assert `fleetctl enrollment list` shows the DID as Pending with device type demo-a within 15 s, device.key exists with mode 0600, and the agent logged `enrollment-requested`"
+          }
+        },
+        {
+          "id": "REQ-5.2",
+          "pattern": "state_driven",
+          "condition": "its request is neither approved nor rejected",
+          "action": "ask `GET <endpoint>/enroll/requests/<did>` every `--outcome-interval-seconds` (default 10), signed with its key as `04_enrollment` defines",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/enroll_test.go: with --outcome-interval-seconds 1 count the outcome requests the fleet service's log shows over 5 s; assert between 4 and 6, each answered 200 with state Pending"
+          }
+        },
+        {
+          "id": "REQ-5.3",
+          "pattern": "event_driven",
+          "condition": "the outcome is `Approved`",
+          "action": "store the certificate, the CA certificates and the broker's address in its state directory and log `enrolled`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/enroll_test.go: approve with the built fleetctl; assert within 2 outcome intervals that device.crt holds a certificate whose common name is the DID and that verifies under the stored ca.crt, that `broker` holds the answer's broker_url, and that the token's SHA-256 is in token.sha256"
+          }
+        },
+        {
+          "id": "REQ-5.4",
+          "pattern": "event_driven",
+          "condition": "the outcome is `Rejected`",
+          "action": "log `enrollment-rejected` with the reason and ask again every `--rejected-interval-seconds` (default 300), so that a reopened and approved request still reaches it",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/enroll_test.go: with --rejected-interval-seconds 2, deny with reason 'unknown unit'; assert the log line with that reason and that outcome requests now come 2 s apart; reopen and approve; assert `enrolled` within 5 s"
+          }
+        },
+        {
+          "id": "REQ-5.5",
+          "pattern": "unwanted",
+          "condition": "the fleet service answers the enrollment request with 401 `invalid-enrollment-token`",
+          "action": "stop asking",
+          "contract": "the QM agent logs `enrollment-refused` with the error type once, sends no further request to the fleet service until its seed holds another token, and keeps running",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/enroll_test.go: the seed's token is revoked before the start; assert the log line, that the fleet service receives no request of the device over the next 5 s, and that the agent still runs and answers SIGTERM with exit 0"
+          }
+        },
+        {
+          "id": "REQ-5.6",
+          "pattern": "unwanted",
+          "condition": "the fleet service cannot be reached, presents a certificate that does not verify under the seed's CA, or answers with a 5xx",
+          "action": "retry with a back-off",
+          "contract": "the waits are 1 s, 2 s, 4 s and so on, capped at `--retry-cap-seconds` (default 300); each failure logs `fleet-service-unreachable` with a `reason` of `connect`, `untrusted-certificate` or `status-<code>`; no certificate is stored and nothing is sent to a server whose certificate did not verify",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/enroll_test.go, with --retry-cap-seconds 4: (a) the endpoint names a closed port: assert log lines 1, 2, 4, 4 s apart (each within 0.5 s) and, once a fleet service listens there, `enrollment-requested`; (b) the server's certificate is under another CA: assert reason untrusted-certificate and that the server saw no request body"
+          }
+        },
+        {
+          "id": "REQ-5.7",
+          "pattern": "event_driven",
+          "condition": "the QM agent starts with a key and no certificate, and its seed's token is the one it last sent",
+          "action": "ask for the outcome with the stored key without sending a new request",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/enroll_test.go: stop the agent while Pending and start it again; assert the fleet service received no second POST, the request's key is unchanged, and an approval reaches the agent"
+          }
+        },
+        {
+          "id": "REQ-5.8",
+          "pattern": "unwanted",
+          "condition": "there is no seed, the seed misses a file, or the host agent's read status has no device type",
+          "action": "not enroll",
+          "contract": "the QM agent sends nothing to any network address, logs `not-enrolled` with a `reason` of `no-seed`, `incomplete-seed` naming the file, or `device-type-unknown`, checks again every 10 s, and otherwise behaves as `07_device_components` left it",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/link.rs, extending the tests of the start: one case per reason; assert the log line, that the process holds no network socket (testkit::network_sockets), and that it still logs host-status and signals"
+          }
+        },
+        {
+          "id": "REQ-5.9",
+          "pattern": "event_driven",
+          "condition": "a QEMU device is started by `make vm-up`",
+          "action": "have its enrollment request `Pending` at the local fleet service within 180 s of `vm-up` returning",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/e2e/device_test.go, extending the test of the booted devices, skipped without FLEETD_E2E_DEVICE_TYPE: after vm-up of 2 poll `fleetctl enrollment list` for at most 180 s; assert both DIDs of `make vm-list` are Pending with the device type of the build"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-6",
+      "title": "The QM agent holds the device's connection",
+      "rationale": "After the approval the device has one way to the cloud, and it has to come back by itself whenever that way is cut.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-6.1",
+          "pattern": "event_driven",
+          "condition": "the QM agent holds a certificate and the broker's address",
+          "action": "connect to the broker with the certificate, trusting only the stored CA certificates, as the uProtocol authority of its DID, and log `connected`",
+          "contract": "the connection is up within 30 s of the operator's approval and within 10 s of a start with a stored certificate",
+          "check": {
+            "same_as": "PATH-1"
+          }
+        },
+        {
+          "id": "REQ-6.2",
+          "pattern": "unwanted",
+          "condition": "the broker cannot be reached or the connection is lost",
+          "action": "retry with the back-off of REQ-5.6",
+          "contract": "each failure logs `broker-unreachable`; the QM agent keeps running, keeps answering its signals, and logs `connected` again within one back-off wait of the broker being reachable",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/link_test.go, with --retry-cap-seconds 2: stop the broker; assert `broker-unreachable` lines and that the agent runs; start the broker on the same port and let the fleet service publish the list; assert `connected` within 5 s"
+          }
+        },
+        {
+          "id": "REQ-6.3",
+          "pattern": "unwanted",
+          "condition": "the broker refuses the connection as not authorized",
+          "action": "treat the device as not enrolled",
+          "contract": "the QM agent logs `broker-refused`, retries with the back-off, and sends nothing else to the fleet service; it keeps its key and certificate",
+          "check": {
+            "same_as": "REQ-3.3"
+          }
+        },
+        {
+          "id": "REQ-6.4",
+          "pattern": "event_driven",
+          "condition": "the QM agent starts, or checks its seed, and the seed's token is not the one it last sent",
+          "action": "discard its key, certificate and broker address and enroll as REQ-5.1 says, with a new key",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/link_test.go: after the device was deleted, write a new token into the seed and restart the agent; assert a new Pending request with another public key, and after approval `connected`"
+          }
+        },
+        {
+          "id": "REQ-6.5",
+          "pattern": "ubiquitous",
+          "action": "open no network connection but to the seed's endpoint and to the broker's address, and listen on none",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/link_test.go: while connected, list the QM agent's network sockets (lsof, as testkit::network_sockets does); assert every remote address is the fleet service's or the broker's and none is listening"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "A device enrolls with its seed and connects to the broker once the operator approves",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "runs the fleet service with its broker and creates an enrollment token"
+        },
+        {
+          "actor": "QM agent",
+          "action": "starts with the seed, asks the host agent for the DID, the architecture and the device type, and sends the enrollment request"
+        },
+        {
+          "actor": "host agent",
+          "action": "answers read status with the machine id, the architecture and the device type"
+        },
+        {
+          "actor": "fleet service",
+          "action": "stores the request as Pending"
+        },
+        {
+          "actor": "operator",
+          "action": "approves it with `fleetctl enrollment approve <did>`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "issues the certificate, publishes the list of enrolled DIDs on `fleet/broker` and answers the outcome with the certificate, the CA certificates and the broker's address"
+        },
+        {
+          "actor": "QM agent",
+          "action": "stores them and connects to the broker with the certificate"
+        },
+        {
+          "actor": "broker",
+          "action": "admits the device because its certificate is under the CA and its DID is listed"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the fleet service with its database, enrollment and signer, behind TLS",
+          "the broker of internal/broker with its TLS listener",
+          "the built fleetctl",
+          "the built device-state, host-agent and qm-agent binaries",
+          "the Zenoh link between the agents and the MQTT 5 connection with client certificates"
+        ],
+        "setup": [
+          "a CA of internal/pki with a server certificate for 127.0.0.1 for the fleet service and the broker, and a client certificate `fleet-service`",
+          "a seed directory with endpoint, ca.crt and a fresh token; a machine-id file and a device-type file holding demo-a; the device type demo-a created",
+          "qm-agent started with --outcome-interval-seconds 1"
+        ],
+        "end_state": [
+          "`fleetctl enrollment list` shows the DID as Pending within 15 s of the agent's start",
+          "within 30 s of `fleetctl enrollment approve` the broker's log holds `connected` with the DID and the QM agent's log holds `enrolled` and `connected`",
+          "`fleetctl device list` shows the device with device type demo-a",
+          "the retained message on fleet/broker lists the DID",
+          "all processes exit 0 on SIGTERM"
+        ],
+        "pseudocode": "in test/device/link_test.go (new), skipped when cargo is not on PATH: build the workspace once with `cargo build --workspace`; start the fleet service and the broker in the test's process and the three device programs from target/debug; drive the path with the built fleetctl; assert the end state"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "github.com/mochi-mqtt/server/v2",
+      "version": "v2.7.9",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "New",
+          "import_path": "github.com/mochi-mqtt/server/v2",
+          "signature": "func New(opts *Options) *Server"
+        },
+        {
+          "name": "Server.AddHook",
+          "import_path": "github.com/mochi-mqtt/server/v2",
+          "signature": "func (s *Server) AddHook(hook Hook, config any) error"
+        },
+        {
+          "name": "Server.AddListener",
+          "import_path": "github.com/mochi-mqtt/server/v2",
+          "signature": "func (s *Server) AddListener(l listeners.Listener) error"
+        },
+        {
+          "name": "Server.DisconnectClient",
+          "import_path": "github.com/mochi-mqtt/server/v2",
+          "signature": "func (s *Server) DisconnectClient(cl *Client, code packets.Code) error"
+        },
+        {
+          "name": "Hook.OnConnectAuthenticate",
+          "import_path": "github.com/mochi-mqtt/server/v2",
+          "signature": "OnConnectAuthenticate(cl *Client, pk packets.Packet) bool"
+        },
+        {
+          "name": "Hook.OnACLCheck",
+          "import_path": "github.com/mochi-mqtt/server/v2",
+          "signature": "OnACLCheck(cl *Client, topic string, write bool) bool"
+        },
+        {
+          "name": "ClientConnection.Conn",
+          "import_path": "github.com/mochi-mqtt/server/v2",
+          "signature": "Conn net.Conn // the net.Conn used to establish the connection; a *tls.Conn on a TLS listener"
+        },
+        {
+          "name": "listeners.NewTCP",
+          "import_path": "github.com/mochi-mqtt/server/v2/listeners",
+          "signature": "func NewTCP(config Config) *TCP // Config{Type, ID, Address string; TLSConfig *tls.Config}"
+        }
+      ]
+    },
+    {
+      "package": "github.com/eclipse/paho.golang",
+      "version": "v0.24.0",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "autopaho.ClientConfig",
+          "import_path": "github.com/eclipse/paho.golang/autopaho",
+          "signature": "struct { ServerUrls []*url.URL; TlsCfg *tls.Config; KeepAlive uint16; ReconnectBackoff func(int) time.Duration; OnConnectionUp func(*ConnectionManager, *paho.Connack); OnConnectError func(error); paho.ClientConfig; ... }"
+        },
+        {
+          "name": "paho.Publish",
+          "import_path": "github.com/eclipse/paho.golang/paho",
+          "signature": "struct { QoS byte; Retain bool; Topic string; Properties *PublishProperties; Payload []byte }"
+        }
+      ]
+    },
+    {
+      "package": "up-transport-mqtt5",
+      "version": "0.4.0",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "Mqtt5Transport::new",
+          "import_path": "up_transport_mqtt5::Mqtt5Transport",
+          "signature": "pub async fn new<S: Into<String>>(options: Mqtt5TransportOptions, authority_name: S) -> Result<Self, UStatus>"
+        },
+        {
+          "name": "Mqtt5Transport::connect",
+          "import_path": "up_transport_mqtt5::Mqtt5Transport",
+          "signature": "pub async fn connect(&self) -> Result<(), UStatus>"
+        },
+        {
+          "name": "Mqtt5TransportOptions",
+          "import_path": "up_transport_mqtt5::Mqtt5TransportOptions",
+          "signature": "pub struct Mqtt5TransportOptions { pub max_filters: u16, pub max_listeners_per_filter: u16, pub mode: TransportMode, pub mqtt_client_options: MqttClientOptions }"
+        },
+        {
+          "name": "TransportMode::OffVehicle",
+          "import_path": "up_transport_mqtt5::TransportMode",
+          "signature": "topic = <source authority>/<sink authority>; a message without a sink is refused"
+        },
+        {
+          "name": "MqttClientOptions",
+          "import_path": "up_transport_mqtt5::MqttClientOptions",
+          "signature": "pub struct MqttClientOptions { pub client_id: Option<String>, pub broker_uri: String, pub max_buffered_messages: u16, pub clean_start: bool, pub session_expiry_interval: u32, pub username: Option<String>, pub password: Option<String>, pub ssl_options: Option<SslOptions> }"
+        },
+        {
+          "name": "SslOptions",
+          "import_path": "up_transport_mqtt5::SslOptions",
+          "signature": "pub struct SslOptions { pub ca_path: Option<PathBuf>, pub trust_store_path: Option<PathBuf>, pub key_store_path: Option<PathBuf>, pub private_key_path: Option<PathBuf>, pub private_key_pwd: Option<String>, pub enable_hostname_verification: bool }"
+        }
+      ]
+    },
+    {
+      "package": "an HTTPS client and an ECDSA P-256 key with a certificate request, in Rust",
+      "version": "to choose",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "HTTPS with one trusted CA",
+          "import_path": "rustls or the vendored OpenSSL",
+          "signature": "a client that trusts only the PEM file given and sends JSON"
+        },
+        {
+          "name": "certificate request",
+          "import_path": "rcgen or openssl",
+          "signature": "a PKCS#10 request for a P-256 key with the DID as common name, and an ASN.1 ECDSA signature over a SHA-256 digest"
+        }
+      ]
+    }
+  ]
+}

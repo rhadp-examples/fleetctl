@@ -1,0 +1,464 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "10",
+  "spec_name": "device_reconcile",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "uProtocol messages between a device and the fleet service",
+      "rationale": "The device's side comes from a library and the fleet service's side is written here, so the two have to agree on every property, and a message that does not fit must do nothing.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "ubiquitous",
+          "action": "write and read uProtocol messages as MQTT 5 publications the way `up-transport-mqtt5` 0.4.0 does in its off-vehicle mode: the topic `<source authority>/<sink authority>`; the user properties `uP` = `1`, `1` = the message id as a lower-case hyphenated UUID of version 7, `2` = `up-not.v1`, `up-req.v1` or `up-res.v1`, `3` = the source and `4` = the sink as `//<authority>/<entity, hex>/<version, hex>/<resource, hex>` in upper-case hex, `5` = the priority code where one is set, `6` = the time-to-live in ms where it is not whole seconds, `8` = the status code of a failed response; the Message Expiry Interval as the time-to-live in seconds, rounded up; the Correlation Data as the 16 bytes of the request's id on a response; the Content Type `3` for JSON",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/uplink/uplink_test.go (new), a table over {a notification, a request with ttl 5000 ms, one with ttl 1500 ms, a response, a failed response with status 14}: m -> publication -> m' ; assert m' == m and the publication's topic, user properties, expiry, correlation data and content type equal the values written out in the table"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "unwanted",
+          "condition": "a publication arrives without `uP` = `1`, with a missing or malformed id, type, source or sink, with a source authority other than the first segment of its topic, or with a type the receiving method or notification does not take",
+          "action": "drop it",
+          "contract": "nothing is stored and no response is sent; the fleet service logs one line with the event `message-dropped`, the topic and a `reason`; later messages of the same device are processed",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/uplink_test.go (new), a table over the cases with a paho client holding device D's certificate: publish the faulty inventory, then a good one; assert the device's stored report is the good one alone and one `message-dropped` line per case with its reason"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "ubiquitous",
+          "action": "exchange every message with the QM agent's transport unchanged: what the fleet service writes the device's library reads, and the reverse",
+          "check": {
+            "same_as": "PATH-1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "The inventory a device sends",
+      "rationale": "The operator sees a device through its inventory alone, so it must arrive when something changes, keep arriving when nothing does, and say what it does not know instead of staying silent.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "the host agent receives a read status request",
+          "action": "answer, besides what it answers today, `os` with the booted, the staged and the rollback image, each null or an object of `image`, `digest` and `version` as `bootc status --json` reports them, and `qm` as `Running` when `systemctl is-active qm.service` prints `active`, else `Stopped`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/boundary.rs, extending the read status test: --bootc names a script that prints a status with a booted and a rollback image and no staged one, --systemctl one that prints 'active'; assert os.booted == {image, digest, version} of the script, os.staged == null, os.rollback set and qm == 'Running'; with 'inactive' assert 'Stopped'"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "unwanted",
+          "condition": "`bootc` cannot be run, exits non-zero or prints something that is not its status",
+          "action": "answer read status all the same, with the OS part unknown",
+          "contract": "`os` is `{\"state\": \"Unknown\", \"reason\": \"bootc-unavailable\"}`; the DID, the architecture, the device type and `qm` are answered as usual; the host agent logs `bootc-unavailable` once per change of that condition",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/boundary.rs, a table over {--bootc names no file, a script that exits 1, a script that prints 'x'}: assert the os object of the contract and that did and architecture are present"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "event_driven",
+          "condition": "the QM agent connects to the broker, and from then on whenever its inventory's content differs from the one it last sent",
+          "action": "send its inventory to the fleet service: its DID, the time, the change number and the update mode of the desired state it last took in, the OS part, QM's state and the signals as the host agent answered them, and the empty lists `apps`, `changes` and `features`",
+          "contract": "the inventory is sent within 5 s of the connection and within 5 s of a change on the device; its JSON has the keys `did`, `sent_at` (RFC 3339, UTC), `desired_change`, `update_mode`, `os`, `qm`, `signals` (`{\"state\": \"Known\", \"values\": {...}}`), `apps`, `changes` and `features`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/inventory_test.go (new): with a connected device run `device-state set accessory=connected`; assert `fleetctl device show <did>` shows actual.signals.values.accessory == 'connected' within 5 s, and that actual.did, sent_at, os.booted.digest and qm == 'Running' are those of the stand-ins"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "state_driven",
+          "condition": "the QM agent is connected to the broker and nothing changes",
+          "action": "send its inventory again every `--inventory-interval-seconds` (default 60)",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/inventory_test.go, with --inventory-interval-seconds 2: record the sent_at of the reports the fleet service stores over 7 s; assert 3 or 4 reports, consecutive ones 2 s apart within 0.5 s, with equal content apart from sent_at"
+          }
+        },
+        {
+          "id": "REQ-2.5",
+          "pattern": "unwanted",
+          "condition": "the host agent does not answer a request within 5 s, or the device-state service is unavailable to it",
+          "action": "send the inventory with what is missing marked unknown",
+          "contract": "with a silent host agent `os` and `signals` are `{\"state\": \"Unknown\", \"reason\": \"host-agent-unreachable\"}` and `qm` is `Unknown`; with an unavailable device-state service `signals` alone is `{\"state\": \"Unknown\", \"reason\": \"device-state-unavailable\"}`; the inventory is sent no later than 10 s after the last one that was complete",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/inventory_test.go: stop the host agent of a connected device; assert within 10 s device show's actual has the three unknown parts with reason host-agent-unreachable and the device is still Online; start it again and stop device-state; assert signals alone is unknown with reason device-state-unavailable"
+          }
+        },
+        {
+          "id": "REQ-2.6",
+          "pattern": "ubiquitous",
+          "action": "for any inventory, name nothing but what the device runs: every signal is a name and a value as the device-state service holds them, and no key or value is added for a particular signal, app or device type",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in crates/qm-agent/src/inventory.rs tests (new): build the inventory from a status and the signals {a: '1', 'safe-to-update': 'true', 'x-y': 'z'}; assert signals.values equals the input map and the serialized JSON's keys are exactly those of REQ-2.3's contract"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "What the fleet service keeps and shows of a device's reports",
+      "rationale": "An operator compares what a device runs with what it should run in one place, and needs to know whether what is shown is fresh.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "event_driven",
+          "condition": "an inventory arrives from the device D",
+          "action": "keep it as D's last report, as it came, with the time of its arrival, replacing the one before",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/inventory_test.go (new): publish two inventories for D with a paho client holding D's certificate, the second with an extra key `x`; assert GET /api/v1/devices/D shows actual equal to the second, x included, and last_seen within 2 s of now"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "unwanted",
+          "condition": "an inventory's `did` is not the DID it was sent under, its payload is not a JSON object or is larger than 256 KiB, or the DID is of no device the fleet service holds",
+          "action": "not keep it",
+          "contract": "the device's last report and its `last_seen` are unchanged; the fleet service logs `message-dropped` with the reason `did-mismatch`, `not-an-object`, `too-large` or `unknown-device`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/inventory_test.go, one case per reason after a good report: assert device show is unchanged and the log line's reason"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "ubiquitous",
+          "action": "show a device's `state` as `Enrolled` while it has never reported, `Online` while its last report arrived less than 180 s ago, and `Offline` otherwise, wherever a device is shown or listed, and take `state` as a filter of the device list as before",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/inventory_test.go, with the fleet service's clock in the test's hand: a device without a report is Enrolled; after a report Online; at 179 s Online; at 180 s Offline in GET /devices/D, in GET /devices and in GET /devices?state=Offline; a new report makes it Online again"
+          }
+        },
+        {
+          "id": "REQ-3.4",
+          "pattern": "event_driven",
+          "condition": "`fleetctl device show <did>` is run, or the MCP tool of that command is called",
+          "action": "print the device with `actual`, its last report or null, and `last_seen`, the time that report arrived or null, beside `desired`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/cli/device_test.go, extending the test of `device show`: with a stored report assert the printed JSON's actual and last_seen; without one assert both are null; and in internal/mcpserver's test of the device tools assert the same two keys in the tool's result"
+          }
+        },
+        {
+          "id": "REQ-3.5",
+          "pattern": "event_driven",
+          "condition": "`fleetctl status` is run with a credential that carries `devices:read`",
+          "action": "print whether the fleet service is connected to the broker and how many devices are in each state",
+          "contract": "`GET /api/v1/status` answers 200 with `{\"broker\": \"connected\" | \"unreachable\", \"devices\": {\"online\": n, \"offline\": n, \"enrolled\": n}}`; `fleetctl status` prints it; the MCP tool `status` returns it",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/status_test.go (new): with a broker and devices in the three states assert the JSON of the contract; stop the broker and assert broker == 'unreachable' within 5 s while GET /readyz stays 200; and in internal/cli a test that `fleetctl status` prints the endpoint's JSON"
+          }
+        },
+        {
+          "id": "REQ-3.6",
+          "pattern": "unwanted",
+          "condition": "`GET /api/v1/status` is called with a credential that lacks `devices:read`",
+          "action": "refuse it",
+          "contract": "403 with the error type `forbidden`; nothing about the broker or the devices is in the answer",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/status_test.go: a token with fleets:read only; assert 403, error type forbidden and no `broker` key in the body"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Delivering the desired state",
+      "rationale": "A change an operator makes has to reach every device it concerns without anyone waiting for a timer, and a device that missed it has to catch up by itself.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "event_driven",
+          "condition": "a device asks for its desired state",
+          "action": "answer with the desired state of the DID the request came from: its change number, its release, its update mode, the OS image as `<repository>@<digest>` or null, and the apps as stored, each with its `revision` and its `config_digest`",
+          "contract": "the response's payload is `{\"change\": n, \"release\": <name or null>, \"update_mode\": \"automatic\" | \"safe\", \"os_image\": <reference or null>, \"apps\": [{\"name\", \"class\", \"image\", \"config_files\", \"activation\", \"min_os_version\", \"revision\", \"config_digest\"}]}`; a request for a DID the fleet service does not hold is answered with the status NOT_FOUND",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/desired_test.go (new): a device of a fleet with a release of two apps; send the request with a paho client as the device; assert the response's JSON of the contract, os_image == '<the device type's repository>@<the release's digest>', and that two calls give equal revisions; change one config value of the fleet and assert that app's revision and config_digest change and the other app's do not"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "event_driven",
+          "condition": "the change number of a device's desired state changes",
+          "action": "send that device a nudge with a time-to-live of 300 s",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/desired_test.go: subscribe as device D; set the release of D's fleet; assert one request to //D/2/1/1 arrives within 2 s with an expiry of 300 s; label another device and assert D receives nothing"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "event_driven",
+          "condition": "the QM agent connects to the broker, receives a nudge, or has not reconciled for `--reconcile-interval-seconds` (default 900)",
+          "action": "acknowledge a nudge at once, fetch its desired state and take it in: from then on its inventory carries that state's change number and update mode",
+          "contract": "the nudge's response is sent within 1 s of its arrival; the inventory with the new change number is sent within 10 s of the nudge, of the connection or of the interval's end",
+          "check": {
+            "same_as": "PATH-1"
+          }
+        },
+        {
+          "id": "REQ-4.4",
+          "pattern": "state_driven",
+          "condition": "no nudge arrives",
+          "action": "reconcile every `--reconcile-interval-seconds` all the same",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/reconcile_test.go (new), with --reconcile-interval-seconds 3 and the fleet service's nudges switched off for the test: change the fleet's release; assert the device's actual.desired_change equals the new change number within 5 s"
+          }
+        },
+        {
+          "id": "REQ-4.5",
+          "pattern": "unwanted",
+          "condition": "the desired state's response is not JSON of the shape of REQ-4.1, or is answered with an error or not within 5 s",
+          "action": "apply nothing of it and report the failure",
+          "contract": "the QM agent keeps the desired state it had; for a response it cannot parse its next inventory's `changes` holds `{\"kind\": \"desired-state\", \"state\": \"Failed\", \"reason\": \"invalid-desired-state\"}` until a later desired state parses; for an error or a missing answer it logs `desired-state-unavailable` and tries again at the next nudge, connection or interval",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/reconcile_test.go: a stand-in for the fleet service's side (a paho client as fleet-service on a broker of the test) answers the device's request with '{\"change\": \"x\"}'; assert the device's next inventory has the Failed entry and its desired_change is unchanged; then answer well and assert the entry is gone; then do not answer and assert the log line"
+          }
+        },
+        {
+          "id": "REQ-4.6",
+          "pattern": "state_driven",
+          "condition": "the fleet service is not connected to the broker",
+          "action": "store a change of desired state as before and send no nudge; the device takes the change in when it next reconciles",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/reconcile_test.go: stop the broker, set the fleet's release and assert the command answers 0; start the broker; assert the device's actual.desired_change equals the new change number within 15 s of its reconnection"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "Updating on demand",
+      "rationale": "An operator who has just changed something wants the devices to act now and to see which of them heard.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-5.1",
+          "pattern": "event_driven",
+          "condition": "`fleetctl device update <did> --now [--ttl <seconds>] [--wait <seconds>]` is run with a credential that carries `devices:write`",
+          "action": "send that device a nudge with the time-to-live given, 300 s unless given, and list the device with what became of the nudge",
+          "contract": "`POST /api/v1/devices/<did>/update` with `{\"ttl_seconds\": n, \"wait_seconds\": m}` answers 200 with `{\"nudges\": [{\"did\": <did>, \"state\": \"Acknowledged\" | \"Sent\" | \"Expired\"}]}`; it answers as soon as the device acknowledged or the time-to-live ended, and after `wait_seconds` (default 10, 1 to 300) at the latest, with `Sent` for a nudge neither acknowledged nor expired by then; the audit log records `device.update` with the device",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/device/update_test.go (new): for a connected device run the built `fleetctl device update <did> --now`; assert exit 0, the JSON of the contract with state Acknowledged within 10 s, an inventory younger than the command's start, and an audit entry device.update for the DID"
+          }
+        },
+        {
+          "id": "REQ-5.2",
+          "pattern": "event_driven",
+          "condition": "`fleetctl fleet update <fleet> --now` is run with a credential that carries `fleets:write`",
+          "action": "send every member of the fleet a nudge and list each member as REQ-5.1 does",
+          "contract": "`POST /api/v1/fleets/<name>/update` answers 200 with one entry per member in DID order; a fleet without members answers `{\"nudges\": []}`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/update_test.go (new): a fleet of three devices, two of them answering nudges through paho clients and one not connected; POST /api/v1/fleets/f/update with ttl_seconds 2 and wait_seconds 5; assert two Acknowledged and one Expired, in DID order, after about 2 s; and an audit entry fleet.update"
+          }
+        },
+        {
+          "id": "REQ-5.3",
+          "pattern": "ubiquitous",
+          "action": "list a nudge as `Acknowledged` when the device's response arrived within the time-to-live, as `Expired` when the time-to-live ended without one, and leave the device's desired state and stored report untouched by an expired nudge",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/update_test.go, with the device's side played by a paho client: respond after 1 s to a nudge of ttl 5 -> Acknowledged; do not respond to one of ttl 1 with wait 3 -> Expired after 1 s; respond late -> still Expired; ttl 60 with wait 1 and no response -> Sent; assert the device's desired and actual are unchanged in each case"
+          }
+        },
+        {
+          "id": "REQ-5.4",
+          "pattern": "state_driven",
+          "condition": "the fleet service is not connected to the broker",
+          "action": "answer an update on demand with every device `Expired`, without waiting",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/update_test.go: stop the broker; POST the fleet's update; assert 200 within 1 s and every entry Expired"
+          }
+        },
+        {
+          "id": "REQ-5.5",
+          "pattern": "unwanted",
+          "condition": "the DID or the fleet is not known",
+          "action": "refuse it",
+          "contract": "404 with the error type `unknown-device` or `unknown-fleet`; no nudge is sent and nothing is recorded in the audit log",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/update_test.go: POST for a DID and a fleet that do not exist; assert 404, the error types, no publication on the broker and no audit entry"
+          }
+        },
+        {
+          "id": "REQ-5.6",
+          "pattern": "unwanted",
+          "condition": "`ttl_seconds` is below 1 or above 86400, `wait_seconds` is below 1 or above 300, either is not a whole number, or the body has another key",
+          "action": "refuse it",
+          "contract": "400 with the error type `invalid-request` naming the field; no nudge is sent; `fleetctl` refuses the same values of `--ttl` and `--wait` before sending, and refuses the command without `--now` as a usage error",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/update_test.go, a table over ttl_seconds in {0, 86401, 1.5, 'x'}, wait_seconds in {0, 301} and a body key `force`: assert 400 and the field in the message; that 1 and 86400 are accepted; and in internal/cli a table of the same flag values and a call without --now, each ending before any request"
+          }
+        },
+        {
+          "id": "REQ-5.7",
+          "pattern": "unwanted",
+          "condition": "the credential lacks `devices:write` for a device or `fleets:write` for a fleet",
+          "action": "refuse it",
+          "contract": "403 with the error type `forbidden`; no nudge is sent",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/update_test.go: tokens with devices:read and fleets:read only; assert 403 for each endpoint and no publication"
+          }
+        },
+        {
+          "id": "REQ-5.8",
+          "pattern": "ubiquitous",
+          "action": "offer each of the three commands `status`, `device update` and `fleet update` as one MCP tool with the command's arguments, `wait_seconds` among them",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver's test of the registry and of the write tools: assert the tools status, device_update and fleet_update are listed, that the registry's check of fleetctl's commands passes, and that device_update with now true for a connected stand-in device returns the nudges of the REST answer"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "An operator changes a fleet's release and sees the device take the change in",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "creates a device type, a release and a fleet whose selector matches the device, and approves the device's enrollment"
+        },
+        {
+          "actor": "QM agent",
+          "action": "connects to the broker, fetches its desired state and sends its inventory with what the host agent answered"
+        },
+        {
+          "actor": "host agent",
+          "action": "answers read status with the DID, the device type, the OS images and QM's state, and read signals with the signals"
+        },
+        {
+          "actor": "fleet service",
+          "action": "keeps the report and shows the device as Online with `actual` beside `desired`"
+        },
+        {
+          "actor": "operator",
+          "action": "sets another release for the fleet with `fleetctl fleet set`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "works out the device's new desired state and sends the device a nudge"
+        },
+        {
+          "actor": "QM agent",
+          "action": "acknowledges, fetches the desired state and sends an inventory with the new change number"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl device show <did>` and `fleetctl device update <did> --now`"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the fleet service with its database, fleets, catalog and broker client",
+          "the broker",
+          "the built fleetctl",
+          "the built device-state, host-agent and qm-agent",
+          "uProtocol messages over MQTT 5 written by internal/uplink on one side and up-transport-mqtt5 on the other"
+        ],
+        "setup": [
+          "the set-up of device_link's path: a CA, the fleet service and the broker in the test's process, an enrolled and connected device",
+          "stand-ins for bootc and systemctl given to the host agent",
+          "a device type, two releases and a fleet created with fleetctl"
+        ],
+        "end_state": [
+          "within 10 s of the device's connection `fleetctl device show <did>` shows state Online, actual.os.booted.digest of the stand-in, actual.qm Running and actual.desired_change equal to desired.change",
+          "within 10 s of `fleetctl fleet set <fleet> --release <second>` returning, actual.desired_change equals the new desired.change",
+          "`fleetctl device update <did> --now` prints the device as Acknowledged and `fleetctl status` prints broker connected with one device online",
+          "the QM agent's log holds no `message-dropped` and the fleet service's log none either"
+        ],
+        "pseudocode": "in test/device/reconcile_test.go (new), with the helpers of test/device: enroll and connect a device; drive the path with the built fleetctl; poll `device show` with a limit of 10 s per step; assert the end state"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "up-transport-mqtt5",
+      "version": "0.4.0",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "user properties",
+          "import_path": "up_transport_mqtt5 (src/mapping.rs)",
+          "signature": "uP = '1'; '1' message id; '2' type; '3' source; '4' sink; '5' priority; '6' ttl in ms when not whole seconds; '7' permission level; '8' commstatus; '10' token; '11' traceparent; MessageExpiryInterval = ttl.div_ceil(1000); CorrelationData = reqid bytes; ContentType = payload format number"
+        },
+        {
+          "name": "off-vehicle topic",
+          "import_path": "up_transport_mqtt5::TransportMode::OffVehicle",
+          "signature": "<source authority>/<sink authority>"
+        }
+      ]
+    },
+    {
+      "package": "up-rust",
+      "version": "0.9.0",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "message type names",
+          "import_path": "up-core-api uattributes.proto",
+          "signature": "up-pub.v1, up-req.v1, up-res.v1, up-not.v1"
+        },
+        {
+          "name": "payload formats",
+          "import_path": "up-core-api uattributes.proto",
+          "signature": "UPAYLOAD_FORMAT_JSON = 3"
+        },
+        {
+          "name": "UUri::to_uri",
+          "import_path": "up_rust::UUri",
+          "signature": "//<authority>/<ue_id:X>/<ue_version_major:X>/<resource_id:X>"
+        },
+        {
+          "name": "UUID::to_hyphenated_string",
+          "import_path": "up_rust::UUID",
+          "signature": "lower-case hyphenated; UUID::build() makes a version 7 UUID"
+        }
+      ]
+    },
+    {
+      "package": "bootc",
+      "version": "as AutoSD ships it",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "status",
+          "import_path": "bootc status --json",
+          "signature": "{status: {booted: {image: {image: {image: <reference>}, imageDigest: <digest>, version: <version>}}, staged: <same or null>, rollback: <same or null>}}"
+        }
+      ]
+    }
+  ]
+}

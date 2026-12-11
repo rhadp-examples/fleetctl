@@ -1,0 +1,143 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "15",
+  "spec_name": "certificate_renewal",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "evidence_tests": "go run ./internal/evidencetests {tests}"
+  },
+  "dependencies": [
+    {
+      "spec": "09",
+      "reason": "renews over the connection it set up, extends the broker's trust and its retained list, and builds on `test/device`"
+    },
+    {
+      "spec": "10",
+      "reason": "adds a method and a notification beside its messages and sees a device's connection by its inventory"
+    },
+    {
+      "spec": "06",
+      "reason": "replaces the CA cert-manager keeps and reissues the certificates of its manifests"
+    },
+    {
+      "spec": "04",
+      "reason": "issues through its signer and extends `ca show`"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Issue renewals and show each device's certificate",
+      "criteria": [
+        "REQ-2"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: an issued renewal with its audit entry, the refused requests with a signer that is never called, the signer's failure, and the device's `certificate` after enrollment and after renewal",
+        "Record for each device the expiry and the issuing CA's fingerprint of its last certificate (a migration adds the columns and fills them from the stored enrollment certificates), at approval and at renewal",
+        "Answer requests to `//fleet/1/1/3`: parse `{csr}` strictly, verify the request's signature, compare its common name with the source's DID, sign through the enrollment's signer with a limit of 60 s, answer with the certificate and every trusted CA, and record `device.certificate.renew`",
+        "Add `certificate` to the device's JSON; update `api/openapi.yaml`, `docs/api.md` and `docs/enrollment.md`"
+      ],
+      "touches": [
+        "internal/fleetd/renewal.go",
+        "internal/fleetd/renewal_test.go",
+        "internal/fleetd/broker.go",
+        "internal/enrollment",
+        "internal/fleets/store.go",
+        "internal/fleets/devices.go",
+        "internal/cli/device_test.go",
+        "internal/mcpserver",
+        "api/openapi.yaml",
+        "docs/api.md",
+        "docs/enrollment.md"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Renew from the device",
+      "criteria": [
+        "REQ-1"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the request with 20 days left and none with 40, the switch to the new certificate, the certificate that is not usable, the back-off, and the expired certificate",
+        "Give `internal/fleetd/fleetdtest` and `test/device` a signer whose validity the test sets",
+        "Add the module `renewal` to the QM agent: check the stored certificate's expiry at each connection and once an hour, make a key and a certificate request, send the request with a limit of 60 s, and retry with the enrollment's back-off",
+        "Write the new key, certificate and CA certificates beside the old ones, connect with them, delete the old ones once connected, and fall back to the old ones when refused; log `certificate-renewed` or `renewal-failed`",
+        "Register for the notification from `//fleet/1/1/8002` and renew at once when it says so"
+      ],
+      "touches": [
+        "crates/qm-agent",
+        "crates/qm-agent/src/renewal.rs",
+        "internal/fleetd/fleetdtest/fleetdtest.go",
+        "test/device",
+        "test/device/renew_test.go",
+        "docs/device.md"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Run the overlap while the CA is replaced",
+      "criteria": [
+        "REQ-3"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the overlap's start and its survival of a restart, new certificates under the new CA, both CAs at the broker, who is told to renew and when, the told device renewing, and `ca show`",
+        "Keep the current CA, the old CA with its certificate and the overlap's start and end in the database; read `FLEETD_CA_CERT_FILE` once a minute and start an overlap when its first certificate changed",
+        "Add `cas` to the retained message on `fleet/broker` and make the broker trust the CAs of its file and of that message for every new connection",
+        "Send the renew notification to devices under the old CA at the overlap's start and after the first inventory of a connection",
+        "Extend `GET /api/v1/ca` and `fleetctl ca show` with every trusted CA and the overlap, counting devices by their recorded CA",
+        "Update `api/openapi.yaml`, `docs/api.md`, `docs/cli.md` and `docs/openshift.md`"
+      ],
+      "touches": [
+        "internal/fleetd/overlap.go",
+        "internal/fleetd/overlap_test.go",
+        "internal/fleetd/ca.go",
+        "internal/fleetd/broker.go",
+        "internal/broker",
+        "internal/broker/broker_test.go",
+        "internal/cli/ca.go",
+        "internal/cli/ca_test.go",
+        "test/device/renew_test.go",
+        "api/openapi.yaml",
+        "docs/api.md",
+        "docs/cli.md",
+        "docs/openshift.md"
+      ],
+      "depends_on": [
+        2
+      ]
+    },
+    {
+      "id": 4,
+      "title": "End the overlap",
+      "criteria": [
+        "REQ-4"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the broker's trust after the end, the three Certificates asked to issue through the Kubernetes API's stand-in, a device left under the old CA, and cert-manager failing twice",
+        "At the overlap's end drop the old CA from the trusted set, publish the new list, and end the overlap in the database",
+        "Make the broker close connections whose certificate no longer verifies when the trusted set changes",
+        "On OpenShift set the `Issuing` condition on the three Certificates through `internal/kube`, with the role the manifests need for it, and retry every minute while one of them is not under the new CA; confirm the condition against cert-manager's documentation and say in the commit what was found",
+        "Extend the cluster check and `docs/openshift.md` with replacing the CA and what an operator does with a device that missed the overlap"
+      ],
+      "touches": [
+        "internal/fleetd/overlap.go",
+        "internal/fleetd/overlap_test.go",
+        "internal/broker",
+        "internal/kube",
+        "deploy/openshift/base/rbac.yaml",
+        "test/e2e/openshift_test.go",
+        "test/device/renew_test.go",
+        "docs/openshift.md",
+        "docs/enrollment.md"
+      ],
+      "depends_on": [
+        3
+      ]
+    }
+  ]
+}

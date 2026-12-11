@@ -1,0 +1,352 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "11",
+  "spec_name": "qm_app_updates",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Staging a revision",
+      "rationale": "A new revision must be complete on the device before anything running is touched, so that a failed download costs nothing.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "event_driven",
+          "condition": "a reconcile finds an app of class platform-bound or independent whose desired `revision` is not the one running and not one that failed",
+          "action": "stage it: pull the image of an independent app when it is not in QM's storage, and write the config files beside the running revision's",
+          "contract": "the pull is `podman pull <image>` with the reference as the desired state gives it; the running revision's unit, image and config are unchanged until activation; a platform-bound app is never pulled",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a temporary state directory and units directory",
+              "stand-ins on PATH that record their calls and answer from a table"
+            ],
+            "pseudocode": "in crates/qm-agent/tests/apps.rs (new): reconcile a desired state with the independent app ticker-extra (image I@sha256:a, one config file) against stand-ins for podman and systemctl; assert `podman pull I@sha256:a` ran once before any systemctl call, the config file is written with its content, and a second reconcile with the same desired state runs neither pull nor restart"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "unwanted",
+          "condition": "the pull fails (the registry cannot be reached, the digest is not found, or credentials are demanded)",
+          "action": "retry it and then give up",
+          "contract": "3 attempts in all, with waits of `--pull-retry-seconds` and twice that between them; then the app's update state is `Failed`, reason `pull-failed`, with the revision; no unit is written or restarted and the running revision keeps running; the revision is not tried again until the desired state names another",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/apps.rs, with --pull-retry-seconds 1: the podman stand-in exits 125 on pull; assert 3 pull calls about 1 s and 2 s apart, update == {state: Failed, reason: pull-failed, revision}, no systemctl call, and no pull on the next reconcile; then a desired state with another digest is pulled"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "ubiquitous",
+          "action": "keep, for each app, the running revision and the one before it, and remove the images and config of older ones",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/apps.rs: bring ticker-extra through revisions r1, r2, r3 with three images; assert after r3 that `podman rmi` ran for r1's image only and the state directory holds config for r3 and r2"
+          }
+        },
+        {
+          "id": "REQ-1.4",
+          "pattern": "ubiquitous",
+          "action": "for any desired state, decide what to do for one app without regard to the others: an app that is blocked, failed or waiting does not hold another app back",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/apps.rs: a desired state with app a (pull fails), app b (min_os_version above the booted one) and app c (a config change); assert c ends Updated while a is Failed and b is Blocked"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "Activating a revision",
+      "rationale": "A change should disturb the app as little as its kind allows: an image needs a restart, a config file often does not.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "a staged revision changes the app's image and the device's update mode is `automatic`",
+          "action": "write the app's unit for the new image and restart the app",
+          "contract": "the unit of an independent app is `<units-dir>/<name>.container` with the image by digest and the config files at their paths; `systemctl daemon-reload` runs before `systemctl restart <name>.service`; a platform-bound app's image is never changed",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/apps.rs: after staging an image change assert, in order, the unit file names the new image, `systemctl daemon-reload` and `systemctl restart ticker-extra.service`; for the platform-bound ticker assert an image in its desired state is ignored and no unit of it is rewritten"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "event_driven",
+          "condition": "a staged revision changes config files only",
+          "action": "activate it as the app's activation mode says: `restart` restarts the app; `reload` writes the files in place and sends the app SIGHUP; `none` writes the files in place",
+          "contract": "in place means each file is replaced atomically at its path, so the app reads either the old or the new content; with `reload` the signal is sent after every file is written",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/apps.rs, a table over the three modes for the platform-bound ticker and the independent ticker-extra: assert the files' content under the state directory, for ticker the drop-in 10-fleet.conf, and that systemctl ran `restart` for restart, `kill --signal=SIGHUP` and no restart for reload, and nothing for none"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "state_driven",
+          "condition": "the device's update mode is `safe`",
+          "action": "activate at once what is not disruptive (a config change with `reload` or `none`) and hold a staged revision that needs a restart in `AwaitingApproval`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/apps.rs: in safe mode stage an image change for ticker-extra and a `none` config change for ticker; assert ticker ends Updated, ticker-extra's update is {state: AwaitingApproval} with its image pulled, and systemctl ran no restart; switch the desired update mode to automatic and assert the restart"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "event_driven",
+          "condition": "`ticker` receives SIGHUP",
+          "action": "read its config again and go on with the new name, message and interval, keeping its health check's address",
+          "contract": "the first line with the new message is written within one old interval of the signal; the process is the same one",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/ticker/tests/run.rs, beside logs_its_line_at_start_and_once_per_interval: start ticker with message 'a'; rewrite the config with message 'b'; send SIGHUP; assert lines 'ticker: b' follow within 2 s and the process id is unchanged"
+          }
+        },
+        {
+          "id": "REQ-2.5",
+          "pattern": "unwanted",
+          "condition": "`ticker` receives SIGHUP and its config cannot be used",
+          "action": "keep running with the config it has",
+          "contract": "one line on stderr naming the config file and the key at fault; the lines on stdout continue unchanged; the health check still answers 200",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/ticker/tests/run.rs: rewrite the config with interval_seconds = 0; send SIGHUP; assert the stderr line, that 'ticker: a' lines continue and /healthz answers 200"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "Health and return to the last working revision",
+      "rationale": "An update that leaves an app broken has to undo itself; a device that waits for a person while broken is worse than one that restarts.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "event_driven",
+          "condition": "a revision was activated and the app is running, and healthy where it has a health check, within `--health-timeout-seconds` (default 120)",
+          "action": "report the app `Updated` with the new revision",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/apps.rs, with --health-timeout-seconds 4: the stand-ins answer `is-active` with 'activating' for 2 s, then 'active', and `healthcheck run` with exit 0; assert update.state == Updated within 4 s and the app's revision is the new one; and with a healthcheck stand-in that reports no health check, Updated on 'active' alone"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "unwanted",
+          "condition": "the app is not running and healthy within the time",
+          "action": "return to the previous revision",
+          "contract": "the previous revision's unit and config are restored and the app is restarted; when it is then healthy within the time the update state is `RolledBack`, reason `health-check-failed`, with `failed_revision`; the app's `revision` in the inventory is the previous one; no approval is asked for, in either update mode",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/apps.rs, with --health-timeout-seconds 2: after r1 is Updated, activate r2 whose healthcheck stand-in exits 1; assert the unit names r1's image again, a second restart, update == {state: RolledBack, reason: health-check-failed, failed_revision: r2} and revision == r1; repeat in safe mode with r2 activated by a `reload` change and assert the same without AwaitingApproval"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "unwanted",
+          "condition": "the previous revision is not healthy within the time either, or there is none",
+          "action": "return to the baked revision, or stop an app that has none",
+          "contract": "a platform-bound app's drop-in and config are removed and it is restarted with what the OS image holds; an independent app is stopped and its unit removed; the update state is `Failed`, reason `health-check-failed`, with `failed_revision`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/apps.rs: the healthcheck stand-in fails for r2 and r1 and passes for the baked config; for ticker assert the drop-in is gone, a third restart and update.state == Failed; for ticker-extra's first revision failing assert `systemctl stop`, no unit file and Failed"
+          }
+        },
+        {
+          "id": "REQ-3.4",
+          "pattern": "state_driven",
+          "condition": "a revision failed (`RolledBack` or `Failed`) and the desired state still names it",
+          "action": "not try it again, and keep reporting its state",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/apps.rs: after REQ-3.2's roll-back reconcile three more times with the same desired state, and once after a restart of the reconciler on the same state directory; assert no further pull or restart and the same update state; then a desired state with r3 is staged and activated"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Apps that leave, and apps that have to wait",
+      "rationale": "What the desired state no longer names must not stay behind, and what cannot run yet must wait without blocking the rest.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "event_driven",
+          "condition": "an independent app that the agent installed is no longer in the desired state",
+          "action": "stop it and delete its unit, its config, its images and its data",
+          "contract": "its data is the Podman volume `<name>-data`; the app is no longer in the inventory; a platform-bound app that leaves the desired state returns to its baked config and stays",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/apps.rs: after ticker-extra is Updated, reconcile a desired state without it; assert `systemctl stop ticker-extra.service`, the unit file and the app's state directory gone, `podman rmi` for its images, `podman volume rm ticker-extra-data`, and no entry for it in the inventory's apps; and that the platform-bound ticker, absent from a desired state, keeps running with its baked config"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "state_driven",
+          "condition": "an app's `min_os_version` is higher than the booted OS image's version",
+          "action": "hold the app in `Blocked`, reason `os-too-old`, without staging it, and apply it at the first reconcile after the booted version is high enough",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/apps.rs: booted version 1.2.0 and min_os_version 1.10.0; assert update == {state: Blocked, reason: os-too-old} and no pull; change the status the reconciler is given to 1.10.0 and assert the app is staged and Updated; and a unit table over (1.2, 1.10), (2.0, 1.9.9), (1.0.0, 1.0) for the comparison"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "unwanted",
+          "condition": "an app has a `min_os_version` and the booted version is unknown or not dot-separated whole numbers",
+          "action": "hold the app",
+          "contract": "the update state is `Blocked`, reason `os-version-unknown`; nothing is staged; apps without a `min_os_version` are applied as usual",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/apps.rs, a table over booted versions {unknown OS part, 'latest', '1.x'}: assert Blocked with os-version-unknown for the app with a minimum and Updated for the app without"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "What the inventory and --wait show of apps",
+      "rationale": "The operator follows an update from the fleet service, so every state the agent passes through has to be visible there, and a wait has to end when nothing more will happen.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-5.1",
+          "pattern": "ubiquitous",
+          "action": "report in the inventory, for each app of class platform-bound or independent that runs or is desired, its `name`, `class`, `revision`, `image_digest`, `image_revision`, `config_digest`, `unit_state`, `health` and `update`",
+          "contract": "`image_digest` is the digest of the image the unit runs; `image_revision` the image's label `org.opencontainers.image.revision` or null; `unit_state` what `systemctl is-active` prints; `health` is `healthy`, `unhealthy` or `none`; `update` is null or `{\"state\", \"reason\", \"revision\", \"failed_revision\"}` with the state one of `Staging`, `Activating`, `Updated`, `RolledBack`, `Failed`, `Blocked`, `AwaitingApproval`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/apps.rs: after an update of ticker-extra build the inventory; assert the entry's keys and values against the stand-ins' answers, and that the baked ticker without a desired state is listed with revision 'baked' and update null"
+          }
+        },
+        {
+          "id": "REQ-5.2",
+          "pattern": "event_driven",
+          "condition": "an app's update state changes",
+          "action": "send an inventory",
+          "contract": "the fleet service shows the new state within 5 s of the change",
+          "check": {
+            "same_as": "PATH-1"
+          }
+        },
+        {
+          "id": "REQ-5.3",
+          "pattern": "event_driven",
+          "condition": "`fleetctl fleet set <fleet> ... --wait <seconds>` or `fleetctl device override set ... --wait` is run",
+          "action": "wait until every device concerned rests: its inventory carries the desired state's change number and every app's update state is `Updated`, `RolledBack`, `Failed`, `Blocked` or `AwaitingApproval`, or the device is `Offline` or never reported",
+          "contract": "each device is printed with `did`, `state`, `desired_release`, `done` and `updates`, a list of `{\"target\": <app name>, \"state\", \"reason\"}`; the exit code is 0 when every device rests and the timeout's code otherwise, as before",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/cli/wait_test.go, extending the tests of --wait with a fleet service whose devices' reports the test writes: a device whose report lags the change number keeps the wait going; one with an app in Activating keeps it going; reports with every resting state, an Offline device and an Enrolled one end it; assert the printed entries and exit codes"
+          }
+        },
+        {
+          "id": "REQ-5.4",
+          "pattern": "ubiquitous",
+          "action": "give the MCP tools that wait the same rule and the same entries",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver's test of the waiting tools: with wait_seconds 2 and a device whose report shows Activating assert the timeout's result; with Updated assert done and the updates list"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "An operator assigns a release with a new app image and config, and the device ends in Updated",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "creates a release with the independent app ticker-extra and a config value for ticker, and sets it for the device's fleet in automatic mode with `--wait`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "works out the desired state with each app's revision and nudges the device"
+        },
+        {
+          "actor": "QM agent",
+          "action": "fetches the desired state, pulls ticker-extra's image, writes both apps' config, restarts ticker-extra and reloads ticker"
+        },
+        {
+          "actor": "QM agent",
+          "action": "sees both apps running and healthy and sends an inventory with both `Updated`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "keeps the report; the wait ends with both apps `Updated`"
+        },
+        {
+          "actor": "operator",
+          "action": "sets a release whose ticker-extra image is not healthy, and sees it `RolledBack` with the first revision running"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the fleet service, the broker and the built fleetctl",
+          "the built qm-agent with its app reconciler, host-agent and device-state",
+          "the files the agent writes: units, drop-ins and config under temporary directories"
+        ],
+        "setup": [
+          "the set-up of device_reconcile's path with an enrolled, connected device in a fleet in automatic mode",
+          "stand-ins for podman and systemctl on the QM agent's PATH: is-active answers 'active'; healthcheck run fails for the image digest ending in 'bad'",
+          "qm-agent started with --health-timeout-seconds 3"
+        ],
+        "end_state": [
+          "`fleetctl fleet set <fleet> --release r1 --wait 30` exits 0 and prints the device with updates ticker and ticker-extra, both Updated",
+          "`fleetctl device show <did>` shows actual.apps with ticker-extra at the desired revision and image digest, and ticker with the desired config_digest",
+          "the stand-ins' record holds one pull, one restart of ticker-extra.service and one SIGHUP for ticker.service, and no restart of ticker.service",
+          "after `fleetctl fleet set <fleet> --release r2 --wait 30`, ticker-extra's update is RolledBack with reason health-check-failed and failed_revision r2's, and its revision is r1's"
+        ],
+        "pseudocode": "in test/device/apps_test.go (new), with the helpers of test/device and stand-in scripts written by the test: enroll and connect a device; create the releases with the built fleetctl; run the two `fleet set --wait`; assert the end state from fleetctl's output and the stand-ins' record"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "podman in QM",
+      "version": "as AutoSD ships it",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "pull",
+          "import_path": "podman pull",
+          "signature": "podman pull <repository>@sha256:<digest>; exit 0 on success, non-zero otherwise"
+        },
+        {
+          "name": "health check",
+          "import_path": "podman healthcheck run",
+          "signature": "podman healthcheck run <container>; exit 0 healthy, 1 unhealthy, 125 with a message when the container has no health check"
+        },
+        {
+          "name": "image label",
+          "import_path": "podman image inspect",
+          "signature": "podman image inspect --format '{{.Digest}} {{index .Labels \"org.opencontainers.image.revision\"}}' <image>"
+        },
+        {
+          "name": "quadlet unit",
+          "import_path": "/etc/containers/systemd/<name>.container",
+          "signature": "[Container] Image=, ContainerName=, Volume=<host path>:<path>:ro; drop-ins under <name>.container.d/*.conf"
+        }
+      ]
+    },
+    {
+      "package": "systemd in QM",
+      "version": "as AutoSD ships it",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "systemctl",
+          "import_path": "systemctl",
+          "signature": "daemon-reload; restart <unit>; stop <unit>; is-active <unit>; kill --signal=SIGHUP <unit>"
+        }
+      ]
+    }
+  ]
+}
