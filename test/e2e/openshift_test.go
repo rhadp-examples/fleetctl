@@ -6,9 +6,13 @@ package e2e_test
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -570,6 +574,114 @@ func TestMakeE2EOpenShiftBuildsFleetctlAndRunsTheClusterChecks(t *testing.T) {
 // ---------------------------------------------------------------------------
 // The manifests on a cluster.
 // ---------------------------------------------------------------------------
+
+// TestAnOperatorDeploysTheFleetServiceAndEnrollsADeviceUnderCertManagersCA
+// runs the whole deployment once, with nothing mocked: the pushed image, the
+// manifests applied to the namespace, cert-manager, the router's edge route,
+// the volume and fleetctl. It comes before the checks that apply again or
+// delete the pod, so that it sees the deployment as the first apply left it.
+func TestAnOperatorDeploysTheFleetServiceAndEnrollsADeviceUnderCertManagersCA(t *testing.T) {
+	d := onCluster(t)
+
+	if d.ReadyAfter > readyWithin {
+		t.Errorf("the fleet service answered /readyz %s after the apply, want within %s", d.ReadyAfter.Round(time.Second), readyWithin)
+	}
+
+	// The operator reaches the fleet service at the route's host with the CA
+	// file and the admin token read from their Secrets.
+	d.mustFleetctl(t, d.AdminToken, "version")
+	var shown struct {
+		Certificates []struct {
+			PEM string `json:"pem"`
+		} `json:"certificates"`
+	}
+	testutil.DecodeOneJSON(t, d.mustFleetctl(t, d.AdminToken, "ca", "show"), &shown)
+	ca := parseOneCertificate(t, d.CAPEM)
+	if len(shown.Certificates) != 1 || !bytes.Equal(parseOneCertificate(t, []byte(shown.Certificates[0].PEM)).Raw, ca.Raw) {
+		t.Fatalf("fleetctl ca show printed %d certificates, want the one CA of the Secret %s", len(shown.Certificates), serverSecret)
+	}
+
+	// The operator creates a device type and issues an enrollment token; a
+	// device asks to enroll with it.
+	deviceType := "e2e-" + randomHex(t, 4)
+	typeFile := filepath.Join(t.TempDir(), "device-type.json")
+	if err := os.WriteFile(typeFile, []byte(`{"name": "`+deviceType+`", "os_image_repository": "quay.io/fleetd-e2e/os", "architecture": "aarch64"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.mustFleetctl(t, d.AdminToken, "device-type", "create", typeFile)
+	var issued struct {
+		Items []struct {
+			Token string `json:"token"`
+		} `json:"items"`
+	}
+	testutil.DecodeOneJSON(t, d.mustFleetctl(t, d.AdminToken, "enrollment", "token", "create"), &issued)
+	if len(issued.Items) != 1 || issued.Items[0].Token == "" {
+		t.Fatalf("fleetctl enrollment token create issued %d tokens, want 1", len(issued.Items))
+	}
+
+	did := randomHex(t, 16)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: did}}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := d.httpsJSON(t, http.MethodPost, "/enroll/requests", map[string]string{
+		"token":        issued.Items[0].Token,
+		"did":          did,
+		"device_type":  deviceType,
+		"architecture": "aarch64",
+		"csr":          string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr})),
+	}, nil); a.status != http.StatusAccepted {
+		t.Fatalf("the device's enrollment request: status %d, want 202: %s", a.status, a.body)
+	}
+
+	// The operator approves; the fleet service has cert-manager sign the
+	// device's certificate and answers it to the device.
+	d.mustFleetctl(t, d.AdminToken, "enrollment", "approve", did)
+	stamp := time.Now().UTC().Format(time.RFC3339)
+	digest := sha256.Sum256([]byte("GET /enroll/requests/" + did + "\n" + stamp))
+	sig, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := d.httpsJSON(t, http.MethodGet, "/enroll/requests/"+did, nil, map[string]string{
+		"X-Fleet-Timestamp": stamp,
+		"X-Fleet-Signature": base64.StdEncoding.EncodeToString(sig),
+	})
+	var outcome struct {
+		State       string `json:"state"`
+		Certificate string `json:"certificate"`
+	}
+	if err := json.Unmarshal(a.body, &outcome); a.status != http.StatusOK || err != nil || outcome.State != "Approved" {
+		t.Fatalf("the device's outcome: status %d, %s, want 200 Approved", a.status, a.body)
+	}
+	cert := parseOneCertificate(t, []byte(outcome.Certificate))
+	if cert.Subject.CommonName != did {
+		t.Errorf("the device's certificate has the common name %q, want the DID %s", cert.Subject.CommonName, did)
+	}
+	if v := cert.NotAfter.Sub(cert.NotBefore); v < 365*24*time.Hour-time.Hour || v > 365*24*time.Hour+time.Hour {
+		t.Errorf("the device's certificate is valid for %s, want 365 days", v)
+	}
+	if _, err := cert.Verify(x509.VerifyOptions{Roots: pool(t, d.CAPEM), KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+		t.Errorf("the device's certificate does not verify for client authentication against the CA: %v", err)
+	}
+
+	if left := d.list(t, "certificaterequests.cert-manager.io"); len(left) != 0 {
+		t.Errorf("%d CertificateRequests are left in %s, want none: %v", len(left), d.Namespace, names(left))
+	}
+	if secret := d.get(t, "secret", adminTokenSecret); len(secret.Data) != 1 || secret.Data[adminTokenKey] == "" {
+		t.Errorf("the Secret %s holds the keys %v, want %s alone", adminTokenSecret, keysOf(secret.Data), adminTokenKey)
+	}
+	var job struct {
+		Succeeded int `json:"succeeded"`
+	}
+	if err := json.Unmarshal(d.get(t, "job", jobName).Status, &job); err != nil || job.Succeeded != 1 {
+		t.Errorf("the Job %s: %s, want it completed once", jobName, jobRun(t, d.get(t, "job", jobName)))
+	}
+}
 
 func TestEveryPodIsAdmittedUnderRestrictedV2(t *testing.T) {
 	d := onCluster(t)
@@ -1417,6 +1529,52 @@ func (d *deployment) https(t *testing.T, method, path string) httpsAnswer {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	return httpsAnswer{status: resp.StatusCode, body: body}
+}
+
+// httpsJSON sends a request to the route's host over HTTPS, trusting only the
+// deployment's CA, with body as JSON (none when nil) and headers, and no
+// operator credential, as a device sends it.
+func (d *deployment) httpsJSON(t *testing.T, method, path string, body any, headers map[string]string) httpsAnswer {
+	t.Helper()
+	c, err := d.client(d.CAPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, "https://"+d.Host+path, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatalf("%s https://%s%s: %v", method, d.Host, path, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return httpsAnswer{status: resp.StatusCode, body: raw}
+}
+
+// keysOf returns the keys of m, sorted.
+func keysOf(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 // fleetctlWithCA runs fleetctl with args against the route's host, with token
