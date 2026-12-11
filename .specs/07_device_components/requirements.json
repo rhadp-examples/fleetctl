@@ -1,0 +1,533 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "07",
+  "spec_name": "device_components",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "The Rust workspace under the one quality command",
+      "rationale": "Code that the quality command does not see is code nobody checks before it is merged.",
+      "system": "Makefile",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "event_driven",
+          "condition": "a developer runs `make check`",
+          "action": "run, after the Go checks, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` from the repository's root",
+          "contract": "exit code 0 when the Go checks and the three Rust checks all pass",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/check/check_test.go (new, Go, with the environment handling of test/images/images_test.go): out = run `make -n check` in the repository root with make's own variables cleared; assert out names `gofmt -l .`, `go vet ./...`, `go test ./... -count=1`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`, the three cargo commands after the Go ones"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "unwanted",
+          "condition": "the formatting check, the linter or a test of the Rust code fails",
+          "action": "fail `make check`",
+          "contract": "`make check` exits non-zero and the failing cargo command's output is on the terminal",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a temporary directory holding a copy of the Makefile and a Cargo workspace of one crate, in three variants: a source file `cargo fmt` would change, a clippy warning, a failing test"
+            ],
+            "pseudocode": "in test/check/check_test.go, a table over the three variants: run the Rust part of `make check` (the targets `make -n check` lists for cargo) in the temporary directory; assert a non-zero exit for each variant and exit 0 for the same crate without the defect; skip when cargo is not installed"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "event_driven",
+          "condition": "a developer runs `make build`",
+          "action": "build the Rust workspace in release mode beside `bin/fleetd` and `bin/fleetctl`",
+          "contract": "exit code 0; `target/release/ticker`, `target/release/device-state`, `target/release/host-agent` and `target/release/qm-agent` exist and are executable",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/check/check_test.go: out = run `make -n build`; assert it names the two `go build` commands and `cargo build --workspace --release`; and in Cargo terms, assert `cargo metadata --no-deps` lists the four binary targets ticker, device-state, host-agent and qm-agent"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "The demo workload ticker",
+      "rationale": "The demo needs a workload that shows it is running, which config it has and whether it is healthy, and nothing more.",
+      "system": "ticker",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "`ticker --config <path>` is started with a config that names `name`, `message` and `interval_seconds`",
+          "action": "write the line `<name>: <message>` to stdout at start and then once every `interval_seconds`",
+          "contract": "the first line is on stdout within 1 s of the start; every line is exactly `<name>: <message>`; after t seconds there are between floor(t / interval_seconds) and floor(t / interval_seconds) + 2 lines",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a config file with name = 'ticker-extra', message = 'hello', interval_seconds = 1 and a health_listen on a free port of 127.0.0.1"
+            ],
+            "pseudocode": "in crates/ticker/tests/run.rs (new): start the built ticker binary; read stdout for 3.5 s; assert the first line arrived within 1 s, every line == 'ticker-extra: hello', and 3 <= count <= 5; stop it"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "state_driven",
+          "condition": "it is running",
+          "action": "answer its health check: `GET /healthz` on `health_listen`, and `ticker health --config <path>` with the same config",
+          "contract": "`GET /healthz` answers 200 with the JSON body {\"name\": <name>, \"status\": \"ok\"}; `ticker health --config <path>` exits 0 within 2 s and prints nothing on stdout",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a ticker started with a config whose health_listen is a free port of 127.0.0.1"
+            ],
+            "pseudocode": "in crates/ticker/tests/run.rs: once the first line is logged, GET http://<health_listen>/healthz; assert status 200 and body {name: 'ticker-extra', status: 'ok'}; run `ticker health --config <path>`; assert exit 0 within 2 s and empty stdout"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "unwanted",
+          "condition": "`ticker health --config <path>` is run and no ticker answers on that config's `health_listen` with 200 within 2 s",
+          "action": "report the workload as unhealthy",
+          "contract": "exit code 1 within 3 s; one line on stderr naming the address; nothing on stdout",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/ticker/tests/run.rs, a table over {no process on the port, a listener that accepts and never answers, a listener that answers 500}: run `ticker health --config <path>`; assert exit 1 within 3 s, stderr contains the health_listen address, stdout empty"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "optional",
+          "condition": "the config names only `message`",
+          "action": "use the name `ticker`, an interval of 10 s and the health address `127.0.0.1:8080`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in crates/ticker/src/config.rs tests: parse the TOML 'message = \"hi\"'; assert name == 'ticker', interval_seconds == 10, health_listen == '127.0.0.1:8080'; and that the default config path of the command line is /etc/ticker/config.toml"
+          }
+        },
+        {
+          "id": "REQ-2.5",
+          "pattern": "unwanted",
+          "condition": "the config file is missing, is not TOML, has a key other than `name`, `message`, `interval_seconds` and `health_listen`, has no `message` or an empty one, or has an `interval_seconds` below 1 or above 3600",
+          "action": "refuse to start",
+          "contract": "exit code 2; one line on stderr naming the config file and, where one key is at fault, that key; nothing on stdout; nothing listens on `health_listen`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/ticker/tests/run.rs, a table over {missing file, 'not toml [', extra key colour, no message, message = '', interval_seconds = 0, interval_seconds = 3601}, and the accepted boundaries interval_seconds = 1 and 3600 parsed in the config unit tests: run the ticker binary; assert exit 2, stderr contains the file path and the key for the key cases, stdout empty, and a connect to health_listen is refused"
+          }
+        },
+        {
+          "id": "REQ-2.6",
+          "pattern": "unwanted",
+          "condition": "the `health_listen` address cannot be bound",
+          "action": "refuse to start",
+          "contract": "exit code 1; one line on stderr naming the address; nothing on stdout",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a listener of the test's own on the config's health_listen port"
+            ],
+            "pseudocode": "in crates/ticker/tests/run.rs: run the ticker binary; assert exit 1 within 2 s, stderr contains the address, stdout empty"
+          }
+        },
+        {
+          "id": "REQ-2.7",
+          "pattern": "event_driven",
+          "condition": "it receives SIGTERM or SIGINT",
+          "action": "stop logging, stop answering the health check and end",
+          "contract": "exit code 0 within 2 s of the signal",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/ticker/tests/run.rs, for each of SIGTERM and SIGINT: start ticker, wait for the first line, send the signal; assert exit 0 within 2 s and that a connect to health_listen is refused afterwards"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "The device-state service",
+      "rationale": "The device's approval and the triggers of features are signals; something on the host has to hold them and let them be set.",
+      "system": "device-state service",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "event_driven",
+          "condition": "`device-state set <name>=<value>...` is run with one or more valid pairs while the service runs",
+          "action": "store every pair, replacing the value a name already had, and answer with every signal it holds",
+          "contract": "exit code 0; stdout is one JSON object {\"signals\": {<name>: <value>, ...}} holding every signal of the service, the names in ascending order",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "`device-state serve --socket <path>` running on a socket in a temporary directory"
+            ],
+            "pseudocode": "in crates/device-state/tests/cli.rs (new): run `device-state set safe-to-update=true accessory=connected`; assert exit 0 and stdout == {signals: {accessory: 'connected', 'safe-to-update': 'true'}} in that key order; run `device-state set safe-to-update=false`; assert stdout == {signals: {accessory: 'connected', 'safe-to-update': 'false'}}"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "event_driven",
+          "condition": "`device-state get` is run while the service runs",
+          "action": "answer with every signal it holds",
+          "contract": "exit code 0; stdout is the JSON object {\"signals\": {...}} with the names in ascending order, {\"signals\": {}} when none is set",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "`device-state serve --socket <path>` running on a socket in a temporary directory"
+            ],
+            "pseudocode": "in crates/device-state/tests/cli.rs: `device-state get` on a fresh service; assert exit 0 and stdout == {signals: {}}; after the two sets of the test above, assert get prints what the last set printed; and with DEVICE_STATE_SOCKET set instead of --socket, assert the same answer"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "ubiquitous",
+          "action": "for any name of one lowercase letter followed by up to 63 lowercase letters, digits and hyphens, and any value of 1 to 256 characters with no control character, hold the pair as data and give no name a meaning of its own",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in crates/device-state/src/signals.rs tests, a table over accepted pairs {a=1, safe-to-update=true, accessory=connected, a name of 64 characters, a value of 256 characters, a value with spaces and '=' ('x=a b=c' stores value 'a b=c'), a value in non-ASCII letters}: parse and store each in an empty store; assert the store returns exactly the pair that was given"
+          }
+        },
+        {
+          "id": "REQ-3.4",
+          "pattern": "unwanted",
+          "condition": "`device-state set` is run with no argument, or with an argument that has no `=`, an invalid name, an empty value, a value above 256 characters or a control character in it",
+          "action": "refuse the whole call and store none of its pairs",
+          "contract": "exit code 2; one line on stderr naming the argument at fault; nothing on stdout; `device-state get` prints what it printed before",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a running service holding accessory=connected"
+            ],
+            "pseudocode": "in crates/device-state/tests/cli.rs, a table over the argument lists {(none), 'novalue', '=x', 'Upper=1', '1abc=1', 'a_b=1', a name of 65 characters, 'a=', a value of 257 characters, a value with a newline, and 'ok=1 Bad=2'}: run set; assert exit 2, stderr names the argument, stdout empty; then get == {signals: {accessory: 'connected'}}, so 'ok' was not stored either"
+          }
+        },
+        {
+          "id": "REQ-3.5",
+          "pattern": "unwanted",
+          "condition": "`device-state set` or `device-state get` is run and no service answers on the socket within 2 s",
+          "action": "report the service as unreachable",
+          "contract": "exit code 1 within 3 s; stderr is `device-state service unreachable at <socket>`; nothing on stdout",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/device-state/tests/cli.rs, a table over {no socket file, a socket file nobody listens on, a listener of the test that accepts and never answers} and over set and get: assert exit 1 within 3 s, stderr == 'device-state service unreachable at <path>', stdout empty"
+          }
+        },
+        {
+          "id": "REQ-3.6",
+          "pattern": "event_driven",
+          "condition": "the service is started on a socket path an earlier service used and no longer holds",
+          "action": "serve on that path and hold no signal",
+          "contract": "`device-state get` exits 0 and prints {\"signals\": {}}",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/device-state/tests/cli.rs: start serve, set a=1, kill the service with SIGKILL so its socket file stays; start serve on the same path; assert get exits 0 with {signals: {}}; and after a SIGTERM, assert the service exited 0 within 2 s"
+          }
+        },
+        {
+          "id": "REQ-3.7",
+          "pattern": "unwanted",
+          "condition": "`device-state serve` is started on a socket a running service answers on",
+          "action": "refuse to start and leave the running service as it is",
+          "contract": "exit code 1; one line on stderr naming the socket; the first service still answers `device-state get` with the signals it held",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a running service holding a=1"
+            ],
+            "pseudocode": "in crates/device-state/tests/cli.rs: start a second serve on the same socket; assert exit 1 within 3 s and stderr contains the socket path; assert get == {signals: {a: '1'}}"
+          }
+        },
+        {
+          "id": "REQ-3.8",
+          "pattern": "unwanted",
+          "condition": "a `device-state set` would bring the number of signals the service holds above 256",
+          "action": "refuse the whole call and store none of its pairs",
+          "contract": "exit code 1; stderr names `too-many-signals` and the limit 256; nothing on stdout; the service holds the signals it held before",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a running service holding 255 signals"
+            ],
+            "pseudocode": "in crates/device-state/tests/cli.rs: set one new name; assert exit 0 and 256 signals; set an existing name to a new value; assert exit 0; set two pairs, one existing and one new name; assert exit 1, stderr contains 'too-many-signals' and '256', stdout empty, and get shows the 256 signals unchanged"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "The host agent and its boundary",
+      "rationale": "The host is the safety partition: what QM can ask of it is a short fixed list, and the list is enforced on the host, whatever the caller says.",
+      "system": "host agent",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "event_driven",
+          "condition": "it receives a read status request over the shared socket",
+          "action": "answer with the device's DID, read from the machine-id file, and the machine's architecture",
+          "contract": "a uProtocol response with the JSON payload {\"did\": <32 lowercase hexadecimal characters>, \"architecture\": \"aarch64\" or \"x86_64\"}",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "`host-agent --socket <path> --machine-id-file <file>` running, the file holding 0123456789abcdef0123456789abcdef and a newline",
+              "a uProtocol client of the test connected to the socket as the authority `qm`"
+            ],
+            "pseudocode": "in crates/host-agent/tests/boundary.rs (new): r = invoke read status with a 5 s time-to-live; assert r.did == '0123456789abcdef0123456789abcdef' and r.architecture is 'aarch64' on an arm64 machine and 'x86_64' on an amd64 one"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "event_driven",
+          "condition": "it receives a read signals request over the shared socket",
+          "action": "ask the device-state service and answer with every signal it holds",
+          "contract": "a uProtocol response with the JSON payload {\"signals\": {<name>: <value>, ...}}, {\"signals\": {}} when none is set",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a device-state service running on a socket in a temporary directory and the host agent started with `--device-state-socket` naming it"
+            ],
+            "pseudocode": "in crates/host-agent/tests/boundary.rs: r = invoke read signals; assert r == {signals: {}}; run `device-state set safe-to-update=true accessory=connected`; r = invoke read signals; assert r == {signals: {accessory: 'connected', 'safe-to-update': 'true'}}"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "unwanted",
+          "condition": "it receives a read signals request and the device-state service does not answer it within 2 s",
+          "action": "answer that the signals are unavailable, and keep answering every other operation",
+          "contract": "a uProtocol response with the status UNAVAILABLE and the message `device-state-unavailable`, within 3 s; a read status request sent afterwards is answered as usual",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "the host agent started with `--device-state-socket` naming a path where no service runs"
+            ],
+            "pseudocode": "in crates/host-agent/tests/boundary.rs, a table over {no socket file, a listener of the test that never answers}: e = invoke read signals; assert e is Unavailable with message 'device-state-unavailable' within 3 s; then invoke read status and assert it carries the DID"
+          }
+        },
+        {
+          "id": "REQ-4.4",
+          "pattern": "event_driven",
+          "condition": "it receives a stage, an activate or a roll back request over the shared socket",
+          "action": "accept the operation, answer that it is not implemented, and change nothing on the host",
+          "contract": "a uProtocol response with the status UNIMPLEMENTED and the message `not-implemented`; the agent starts no process and writes no file",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/boundary.rs, a table over {stage, activate, roll back} with the payload {image: 'quay.io/x/os@sha256:' + 64 hex characters} for stage and none for the others: e = invoke; assert e is Unimplemented with message 'not-implemented'; assert the temporary directory the agent runs in holds the files it held before"
+          }
+        },
+        {
+          "id": "REQ-4.5",
+          "pattern": "unwanted",
+          "condition": "it receives a request for a resource of its own other than the five operations",
+          "action": "refuse it, log the refusal and change nothing",
+          "contract": "a uProtocol response with the status PERMISSION_DENIED and the message `operation-not-allowed`, within 2 s; one line on the agent's stderr with the event `refused` and the resource id",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/boundary.rs, a table over the resource ids {0x0006, 0x0100, 0x7FFF} with a JSON payload naming a shell command: e = invoke; assert e is PermissionDenied with message 'operation-not-allowed' within 2 s, not a timeout; assert stderr has a JSON line with event == 'refused' and that resource id; then read status still answers"
+          }
+        },
+        {
+          "id": "REQ-4.6",
+          "pattern": "ubiquitous",
+          "action": "accept requests over the shared socket only: listen on that Unix socket, on no network address, with multicast and gossip scouting off and no outgoing Zenoh connection",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in crates/hostlink/src/config.rs tests (new): c = the Zenoh configuration the host agent opens its session with for the socket path '/tmp/x/hostlink.sock'; assert listen/endpoints == ['unixsock-stream//tmp/x/hostlink.sock'], connect/endpoints == [], scouting/multicast/enabled == false and scouting/gossip/enabled == false; and in crates/host-agent/tests/boundary.rs assert the socket file exists once the agent answers, that `--socket`, HOSTLINK_SOCKET and the default /run/hostlink/hostlink.sock are taken in that order, and that the socket file is gone after SIGTERM, which the agent answers with exit 0 within 2 s"
+          }
+        },
+        {
+          "id": "REQ-4.7",
+          "pattern": "unwanted",
+          "condition": "the machine-id file is missing, or its content without the trailing newline is not 32 lowercase hexadecimal characters",
+          "action": "refuse to start, before it listens",
+          "contract": "exit code 1 within 2 s; one line on stderr naming the file; no socket file is created",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/boundary.rs, a table over {missing file, empty file, 31 characters, 32 characters with an uppercase letter, 32 characters with a 'g'}: start the agent; assert exit 1 within 2 s, stderr contains the file path, and the socket path does not exist"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "The QM agent's first version",
+      "rationale": "Every later part of the QM agent asks the host agent for something; the link has to work, and fail visibly, before anything is built on it.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-5.1",
+          "pattern": "event_driven",
+          "condition": "it starts and the host agent answers on the shared socket",
+          "action": "ask the host agent for its status and its signals and log both",
+          "contract": "within 5 s of the start, stderr holds one JSON line with event `host-status`, `did` and `architecture`, and one with event `signals` and `signals`, the object the host agent answered",
+          "check": {
+            "same_as": "PATH-1"
+          }
+        },
+        {
+          "id": "REQ-5.2",
+          "pattern": "unwanted",
+          "condition": "the host agent does not answer a request within 5 s",
+          "action": "log that the host agent is unreachable, keep running, and ask again every 10 s",
+          "contract": "one JSON line on stderr with level `warn` and event `host-agent-unreachable` between 5 s and 7 s after the request; the process is still running; once a host agent answers on the socket, the `host-status` line follows within 15 s",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "no host agent running on the socket path the QM agent is given"
+            ],
+            "pseudocode": "in crates/qm-agent/tests/link.rs (new): start `qm-agent --socket <path>`; assert a stderr line with level 'warn' and event 'host-agent-unreachable' between 5 s and 7 s, and that the process has not exited; start a host agent on the path; assert a line with event 'host-status' within 15 s of that start"
+          }
+        },
+        {
+          "id": "REQ-5.3",
+          "pattern": "ubiquitous",
+          "action": "reach the host agent by connecting to the shared socket only: listen on nothing, with multicast and gossip scouting off and no other Zenoh connection",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in crates/hostlink/src/config.rs tests: c = the Zenoh configuration the QM agent opens its session with for the socket path '/tmp/x/hostlink.sock'; assert connect/endpoints == ['unixsock-stream//tmp/x/hostlink.sock'], listen/endpoints == [], scouting/multicast/enabled == false and scouting/gossip/enabled == false; and in crates/qm-agent/tests/link.rs that `--socket`, HOSTLINK_SOCKET and the default /run/hostlink/hostlink.sock are taken in that order"
+          }
+        },
+        {
+          "id": "REQ-5.4",
+          "pattern": "event_driven",
+          "condition": "it receives SIGTERM or SIGINT",
+          "action": "stop asking and end",
+          "contract": "exit code 0 within 2 s of the signal, whether or not the host agent is reachable",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/link.rs, a table over {SIGTERM, SIGINT} and {host agent running, no host agent}: start the QM agent, wait 1 s, send the signal; assert exit 0 within 2 s"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "An operator sets signals on the host and the QM agent reads them through the host agent",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "starts `device-state serve` and `host-agent` on the host and runs `device-state set safe-to-update=true accessory=connected`"
+        },
+        {
+          "actor": "device-state service",
+          "action": "stores both signals and prints them"
+        },
+        {
+          "actor": "operator",
+          "action": "starts `qm-agent` with the path of the shared socket"
+        },
+        {
+          "actor": "QM agent",
+          "action": "connects to the shared socket and sends a read status and a read signals request"
+        },
+        {
+          "actor": "host agent",
+          "action": "answers read status with the machine id and the architecture, asks the device-state service for the signals and answers read signals with them"
+        },
+        {
+          "actor": "QM agent",
+          "action": "logs the DID, the architecture and the two signals"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the built `device-state` binary, as service and as `set`",
+          "the built `host-agent` binary",
+          "the built `qm-agent` binary",
+          "the Zenoh session over a Unix socket, with uProtocol requests and responses",
+          "the device-state service's Unix socket"
+        ],
+        "setup": [
+          "a temporary directory holding both socket paths and a machine-id file with 0123456789abcdef0123456789abcdef",
+          "the three programs built from the workspace as it is"
+        ],
+        "end_state": [
+          "within 5 s of its start the QM agent's stderr holds a JSON line with event `host-status`, did 0123456789abcdef0123456789abcdef and the machine's architecture",
+          "and a JSON line with event `signals` and signals {accessory: 'connected', 'safe-to-update': 'true'}",
+          "the QM agent holds no listening socket and all three programs exit 0 on SIGTERM"
+        ],
+        "pseudocode": "in crates/qm-agent/tests/smoke.rs (new): start `device-state serve` and `host-agent` on sockets in a temporary directory; run `device-state set safe-to-update=true accessory=connected`; start `qm-agent --socket <path>`; read its stderr for at most 5 s; assert the two lines of the end state; send SIGTERM to all three and assert exit 0"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "up-transport-zenoh",
+      "version": "0.9.1",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "UPTransportZenoh::builder",
+          "import_path": "up_transport_zenoh::UPTransportZenoh",
+          "signature": "pub fn builder<U: Into<String>>(local_authority: U) -> Result<UPTransportZenohBuilder<InitialBuilderState>, UStatus>"
+        },
+        {
+          "name": "UPTransportZenohBuilder::with_config",
+          "import_path": "up_transport_zenoh::UPTransportZenohBuilder",
+          "signature": "pub fn with_config(self, config: zenoh_config::Config) -> UPTransportZenohBuilder<ConfigBuilderState>"
+        },
+        {
+          "name": "UPTransportZenohBuilder::build",
+          "import_path": "up_transport_zenoh::UPTransportZenohBuilder",
+          "signature": "pub async fn build(self) -> Result<UPTransportZenoh, UStatus>"
+        }
+      ]
+    },
+    {
+      "package": "up-rust",
+      "version": "0.9.0",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "RpcClient::invoke_method",
+          "import_path": "up_rust::communication::RpcClient",
+          "signature": "async fn invoke_method(&self, method: UUri, call_options: CallOptions, payload: Option<UPayload>) -> Result<Option<UPayload>, ServiceInvocationError>"
+        },
+        {
+          "name": "RequestHandler::handle_request",
+          "import_path": "up_rust::communication::RequestHandler",
+          "signature": "async fn handle_request(&self, resource_id: u16, message_attributes: &UAttributes, request_payload: Option<UPayload>) -> Result<Option<UPayload>, ServiceInvocationError>"
+        },
+        {
+          "name": "RpcServer::register_endpoint",
+          "import_path": "up_rust::communication::RpcServer",
+          "signature": "async fn register_endpoint(&self, origin_filter: Option<&UUri>, resource_id: u16, request_handler: Arc<dyn RequestHandler>) -> Result<(), RegistrationError>"
+        },
+        {
+          "name": "InMemoryRpcServer::new",
+          "import_path": "up_rust::communication::InMemoryRpcServer",
+          "signature": "pub fn new(transport: Arc<dyn UTransport>, uri_provider: Arc<dyn LocalUriProvider>) -> Self"
+        },
+        {
+          "name": "InMemoryRpcClient::new",
+          "import_path": "up_rust::communication::InMemoryRpcClient",
+          "signature": "pub async fn new(transport: Arc<dyn UTransport>, uri_provider: Arc<dyn LocalUriProvider>) -> Result<Self, RegistrationError>"
+        },
+        {
+          "name": "CallOptions::for_rpc_request",
+          "import_path": "up_rust::communication::CallOptions",
+          "signature": "pub fn for_rpc_request(ttl: u32, message_id: Option<UUID>, token: Option<String>, priority: Option<UPriority>) -> Self"
+        },
+        {
+          "name": "StaticUriProvider::new",
+          "import_path": "up_rust::StaticUriProvider",
+          "signature": "pub fn new(authority: impl Into<String>, entity_id: u32, major_version: u8) -> Self"
+        },
+        {
+          "name": "UUri::try_from_parts",
+          "import_path": "up_rust::UUri",
+          "signature": "pub fn try_from_parts(authority: &str, entity_id: u32, entity_version: u8, resource_id: u16) -> Result<Self, UUriError>"
+        }
+      ]
+    },
+    {
+      "package": "zenoh",
+      "version": "1.10.2",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "Config::insert_json5",
+          "import_path": "zenoh::config::Config",
+          "signature": "pub fn insert_json5(&mut self, key: &str, value: &str) -> Result<(), Error>; keys used: mode, listen/endpoints, connect/endpoints, scouting/multicast/enabled, scouting/gossip/enabled; endpoint form unixsock-stream/<absolute path>"
+        }
+      ]
+    }
+  ]
+}
