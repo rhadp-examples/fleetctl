@@ -16,6 +16,7 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/txsvc/apikit"
 	"github.com/txsvc/fleetctl/internal/audit"
+	"github.com/txsvc/fleetctl/internal/catalog"
 )
 
 // DefaultAddr is where the fleet service listens when neither Options.Addr
@@ -55,11 +56,12 @@ func (e *BootstrapCompleteError) Unwrap() error { return apikit.ErrBootstrapComp
 
 // Server is the fleet service on its open database.
 type Server struct {
-	api    *apikit.Server
-	db     *apikit.DB
-	cfg    *apikit.Config
-	audit  *auditRecorder
-	purger *purger
+	api     *apikit.Server
+	db      *apikit.DB
+	cfg     *apikit.Config
+	audit   *auditRecorder
+	purger  *purger
+	catalog *catalog.Store
 }
 
 // New loads apikit's configuration, opens the database and runs apikit's
@@ -68,7 +70,8 @@ type Server struct {
 // service, ready to Start: apikit's REST API under /api/v1 with the fleet's
 // permissions, the probes, an error_type on every error answer, and the
 // audit log: every change an operator makes is recorded, and GET /api/v1/audit
-// lists the entries.
+// lists the entries; and the catalog of device types and releases under
+// /api/v1.
 func New(opts Options) (*Server, error) {
 	cfg, err := apikit.LoadConfig()
 	if err != nil {
@@ -116,6 +119,11 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string) (*Server, e
 	}
 	recorder := &auditRecorder{store: store}
 
+	cat, err := catalog.NewStore(db, time.Now)
+	if err != nil {
+		return nil, err
+	}
+
 	api := apikit.NewServer(cfg, check)
 	// The audit middleware runs outside the error-type middleware, which
 	// answers returned errors, so that it sees the status that was sent.
@@ -127,7 +135,8 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string) (*Server, e
 	// Routes added after MountHandlers run behind apikit's auth middleware.
 	registerCA(api.APIGroup())
 	registerAudit(api.APIGroup(), store)
-	return &Server{api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store, purgeInterval)}, nil
+	catalog.Register(api.APIGroup(), cat)
+	return &Server{api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store, purgeInterval), catalog: cat}, nil
 }
 
 // Bootstrap runs apikit's first start on the database opts names and returns
@@ -188,6 +197,10 @@ func (s *Server) AuditLog() *audit.Store { return s.audit.store }
 // AuditWriteFailures is how many audit entries the fleet service could not
 // write since it was made; each is also logged.
 func (s *Server) AuditWriteFailures() int64 { return s.audit.failures.Load() }
+
+// Catalog is the fleet service's catalog: the device types and their
+// releases. Resources that refer to them register their references on it.
+func (s *Server) Catalog() *catalog.Store { return s.catalog }
 
 // DB is the fleet service's database.
 func (s *Server) DB() *apikit.DB { return s.db }

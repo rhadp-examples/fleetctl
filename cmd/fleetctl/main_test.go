@@ -273,7 +273,7 @@ func TestRootHelpJSONListsApikitCommandsAndOwnWithoutOrgs(t *testing.T) {
 			top[words[1]] = true
 		}
 	}
-	for _, want := range []string{"login", "user", "keys", "tokens", "admin", "version", "ca", "audit"} {
+	for _, want := range []string{"login", "user", "keys", "tokens", "admin", "version", "ca", "audit", "device-type", "release"} {
 		if !top[want] {
 			t.Errorf("command %q missing; commands: %v", want, keys(top))
 		}
@@ -281,10 +281,50 @@ func TestRootHelpJSONListsApikitCommandsAndOwnWithoutOrgs(t *testing.T) {
 	if top["orgs"] {
 		t.Errorf("command orgs is offered; commands: %v", keys(top))
 	}
-	for _, want := range []string{"fleetctl ca show", "fleetctl audit list"} {
+	for _, want := range []string{
+		"fleetctl ca show", "fleetctl audit list",
+		"fleetctl device-type create", "fleetctl device-type list", "fleetctl device-type show",
+		"fleetctl device-type set", "fleetctl device-type delete",
+		"fleetctl release create", "fleetctl release list", "fleetctl release show", "fleetctl release delete",
+	} {
 		if !leaves[want] {
 			t.Errorf("command %q missing", want)
 		}
+	}
+}
+
+func TestGroupHelpJSONListsTheGroupsCommands(t *testing.T) {
+	t.Parallel()
+	groups := map[string][]string{
+		"device-type": {"create", "list", "show", "set", "delete"},
+		"release":     {"create", "list", "show", "delete"},
+	}
+	for group, commands := range groups {
+		t.Run(group, func(t *testing.T) {
+			t.Parallel()
+			stdout, stderr, exit := runFleetctl(t, nil, group, "--help", "--json")
+			if exit != 0 {
+				t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
+			}
+			var tree struct {
+				Commands []struct {
+					Name   string  `json:"name"`
+					Method *string `json:"method"`
+					Path   *string `json:"path"`
+				} `json:"commands"`
+			}
+			testutil.DecodeOneJSON(t, stdout, &tree)
+			described := map[string]bool{}
+			for _, c := range tree.Commands {
+				described[c.Name] = c.Method != nil && c.Path != nil
+			}
+			for _, c := range commands {
+				name := "fleetctl " + group + " " + c
+				if !described[name] {
+					t.Errorf("command %q missing or without method and path", name)
+				}
+			}
+		})
 	}
 }
 
@@ -305,6 +345,11 @@ func TestHelpJSONDescribesOneCommandWithItsFlags(t *testing.T) {
 	}{
 		{[]string{"audit", "list"}, "fleetctl audit list", []string{"--since", "--user", "--resource", "--limit", "--cursor"}},
 		{[]string{"ca", "show"}, "fleetctl ca show", []string{"--endpoint-url", "--api-key", "--ca-file"}},
+		{[]string{"device-type", "list"}, "fleetctl device-type list", []string{"--limit", "--cursor"}},
+		{[]string{"device-type", "set"}, "fleetctl device-type set", []string{"--default-release"}},
+		{[]string{"device-type", "delete"}, "fleetctl device-type delete", []string{"--confirm"}},
+		{[]string{"release", "list"}, "fleetctl release list", []string{"--type", "--limit", "--cursor"}},
+		{[]string{"release", "delete"}, "fleetctl release delete", []string{"--confirm"}},
 		{[]string{"admin", "tokens", "create"}, "fleetctl admin tokens create", []string{"--name", "--permissions", "--expires"}},
 	}
 	for _, tt := range tests {

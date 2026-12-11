@@ -12,8 +12,20 @@ way.
 | `login`, `user`, `keys`, `tokens`, `admin`, `version` | apikit's commands, unchanged (`admin users create`, `admin tokens create <user> --name <n> --permissions <list> [--expires 0\|30\|60\|90]`, …) |
 | `ca show` | `GET /api/v1/ca`: the CA certificates the fleet service trusts |
 | `audit list [--since <time>] [--user <id>] [--resource <kind>/<name>] [--limit <n>] [--cursor <c>]` | `GET /api/v1/audit`: audit entries, newest first, with the filters given |
+| `device-type create <file>` | `POST /api/v1/device-types` with the JSON object of the file, or of stdin for `-` |
+| `device-type list [--limit <n>] [--cursor <c>]` | `GET /api/v1/device-types`: a page of device types, in the order of their names |
+| `device-type show <name>` | `GET /api/v1/device-types/<name>` |
+| `device-type set <name> --default-release <release\|none>` | `PATCH /api/v1/device-types/<name>`: sets the default release, or clears it with `none` (sent as null) |
+| `device-type delete <name> --confirm` | `DELETE /api/v1/device-types/<name>`; prints `{}` |
+| `release create <file>` | `POST /api/v1/releases` with the JSON object of the file, or of stdin for `-` |
+| `release list [--type <device type>] [--limit <n>] [--cursor <c>]` | `GET /api/v1/releases`: a page of releases, in the order of their names, only those of the device type with `--type` |
+| `release show <name>` | `GET /api/v1/releases/<name>` |
+| `release delete <name> --confirm` | `DELETE /api/v1/releases/<name>`; prints `{}` |
 
-There is no `orgs` command: organizations are unused.
+There is no `orgs` command: organizations are unused. The device-type and
+release commands are described in [Device types and
+releases](#device-types-and-releases); the endpoints they call, in
+[api.md](api.md#device-types-and-releases).
 
 ### Settings
 
@@ -38,7 +50,8 @@ prints the command's arguments, flags and subcommands as one JSON object;
 | 2 | a mistake on the client side, or the fleet service could not be reached or trusted | an error envelope |
 
 The error envelope is `{"error": {"code": N, "message": "…", "error_type":
-"…"}}`. For `ca show` and `audit list` it carries the fleet service's
+"…"}}`. For the fleet service's own commands (`ca show`, `audit list`,
+`device-type …`, `release …`) it carries the fleet service's
 `error_type` (see [api.md](api.md#errors)); an error answer without one gets
 the one its status maps to there, and a success answer that is not JSON is
 `internal` with the answer's status as `code` (exit 1). A failure on the
@@ -46,17 +59,63 @@ client side carries one of these:
 
 | `error_type` | When | `code` |
 |---|---|---|
-| `usage` | a mistake found before the command runs: an unknown command or flag, a flag value of the wrong kind, a wrong number of arguments, a missing required flag, no endpoint or credential from any source; in `ca show` and `audit list` also an unusable CA file or endpoint URL | 2 |
-| `unreachable` | `ca show` or `audit list` got no answer; the message names the endpoint URL (`cannot reach the fleet service at <url>: <reason>`) | 2 |
-| `untrusted-certificate` | `ca show` or `audit list` reached a server whose certificate is signed neither by the CA file nor by a CA the system trusts; neither the request nor the credential was sent (`server certificate is not trusted: <url>: <reason>`) | 2 |
+| `usage` | a mistake found before the command runs: an unknown command or flag, a flag value of the wrong kind, a wrong number of arguments, a missing required flag, no endpoint or credential from any source; in the fleet service's own commands also an unusable CA file or endpoint URL | 2 |
+| `unreachable` | one of the fleet service's own commands got no answer; the message names the endpoint URL (`cannot reach the fleet service at <url>: <reason>`) | 2 |
+| `untrusted-certificate` | one of the fleet service's own commands reached a server whose certificate is signed neither by the CA file nor by a CA the system trusts; neither the request nor the credential was sent (`server certificate is not trusted: <url>: <reason>`) | 2 |
+| `unreadable-file` | the file of a `create` cannot be read, is empty, or does not hold exactly one JSON object; the message names the file, or `stdin` for `-` (`file r1.json is empty`); nothing was sent | 2 |
+| `confirm-required` | a `delete` without `--confirm` (`deleting release "r1" needs --confirm; nothing was deleted`); nothing was sent | 2 |
 
-Each request of `ca show` and `audit list` gives up after 30 s.
+Each request of the fleet service's own commands gives up after 30 s.
 
 apikit's own commands are unchanged ([ADR 02](adr/02-type-client-mistakes-before-a-command-runs.md)):
 a mistake found before they run is `usage` as above, but an error they meet
 while running is printed in apikit's form, `{"error": {"code": N, "message":
 "…"}}` without an `error_type`, and a refusal of the fleet service through
 them carries its `code` and `message` but not its `error_type`.
+
+### Device types and releases
+
+A device type and a release are created from JSON files (`-` reads stdin).
+A device type:
+
+```json
+{"name": "demo-a", "os_image_repository": "quay.io/example/demo-os", "architecture": "aarch64"}
+```
+
+A release of it, every image pinned by its digest:
+
+```json
+{
+  "name": "r1",
+  "device_type": "demo-a",
+  "os_image_digest": "sha256:<64 hexadecimal characters>",
+  "apps": [
+    {"name": "base-tools", "class": "platform-bound", "activation": "none"},
+    {
+      "name": "ticker",
+      "class": "independent",
+      "image": "quay.io/example/ticker@sha256:<64 hexadecimal characters>",
+      "config_files": [{"path": "/etc/ticker.conf", "content": "interval=5\n"}],
+      "activation": "restart",
+      "min_os_version": "1.2"
+    }
+  ]
+}
+```
+
+```
+fleetctl device-type create demo-a.json
+fleetctl release create r1.json
+fleetctl device-type set demo-a --default-release r1
+fleetctl device-type show demo-a
+fleetctl release delete r1 --confirm    # exit 1, error_type in-use: demo-a names it as its default
+```
+
+A release is never changed: to change what a device type runs, create a
+new release and make it the default. A refusal of the fleet service is
+printed as it came, with exit code 1: `unknown-device-type`,
+`unknown-release`, `already-exists`, `not-pinned`, `type-mismatch`,
+`in-use`, `invalid-request` (see [api.md](api.md#device-types-and-releases)).
 
 ## fleetd
 

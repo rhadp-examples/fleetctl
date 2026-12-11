@@ -5,65 +5,27 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
 	"github.com/txsvc/fleetctl/internal/audit"
 	"github.com/txsvc/fleetctl/internal/fleetd"
+	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
 // startFleetService runs the fleet service in this process on a fresh database
-// after its first start, with no identity provider configured, and returns its
-// URL and the admin token. It is stopped when the test ends. It sets
-// XDG_CONFIG_HOME, so the tests that use it do not run in parallel.
-// internal/fleetd's own tests start the service with helpers of their own:
-// they are in package fleetd, which cannot import a helper that imports it.
+// after its first start, with no identity provider configured
+// (fleetdtest.Start), and returns its URL, the admin token and the server. It
+// is stopped when the test ends. It sets XDG_CONFIG_HOME, so the tests that
+// use it do not run in parallel.
 func startFleetService(t *testing.T) (endpointURL, adminToken string, srv *fleetd.Server) {
 	t.Helper()
 	logrus.SetOutput(io.Discard)
-	dir := t.TempDir()
-	// apikit's configuration directory: no config.toml, so no identity provider.
-	t.Setenv("XDG_CONFIG_HOME", dir)
-	dbPath := filepath.Join(dir, "fleetd.db")
-
-	token, err := fleetd.Bootstrap(fleetd.Options{DBPath: dbPath, AdminEmail: "admin@example.invalid"})
-	if err != nil {
-		t.Fatalf("first start: %v", err)
-	}
-	srv, err = fleetd.New(fleetd.Options{DBPath: dbPath, Addr: "127.0.0.1:0"})
-	if err != nil {
-		t.Fatalf("fleetd.New: %v", err)
-	}
-	errc := make(chan error, 1)
-	go func() { errc <- srv.Start() }()
-	deadline := time.Now().Add(10 * time.Second)
-	for srv.Addr() == "" {
-		select {
-		case err := <-errc:
-			t.Fatalf("Start returned before listening: %v", err)
-		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the fleet service did not listen within 10s")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	var once sync.Once
-	t.Cleanup(func() {
-		once.Do(func() {
-			_ = srv.Shutdown(context.Background())
-			if err := <-errc; err != nil {
-				t.Errorf("Start: %v", err)
-			}
-		})
-	})
-	return "http://" + srv.Addr(), token, srv
+	svc := fleetdtest.Start(t)
+	return svc.URL, svc.AdminToken, svc.Server
 }
 
 func TestAdminGivesAnAgentATokenAndTheAuditLogShowsWhoDidWhat(t *testing.T) {
@@ -190,4 +152,75 @@ func send(t *testing.T, method, url, token, body string) (int, []byte) {
 		t.Fatalf("read answer: %v", err)
 	}
 	return resp.StatusCode, raw
+}
+
+func TestOperatorDefinesADeviceTypeAndAReleaseAndMakesItTheDefault(t *testing.T) {
+	endpoint, adminToken, _ := startFleetService(t)
+	as := []string{"--endpoint-url", endpoint, "--api-key", adminToken}
+	run := func(want int, args ...string) string {
+		t.Helper()
+		stdout, stderr, exit := runFleetctl(t, nil, append(args, as...)...)
+		if exit != want {
+			t.Fatalf("%s: exit %d, want %d; stdout %s; stderr %s", strings.Join(args, " "), exit, want, stdout, stderr)
+		}
+		return stdout
+	}
+	digest := func(c string) string { return "sha256:" + strings.Repeat(c, 64) }
+
+	typeFile := writeFile(t, "demo-a.json", `{"name":"demo-a","os_image_repository":"quay.io/example/demo-os","architecture":"aarch64"}`)
+	releaseFile := writeFile(t, "r1.json", `{"name":"r1","device_type":"demo-a","os_image_digest":"`+digest("a")+`",
+		"apps":[{"name":"ticker","class":"independent","image":"quay.io/example/ticker@`+digest("b")+`","activation":"restart"}]}`)
+
+	var created struct {
+		Name           string  `json:"name"`
+		DefaultRelease *string `json:"default_release"`
+	}
+	testutil.DecodeOneJSON(t, run(0, "device-type", "create", typeFile), &created)
+	if created.Name != "demo-a" || created.DefaultRelease != nil {
+		t.Errorf("device-type create printed %+v, want demo-a without a default release", created)
+	}
+	var release struct {
+		Name       string `json:"name"`
+		DeviceType string `json:"device_type"`
+	}
+	testutil.DecodeOneJSON(t, run(0, "release", "create", releaseFile), &release)
+	if release.Name != "r1" || release.DeviceType != "demo-a" {
+		t.Errorf("release create printed %+v, want r1 of demo-a", release)
+	}
+
+	run(0, "device-type", "set", "demo-a", "--default-release", "r1")
+	var shown struct {
+		DefaultRelease *string `json:"default_release"`
+	}
+	testutil.DecodeOneJSON(t, run(0, "device-type", "show", "demo-a"), &shown)
+	if shown.DefaultRelease == nil || *shown.DefaultRelease != "r1" {
+		t.Errorf("device-type show printed default_release %v, want r1", shown.DefaultRelease)
+	}
+
+	var refused errorEnvelope
+	testutil.DecodeOneJSON(t, run(1, "release", "delete", "r1", "--confirm"), &refused)
+	if refused.Error == nil || refused.Error.ErrorType != "in-use" || !strings.Contains(refused.Error.Message, "demo-a") {
+		t.Errorf("release delete printed %+v, want error_type in-use naming demo-a", refused.Error)
+	}
+	testutil.DecodeOneJSON(t, run(0, "release", "show", "r1"), &release)
+	if release.Name != "r1" {
+		t.Errorf("release show after the refused delete printed %+v, want r1", release)
+	}
+
+	var listed struct {
+		Items []struct {
+			Action   string `json:"action"`
+			Resource string `json:"resource"`
+		} `json:"items"`
+	}
+	testutil.DecodeOneJSON(t, run(0, "audit", "list", "--resource", "device-types/demo-a"), &listed)
+	actions := map[string]bool{}
+	for _, e := range listed.Items {
+		actions[e.Action] = true
+	}
+	for _, want := range []string{"device-type.create", "device-type.set"} {
+		if !actions[want] {
+			t.Errorf("audit list --resource device-types/demo-a lacks %s: %+v", want, listed.Items)
+		}
+	}
 }

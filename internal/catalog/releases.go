@@ -1,0 +1,315 @@
+package catalog
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strings"
+
+	"github.com/labstack/echo/v4"
+	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/audit"
+)
+
+// The classes an app of a release may have. A platform-bound app comes with
+// the OS image and has no image of its own; the others have one.
+const (
+	ClassPlatformBound   = "platform-bound"
+	ClassIndependent     = "independent"
+	ClassFeatureOnDemand = "feature-on-demand"
+)
+
+// The activation modes of an app: what happens to it when it changes.
+const (
+	ActivationRestart = "restart"
+	ActivationReload  = "reload"
+	ActivationNone    = "none"
+)
+
+// How a pinned OS image and a pinned app image are written, for messages.
+const (
+	pinnedDigestTemplate = "sha256:<64 hexadecimal characters>"
+	pinnedImageTemplate  = "<reference>@sha256:<64 hexadecimal characters>"
+)
+
+var (
+	// digestPattern is a pinned OS image: sha256: and 64 lowercase
+	// hexadecimal characters.
+	digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	// tagPattern is an image tag, which is what an OS image given by tag
+	// instead of by digest looks like.
+	tagPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
+	// referencePattern is an image reference: an optional registry host with
+	// an optional port, a path of lowercase components, an optional tag and an
+	// optional sha256 digest, which is its submatch 1.
+	referencePattern = regexp.MustCompile(
+		`^(?:(?:[a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9])(?:\.(?:[a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]))*(?::[0-9]+)?/)?` +
+			`[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*` +
+			`(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?` +
+			`(@sha256:[0-9a-f]{64})?$`)
+)
+
+// releaseBody is the body of POST /releases; a field that is nil was not
+// given.
+type releaseBody struct {
+	Name          *string    `json:"name"`
+	DeviceType    *string    `json:"device_type"`
+	OSImageDigest *string    `json:"os_image_digest"`
+	Apps          *[]appBody `json:"apps"`
+}
+
+// appBody is one app of a release's body.
+type appBody struct {
+	Name         *string           `json:"name"`
+	Class        *string           `json:"class"`
+	Image        *string           `json:"image"`
+	ConfigFiles  *[]configFileBody `json:"config_files"`
+	Activation   *string           `json:"activation"`
+	MinOSVersion *string           `json:"min_os_version"`
+}
+
+// configFileBody is one config file of an app's body.
+type configFileBody struct {
+	Path    *string `json:"path"`
+	Content *string `json:"content"`
+}
+
+// notPinnedError is a release whose body is valid but names an image by a
+// tag, or by no tag, instead of by its digest.
+type notPinnedError struct{ msg string }
+
+// Error says which image is not pinned and how to pin it.
+func (e *notPinnedError) Error() string { return e.msg }
+
+// createRelease serves POST /releases for credentials with releases:write:
+// it creates the release the body describes and answers it with 201.
+func (h *handlers) createRelease(c echo.Context) error {
+	if err := apikit.RequirePermission(c, "releases", "write"); err != nil {
+		return err
+	}
+	var body releaseBody
+	if err := decodeBody(c.Request().Body, &body); err != nil {
+		return invalidRequest(c, err)
+	}
+	r, err := body.release()
+	var notPinned *notPinnedError
+	if errors.As(err, &notPinned) {
+		return apikit.WriteAPIErrorWithType(c, http.StatusConflict, notPinned.Error(), errorTypeNotPinned)
+	}
+	if err != nil {
+		return invalidRequest(c, err)
+	}
+
+	created, err := h.store.CreateRelease(c.Request().Context(), r)
+	switch {
+	case errors.Is(err, ErrUnknownDeviceType):
+		return unknownDeviceType(c, r.DeviceType)
+	case errors.Is(err, ErrReleaseExists):
+		return apikit.WriteAPIErrorWithType(c, http.StatusConflict,
+			fmt.Sprintf("release %q exists already", r.Name), errorTypeAlreadyExists)
+	case err != nil:
+		return writeFailed(c, err)
+	}
+	audit.Name(c, "release.create", releaseResource(created.Name))
+	return c.JSON(http.StatusCreated, created)
+}
+
+// listReleases serves GET /releases for credentials with releases:read: a
+// page of the releases in the order of their names, as limit and cursor ask,
+// of the device type type names alone when it is given. A device type that
+// does not exist has no releases.
+func (h *handlers) listReleases(c echo.Context) error {
+	if err := apikit.RequirePermission(c, "releases", "read"); err != nil {
+		return err
+	}
+	q, err := ParseListQuery(c.QueryParams(), releaseList)
+	if err != nil {
+		return invalidRequest(c, err)
+	}
+	releases, err := h.store.ListReleases(c.Request().Context(), c.QueryParam("type"), q.After, q.Limit+1)
+	if err != nil {
+		return readFailed(c, err)
+	}
+	return c.JSON(http.StatusOK, NewPage(releaseList, q, releases, func(r Release) string { return r.Name }))
+}
+
+// showRelease serves GET /releases/:name for credentials with
+// releases:read.
+func (h *handlers) showRelease(c echo.Context) error {
+	if err := apikit.RequirePermission(c, "releases", "read"); err != nil {
+		return err
+	}
+	name := c.Param("name")
+	r, err := h.store.Release(c.Request().Context(), name)
+	if errors.Is(err, ErrUnknownRelease) {
+		return unknownRelease(c, name)
+	}
+	if err != nil {
+		return readFailed(c, err)
+	}
+	return c.JSON(http.StatusOK, r)
+}
+
+// deleteRelease serves DELETE /releases/:name for credentials with
+// releases:write, and answers 204 with no body; a release something refers
+// to is refused with 409 in-use.
+func (h *handlers) deleteRelease(c echo.Context) error {
+	if err := apikit.RequirePermission(c, "releases", "write"); err != nil {
+		return err
+	}
+	name := c.Param("name")
+	err := h.store.DeleteRelease(c.Request().Context(), name)
+	var inUse *InUseError
+	switch {
+	case errors.Is(err, ErrUnknownRelease):
+		return unknownRelease(c, name)
+	case errors.As(err, &inUse):
+		return apikit.WriteAPIErrorWithType(c, http.StatusConflict, inUse.Error(), errorTypeInUse)
+	case err != nil:
+		return writeFailed(c, err)
+	}
+	audit.Name(c, "release.delete", releaseResource(name))
+	return c.NoContent(http.StatusNoContent)
+}
+
+// release checks every field of b and returns the release it describes. Its
+// error names the first field it cannot use; when every field is valid but
+// an image is not pinned by its digest, it is a *notPinnedError naming that
+// image.
+func (b releaseBody) release() (Release, error) {
+	if b.Name == nil {
+		return Release{}, errors.New("missing name: a release needs a name")
+	}
+	if err := validateName("name", *b.Name); err != nil {
+		return Release{}, err
+	}
+	if b.DeviceType == nil {
+		return Release{}, errors.New("missing device_type: a release needs the device type it is for")
+	}
+	if err := validateName("device_type", *b.DeviceType); err != nil {
+		return Release{}, err
+	}
+
+	var notPinned error
+	if b.OSImageDigest == nil {
+		return Release{}, errors.New("missing os_image_digest: a release needs the digest of its OS image, " + pinnedDigestTemplate)
+	}
+	switch d := *b.OSImageDigest; {
+	case digestPattern.MatchString(d):
+	case tagPattern.MatchString(d):
+		notPinned = &notPinnedError{fmt.Sprintf("os_image_digest %q is a tag, not a digest: give the OS image as %s", d, pinnedDigestTemplate)}
+	default:
+		return Release{}, fmt.Errorf("invalid os_image_digest: %q is not %s", d, pinnedDigestTemplate)
+	}
+
+	if b.Apps == nil {
+		return Release{}, errors.New("missing apps: a release needs a list of apps, [] for none")
+	}
+	r := Release{Name: *b.Name, DeviceType: *b.DeviceType, OSImageDigest: *b.OSImageDigest, Apps: []App{}}
+	seen := map[string]int{}
+	for i, ab := range *b.Apps {
+		a, pinErr, err := ab.app(i)
+		if err != nil {
+			return Release{}, err
+		}
+		if first, ok := seen[a.Name]; ok {
+			return Release{}, fmt.Errorf("invalid apps[%d].name: %q is the name of apps[%d] too", i, a.Name, first)
+		}
+		seen[a.Name] = i
+		if notPinned == nil {
+			notPinned = pinErr
+		}
+		r.Apps = append(r.Apps, a)
+	}
+	if notPinned != nil {
+		return Release{}, notPinned
+	}
+	return r, nil
+}
+
+// app checks every field of b, the app at index i of a release, and returns
+// the app it describes. err names the first field it cannot use; notPinned,
+// when err is nil, names an image that is a reference without a digest.
+func (b appBody) app(i int) (a App, notPinned, err error) {
+	field := func(name string) string { return fmt.Sprintf("apps[%d].%s", i, name) }
+
+	if b.Name == nil {
+		return App{}, nil, fmt.Errorf("missing %s: every app needs a name", field("name"))
+	}
+	if strings.TrimSpace(*b.Name) == "" {
+		return App{}, nil, fmt.Errorf("invalid %s: must not be empty", field("name"))
+	}
+	a = App{Name: *b.Name, ConfigFiles: []ConfigFile{}}
+
+	if b.Class == nil {
+		return App{}, nil, fmt.Errorf("missing %s: app %q needs a class, %s, %s or %s", field("class"), a.Name, ClassPlatformBound, ClassIndependent, ClassFeatureOnDemand)
+	}
+	switch c := *b.Class; c {
+	case ClassPlatformBound:
+		if b.Image != nil {
+			return App{}, nil, fmt.Errorf("invalid %s: app %q is %s and comes with the OS image, so it has no image", field("image"), a.Name, c)
+		}
+	case ClassIndependent, ClassFeatureOnDemand:
+		if b.Image == nil {
+			return App{}, nil, fmt.Errorf("missing %s: app %q is %s and needs an image, %s", field("image"), a.Name, c, pinnedImageTemplate)
+		}
+		m := referencePattern.FindStringSubmatch(*b.Image)
+		if m == nil {
+			return App{}, nil, fmt.Errorf("invalid %s: %q is not an image reference, %s", field("image"), *b.Image, pinnedImageTemplate)
+		}
+		if m[1] == "" {
+			notPinned = &notPinnedError{fmt.Sprintf("app %q (%s): image %q is not pinned by a digest: give it as %s", a.Name, field("image"), *b.Image, pinnedImageTemplate)}
+		}
+		image := *b.Image
+		a.Image = &image
+	default:
+		return App{}, nil, fmt.Errorf("invalid %s: %q is not %s, %s or %s", field("class"), c, ClassPlatformBound, ClassIndependent, ClassFeatureOnDemand)
+	}
+	a.Class = *b.Class
+
+	if b.ConfigFiles != nil {
+		for j, f := range *b.ConfigFiles {
+			path := fmt.Sprintf("apps[%d].config_files[%d].path", i, j)
+			if f.Path == nil {
+				return App{}, nil, fmt.Errorf("missing %s: every config file needs a path", path)
+			}
+			if strings.TrimSpace(*f.Path) == "" {
+				return App{}, nil, fmt.Errorf("invalid %s: must not be empty", path)
+			}
+			cf := ConfigFile{Path: *f.Path}
+			if f.Content != nil {
+				cf.Content = *f.Content
+			}
+			a.ConfigFiles = append(a.ConfigFiles, cf)
+		}
+	}
+
+	if b.Activation == nil {
+		return App{}, nil, fmt.Errorf("missing %s: app %q needs an activation mode, %s, %s or %s", field("activation"), a.Name, ActivationRestart, ActivationReload, ActivationNone)
+	}
+	switch m := *b.Activation; m {
+	case ActivationRestart, ActivationReload, ActivationNone:
+		a.Activation = m
+	default:
+		return App{}, nil, fmt.Errorf("invalid %s: %q is not %s, %s or %s", field("activation"), m, ActivationRestart, ActivationReload, ActivationNone)
+	}
+
+	if b.MinOSVersion != nil {
+		if strings.TrimSpace(*b.MinOSVersion) == "" {
+			return App{}, nil, fmt.Errorf("invalid %s: must not be empty; leave it out for any OS version", field("min_os_version"))
+		}
+		v := *b.MinOSVersion
+		a.MinOSVersion = &v
+	}
+	return a, notPinned, nil
+}
+
+// releaseResource is the resource the audit log names a release by.
+func releaseResource(name string) string { return "releases/" + name }
+
+// unknownRelease answers 404 unknown-release naming name.
+func unknownRelease(c echo.Context, name string) error {
+	return apikit.WriteAPIErrorWithType(c, http.StatusNotFound,
+		fmt.Sprintf("unknown release %q", name), errorTypeUnknownRelease)
+}
