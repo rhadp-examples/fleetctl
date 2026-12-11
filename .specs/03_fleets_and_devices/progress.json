@@ -1,0 +1,33 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/progress.v3.json",
+  "spec_id": "03",
+  "spec_name": "fleets_and_devices",
+  "schema_version": 3,
+  "updated_at": "2026-12-11T11:19:15Z",
+  "tasks": [
+    {
+      "id": 1,
+      "state": "done"
+    },
+    {
+      "id": 2,
+      "state": "pending"
+    },
+    {
+      "id": 3,
+      "state": "pending"
+    },
+    {
+      "id": 4,
+      "state": "pending"
+    },
+    {
+      "id": 5,
+      "state": "pending"
+    },
+    {
+      "id": 6,
+      "state": "pending"
+    }
+  ]
+}

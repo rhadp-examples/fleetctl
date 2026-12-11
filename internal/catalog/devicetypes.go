@@ -84,7 +84,7 @@ func (h *handlers) createDeviceType(c echo.Context) error {
 		return err
 	}
 	var body deviceTypeBody
-	if err := decodeBody(c.Request().Body, &body); err != nil {
+	if err := DecodeBody(c.Request().Body, &body); err != nil {
 		return invalidRequest(c, err)
 	}
 	dt, err := body.deviceType()
@@ -148,7 +148,7 @@ func (h *handlers) setDeviceType(c echo.Context) error {
 		return err
 	}
 	var body deviceTypeChange
-	if err := decodeBody(c.Request().Body, &body); err != nil {
+	if err := DecodeBody(c.Request().Body, &body); err != nil {
 		return invalidRequest(c, err)
 	}
 	release, err := body.defaultRelease()
@@ -188,7 +188,7 @@ func (b deviceTypeChange) defaultRelease() (*string, error) {
 	if err := json.Unmarshal(b.DefaultRelease, &name); err != nil {
 		return nil, fmt.Errorf("invalid default_release: %s is not the name of a release or null", b.DefaultRelease)
 	}
-	if err := validateName("default_release", name); err != nil {
+	if err := ValidateName("default_release", name); err != nil {
 		return nil, err
 	}
 	return &name, nil
@@ -222,7 +222,7 @@ func (b deviceTypeBody) deviceType() (DeviceType, error) {
 	if b.Name == nil {
 		return DeviceType{}, errors.New("missing name: a device type needs a name")
 	}
-	if err := validateName("name", *b.Name); err != nil {
+	if err := ValidateName("name", *b.Name); err != nil {
 		return DeviceType{}, err
 	}
 	if b.OSImageRepository == nil {
@@ -240,19 +240,21 @@ func (b deviceTypeBody) deviceType() (DeviceType, error) {
 	return DeviceType{Name: *b.Name, OSImageRepository: *b.OSImageRepository, Architecture: *b.Architecture}, nil
 }
 
-// validateName checks that value, the field field of a body, is a name of the
-// catalog.
-func validateName(field, value string) error {
+// ValidateName checks that value, the field field of a body, is a name of the
+// catalog. Resources named by the same rule, such as fleets, check theirs
+// with it too.
+func ValidateName(field, value string) error {
 	if !namePattern.MatchString(value) {
 		return fmt.Errorf(`invalid %s: %q is not 1 to 63 characters of a-z, 0-9, ".", "_" and "-", starting with a letter or a digit`, field, value)
 	}
 	return nil
 }
 
-// decodeBody reads one JSON object from r into v, refusing a field v does not
+// DecodeBody reads one JSON object from r into v, refusing a field v does not
 // have. Its error names the field it cannot use, or "body" when r does not
-// hold one JSON object.
-func decodeBody(r io.Reader, v any) error {
+// hold one JSON object. The handlers of other resources decode their bodies
+// with it too, so that every body is refused the same way.
+func DecodeBody(r io.Reader, v any) error {
 	dec := json.NewDecoder(r)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
