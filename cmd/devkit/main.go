@@ -3,9 +3,9 @@
 //
 //	devkit image --device-type <type>
 //	devkit device-images --device-type <type> --version <version> --namespace <namespace> [--registry <registry>]
-//	devkit vm up --count <n> --device-type <type> [--state-dir <dir>] [--vm-dir <dir>] [--tls-port <port>]
+//	devkit vm up --count <n> --device-type <type> [--state-dir <dir>] [--vm-dir <dir>] [--tls-port <port>] [--start-watch-seconds <n>]
 //	devkit vm list [--vm-dir <dir>]
-//	devkit vm down [--vm-dir <dir>]
+//	devkit vm down [--vm-dir <dir>] [--term-seconds <n>]
 //
 // It exits 2 for a mistake in how it was called, 1 for a failure and 0
 // otherwise, and names a refusal or a failure in one line on stderr,
@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 
 	"github.com/txsvc/fleetctl/internal/devkit"
 )
@@ -29,11 +30,13 @@ commands:
   image --device-type <type>   build the device image images/<type>-<arch>.qcow2
   device-images --device-type <type> --version <version> --namespace <namespace> [--registry <registry>]
                                build and push the images a release names, and print them as JSON
-  vm up --count <n> --device-type <type> [--state-dir <dir>] [--vm-dir <dir>] [--tls-port <port>]
+  vm up --count <n> --device-type <type> [--state-dir <dir>] [--vm-dir <dir>] [--tls-port <port>] [--start-watch-seconds <n>]
                                start n devices in QEMU from the image of the device type, against the local fleet service,
-                               and print them as vm list does
+                               watch them n seconds (default 5) for one that ends at once, and print them as vm list does
   vm list [--vm-dir <dir>]     print the devices as a JSON array: index, did, state, ssh_port and log of each
-  vm down [--vm-dir <dir>]     stop every device and delete the devices' files
+  vm down [--vm-dir <dir>] [--term-seconds <n>]
+                               stop every device, with SIGKILL for one that has not ended n seconds (default 10) after
+                               SIGTERM, and delete the devices' files
 `
 
 func main() {
@@ -141,8 +144,15 @@ func vmUp(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.StateDir, "state-dir", devkit.DefaultStateDir, "the state directory of the local fleet service")
 	fs.StringVar(&opts.VMDir, "vm-dir", devkit.DefaultVMDir, "the directory the devices' files are made in")
 	fs.IntVar(&opts.TLSPort, "tls-port", devkit.DefaultTLSPort, "the port of the local fleet service's TLS proxy")
+	// The wait is taken as it was written too, and refused as a wait.
+	startWatch := fs.String("start-watch-seconds", strconv.Itoa(devkit.DefaultStartWatchSeconds),
+		"the seconds the started devices are watched for one that ends at once, 1 to 3600")
 	if code, ok := parse(fs, args, stderr); !ok {
 		return code
+	}
+	var err error
+	if opts.StartWatchSeconds, err = devkit.WaitSeconds("--start-watch-seconds", *startWatch); err != nil {
+		return fail(stderr, err)
 	}
 
 	devices, err := devkit.VMUp(opts)
@@ -174,12 +184,21 @@ func vmList(args []string, stdout, stderr io.Writer) int {
 func vmDown(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("vm down", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	vmDir := fs.String("vm-dir", devkit.DefaultVMDir, "the directory the devices' files are in")
+	opts := devkit.VMDownOptions{}
+	fs.StringVar(&opts.VMDir, "vm-dir", devkit.DefaultVMDir, "the directory the devices' files are in")
+	// The wait is taken as it was written, so that one that is no number is
+	// refused as a wait and not as a flag.
+	term := fs.String("term-seconds", strconv.Itoa(devkit.DefaultTermSeconds),
+		"the seconds a device has to end after SIGTERM before it is killed, 1 to 3600")
 	if code, ok := parse(fs, args, stderr); !ok {
 		return code
 	}
+	var err error
+	if opts.TermSeconds, err = devkit.WaitSeconds("--term-seconds", *term); err != nil {
+		return fail(stderr, err)
+	}
 
-	if err := devkit.VMDown(*vmDir); err != nil {
+	if err := devkit.VMDown(opts); err != nil {
 		return fail(stderr, err)
 	}
 	return 0

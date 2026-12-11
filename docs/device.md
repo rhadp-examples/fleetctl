@@ -369,6 +369,14 @@ enrollment tokens stay. Without devices it does nothing.
 | `fleetctl` created no tokens, as with a credential without `enrollments:write` | 1 | the fleet service's error envelope (`"error_type":"forbidden"`), then `devkit: no-tokens: ...`; `.vms/` is not created |
 | a device's `air` ends within 5 s | 1 | `devkit: start-failed: ...` with the device's index and the end of its serial log; every device of the run is stopped and `.vms/` deleted |
 
+The two waits are options of `devkit`, which the make targets do not pass:
+`devkit vm up --start-watch-seconds <n>` (default 5) is how long the started
+devices are watched for one whose `air` ends at once, and
+`devkit vm down --term-seconds <n>` (default 10) is how long a device has to
+end after SIGTERM. Both are whole seconds from 1 to 3600; another value is
+refused with exit 2 and `devkit: invalid-wait: ...`. The tests of
+`internal/devkit` shorten them.
+
 A state directory made before 10.0.2.2 was in the server certificate gets a
 new certificate, under the same CA, at the next `make cloud-up`.
 

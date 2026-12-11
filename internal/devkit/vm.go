@@ -66,17 +66,28 @@ const (
 	// seedLabel is the label of the drive that carries the seed where air
 	// cannot share a directory; the image looks for it.
 	seedLabel = "FLEETSEED"
-	// startWatch is how long a run watches the devices it started for one
-	// that ends at once.
-	startWatch = 5 * time.Second
-	// stopTimeout is how long a device has to end after SIGTERM before its
-	// process group gets SIGKILL.
-	stopTimeout = 10 * time.Second
+	// stopTimeout is how long a device that a failed run started has to end
+	// after SIGTERM before its process group gets SIGKILL.
+	stopTimeout = DefaultTermSeconds * time.Second
 	// readyTimeout bounds the question whether the fleet service answers.
 	readyTimeout = 5 * time.Second
 	// logTail is how many of a serial log's last lines a failed start
 	// reports.
 	logTail = 10
+)
+
+// The waits of devkit, in whole seconds, and what a caller may ask for
+// instead.
+const (
+	// DefaultStartWatchSeconds is how long a `vm up` watches the devices it
+	// started for one that ends at once.
+	DefaultStartWatchSeconds = 5
+	// DefaultTermSeconds is how long a device has to end after the SIGTERM
+	// of a `vm down` before its process group gets SIGKILL.
+	DefaultTermSeconds = 10
+	// MaxWaitSeconds is the longest wait a caller may ask for, an hour: no
+	// device needs longer, and a number of seconds that large is a mistake.
+	MaxWaitSeconds = 3600
 )
 
 // VMUpOptions are the settings of VMUp.
@@ -94,6 +105,9 @@ type VMUpOptions struct {
 	// TLSPort is the port of the local fleet service's TLS proxy;
 	// DefaultTLSPort when zero.
 	TLSPort int
+	// StartWatchSeconds is how long the run watches the devices it started
+	// for one that ends at once; DefaultStartWatchSeconds when zero.
+	StartWatchSeconds int
 	// Stderr takes what fleetctl prints on its stderr.
 	Stderr io.Writer
 }
@@ -107,13 +121,17 @@ type VMUpOptions struct {
 // as VMList lists them.
 //
 // It refuses, before anything is created, a count that is not 1 to
-// MaxDevices, a machine without QEMU, a device type without an image, a
-// fleet service that does not answer under the state directory's CA, and
-// devices of an earlier run. When a device ends within startWatch of the
+// MaxDevices, a watch that is not 1 to MaxWaitSeconds, a machine without
+// QEMU, a device type without an image, a fleet service that does not answer
+// under the state directory's CA, and devices of an earlier run. When a device ends within the watch of the
 // run's last start, it stops every device it started and deletes their
 // files.
 func VMUp(opts VMUpOptions) ([]Device, error) {
 	count, err := deviceCount(opts.Count)
+	if err != nil {
+		return nil, err
+	}
+	startWatch, err := wait("--start-watch-seconds", opts.StartWatchSeconds, DefaultStartWatchSeconds)
 	if err != nil {
 		return nil, err
 	}
@@ -224,6 +242,33 @@ func deviceCount(count string) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// WaitSeconds is the number of seconds value asks for as the wait the option
+// names, and refuses one that is not a whole number from 1 to MaxWaitSeconds.
+func WaitSeconds(option, value string) (int, error) {
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 1 || n > MaxWaitSeconds {
+		return 0, &Error{
+			Type:    "invalid-wait",
+			Message: fmt.Sprintf("%q is not a number of seconds, a whole number from 1 to %d (%s)", value, MaxWaitSeconds, option),
+			Code:    ExitUsage,
+		}
+	}
+	return n, nil
+}
+
+// wait is the wait of seconds that the option names, and of fallback seconds
+// when seconds is zero, which is how a caller that sets none leaves it. It
+// refuses what WaitSeconds refuses.
+func wait(option string, seconds, fallback int) (time.Duration, error) {
+	if seconds == 0 {
+		seconds = fallback
+	}
+	if _, err := WaitSeconds(option, strconv.Itoa(seconds)); err != nil {
+		return 0, err
+	}
+	return time.Duration(seconds) * time.Second, nil
 }
 
 // onPath says whether a program named name is on PATH.

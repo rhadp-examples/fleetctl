@@ -74,14 +74,29 @@ func VMList(vmDir string) ([]Device, error) {
 	return devices, nil
 }
 
-// VMDown stops every device of vmDir, DefaultVMDir when that is empty, and
-// deletes the directory with every disk, serial log and seed. The process
-// group of a device's air, which holds the QEMU air started, gets SIGTERM,
-// and SIGKILL when air has not ended stopTimeout later. Where the directory
-// does not exist, it does nothing.
-func VMDown(vmDir string) error {
+// VMDownOptions are the settings of VMDown.
+type VMDownOptions struct {
+	// VMDir is where the devices' directories are; DefaultVMDir when empty.
+	VMDir string
+	// TermSeconds is how long a device has to end after SIGTERM before its
+	// process group gets SIGKILL; DefaultTermSeconds when zero.
+	TermSeconds int
+}
+
+// VMDown stops every device of opts.VMDir and deletes the directory with
+// every disk, serial log and seed. The process group of a device's air, which
+// holds the QEMU air started, gets SIGTERM, and SIGKILL when air has not
+// ended opts.TermSeconds later. Where the directory does not exist, it does
+// nothing. It refuses, before any device is signalled, a wait that is not 1
+// to MaxWaitSeconds.
+func VMDown(opts VMDownOptions) error {
+	vmDir := opts.VMDir
 	if vmDir == "" {
 		vmDir = DefaultVMDir
+	}
+	term, err := wait("--term-seconds", opts.TermSeconds, DefaultTermSeconds)
+	if err != nil {
+		return err
 	}
 	indexes, err := deviceIndexes(vmDir)
 	if err != nil {
@@ -109,8 +124,8 @@ func VMDown(vmDir string) error {
 		}
 	}
 
-	// One wait for all devices: every one has had stopTimeout by its end.
-	deadline := time.Now().Add(stopTimeout)
+	// One wait for all devices: every one has had the whole of it by its end.
+	deadline := time.Now().Add(term)
 	for _, p := range running {
 		waitUntil(deadline, func() bool { return !p.running() })
 		// Whatever of the group outlived air, or ignored SIGTERM, goes too.

@@ -132,9 +132,11 @@ func (f *localFleet) tokenStates(t *testing.T) []string {
 }
 
 // vmUpArgs are the arguments of a `devkit vm up` of count devices of demo-a
-// against f.
+// against f. The run watches its devices for a second and not for the five
+// of the default: the stand-ins for air that stay have started within
+// milliseconds, and every test that starts devices would wait the rest out.
 func (f *localFleet) vmUpArgs(count string) []string {
-	return []string{"vm", "up", "--count", count, "--device-type", "demo-a",
+	return []string{"vm", "up", "--start-watch-seconds", "1", "--count", count, "--device-type", "demo-a",
 		"--state-dir", f.stateDir, "--tls-port", strconv.Itoa(f.tlsPort)}
 }
 
@@ -756,14 +758,20 @@ func TestVMUpPassesOnTheRefusalOfACredentialWithoutEnrollmentsWrite(t *testing.T
 func TestVMUpUndoesTheRunWhenADeviceEndsAtOnce(t *testing.T) {
 	f := startLocalFleet(t)
 	dir, _ := vmWorkDir(t)
-	// The second device's air ends a second after it started.
+	// The second device's air ends a second after it started, so the run
+	// watches for the three seconds that are sure to see it: the last of an
+	// option's values counts, and the run ends when the device does.
 	air, airLog := standInAir(t, ".vms/2/disk.qcow2")
 	env := vmEnv(t, []string{standInQEMU(t)},
 		"DEVKIT_AIR="+air, "FLEETCTL_API_KEY="+f.credential(t, "enrollments:write"))
 
-	stdout, stderr, exit := runDevkit(t, dir, env, f.vmUpArgs("3")...)
+	start := time.Now()
+	stdout, stderr, exit := runDevkit(t, dir, env, append(f.vmUpArgs("3"), "--start-watch-seconds", "3")...)
 	if exit != 1 {
 		t.Errorf("exit = %d, want 1; stderr: %s", exit, stderr)
+	}
+	if took := time.Since(start); took >= 3*time.Second {
+		t.Errorf("devkit vm up took %s, want it to end with the device and not with the watch of 3 s", took.Round(time.Millisecond))
 	}
 	var line string
 	for _, l := range strings.Split(stderr, "\n") {
@@ -776,7 +784,7 @@ func TestVMUpUndoesTheRunWhenADeviceEndsAtOnce(t *testing.T) {
 	}
 	// The line names the device and holds the end of its serial log, which
 	// is what its air printed.
-	for _, want := range []string{"device 2", "air: booting", "air: no firmware found"} {
+	for _, want := range []string{"device 2", "within 3s of its start", "air: booting", "air: no firmware found"} {
 		if !strings.Contains(line, want) {
 			t.Errorf("the start-failed line does not hold %q: %s", want, line)
 		}
@@ -1030,7 +1038,7 @@ func TestVMDownStopsEveryDeviceAndDeletesTheirFiles(t *testing.T) {
 	}
 
 	start := time.Now()
-	stdout, stderr, exit := runDevkit(t, dir, env, "vm", "down")
+	stdout, stderr, exit := runDevkit(t, dir, env, "vm", "down", "--term-seconds", "2")
 	took := time.Since(start)
 	if exit != 0 {
 		t.Errorf("devkit vm down exit = %d, want 0; stderr: %s", exit, stderr)
@@ -1038,9 +1046,10 @@ func TestVMDownStopsEveryDeviceAndDeletesTheirFiles(t *testing.T) {
 	if stdout != "" {
 		t.Errorf("devkit vm down printed %q, want nothing", stdout)
 	}
-	// The device that ignores SIGTERM is given 10 s before it is killed.
-	if took < 9*time.Second || took > 15*time.Second {
-		t.Errorf("devkit vm down took %s, want the 10 s a device has to end and less than 15 s", took.Round(time.Millisecond))
+	// The device that ignores SIGTERM is given the 2 s the run was told,
+	// and not the 10 s of the default, before it is killed.
+	if took < 1900*time.Millisecond || took > 5*time.Second {
+		t.Errorf("devkit vm down took %s, want the 2 s a device has to end and less than 5 s", took.Round(time.Millisecond))
 	}
 	if left := goneWithin(pids, 2*time.Second); len(left) != 0 {
 		t.Errorf("processes of the devices are left: %v of %v", left, pids)
@@ -1096,5 +1105,107 @@ func TestMakeVMListAndVMDownRunDevkit(t *testing.T) {
 				t.Errorf("make -n %s runs %q, want `%s` alone", tt.target, runs, tt.run)
 			}
 		})
+	}
+}
+
+func TestVMUpAndVMDownRefuseAWaitThatIsNoWholeNumberOfSecondsFromOne(t *testing.T) {
+	f := startLocalFleet(t)
+	credential := f.credential(t, "enrollments:write")
+	const earlierLog = "fleet-device did=0123456789abcdef0123456789abcdef\n"
+	for _, value := range []string{"0", "-1", "x", "1.5", "", "3601", "99999999999999999999"} {
+		t.Run("vm up --start-watch-seconds "+value, func(t *testing.T) {
+			dir, _ := vmWorkDir(t)
+			air, airLog := standInAir(t, "")
+			env := vmEnv(t, []string{standInQEMU(t)}, "DEVKIT_AIR="+air, "FLEETCTL_API_KEY="+credential)
+
+			// The last of an option's values counts, so this one replaces the
+			// short watch of vmUpArgs.
+			args := append(f.vmUpArgs("2"), "--start-watch-seconds", value)
+			stdout, stderr, exit := runDevkit(t, dir, env, args...)
+			if exit != 2 {
+				t.Errorf("exit = %d, want 2; stderr: %s", exit, stderr)
+			}
+			if !strings.HasPrefix(stderr, "devkit: invalid-wait: ") || strings.Count(stderr, "\n") != 1 {
+				t.Errorf("stderr is not the one line `devkit: invalid-wait: ...`: %s", stderr)
+			}
+			if !strings.Contains(stderr, "--start-watch-seconds") {
+				t.Errorf("stderr does not name --start-watch-seconds: %s", stderr)
+			}
+			if stdout != "" {
+				t.Errorf("stdout = %q, want nothing", stdout)
+			}
+			if calls := logged(t, airLog); len(calls) != 0 {
+				t.Errorf("air was called: %v", calls)
+			}
+			if states := f.tokenStates(t); len(states) != 0 {
+				t.Errorf("the fleet service holds enrollment tokens: %v", states)
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".vms")); !os.IsNotExist(err) {
+				t.Errorf(".vms/ exists after a refused wait: %v", err)
+			}
+		})
+
+		t.Run("vm down --term-seconds "+value, func(t *testing.T) {
+			// A device of an earlier run, which a refused vm down leaves alone.
+			dir := t.TempDir()
+			earlier := filepath.Join(dir, ".vms", "1", "serial.log")
+			if err := os.MkdirAll(filepath.Dir(earlier), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(earlier, []byte(earlierLog), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			stdout, stderr, exit := runDevkit(t, dir, vmEnv(t, nil), "vm", "down", "--term-seconds", value)
+			if exit != 2 {
+				t.Errorf("exit = %d, want 2; stderr: %s", exit, stderr)
+			}
+			if !strings.HasPrefix(stderr, "devkit: invalid-wait: ") || strings.Count(stderr, "\n") != 1 {
+				t.Errorf("stderr is not the one line `devkit: invalid-wait: ...`: %s", stderr)
+			}
+			if !strings.Contains(stderr, "--term-seconds") {
+				t.Errorf("stderr does not name --term-seconds: %s", stderr)
+			}
+			if stdout != "" {
+				t.Errorf("stdout = %q, want nothing", stdout)
+			}
+			if got, err := os.ReadFile(earlier); err != nil || string(got) != earlierLog {
+				t.Errorf("the earlier device's serial.log is %q (%v), want it as it was", got, err)
+			}
+		})
+	}
+}
+
+// The defaults of the two waits are not timed end to end, which would take
+// their 15 s: they are asserted where they are defined and where the command
+// line names them.
+func TestVMUpWatchesFiveSecondsAndVMDownWaitsTenUnlessToldOtherwise(t *testing.T) {
+	if devkit.DefaultStartWatchSeconds != 5 {
+		t.Errorf("DefaultStartWatchSeconds = %d, want 5", devkit.DefaultStartWatchSeconds)
+	}
+	if devkit.DefaultTermSeconds != 10 {
+		t.Errorf("DefaultTermSeconds = %d, want 10", devkit.DefaultTermSeconds)
+	}
+	// The help of a command prints each option with its default.
+	for _, tt := range []struct {
+		command, option, wantDefault string
+	}{
+		{"up", "-start-watch-seconds", `(default "5")`},
+		{"down", "-term-seconds", `(default "10")`},
+	} {
+		_, stderr, exit := runDevkit(t, t.TempDir(), vmEnv(t, nil), "vm", tt.command, "--help")
+		if exit != 0 {
+			t.Errorf("devkit vm %s --help exit = %d, want 0; stderr: %s", tt.command, exit, stderr)
+		}
+		var help string
+		lines := strings.Split(stderr, "\n")
+		for i, line := range lines {
+			if strings.HasPrefix(strings.TrimSpace(line), tt.option+" ") && i+1 < len(lines) {
+				help = lines[i+1]
+			}
+		}
+		if !strings.Contains(help, tt.wantDefault) {
+			t.Errorf("the help of devkit vm %s names %q for %s, want it to hold %s:\n%s", tt.command, help, tt.option, tt.wantDefault, stderr)
+		}
 	}
 }
