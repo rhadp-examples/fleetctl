@@ -31,17 +31,19 @@ const (
 // config values may have at most.
 const maxPairLength = 63
 
-// Register adds the fleets' routes to api, the fleet service's API group,
-// whose routes run behind apikit's authentication.
+// Register adds the routes of the fleets and of the devices to api, the
+// fleet service's API group, whose routes run behind apikit's
+// authentication.
 func Register(api *echo.Group, store *Store) {
 	h := &handlers{store: store}
 	api.POST("/fleets", h.createFleet)
 	api.GET("/fleets/:name", h.showFleet)
 	api.PATCH("/fleets/:name", h.setFleet)
 	api.DELETE("/fleets/:name", h.deleteFleet)
+	registerDevices(api, h)
 }
 
-// handlers serves the fleets from their store.
+// handlers serves the fleets and the devices from their store.
 type handlers struct {
 	store *Store
 }
@@ -302,19 +304,40 @@ func parsePairs(field string, raw json.RawMessage) (map[string]string, error) {
 		if err := json.Unmarshal(obj[k], &v); err != nil || string(obj[k]) == "null" {
 			return nil, fmt.Errorf("invalid %s: the value of %q is %s, want a string", field, k, obj[k])
 		}
-		switch {
-		case k == "":
-			return nil, fmt.Errorf("invalid %s: a key is empty", field)
-		case utf8.RuneCountInString(k) > maxPairLength:
-			return nil, fmt.Errorf("invalid %s: key %q is longer than %d characters", field, k, maxPairLength)
-		case v == "":
-			return nil, fmt.Errorf("invalid %s: the value of %q is empty", field, k)
-		case utf8.RuneCountInString(v) > maxPairLength:
-			return nil, fmt.Errorf("invalid %s: the value of %q is longer than %d characters", field, k, maxPairLength)
+		if err := checkPair(field, k, v); err != nil {
+			return nil, err
 		}
 		pairs[k] = v
 	}
 	return pairs, nil
+}
+
+// checkPair returns nil when k and v can be a key and its value in the pairs
+// of field (a selector, config values or labels): each 1 to 63 characters.
+// Its error names field and the key.
+func checkPair(field, k, v string) error {
+	if err := checkKey(field, k); err != nil {
+		return err
+	}
+	switch {
+	case v == "":
+		return fmt.Errorf("invalid %s: the value of %q is empty", field, k)
+	case utf8.RuneCountInString(v) > maxPairLength:
+		return fmt.Errorf("invalid %s: the value of %q is longer than %d characters", field, k, maxPairLength)
+	}
+	return nil
+}
+
+// checkKey returns nil when k can be a key in the pairs of field: 1 to 63
+// characters. Its error names field and the key.
+func checkKey(field, k string) error {
+	switch {
+	case k == "":
+		return fmt.Errorf(`invalid %s: key "" is empty`, field)
+	case utf8.RuneCountInString(k) > maxPairLength:
+		return fmt.Errorf("invalid %s: key %q is longer than %d characters", field, k, maxPairLength)
+	}
+	return nil
 }
 
 // invalidRequest answers 400 invalid-request with err's message.

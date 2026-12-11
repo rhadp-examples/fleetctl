@@ -1,7 +1,7 @@
-// Package fleets is the fleet service's fleets: groups of devices of one
-// device type, chosen by their labels, with the release, update mode and
-// config values they share. It keeps its tables in the fleet service's
-// database and serves them under /api/v1.
+// Package fleets is the fleet service's devices and fleets: groups of
+// devices of one device type, chosen by their labels, with the release,
+// update mode and config values they share. It keeps its tables in the fleet
+// service's database and serves them under /api/v1.
 package fleets
 
 import (
@@ -10,6 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"regexp"
+	"slices"
 	"time"
 
 	"github.com/txsvc/apikit"
@@ -61,7 +64,7 @@ type FleetChange struct {
 	ConfigValues map[string]string
 }
 
-// Store is the fleets in the fleet service's database.
+// Store is the fleets and the devices in the fleet service's database.
 type Store struct {
 	db *apikit.DB
 	// cat is the catalog, whose device types and releases fleets name.
@@ -69,8 +72,8 @@ type Store struct {
 	now func() time.Time
 }
 
-// NewStore returns the fleets in db, creating their tables and the change
-// counter's when they do not exist. cat is the catalog in the same database;
+// NewStore returns the fleets and the devices in db, creating their tables
+// and the change counter's when they do not exist. cat is the catalog in the same database;
 // now is the clock creation times are taken from, nil for time.Now.
 func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time) (*Store, error) {
 	if now == nil {
@@ -93,6 +96,21 @@ func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time) (*Store, 
 	}
 	if _, err := db.SqlDB.Exec(`CREATE INDEX IF NOT EXISTS fleets_device_type ON fleets (device_type, name)`); err != nil {
 		return nil, fmt.Errorf("creating fleet index: %w", err)
+	}
+	if _, err := db.SqlDB.Exec(`CREATE TABLE IF NOT EXISTS devices (
+		did                  TEXT PRIMARY KEY,
+		device_type          TEXT NOT NULL,
+		labels               TEXT NOT NULL,
+		state                TEXT NOT NULL,
+		fleet                TEXT,
+		override_release     TEXT,
+		override_update_mode TEXT,
+		conditions           TEXT NOT NULL,
+		desired              TEXT NOT NULL,
+		last_change          INTEGER NOT NULL,
+		created_ns           INTEGER NOT NULL
+	)`); err != nil {
+		return nil, fmt.Errorf("creating device table: %w", err)
 	}
 	return &Store{db: db, cat: cat, now: now}, nil
 }
@@ -333,4 +351,347 @@ func releaseOfType(ctx context.Context, tx *sql.Tx, name, deviceType string) err
 		return &catalog.TypeMismatchError{Release: name, ReleaseType: releaseType, DeviceType: deviceType}
 	}
 	return nil
+}
+
+// ErrDeviceExists is the error of AddDevice for a DID a device has already.
+var ErrDeviceExists = errors.New("device exists")
+
+// ErrUnknownDevice is the error for a DID no device has.
+var ErrUnknownDevice = errors.New("unknown device")
+
+// ErrInvalidDevice is what errors.Is finds in the error of a device or a
+// change of one that cannot be stored: a DID that is not one, a label key or
+// value that breaks the rule for them, or an override that names nothing or
+// an unknown update mode. The error's own message names what it cannot use.
+var ErrInvalidDevice = errors.New("invalid device")
+
+// StateEnrolled is the state of a device from its addition on, the one state
+// a device has until it reports.
+const StateEnrolled = "Enrolled"
+
+// didPattern is what a DID is: 32 lowercase hexadecimal characters.
+var didPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// Device is one device of the fleet: its DID, its device type and labels, its
+// state, the fleet it belongs to (nil for none), its override (nil for
+// none), the conditions that keep its desired state from being worked out,
+// and its desired state. Change is the number of the device's last change,
+// its addition or a later one.
+type Device struct {
+	DID        string            `json:"did"`
+	DeviceType string            `json:"device_type"`
+	Labels     map[string]string `json:"labels"`
+	State      string            `json:"state"`
+	Fleet      *string           `json:"fleet"`
+	Override   *Override         `json:"override"`
+	Conditions []Condition       `json:"conditions"`
+	Desired    Desired           `json:"desired"`
+	Change     int64             `json:"change"`
+	CreatedAt  time.Time         `json:"created_at"`
+}
+
+// Override is the release and the update mode set for one device, each nil
+// when the override does not set it; at least one is set.
+type Override struct {
+	Release    *string `json:"release"`
+	UpdateMode *string `json:"update_mode"`
+}
+
+// Condition is a reason a device's desired state is not what its fleet says:
+// its type and a message naming what is wrong.
+type Condition struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+}
+
+// Desired is what a device should run: its release (nil for none), its
+// update mode and the release's apps with their config files filled in, as
+// worked out by the change numbered Change (0 before the first).
+type Desired struct {
+	Release    *string       `json:"release"`
+	UpdateMode string        `json:"update_mode"`
+	Apps       []catalog.App `json:"apps"`
+	Change     int64         `json:"change"`
+}
+
+// invalidDeviceError is an error of ErrInvalidDevice with a message of its
+// own.
+type invalidDeviceError struct{ err error }
+
+func (e *invalidDeviceError) Error() string { return e.err.Error() }
+
+// Is makes errors.Is find ErrInvalidDevice in e.
+func (e *invalidDeviceError) Is(target error) bool { return target == ErrInvalidDevice }
+
+// invalidDevice returns err as an error of ErrInvalidDevice.
+func invalidDevice(err error) error { return &invalidDeviceError{err: err} }
+
+// validDID reports whether did is a DID, 32 lowercase hexadecimal characters.
+func validDID(did string) bool { return didPattern.MatchString(did) }
+
+// AddDevice adds the device d.DID of the device type d.DeviceType with the
+// labels d.Labels (nil for none), under a new change number, and returns it
+// as stored: in state Enrolled, created at the clock's time, with no fleet,
+// override or conditions and a desired state not yet worked out (no release,
+// automatic, no apps, change 0). Every other field of d is ignored. It is how
+// a device comes to exist; no request of the REST API adds one.
+//
+// A DID that is not 32 lowercase hexadecimal characters, or a label key or
+// value that is empty or longer than 63 characters, is an error of
+// ErrInvalidDevice naming it; a device type that does not exist is
+// catalog.ErrUnknownDeviceType; a DID a device has already is
+// ErrDeviceExists. Each adds nothing.
+func (s *Store) AddDevice(ctx context.Context, d Device) (Device, error) {
+	if !validDID(d.DID) {
+		return Device{}, invalidDevice(fmt.Errorf("invalid did: %q is not 32 lowercase hexadecimal characters", d.DID))
+	}
+	labels := maps.Clone(d.Labels)
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	for _, k := range slices.Sorted(maps.Keys(labels)) {
+		if err := checkPair("labels", k, labels[k]); err != nil {
+			return Device{}, invalidDevice(err)
+		}
+	}
+	dev := Device{
+		DID:        d.DID,
+		DeviceType: d.DeviceType,
+		Labels:     labels,
+		State:      StateEnrolled,
+		Conditions: []Condition{},
+		Desired:    Desired{UpdateMode: UpdateModeAutomatic, Apps: []catalog.App{}},
+		CreatedAt:  s.now().UTC(),
+	}
+	labelsJSON, err := json.Marshal(dev.Labels)
+	if err != nil {
+		return Device{}, fmt.Errorf("encoding the labels of device %s: %w", dev.DID, err)
+	}
+	conditions, err := json.Marshal(dev.Conditions)
+	if err != nil {
+		return Device{}, fmt.Errorf("encoding the conditions of device %s: %w", dev.DID, err)
+	}
+	desired, err := json.Marshal(dev.Desired)
+	if err != nil {
+		return Device{}, fmt.Errorf("encoding the desired state of device %s: %w", dev.DID, err)
+	}
+	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := deviceTypeExists(ctx, tx, dev.DeviceType); err != nil {
+			return err
+		}
+		change, err := nextChange(ctx, tx)
+		if err != nil {
+			return err
+		}
+		dev.Change = change
+		res, err := tx.ExecContext(ctx,
+			`INSERT INTO devices (did, device_type, labels, state, fleet, override_release, override_update_mode, conditions, desired, last_change, created_ns)
+			 VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?) ON CONFLICT (did) DO NOTHING`,
+			dev.DID, dev.DeviceType, string(labelsJSON), dev.State, string(conditions), string(desired), dev.Change, dev.CreatedAt.UnixNano())
+		if err != nil {
+			return fmt.Errorf("adding device %s: %w", dev.DID, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("adding device %s: %w", dev.DID, err)
+		}
+		if n == 0 {
+			// The transaction is rolled back, and the change number with it.
+			return ErrDeviceExists
+		}
+		return nil
+	})
+	if err != nil {
+		return Device{}, err
+	}
+	return dev, nil
+}
+
+// Device returns the device did, or ErrUnknownDevice.
+func (s *Store) Device(ctx context.Context, did string) (Device, error) {
+	d, err := scanDevice(s.db.SqlDB.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, did))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Device{}, ErrUnknownDevice
+	}
+	if err != nil {
+		return Device{}, fmt.Errorf("reading device %s: %w", did, err)
+	}
+	return d, nil
+}
+
+// LabelDevice changes the labels of the device did under a new change number:
+// each key of labels with a value sets that label, each with nil removes it,
+// and the device's other labels are left as they are. It returns the device
+// as stored. A device that does not exist is ErrUnknownDevice; no key, or a
+// key or a value that breaks the rule for labels, is an error of
+// ErrInvalidDevice naming it. Either changes no label.
+func (s *Store) LabelDevice(ctx context.Context, did string, labels map[string]*string) (Device, error) {
+	if len(labels) == 0 {
+		return Device{}, invalidDevice(errors.New("missing labels: give one or more label keys, each with a value to set or null to remove"))
+	}
+	keys := slices.Sorted(maps.Keys(labels))
+	for _, k := range keys {
+		var err error
+		if v := labels[k]; v != nil {
+			err = checkPair("labels", k, *v)
+		} else {
+			err = checkKey("labels", k)
+		}
+		if err != nil {
+			return Device{}, invalidDevice(err)
+		}
+	}
+	return s.changeDevice(ctx, did, func(_ *sql.Tx, d *Device) error {
+		for _, k := range keys {
+			if v := labels[k]; v != nil {
+				d.Labels[k] = *v
+			} else {
+				delete(d.Labels, k)
+			}
+		}
+		return nil
+	})
+}
+
+// SetOverride replaces the override of the device did with o under a new
+// change number, and returns the device as stored. A device that does not
+// exist is ErrUnknownDevice; an o that sets neither part, or an update mode
+// other than automatic and safe, an error of ErrInvalidDevice; a release
+// that does not exist catalog.ErrUnknownRelease, and a release of another
+// device type than the device's a *catalog.TypeMismatchError. Each leaves
+// the override as it was.
+func (s *Store) SetOverride(ctx context.Context, did string, o Override) (Device, error) {
+	if o.Release == nil && o.UpdateMode == nil {
+		return Device{}, invalidDevice(errors.New("missing release and update_mode: an override needs a release, an update mode or both"))
+	}
+	if o.UpdateMode != nil && *o.UpdateMode != UpdateModeAutomatic && *o.UpdateMode != UpdateModeSafe {
+		return Device{}, invalidDevice(fmt.Errorf("invalid update_mode: %q is not %s or %s", *o.UpdateMode, UpdateModeAutomatic, UpdateModeSafe))
+	}
+	return s.changeDevice(ctx, did, func(tx *sql.Tx, d *Device) error {
+		if o.Release != nil {
+			if err := releaseOfType(ctx, tx, *o.Release, d.DeviceType); err != nil {
+				return err
+			}
+		}
+		d.Override = &Override{Release: o.Release, UpdateMode: o.UpdateMode}
+		return nil
+	})
+}
+
+// ClearOverride removes the override of the device did, if it has one, under
+// a new change number, and returns the device as stored. A device that does
+// not exist is ErrUnknownDevice.
+func (s *Store) ClearOverride(ctx context.Context, did string) (Device, error) {
+	return s.changeDevice(ctx, did, func(_ *sql.Tx, d *Device) error {
+		d.Override = nil
+		return nil
+	})
+}
+
+// DeleteDevice removes the device did. A device that does not exist is
+// ErrUnknownDevice.
+func (s *Store) DeleteDevice(ctx context.Context, did string) error {
+	res, err := s.db.SqlDB.ExecContext(ctx, `DELETE FROM devices WHERE did = ?`, did)
+	if err != nil {
+		return fmt.Errorf("deleting device %s: %w", did, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("deleting device %s: %w", did, err)
+	}
+	if n == 0 {
+		return ErrUnknownDevice
+	}
+	return nil
+}
+
+// changeDevice reads the device did in one transaction, lets change alter its
+// labels or override, and writes them back under a new change number. It
+// returns the device as written. A device that does not exist is
+// ErrUnknownDevice, and an error of change is returned as it is; either
+// writes nothing.
+func (s *Store) changeDevice(ctx context.Context, did string, change func(tx *sql.Tx, d *Device) error) (Device, error) {
+	var d Device
+	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		d, err = scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, did))
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrUnknownDevice
+		}
+		if err != nil {
+			return fmt.Errorf("reading device %s: %w", did, err)
+		}
+		if err := change(tx, &d); err != nil {
+			return err
+		}
+		labels, err := json.Marshal(d.Labels)
+		if err != nil {
+			return fmt.Errorf("encoding the labels of device %s: %w", did, err)
+		}
+		var release, mode sql.NullString
+		if d.Override != nil {
+			release, mode = nullString(d.Override.Release), nullString(d.Override.UpdateMode)
+		}
+		if d.Change, err = nextChange(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE devices SET labels = ?, override_release = ?, override_update_mode = ?, last_change = ? WHERE did = ?`,
+			string(labels), release, mode, d.Change, did); err != nil {
+			return fmt.Errorf("changing device %s: %w", did, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return Device{}, err
+	}
+	return d, nil
+}
+
+// deviceColumns are the columns scanDevice reads, in its order.
+const deviceColumns = `did, device_type, labels, state, fleet, override_release, override_update_mode, conditions, desired, last_change, created_ns`
+
+// scanDevice reads a device from row, whose columns are deviceColumns.
+func scanDevice(row rowScanner) (Device, error) {
+	var (
+		d                           Device
+		labels, conditions, desired string
+		fleet, release, mode        sql.NullString
+		createdNS                   int64
+	)
+	if err := row.Scan(&d.DID, &d.DeviceType, &labels, &d.State, &fleet, &release, &mode, &conditions, &desired, &d.Change, &createdNS); err != nil {
+		return Device{}, err
+	}
+	if fleet.Valid {
+		d.Fleet = &fleet.String
+	}
+	if release.Valid || mode.Valid {
+		d.Override = &Override{}
+		if release.Valid {
+			d.Override.Release = &release.String
+		}
+		if mode.Valid {
+			d.Override.UpdateMode = &mode.String
+		}
+	}
+	if err := json.Unmarshal([]byte(labels), &d.Labels); err != nil {
+		return Device{}, fmt.Errorf("decoding the labels of device %s: %w", d.DID, err)
+	}
+	if err := json.Unmarshal([]byte(conditions), &d.Conditions); err != nil {
+		return Device{}, fmt.Errorf("decoding the conditions of device %s: %w", d.DID, err)
+	}
+	if err := json.Unmarshal([]byte(desired), &d.Desired); err != nil {
+		return Device{}, fmt.Errorf("decoding the desired state of device %s: %w", d.DID, err)
+	}
+	if d.Labels == nil {
+		d.Labels = map[string]string{}
+	}
+	if d.Conditions == nil {
+		d.Conditions = []Condition{}
+	}
+	if d.Desired.Apps == nil {
+		d.Desired.Apps = []catalog.App{}
+	}
+	d.CreatedAt = time.Unix(0, createdNS).UTC()
+	return d, nil
 }
