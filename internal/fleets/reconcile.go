@@ -18,32 +18,50 @@ import (
 // device does so inside its own transaction, so its answer is already worked
 // in; a change of a device type's default release does so inside the
 // catalog's transaction of the change (defaultReleaseChanged); and NewStore
-// works in whatever a stop left out (catchUp).
+// works in whatever a stop left out (catchUp). A test can hold the
+// working-out back (HoldWorkingOut).
+
+// HoldWorkingOut holds the working-out of desired state back, for the tests
+// of what waits for it, until release is called: meanwhile a change is
+// written with its change number as always, but the devices it affects keep
+// the fleet, the conditions and the desired state they had, as if the
+// working-out were slow. release ends the hold and works in every change
+// held back, as a start works in what a stop left out, and returns the error
+// of doing so. Holds do not nest. Only tests hold; the fleet service never
+// does, and a store that is not held pays one atomic load per working-out.
+func (s *Store) HoldWorkingOut() (release func(context.Context) error) {
+	s.held.Store(true)
+	return func(ctx context.Context) error {
+		s.held.Store(false)
+		return s.catchUp(ctx)
+	}
+}
 
 // workOutDevice works out the device did, inside tx, by the change numbered
 // change, and stores the result.
-func workOutDevice(ctx context.Context, tx *sql.Tx, change int64, did string) error {
+func (s *Store) workOutDevice(ctx context.Context, tx *sql.Tx, change int64, did string) error {
 	devices, err := readDevices(ctx, tx, `WHERE did = ?`, did)
 	if err != nil {
 		return err
 	}
-	return workOutAll(ctx, tx, change, devices)
+	return s.workOutAll(ctx, tx, change, devices)
 }
 
 // workOutDevices works out every device affected reports true for, inside tx,
 // by the change numbered change, and stores the results.
-func workOutDevices(ctx context.Context, tx *sql.Tx, change int64, affected func(Device) bool) error {
+func (s *Store) workOutDevices(ctx context.Context, tx *sql.Tx, change int64, affected func(Device) bool) error {
 	all, err := readDevices(ctx, tx, ``)
 	if err != nil {
 		return err
 	}
-	return workOutAll(ctx, tx, change, slices.DeleteFunc(all, func(d Device) bool { return !affected(d) }))
+	return s.workOutAll(ctx, tx, change, slices.DeleteFunc(all, func(d Device) bool { return !affected(d) }))
 }
 
 // workOutAll works out devices, inside tx, by the change numbered change, and
-// stores the results.
-func workOutAll(ctx context.Context, tx *sql.Tx, change int64, devices []Device) error {
-	if len(devices) == 0 {
+// stores the results; while the working-out is held, it leaves them as they
+// are.
+func (s *Store) workOutAll(ctx context.Context, tx *sql.Tx, change int64, devices []Device) error {
+	if len(devices) == 0 || s.held.Load() {
 		return nil
 	}
 	in, err := readInputs(ctx, tx, devices)
@@ -88,7 +106,7 @@ func (s *Store) defaultReleaseChanged(ctx context.Context, tx *sql.Tx, deviceTyp
 	if err != nil {
 		return err
 	}
-	return workOutDevices(ctx, tx, change, func(d Device) bool { return d.DeviceType == deviceType })
+	return s.workOutDevices(ctx, tx, change, func(d Device) bool { return d.DeviceType == deviceType })
 }
 
 // catchUp works in every change that was written and not worked in, as a

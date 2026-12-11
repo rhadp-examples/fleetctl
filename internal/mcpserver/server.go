@@ -69,6 +69,9 @@ func NewHandler(cfg Config) (http.Handler, error) {
 		// against DNS rebinding would refuse. Every request carries a bearer
 		// credential, checked below, which a rebinding page does not hold.
 		DisableLocalhostProtection: true,
+		// A tool that waits stops when its caller goes away: the context of
+		// its call ends with the HTTP request that carries it.
+		PropagateRequestCancellation: true,
 	})
 	return &authenticated{db: cfg.DB, next: streamable}, nil
 }
@@ -120,7 +123,9 @@ const confirmRequired = "confirm-required"
 // handle is the tool handler of the action: it checks the call's arguments
 // and, for an action that deletes an object, that confirm is true, then
 // sends the action's REST request to api with the caller's Authorization
-// header, and returns the answer as the tool's result.
+// header, and returns the answer as the tool's result. A call of an action
+// that waits for a fleet's members, with wait_seconds and release, returns
+// when they have taken the change in, or when the seconds run out.
 func (a Action) handle(api http.Handler) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args, err := a.checkArguments(req.Params.Arguments)
@@ -134,14 +139,28 @@ func (a Action) handle(api http.Handler) mcp.ToolHandler {
 		if req.Extra != nil {
 			authorization = req.Extra.Header.Get("Authorization")
 		}
-		r, err := a.request(ctx, args, authorization)
+		status, body, err := a.send(ctx, api, args, authorization)
 		if err != nil {
 			return toolError(http.StatusInternalServerError, err.Error(), "internal"), nil
 		}
-		rec := httptest.NewRecorder()
-		api.ServeHTTP(rec, r)
-		return toolResult(rec.Code, rec.Body.Bytes()), nil
+		if seconds, ok := a.waitFor(args); ok && status < http.StatusBadRequest {
+			return waitForFleet(ctx, api, authorization, body, seconds), nil
+		}
+		return toolResult(status, body), nil
 	}
+}
+
+// send sends the action's REST request with args, checked by checkArguments,
+// to api in process, with authorization as its Authorization header, and
+// returns the status and the body of the answer.
+func (a Action) send(ctx context.Context, api http.Handler, args map[string]json.RawMessage, authorization string) (int, []byte, error) {
+	r, err := a.request(ctx, args, authorization)
+	if err != nil {
+		return 0, nil, err
+	}
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, r)
+	return rec.Code, rec.Body.Bytes(), nil
 }
 
 // toolResult turns the REST answer of status and body into a tool result: on

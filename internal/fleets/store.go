@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/txsvc/apikit"
@@ -76,6 +77,10 @@ type Store struct {
 	// removes.
 	mu          sync.RWMutex
 	deleteHooks []DeviceDeleteHook
+
+	// held is set while HoldWorkingOut holds the working-out of desired
+	// state back.
+	held atomic.Bool
 }
 
 // DeviceDeleteHook is told, inside the transaction of a deletion, that the
@@ -199,7 +204,7 @@ func (s *Store) CreateFleet(ctx context.Context, f Fleet) (Fleet, error) {
 			// The transaction is rolled back, and the change number with it.
 			return ErrFleetExists
 		}
-		return workOutDevices(ctx, tx, f.Change, fleetAffects(nil, &f))
+		return s.workOutDevices(ctx, tx, f.Change, fleetAffects(nil, &f))
 	})
 	if err != nil {
 		return Fleet{}, err
@@ -265,7 +270,7 @@ func (s *Store) SetFleet(ctx context.Context, name string, ch FleetChange) (Flee
 			selector, nullString(f.Release), f.UpdateMode, values, f.Change, name); err != nil {
 			return fmt.Errorf("changing fleet %q: %w", name, err)
 		}
-		return workOutDevices(ctx, tx, f.Change, fleetAffects(&before, &f))
+		return s.workOutDevices(ctx, tx, f.Change, fleetAffects(&before, &f))
 	})
 	if err != nil {
 		return Fleet{}, err
@@ -293,7 +298,7 @@ func (s *Store) DeleteFleet(ctx context.Context, name string) error {
 		if err != nil {
 			return err
 		}
-		return workOutDevices(ctx, tx, change, fleetAffects(&before, nil))
+		return s.workOutDevices(ctx, tx, change, fleetAffects(&before, nil))
 	})
 }
 
@@ -517,7 +522,7 @@ func (s *Store) AddDeviceIn(ctx context.Context, tx *sql.Tx, d Device) (Device, 
 		// The caller rolls the transaction back, and the change number with it.
 		return Device{}, ErrDeviceExists
 	}
-	if err := workOutDevice(ctx, tx, change, dev.DID); err != nil {
+	if err := s.workOutDevice(ctx, tx, change, dev.DID); err != nil {
 		return Device{}, err
 	}
 	stored, err := scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, dev.DID))
@@ -700,7 +705,7 @@ func (s *Store) changeDevice(ctx context.Context, did string, change func(tx *sq
 			string(labels), release, mode, d.Change, did); err != nil {
 			return fmt.Errorf("changing device %s: %w", did, err)
 		}
-		if err := workOutDevice(ctx, tx, d.Change, did); err != nil {
+		if err := s.workOutDevice(ctx, tx, d.Change, did); err != nil {
 			return err
 		}
 		d, err = scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, did))

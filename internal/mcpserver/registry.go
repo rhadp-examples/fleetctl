@@ -80,6 +80,10 @@ type Arg struct {
 	// Items is the JSON schema of each object of a KindObjectList argument;
 	// any object when nil.
 	Items map[string]any
+	// Minimum and Maximum, when not nil, are the least and the greatest value
+	// of a KindInteger argument; the schema names them, and a call with a
+	// value outside them is refused.
+	Minimum, Maximum *int64
 }
 
 // Action is one action of the fleet service, described once: the name and
@@ -107,6 +111,12 @@ type Action struct {
 	// type", when its tool deletes only with the argument confirm set to
 	// true; empty for an action that needs no confirmation.
 	Confirms string
+
+	// waitsForRelease is set for the action that changes the fleet its
+	// argument name names: its tool also takes wait_seconds, and a call that
+	// carries wait_seconds and release waits until every member of the fleet
+	// has taken the change in (waitForFleet).
+	waitsForRelease bool
 }
 
 // actions are the actions the MCP server offers a tool for.
@@ -173,18 +183,27 @@ func checkActions(actions []Action, commands []string) error {
 	return errors.Join(errs...)
 }
 
-// arguments are every argument of the action's tool: the action's own, and
-// confirm for an action that deletes only when confirmed.
+// arguments are every argument of the action's tool: the action's own,
+// confirm for an action that deletes only when confirmed, and wait_seconds
+// for an action that can wait for a fleet's members. The tool's own
+// arguments are not sent with the REST request.
 func (a Action) arguments() []Arg {
-	if a.Confirms == "" {
+	if a.Confirms == "" && !a.waitsForRelease {
 		return a.Args
 	}
-	return append(append([]Arg(nil), a.Args...), Arg{
-		Name:        confirmName,
-		Kind:        KindBoolean,
-		Required:    true,
-		Description: "Must be true: the " + a.Confirms + " is deleted only then.",
-	})
+	args := append([]Arg(nil), a.Args...)
+	if a.Confirms != "" {
+		args = append(args, Arg{
+			Name:        confirmName,
+			Kind:        KindBoolean,
+			Required:    true,
+			Description: "Must be true: the " + a.Confirms + " is deleted only then.",
+		})
+	}
+	if a.waitsForRelease {
+		args = append(args, waitSecondsArg)
+	}
+	return args
 }
 
 // Tools returns the tools of the package's own actions, as tools/list answers
@@ -267,7 +286,14 @@ func (a Action) inputSchema() map[string]any {
 func (ar Arg) schema() map[string]any {
 	switch ar.Kind {
 	case KindInteger:
-		return map[string]any{"type": "integer", "description": ar.Description}
+		schema := map[string]any{"type": "integer", "description": ar.Description}
+		if ar.Minimum != nil {
+			schema["minimum"] = *ar.Minimum
+		}
+		if ar.Maximum != nil {
+			schema["maximum"] = *ar.Maximum
+		}
+		return schema
 	case KindStringList:
 		return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": ar.Description}
 	case KindBoolean:
@@ -371,10 +397,11 @@ func (ar Arg) check(value json.RawMessage) error {
 		dec := json.NewDecoder(bytes.NewReader(value))
 		dec.UseNumber()
 		if dec.Decode(&n) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be an integer", ar.Name)}
+			return &argumentError{fmt.Sprintf("argument %q must be an integer%s", ar.Name, ar.bounds())}
 		}
-		if _, err := n.Int64(); err != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be an integer", ar.Name)}
+		i, err := n.Int64()
+		if err != nil || (ar.Minimum != nil && i < *ar.Minimum) || (ar.Maximum != nil && i > *ar.Maximum) {
+			return &argumentError{fmt.Sprintf("argument %q must be an integer%s", ar.Name, ar.bounds())}
 		}
 	case KindStringList:
 		var list []string
@@ -418,6 +445,20 @@ func (ar Arg) check(value json.RawMessage) error {
 		}
 	}
 	return nil
+}
+
+// bounds says, for the refusal of an integer argument, which values the
+// argument's Minimum and Maximum allow; empty when it has neither.
+func (ar Arg) bounds() string {
+	switch {
+	case ar.Minimum != nil && ar.Maximum != nil:
+		return fmt.Sprintf(" from %d to %d", *ar.Minimum, *ar.Maximum)
+	case ar.Minimum != nil:
+		return fmt.Sprintf(" of at least %d", *ar.Minimum)
+	case ar.Maximum != nil:
+		return fmt.Sprintf(" of at most %d", *ar.Maximum)
+	}
+	return ""
 }
 
 // isNull reports whether the JSON value raw is null.
