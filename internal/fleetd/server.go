@@ -17,6 +17,7 @@ import (
 	"github.com/txsvc/apikit"
 	"github.com/txsvc/fleetctl/internal/audit"
 	"github.com/txsvc/fleetctl/internal/catalog"
+	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleets"
 )
 
@@ -39,6 +40,9 @@ type Options struct {
 	// AdminEmail is the admin's email for apikit's first start; else
 	// ADMIN_EMAIL. It is ignored once the database has an admin token.
 	AdminEmail string
+	// Now is the clock enrollment reads, for the creation and the expiry of
+	// enrollment tokens; time.Now when nil.
+	Now func() time.Time
 }
 
 // BootstrapCompleteError is what New returns when apikit's first start made
@@ -57,13 +61,14 @@ func (e *BootstrapCompleteError) Unwrap() error { return apikit.ErrBootstrapComp
 
 // Server is the fleet service on its open database.
 type Server struct {
-	api     *apikit.Server
-	db      *apikit.DB
-	cfg     *apikit.Config
-	audit   *auditRecorder
-	purger  *purger
-	catalog *catalog.Store
-	fleets  *fleets.Store
+	api        *apikit.Server
+	db         *apikit.DB
+	cfg        *apikit.Config
+	audit      *auditRecorder
+	purger     *purger
+	catalog    *catalog.Store
+	fleets     *fleets.Store
+	enrollment *enrollment.Store
 }
 
 // New loads apikit's configuration, opens the database and runs apikit's
@@ -73,7 +78,7 @@ type Server struct {
 // permissions, the probes, an error_type on every error answer, and the
 // audit log: every change an operator makes is recorded, and GET /api/v1/audit
 // lists the entries; the catalog of device types and releases under /api/v1;
-// and the fleets under /api/v1.
+// the fleets under /api/v1; and the enrollment tokens under /api/v1.
 func New(opts Options) (*Server, error) {
 	cfg, err := apikit.LoadConfig()
 	if err != nil {
@@ -93,7 +98,7 @@ func New(opts Options) (*Server, error) {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
 
-	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")))
+	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -101,7 +106,7 @@ func New(opts Options) (*Server, error) {
 	return srv, nil
 }
 
-func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string) (*Server, error) {
+func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time) (*Server, error) {
 	err := apikit.Bootstrap(context.Background(), db, apikit.BootstrapOptions{AdminEmail: adminEmail})
 	if errors.Is(err, apikit.ErrBootstrapComplete) {
 		return nil, &BootstrapCompleteError{TokenFile: tokenFile()}
@@ -131,6 +136,11 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string) (*Server, e
 		return nil, err
 	}
 
+	enroll, err := enrollment.NewStore(db, now)
+	if err != nil {
+		return nil, err
+	}
+
 	api := apikit.NewServer(cfg, check)
 	// The audit middleware runs outside the error-type middleware, which
 	// answers returned errors, so that it sees the status that was sent.
@@ -144,7 +154,11 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string) (*Server, e
 	registerAudit(api.APIGroup(), store)
 	catalog.Register(api.APIGroup(), cat)
 	fleets.Register(api.APIGroup(), fl)
-	return &Server{api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store, purgeInterval), catalog: cat, fleets: fl}, nil
+	enrollment.Register(api.APIGroup(), enroll)
+	return &Server{
+		api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store, purgeInterval),
+		catalog: cat, fleets: fl, enrollment: enroll,
+	}, nil
 }
 
 // Bootstrap runs apikit's first start on the database opts names and returns
@@ -213,6 +227,9 @@ func (s *Server) Catalog() *catalog.Store { return s.catalog }
 // Fleets is the fleet service's fleets, kept in the same database as the
 // catalog.
 func (s *Server) Fleets() *fleets.Store { return s.fleets }
+
+// Enrollment is the fleet service's enrollment: the enrollment tokens.
+func (s *Server) Enrollment() *enrollment.Store { return s.enrollment }
 
 // DB is the fleet service's database.
 func (s *Server) DB() *apikit.DB { return s.db }
