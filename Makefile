@@ -21,9 +21,10 @@ help: ## Show this help
 	@grep -hE '^[a-zA-Z0-9_-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*##"}; {printf "  %-14s %s\n", $$1, $$2}'
 
 .PHONY: build
-build: ## Build bin/fleetd and bin/fleetctl, and the device programs under target/release
+build: ## Build bin/fleetd, bin/fleetctl and bin/devkit, and the device programs under target/release
 	go build -ldflags "$(FLEETD_LDFLAGS)" -o bin/fleetd ./cmd/fleetd
 	go build -ldflags "$(FLEETCTL_LDFLAGS)" -o bin/fleetctl ./cmd/fleetctl
+	go build -o bin/devkit ./cmd/devkit
 	cargo build --workspace --release
 
 # The fleet service's image: `make images NAMESPACE=<namespace>` builds it
@@ -56,6 +57,25 @@ e2e-openshift: ## Run the OpenShift checks in FLEETD_E2E_NAMESPACE (FLEETD_E2E_I
 	go build -ldflags "$(FLEETCTL_LDFLAGS)" -o bin/fleetctl ./cmd/fleetctl
 	FLEETD_E2E_NAMESPACE=$(FLEETD_E2E_NAMESPACE) FLEETD_E2E_FLEETCTL=$(CURDIR)/bin/fleetctl \
 		go test ./test/e2e/ -count=1 -v -timeout 30m
+
+# The device image: `make image DEVICE_TYPE=<type>` builds the four device
+# programs for Linux in a container and, from device/manifests/device.aib.yml,
+# the bootc image of that device type, with Podman as the only tool installed.
+# It prints the image's path, images/<type>-<arch>.qcow2, as the last line of
+# stdout; everything the build prints goes to stderr. devkit refuses a
+# DEVICE_TYPE that is missing or not a name of the catalog.
+.PHONY: image
+image: ## Build the device image images/DEVICE_TYPE-<arch>.qcow2 (DEVICE_TYPE=... required)
+	@go build -o bin/devkit ./cmd/devkit >&2
+	@bin/devkit image --device-type "$(DEVICE_TYPE)"
+
+# The checks that build a device image and boot devices from it in QEMU: they
+# need rootful Podman, QEMU and tens of minutes. `make check` skips them.
+.PHONY: e2e-device
+e2e-device: ## Build the image of DEVICE_TYPE and check devices booted from it (DEVICE_TYPE=... required)
+	$(if $(strip $(DEVICE_TYPE)),,$(error DEVICE_TYPE is not set: make e2e-device DEVICE_TYPE=<device type> builds its image and boots devices from it))
+	$(MAKE) --no-print-directory build
+	FLEETD_E2E_DEVICE_TYPE=$(DEVICE_TYPE) go test ./test/e2e/ -count=1 -v -timeout 60m
 
 .PHONY: check
 check: fmt-check vet test rust-fmt-check rust-clippy rust-test ## Check formatting, lint and run every test, Go then Rust

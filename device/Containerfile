@@ -1,0 +1,44 @@
+# The device programs, built for Linux on the architecture of the build:
+# `devkit image` builds three stages of this file with Podman, from the
+# repository's root, and no Rust toolchain has to be installed for it.
+#
+#   host-programs  device-state and host-agent under /usr/bin, never run: the
+#                  build copies them out, and the manifest adds them to the
+#                  host of the device image
+#   ticker         the image of the demo workload, which QM runs
+#   qm-agent       the image of the QM agent, which QM runs
+#
+# Every stage is on the C library of RHEL 10, the one AutoSD 10 has, so that
+# a program built here runs on the device's host as it runs in its image.
+
+FROM registry.access.redhat.com/ubi10/ubi:latest AS build
+
+# The toolchain the workspace is developed with; it needs at least the
+# rust-version of Cargo.toml.
+ARG RUST_VERSION=1.98.1
+
+RUN dnf install -y gcc make && dnf clean all
+ENV RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    PATH=/opt/cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+    sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release --workspace --locked && \
+    mkdir /out && \
+    cp target/release/device-state target/release/host-agent \
+       target/release/ticker target/release/qm-agent /out/
+
+FROM scratch AS host-programs
+COPY --from=build /out/device-state /out/host-agent /usr/bin/
+
+FROM registry.access.redhat.com/ubi10/ubi-minimal:latest AS ticker
+COPY --from=build /out/ticker /usr/bin/ticker
+ENTRYPOINT ["/usr/bin/ticker"]
+
+FROM registry.access.redhat.com/ubi10/ubi-minimal:latest AS qm-agent
+COPY --from=build /out/qm-agent /usr/bin/qm-agent
+ENTRYPOINT ["/usr/bin/qm-agent"]

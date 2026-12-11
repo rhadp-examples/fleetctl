@@ -209,3 +209,21 @@ and prints one JSON line per test, `{"test": <identifier>, "status":
 all Go tests. `cargo:<crate>:<target>:<test>` is a Rust test, the target
 being `lib`, `bin` or the name of a file under the crate's `tests/`; any
 other identifier is a Go test, `<package>:<Test>[/<subtest>]`.
+
+## The device image
+
+The two helpers under `device/bin/`, `auto-image-builder.sh` and `air`, are
+copied unchanged from
+[github.com/rhadp-examples/autosd-example](https://github.com/rhadp-examples/autosd-example)
+at commit 77bc8fd, where they are `bin/auto-image-builder.sh` and `bin/air`.
+
+## Logging in
+
+The device image is a development image: `root` logs in on the serial
+console and over SSH with the password `password`. The manifest,
+`device/manifests/device.aib.yml`, holds it as the hash `auth.root_password`:
+
+```yaml
+auth:
+  root_password: $6$xoLqEUz0cGGJRx01$H3H/bFm0myJPULNMtbSsOFd/2BnHqHkMD92Sfxd.EKM9hXTWSmELG8cf205l6dktomuTcgKGGtGDgtvHVXSWU.
+```

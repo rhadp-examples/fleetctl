@@ -1,0 +1,15 @@
+# The device-state service of the host: it holds the device's signals, which
+# the host agent reads on its socket. The socket stays on the host; QM is
+# not shown it.
+
+[Unit]
+Description=Device-state service
+
+[Service]
+ExecStart=/usr/bin/device-state serve --socket /run/device-state/device-state.sock
+RuntimeDirectory=device-state
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

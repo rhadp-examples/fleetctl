@@ -1,0 +1,321 @@
+package devkit
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+// What a build reads and writes, relative to the directory devkit runs in,
+// the repository's root.
+const (
+	// manifestPath is the manifest the builder builds the image from.
+	manifestPath = "device/manifests/device.aib.yml"
+	// containerfile builds the device programs and the images of QM;
+	// ignoreFile keeps everything else of the repository out of that build.
+	containerfile = "device/Containerfile"
+	ignoreFile    = "device/Containerfile.containerignore"
+	// defaultBuilder is the image builder, unless builderEnv names another.
+	defaultBuilder = "device/bin/auto-image-builder.sh"
+	builderEnv     = "DEVKIT_BUILDER"
+	// buildDir is where the manifest finds what it takes from the build:
+	// the host's two programs and the device type.
+	buildDir = "device/build"
+	// imagesDir is where the device images are written.
+	imagesDir = "images"
+)
+
+// storageEnv is the variable the builder takes Podman's storage from. Given
+// it, the builder does not ask Podman itself, which it does with jq.
+const storageEnv = "AIB_LOCAL_CONTAINER_STORAGE"
+
+// programImages are the stages of the Containerfile and the images they are
+// built as. The manifest names the last two as QM's container images.
+var programImages = []struct{ stage, image string }{
+	{"host-programs", hostProgramsImage},
+	{"ticker", "localhost/fleet-ticker:latest"},
+	{"qm-agent", "localhost/fleet-qm-agent:latest"},
+}
+
+// hostProgramsImage holds the programs of the host under /usr/bin and is
+// never run: the build copies hostPrograms out of it.
+const hostProgramsImage = "localhost/fleet-host-programs:latest"
+
+var hostPrograms = []string{"device-state", "host-agent"}
+
+// architectures are the names a device image carries for the architectures
+// a build can run on, by Go's names for them.
+var architectures = map[string]string{"arm64": "aarch64", "amd64": "x86_64"}
+
+// ImageOptions are the settings of Image.
+type ImageOptions struct {
+	// DeviceType is the device type the image is built for.
+	DeviceType string
+	// Stderr takes everything the tools of the build print.
+	Stderr io.Writer
+}
+
+// ContainerImage is the name the bootc container image of deviceType has in
+// Podman's storage.
+func ContainerImage(deviceType string) string {
+	return "localhost/fleet-device-" + deviceType + ":latest"
+}
+
+// ImagePath is where the device image of deviceType for arch is written.
+func ImagePath(deviceType, arch string) string {
+	return imagesDir + "/" + deviceType + "-" + arch + ".qcow2"
+}
+
+// Image builds the device image of opts.DeviceType in the working directory
+// and returns its path, images/<type>-<arch>.qcow2. It refuses, before
+// anything runs, a device type that is not a name and a place the build
+// cannot run in; a build that fails leaves no image of that device type
+// behind, an earlier build's included.
+func Image(opts ImageOptions) (string, error) {
+	if err := CheckDeviceType(opts.DeviceType); err != nil {
+		return "", err
+	}
+	if opts.Stderr == nil {
+		opts.Stderr = io.Discard
+	}
+	podman, err := exec.LookPath("podman")
+	if err != nil {
+		return "", failure("missing-tool", "podman is not on PATH: the device image is built with Podman")
+	}
+	if marker := containerMarker(); marker != "" {
+		return "", failure("inside-container",
+			"%s: the image builder starts a privileged container, which it cannot do from inside one", marker)
+	}
+	if err := checkRootfulPodman(podman); err != nil {
+		return "", err
+	}
+	arch, ok := architectures[runtime.GOARCH]
+	if !ok {
+		return "", failure("unsupported-architecture", "no device image is built on %s, only on arm64 and amd64", runtime.GOARCH)
+	}
+
+	b := build{deviceType: opts.DeviceType, podman: podman, image: ImagePath(opts.DeviceType, arch), out: opts.Stderr}
+	if err := b.run(); err != nil {
+		if rmErr := removeImages(opts.DeviceType); rmErr != nil {
+			err = fmt.Errorf("%w; and the images of %s were not deleted: %v", err, opts.DeviceType, rmErr)
+		}
+		return "", failure("build-failed", "%v", err)
+	}
+	return b.image, nil
+}
+
+// containerMarker says what shows that the process runs inside a container,
+// and nothing when nothing does.
+func containerMarker() string {
+	if v := os.Getenv("container"); v != "" {
+		return "the environment has container=" + v
+	}
+	for _, path := range []string{"/run/.containerenv", "/.dockerenv"} {
+		if _, err := os.Stat(path); err == nil {
+			return path + " exists"
+		}
+	}
+	return ""
+}
+
+// checkRootfulPodman refuses a Podman that works through a machine which is
+// not running or not rootful. Whether there is a machine is asked of Podman,
+// not concluded from the operating system: where Podman runs containers on
+// the machine itself, there is none to ask for.
+func checkRootfulPodman(podman string) error {
+	remote, _, err := output(podman, "info", "--format", "{{.Host.ServiceIsRemote}}")
+	if err == nil && remote != "true" {
+		return nil
+	}
+	const start = "start one with `podman machine init --rootful` and `podman machine start`"
+	state, stderr, err := output(podman, "machine", "inspect", "--format", "{{.State}} {{.Rootful}}")
+	if err != nil {
+		return failure("no-rootful-podman", "no Podman machine answers (%s): %s", firstLine(stderr, err.Error()), start)
+	}
+	switch fields := strings.Fields(state); {
+	case len(fields) != 2:
+		return failure("no-rootful-podman", "podman machine inspect names no machine: %s", start)
+	case fields[0] != "running":
+		return failure("no-rootful-podman", "the Podman machine is %s, not running: start it with `podman machine start`", fields[0])
+	case fields[1] != "true":
+		return failure("no-rootful-podman",
+			"the Podman machine is not rootful: stop it, run `podman machine set --rootful` and start it again")
+	}
+	return nil
+}
+
+// output runs name with args and returns what it printed on stdout and on
+// stderr, without the space around it.
+func output(name string, args ...string) (stdout, stderr string, err error) {
+	cmd := exec.Command(name, args...)
+	var out, errOut bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errOut
+	err = cmd.Run()
+	return strings.TrimSpace(out.String()), strings.TrimSpace(errOut.String()), err
+}
+
+// firstLine is the first line of s, or otherwise when s is empty.
+func firstLine(s, otherwise string) string {
+	line, _, _ := strings.Cut(s, "\n")
+	if line = strings.TrimSpace(line); line != "" {
+		return line
+	}
+	return otherwise
+}
+
+// build is one build of a device image.
+type build struct {
+	deviceType string
+	// podman is the path of Podman.
+	podman string
+	// image is the path the device image is written to.
+	image string
+	// out takes what the tools print.
+	out io.Writer
+}
+
+// run builds the programs and then the image. Every tool prints to b.out.
+func (b *build) run() error {
+	if err := b.buildPrograms(); err != nil {
+		return err
+	}
+	// The manifest cannot read a variable, so the device type reaches the
+	// image as a file the manifest adds.
+	if err := os.WriteFile(filepath.Join(buildDir, "device-type"), []byte(b.deviceType+"\n"), 0o644); err != nil {
+		return fmt.Errorf("write the device type: %v", err)
+	}
+	if err := b.buildImage(); err != nil {
+		return err
+	}
+	return b.label()
+}
+
+// exec runs name with args in env (the process's own when nil), with its
+// stdout and stderr going to b.out.
+func (b *build) exec(env []string, name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	cmd.Env = env
+	cmd.Stdout = b.out
+	cmd.Stderr = b.out
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%s %s: %v", filepath.Base(name), strings.Join(args, " "), err)
+	}
+	return nil
+}
+
+// buildPrograms builds the four device programs for Linux on the build's
+// architecture, leaves ticker and the QM agent as images in Podman's storage
+// and the host's two programs under buildDir.
+func (b *build) buildPrograms() error {
+	for _, p := range programImages {
+		err := b.exec(nil, b.podman, "build", "--file", containerfile, "--ignorefile", ignoreFile,
+			"--target", p.stage, "--tag", p.image, ".")
+		if err != nil {
+			return err
+		}
+	}
+
+	if err := os.MkdirAll(buildDir, 0o755); err != nil {
+		return fmt.Errorf("create %s: %v", buildDir, err)
+	}
+	// The image holds no command; the one named here is never started.
+	id, stderr, err := output(b.podman, "create", hostProgramsImage, "/usr/bin/"+hostPrograms[0])
+	if err != nil || id == "" {
+		return fmt.Errorf("podman create %s: %s", hostProgramsImage, firstLine(stderr, fmt.Sprint(err)))
+	}
+	defer func() {
+		_, _, _ = output(b.podman, "rm", "--force", id)
+	}()
+	for _, program := range hostPrograms {
+		dest := filepath.Join(buildDir, program)
+		if err := b.exec(nil, b.podman, "cp", id+":/usr/bin/"+program, dest); err != nil {
+			return err
+		}
+		if err := os.Chmod(dest, 0o755); err != nil {
+			return fmt.Errorf("%s was not copied out of %s: %v", program, hostProgramsImage, err)
+		}
+	}
+	return nil
+}
+
+// buildImage calls the builder: once for the container its disk step runs
+// in, which is built only when it is missing, and once for the manifest,
+// which it builds as a bootc container image in Podman's storage and as the
+// disk image from that.
+func (b *build) buildImage() error {
+	builder := os.Getenv(builderEnv)
+	if builder == "" {
+		builder = defaultBuilder
+	}
+	env := os.Environ()
+	if os.Getenv(storageEnv) == "" {
+		root, stderr, err := output(b.podman, "info", "--format", "{{.Store.GraphRoot}}")
+		if err != nil || root == "" {
+			return fmt.Errorf("podman info names no container storage: %s", firstLine(stderr, fmt.Sprint(err)))
+		}
+		env = append(env, storageEnv+"="+root)
+	}
+	if err := os.MkdirAll(imagesDir, 0o755); err != nil {
+		return fmt.Errorf("create %s: %v", imagesDir, err)
+	}
+	if err := b.exec(env, builder, "build-builder", "--if-needed"); err != nil {
+		return err
+	}
+	err := b.exec(env, builder, "build", "--target", "qemu", manifestPath, ContainerImage(b.deviceType), b.image)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(b.image); err != nil {
+		return fmt.Errorf("the builder wrote no %s", b.image)
+	}
+	return nil
+}
+
+// label puts the device type on the container image as the label
+// device.type. No key of the manifest sets a label, so the image is built
+// once more from itself, which changes nothing else in it.
+func (b *build) label() error {
+	dir, err := os.MkdirTemp("", "devkit-label-")
+	if err != nil {
+		return fmt.Errorf("create a build context: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	image := ContainerImage(b.deviceType)
+	if err := os.WriteFile(filepath.Join(dir, "Containerfile"), []byte("FROM "+image+"\n"), 0o644); err != nil {
+		return fmt.Errorf("write a Containerfile: %v", err)
+	}
+	return b.exec(nil, b.podman, "build", "--pull=never", "--label", "device.type="+b.deviceType, "--tag", image, dir)
+}
+
+// removeImages deletes every image of deviceType under imagesDir, whatever
+// its architecture, and no image of a device type whose name starts with
+// this one's.
+func removeImages(deviceType string) error {
+	entries, err := os.ReadDir(imagesDir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		rest, ok := strings.CutPrefix(e.Name(), deviceType+"-")
+		if !ok {
+			continue
+		}
+		for _, arch := range architectures {
+			if strings.HasPrefix(rest, arch+".") {
+				if err := os.Remove(filepath.Join(imagesDir, e.Name())); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}

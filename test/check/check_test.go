@@ -27,6 +27,10 @@ const cargoTimeout = 5 * time.Minute
 // what a nested make does.
 var makeSettings = []string{"MAKEFLAGS", "MAKELEVEL", "MFLAGS", "MAKEOVERRIDES"}
 
+// deviceSettings are the variables the device checks read, which a test of
+// them sets itself.
+var deviceSettings = []string{"DEVICE_TYPE", "FLEETD_E2E_DEVICE_TYPE"}
+
 // The Rust checks of `make check`, in the order they run.
 var rustChecks = []string{
 	"cargo fmt --all --check",
@@ -127,7 +131,7 @@ func TestBuildBuildsTheGoProgramsAndTheRustWorkspace(t *testing.T) {
 	if exit != 0 {
 		t.Fatalf("make -n build: exit %d: %s", exit, stderr)
 	}
-	for _, cmd := range []string{"-o bin/fleetd ./cmd/fleetd", "-o bin/fleetctl ./cmd/fleetctl", "cargo build --workspace --release"} {
+	for _, cmd := range []string{"-o bin/fleetd ./cmd/fleetd", "-o bin/fleetctl ./cmd/fleetctl", "-o bin/devkit ./cmd/devkit", "cargo build --workspace --release"} {
 		if !strings.Contains(out, cmd) {
 			t.Errorf("make -n build does not name `%s`:\n%s", cmd, out)
 		}
@@ -166,6 +170,60 @@ func TestBuildBuildsTheGoProgramsAndTheRustWorkspace(t *testing.T) {
 			t.Errorf("the workspace builds no program %s; it builds %v", want, bins)
 		}
 	}
+}
+
+// deviceChecks is the command of `make e2e-device` that builds a device image
+// and boots devices from it.
+const deviceChecks = "go test ./test/e2e/ -count=1 -v -timeout 60m"
+
+func TestDeviceChecksRunOnlyWhenAskedForWithADeviceType(t *testing.T) {
+	env := testutil.MakeEnv(append(deviceSettings, makeSettings...))
+
+	t.Run("make e2e-device builds, then runs the device checks for the device type", func(t *testing.T) {
+		out, stderr, exit := testutil.RunMake(t, env, dryRunTimeout, "-n", "e2e-device", "DEVICE_TYPE=demo-a")
+		if exit != 0 {
+			t.Fatalf("make -n e2e-device: exit %d: %s", exit, stderr)
+		}
+		run := -1
+		for _, line := range strings.Split(out, "\n") {
+			if strings.Contains(line, deviceChecks) && strings.Contains(line, "FLEETD_E2E_DEVICE_TYPE=demo-a") {
+				run = strings.Index(out, line)
+			}
+		}
+		if run < 0 {
+			t.Fatalf("make -n e2e-device does not run `FLEETD_E2E_DEVICE_TYPE=demo-a %s`:\n%s", deviceChecks, out)
+		}
+		for _, built := range []string{"-o bin/fleetd ./cmd/fleetd", "-o bin/fleetctl ./cmd/fleetctl", "-o bin/devkit ./cmd/devkit"} {
+			if at := strings.Index(out, built); at < 0 || at > run {
+				t.Errorf("make -n e2e-device does not build `%s` before the checks:\n%s", built, out)
+			}
+		}
+	})
+
+	t.Run("make e2e-device without a device type runs nothing", func(t *testing.T) {
+		out, stderr, exit := testutil.RunMake(t, env, dryRunTimeout, "-n", "e2e-device")
+		if exit == 0 {
+			t.Fatalf("make -n e2e-device without DEVICE_TYPE: exit 0, want non-zero:\n%s", out)
+		}
+		if !strings.Contains(stderr, "DEVICE_TYPE") {
+			t.Errorf("stderr does not name DEVICE_TYPE: %s", stderr)
+		}
+		if strings.Contains(out, "go test") || strings.Contains(out, "go build") {
+			t.Errorf("make -n e2e-device without DEVICE_TYPE lists commands:\n%s", out)
+		}
+	})
+
+	t.Run("make check does not run the device checks", func(t *testing.T) {
+		out, stderr, exit := testutil.RunMake(t, env, dryRunTimeout, "-n", "check", "DEVICE_TYPE=demo-a")
+		if exit != 0 {
+			t.Fatalf("make -n check: exit %d: %s", exit, stderr)
+		}
+		for _, name := range []string{"FLEETD_E2E_DEVICE_TYPE", "e2e-device", "-timeout 60m", "devkit"} {
+			if strings.Contains(out, name) {
+				t.Errorf("make -n check names `%s`:\n%s", name, out)
+			}
+		}
+	})
 }
 
 // devicePrograms are the programs of the Rust workspace that `make build`
