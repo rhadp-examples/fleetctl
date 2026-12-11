@@ -1,0 +1,226 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+	"github.com/spf13/cobra"
+	"github.com/txsvc/apikit"
+)
+
+// tokenPrefix is the token prefix fleetctl is linked with (the Makefile's
+// FLEETCTL_LDFLAGS). apikit resolves the endpoint and the credential under it;
+// the client resolves the CA file under the same names.
+const tokenPrefix = "fleetctl"
+
+// requestTimeout bounds a request whose context has no deadline.
+const requestTimeout = 30 * time.Second
+
+// Client sends the requests of fleetctl's own commands to the fleet service.
+// Unlike apikit's client it keeps the error_type of the fleet service's error
+// answers. It takes the endpoint URL and the credential apikit resolved for the
+// command, and trusts the CA file apikit's settings name.
+type Client struct {
+	endpointURL string
+	apiKey      string
+	httpClient  *http.Client
+}
+
+// APIError is an error answer of the fleet service: its HTTP status, message
+// and error_type as the service sent them. apikit's error printer prints all
+// three, and apikit's exit code for it is 1.
+type APIError struct {
+	Code      int
+	Message   string
+	ErrorType string
+}
+
+func (e *APIError) Error() string { return e.Message }
+
+// ErrorCode returns the HTTP status of the answer.
+func (e *APIError) ErrorCode() int { return e.Code }
+
+// ErrorMessage returns the message of the answer.
+func (e *APIError) ErrorMessage() string { return e.Message }
+
+// ErrorErrorType returns the error_type of the answer.
+func (e *APIError) ErrorErrorType() string { return e.ErrorType }
+
+// ClientFromCmd returns the client for cmd. The endpoint URL and the credential
+// are those apikit's root command resolved for cmd, and its refusals are
+// apikit's; the CA file is --ca-file, else FLEETCTL_CA_FILE, else ca_file of
+// config.toml, trusted in addition to the system's authorities.
+func ClientFromCmd(cmd *cobra.Command) (*Client, error) {
+	ac, err := apikit.CLIClientFromCmd(cmd)
+	if err != nil {
+		return nil, err
+	}
+	caFile, err := resolveCAFile(cmd)
+	if err != nil {
+		return nil, err
+	}
+	httpClient, err := trustingHTTPClient(ac.EndpointURL(), caFile)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{endpointURL: ac.EndpointURL(), apiKey: ac.APIKey(), httpClient: httpClient}, nil
+}
+
+// Do sends one request to path below /api/v1 of the fleet service, with query
+// and, unless body is nil, body as JSON, and returns the decoded answer. An
+// error answer is an *APIError. A request that gets no answer fails with
+// apikit's client error, code 2.
+func (c *Client) Do(ctx context.Context, method, path string, query url.Values, body any) (any, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, requestTimeout)
+		defer cancel()
+	}
+
+	u := strings.TrimRight(c.endpointURL, "/") + "/api/v1" + path
+	if len(query) > 0 {
+		u += "?" + query.Encode()
+	}
+	var bodyReader io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return nil, apikit.NewCLIError(2, fmt.Sprintf("failed to marshal request: %v", err))
+		}
+		bodyReader = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, bodyReader)
+	if err != nil {
+		return nil, apikit.NewCLIError(2, err.Error())
+	}
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, c.transportError(err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, apikit.NewCLIError(2, err.Error())
+	}
+
+	if resp.StatusCode >= 400 {
+		return nil, decodeAPIError(resp.StatusCode, data)
+	}
+	var result any
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &result); err != nil {
+			return nil, apikit.NewCLIError(2, fmt.Sprintf("failed to decode response: %v", err))
+		}
+	}
+	return result, nil
+}
+
+// decodeAPIError turns an error answer into an *APIError: the envelope's code,
+// message and error_type when the body is one, else the status and its text.
+func decodeAPIError(status int, body []byte) *APIError {
+	var env struct {
+		Error struct {
+			Code      int    `json:"code"`
+			Message   string `json:"message"`
+			ErrorType string `json:"error_type"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &env) == nil && env.Error.Code != 0 {
+		return &APIError{Code: env.Error.Code, Message: env.Error.Message, ErrorType: env.Error.ErrorType}
+	}
+	return &APIError{Code: status, Message: http.StatusText(status)}
+}
+
+// transportError is the error of a request that got no answer, worded as
+// apikit's client words it.
+func (c *Client) transportError(err error) error {
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		reason := certErr.Error()
+		if certErr.Err != nil {
+			reason = certErr.Err.Error()
+		}
+		return apikit.NewCLIError(2, fmt.Sprintf("server certificate is not trusted: %s: %s", c.endpointURL, reason))
+	}
+	return apikit.NewCLIError(2, err.Error())
+}
+
+// resolveCAFile returns the CA file setting as apikit resolves it: the flag
+// --ca-file when given and non-empty, else FLEETCTL_CA_FILE, else ca_file of
+// config.toml in FLEETCTL_CONFIG_DIR or $HOME/.fleetctl; "" when none is set.
+func resolveCAFile(cmd *cobra.Command) (string, error) {
+	if f := cmd.Flags().Lookup("ca-file"); f != nil && f.Changed && f.Value.String() != "" {
+		return f.Value.String(), nil
+	}
+	prefix := strings.ToUpper(tokenPrefix)
+	if v := os.Getenv(prefix + "_CA_FILE"); v != "" {
+		return v, nil
+	}
+	dir := os.Getenv(prefix + "_CONFIG_DIR")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot determine home directory: %w", err)
+		}
+		dir = filepath.Join(home, "."+tokenPrefix)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "config.toml"))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read config file: %w", err)
+	}
+	var cfg struct {
+		CAFile string `toml:"ca_file"`
+	}
+	if _, err := toml.Decode(os.ExpandEnv(string(data)), &cfg); err != nil {
+		return "", fmt.Errorf("config file is unparseable: %w", err)
+	}
+	return cfg.CAFile, nil
+}
+
+// trustingHTTPClient returns the HTTP client for endpointURL: one that trusts
+// the system's authorities and, for an https endpoint with a CA file, the
+// file's certificates too.
+func trustingHTTPClient(endpointURL, caFile string) (*http.Client, error) {
+	if caFile == "" || !strings.HasPrefix(strings.ToLower(endpointURL), "https://") {
+		return &http.Client{}, nil
+	}
+	data, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read CA file %s: %w", caFile, err)
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(data) {
+		return nil, fmt.Errorf("CA file %s contains no PEM certificate", caFile)
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{}
+	}
+	transport.TLSClientConfig.RootCAs = pool
+	return &http.Client{Transport: transport}, nil
+}

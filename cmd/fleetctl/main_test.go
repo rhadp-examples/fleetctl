@@ -1,0 +1,598 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fleetctlLDFlags mirror the Makefile's FLEETCTL_LDFLAGS: FLEETCTL_* and
+// ~/.fleetctl hold only in a binary linked with the token prefix fleetctl.
+const fleetctlLDFlags = "-X github.com/txsvc/apikit/internal/cli.TokenPrefix=fleetctl" +
+	" -X github.com/txsvc/apikit/internal/cli.Version=test" +
+	" -X github.com/txsvc/apikit/internal/cli.Build=test"
+
+// fleetctlBin is the fleetctl binary TestMain builds once for every test.
+var fleetctlBin string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "fleetctl-test-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "create build directory:", err)
+		os.Exit(1)
+	}
+	fleetctlBin = filepath.Join(dir, "fleetctl")
+	build := exec.Command(goTool(), "build", "-ldflags", fleetctlLDFlags, "-o", fleetctlBin, ".")
+	build.Stdout = os.Stderr
+	build.Stderr = os.Stderr
+	if err := build.Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "build fleetctl:", err)
+		os.RemoveAll(dir)
+		os.Exit(1)
+	}
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+// goTool returns the go command of the toolchain running the tests.
+func goTool() string {
+	p := filepath.Join(runtime.GOROOT(), "bin", "go")
+	if _, err := os.Stat(p); err == nil {
+		return p
+	}
+	return "go"
+}
+
+// runTimeout bounds one run of fleetctl; a run that waits for input or hangs
+// is killed and fails the test.
+const runTimeout = 60 * time.Second
+
+// runFleetctl runs the built fleetctl with args, stdin closed and HOME set to a
+// fresh temporary directory, and returns its stdout, stderr and exit code. The
+// caller's environment reaches it without any FLEETCTL_ setting and without
+// apikit's unprefixed ENDPOINT_URL and API_KEY; env is added last, so an entry
+// of env (HOME included) wins.
+func runFleetctl(t *testing.T, env []string, args ...string) (stdout, stderr string, exit int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, fleetctlBin, args...)
+	cmd.Env = append(baseEnv(t.TempDir()), env...)
+	cmd.Stdin = nil
+	var out, errOut bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errOut
+
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("fleetctl %v did not return within %s; stderr: %s", args, runTimeout, errOut.String())
+	}
+	exit = 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("run fleetctl %v: %v", args, err)
+		}
+		exit = exitErr.ExitCode()
+	}
+	return out.String(), errOut.String(), exit
+}
+
+// baseEnv is the test process's environment without the settings fleetctl
+// reads, with HOME set to home.
+func baseEnv(home string) []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		switch {
+		case strings.HasPrefix(name, "FLEETCTL_"),
+			name == "HOME", name == "ENDPOINT_URL", name == "API_KEY", name == "USER_ID":
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "HOME="+home)
+}
+
+// decodeOneJSON parses stdout as exactly one JSON value into v, and fails the
+// test when stdout holds anything else.
+func decodeOneJSON(t *testing.T, stdout string, v any) {
+	t.Helper()
+	dec := json.NewDecoder(strings.NewReader(stdout))
+	if err := dec.Decode(v); err != nil {
+		t.Fatalf("stdout is not JSON: %v\nstdout: %q", err, stdout)
+	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
+		t.Fatalf("stdout holds more than one JSON value: %q", stdout)
+	}
+}
+
+// errorEnvelope is fleetctl's and the fleet service's error answer.
+type errorEnvelope struct {
+	Error *struct {
+		Code      int    `json:"code"`
+		Message   string `json:"message"`
+		ErrorType string `json:"error_type"`
+	} `json:"error"`
+}
+
+// testCA is a certificate authority made for one test.
+type testCA struct {
+	cert    *x509.Certificate
+	key     *ecdsa.PrivateKey
+	pemFile string
+}
+
+// newTestCA makes a CA and writes its certificate as a PEM file.
+func newTestCA(t *testing.T) *testCA {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "fleetctl test CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create CA certificate: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse CA certificate: %v", err)
+	}
+	pemFile := filepath.Join(t.TempDir(), "ca.crt")
+	data := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := os.WriteFile(pemFile, data, 0o600); err != nil {
+		t.Fatalf("write CA file: %v", err)
+	}
+	return &testCA{cert: cert, key: key, pemFile: pemFile}
+}
+
+// serverCert issues a certificate for 127.0.0.1 and localhost signed by ca.
+func (ca *testCA) serverCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate server key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
+	if err != nil {
+		t.Fatalf("create server certificate: %v", err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+// startTLSServer starts handler over HTTPS under a certificate signed by ca,
+// on a free loopback port, until the test ends.
+func startTLSServer(t *testing.T, ca *testCA, handler http.Handler) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{ca.serverCert(t)}}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// closedPortURL returns an https URL on a loopback port nothing listens on.
+func closedPortURL(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	return "https://" + addr
+}
+
+// testAPIKey is the credential the fake fleet service accepts.
+const testAPIKey = "fleetctl_key_secret"
+
+// testCAPEM is what the fake fleet service answers on GET /api/v1/ca.
+const testCAPEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+
+// fakeService stands in for the fleet service: it answers the requests of
+// fleetctl's commands, checks the bearer token and records what it received.
+type fakeService struct {
+	mu       sync.Mutex
+	requests []*http.Request
+	// refuse, when its status is set, is the error every request is answered with.
+	refuseStatus int
+	refuseType   string
+}
+
+func (f *fakeService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.requests = append(f.requests, r.Clone(context.Background()))
+	refuseStatus, refuseType := f.refuseStatus, f.refuseType
+	f.mu.Unlock()
+
+	if refuseStatus != 0 {
+		writeError(w, refuseStatus, "refused by the test server", refuseType)
+		return
+	}
+	if r.Header.Get("Authorization") != "Bearer "+testAPIKey {
+		writeError(w, http.StatusUnauthorized, "invalid credential", "unauthenticated")
+		return
+	}
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/ca":
+		writeJSON(w, http.StatusOK, map[string]any{
+			"certificates": []map[string]string{{"pem": testCAPEM, "not_after": "2036-12-11T00:00:00Z"}},
+			"replacing":    false,
+		})
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/audit":
+		if since := r.URL.Query().Get("since"); since != "" {
+			if _, err := time.Parse(time.RFC3339, since); err != nil {
+				writeError(w, http.StatusBadRequest, "since is not an RFC 3339 time", "invalid-request")
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/users":
+		writeJSON(w, http.StatusCreated, map[string]any{"id": "u-1", "username": "agent", "provider": "local"})
+	default:
+		writeError(w, http.StatusNotFound, "not found", "not-found")
+	}
+}
+
+// received returns the requests the fake service got so far.
+func (f *fakeService) received() []*http.Request {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*http.Request(nil), f.requests...)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, message, errorType string) {
+	writeJSON(w, status, map[string]any{"error": map[string]any{
+		"code": status, "message": message, "error_type": errorType,
+	}})
+}
+
+// startFakeService starts a fake fleet service over HTTPS under a fresh test CA.
+func startFakeService(t *testing.T) (*fakeService, *httptest.Server, *testCA) {
+	t.Helper()
+	ca := newTestCA(t)
+	svc := &fakeService{}
+	return svc, startTLSServer(t, ca, svc), ca
+}
+
+// connFlags are the flags that point fleetctl at srv with the test credential.
+func connFlags(srv *httptest.Server, ca *testCA) []string {
+	return []string{"--endpoint-url", srv.URL, "--api-key", testAPIKey, "--ca-file", ca.pemFile}
+}
+
+func TestRootHelpJSONListsApikitCommandsAndOwnWithoutOrgs(t *testing.T) {
+	stdout, stderr, exit := runFleetctl(t, nil, "--help", "--json")
+	if exit != 0 {
+		t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
+	}
+	var tree struct {
+		Name     string `json:"name"`
+		Commands []struct {
+			Name string `json:"name"`
+		} `json:"commands"`
+	}
+	decodeOneJSON(t, stdout, &tree)
+	if tree.Name != "fleetctl" {
+		t.Errorf("name = %q, want fleetctl", tree.Name)
+	}
+
+	top := map[string]bool{}
+	leaves := map[string]bool{}
+	for _, c := range tree.Commands {
+		leaves[c.Name] = true
+		words := strings.Fields(c.Name)
+		if len(words) >= 2 {
+			top[words[1]] = true
+		}
+	}
+	for _, want := range []string{"login", "user", "keys", "tokens", "admin", "version", "ca", "audit"} {
+		if !top[want] {
+			t.Errorf("command %q missing; commands: %v", want, keys(top))
+		}
+	}
+	if top["orgs"] {
+		t.Errorf("command orgs is offered; commands: %v", keys(top))
+	}
+	for _, want := range []string{"fleetctl ca show", "fleetctl audit list"} {
+		if !leaves[want] {
+			t.Errorf("command %q missing", want)
+		}
+	}
+}
+
+func keys(m map[string]bool) []string {
+	var out []string
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+func TestHelpJSONDescribesOneCommandWithItsFlags(t *testing.T) {
+	tests := []struct {
+		args      []string
+		name      string
+		wantFlags []string
+	}{
+		{[]string{"audit", "list"}, "fleetctl audit list", []string{"--since", "--user", "--resource", "--limit", "--cursor"}},
+		{[]string{"ca", "show"}, "fleetctl ca show", []string{"--endpoint-url", "--api-key", "--ca-file"}},
+		{[]string{"admin", "tokens", "create"}, "fleetctl admin tokens create", []string{"--name", "--permissions", "--expires"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stdout, stderr, exit := runFleetctl(t, nil, append(tt.args, "--help", "--json")...)
+			if exit != 0 {
+				t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
+			}
+			var entry struct {
+				Name   string  `json:"name"`
+				Method *string `json:"method"`
+				Path   *string `json:"path"`
+				Flags  []struct {
+					Name string `json:"name"`
+				} `json:"flags"`
+			}
+			decodeOneJSON(t, stdout, &entry)
+			if entry.Name != tt.name {
+				t.Errorf("name = %q, want %q", entry.Name, tt.name)
+			}
+			if entry.Method == nil || entry.Path == nil {
+				t.Errorf("method or path missing: %s", stdout)
+			}
+			named := map[string]bool{}
+			for _, f := range entry.Flags {
+				named[f.Name] = true
+			}
+			for _, f := range tt.wantFlags {
+				if !named[f] {
+					t.Errorf("flag %s not named; stdout: %s", f, stdout)
+				}
+			}
+		})
+	}
+}
+
+func TestSettingsComeFromFlagsEnvironmentOrConfigFile(t *testing.T) {
+	svc, srv, ca := startFakeService(t)
+
+	configHome := func(t *testing.T, endpoint, apiKey, caFile string) string {
+		home := t.TempDir()
+		dir := filepath.Join(home, ".fleetctl")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfg := fmt.Sprintf("endpoint_url = %q\nuser_id = \"\"\napi_key = %q\nca_file = %q\n", endpoint, apiKey, caFile)
+		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return home
+	}
+
+	tests := []struct {
+		name string
+		env  func(t *testing.T) []string
+		args []string
+	}{
+		{
+			name: "flags",
+			env:  func(t *testing.T) []string { return nil },
+			args: connFlags(srv, ca),
+		},
+		{
+			name: "environment",
+			env: func(t *testing.T) []string {
+				return []string{
+					"FLEETCTL_ENDPOINT_URL=" + srv.URL,
+					"FLEETCTL_API_KEY=" + testAPIKey,
+					"FLEETCTL_CA_FILE=" + ca.pemFile,
+				}
+			},
+		},
+		{
+			name: "config file",
+			env: func(t *testing.T) []string {
+				return []string{"HOME=" + configHome(t, srv.URL, testAPIKey, ca.pemFile)}
+			},
+		},
+		{
+			name: "flags win over environment",
+			env: func(t *testing.T) []string {
+				other := newTestCA(t)
+				return []string{
+					"FLEETCTL_ENDPOINT_URL=" + closedPortURL(t),
+					"FLEETCTL_API_KEY=wrong",
+					"FLEETCTL_CA_FILE=" + other.pemFile,
+				}
+			},
+			args: connFlags(srv, ca),
+		},
+		{
+			name: "environment wins over config file",
+			env: func(t *testing.T) []string {
+				other := newTestCA(t)
+				return []string{
+					"HOME=" + configHome(t, closedPortURL(t), "wrong", other.pemFile),
+					"FLEETCTL_ENDPOINT_URL=" + srv.URL,
+					"FLEETCTL_API_KEY=" + testAPIKey,
+					"FLEETCTL_CA_FILE=" + ca.pemFile,
+				}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := len(svc.received())
+			stdout, stderr, exit := runFleetctl(t, tt.env(t), append([]string{"ca", "show"}, tt.args...)...)
+			if exit != 0 {
+				t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
+			}
+			var got struct {
+				Certificates []struct {
+					PEM string `json:"pem"`
+				} `json:"certificates"`
+			}
+			decodeOneJSON(t, stdout, &got)
+			if len(got.Certificates) != 1 || got.Certificates[0].PEM != testCAPEM {
+				t.Errorf("stdout = %s, want the fleet service's CA certificate", stdout)
+			}
+			reqs := svc.received()[before:]
+			if len(reqs) != 1 {
+				t.Fatalf("fleet service got %d requests, want 1", len(reqs))
+			}
+			if auth := reqs[0].Header.Get("Authorization"); auth != "Bearer "+testAPIKey {
+				t.Errorf("Authorization = %q, want the test credential", auth)
+			}
+		})
+	}
+}
+
+func TestStdoutIsOneJSONValueAndStdinIsNeverRead(t *testing.T) {
+	_, srv, ca := startFakeService(t)
+	wrongKey := []string{"--endpoint-url", srv.URL, "--api-key", "wrong", "--ca-file", ca.pemFile}
+
+	tests := []struct {
+		name     string
+		args     []string
+		wantExit int
+	}{
+		{"ca show ok", append([]string{"ca", "show"}, connFlags(srv, ca)...), 0},
+		{"audit list ok", append([]string{"audit", "list"}, connFlags(srv, ca)...), 0},
+		{"ca show refused with 401", append([]string{"ca", "show"}, wrongKey...), 1},
+		{"audit list with an unparsable since", append([]string{"audit", "list", "--since", "yesterday"}, connFlags(srv, ca)...), 1},
+		{"admin users create ok", append([]string{"admin", "users", "create", "--username", "agent", "--email", "agent@example.com"}, connFlags(srv, ca)...), 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stdout, stderr, exit := runFleetctl(t, nil, tt.args...)
+			if exit != tt.wantExit {
+				t.Errorf("exit = %d, want %d; stdout: %s stderr: %s", exit, tt.wantExit, stdout, stderr)
+			}
+			var v any
+			decodeOneJSON(t, stdout, &v)
+		})
+	}
+}
+
+func TestServerRefusalIsPrintedAndExitsOne(t *testing.T) {
+	refusals := []struct {
+		status    int
+		errorType string
+	}{
+		{http.StatusUnauthorized, "unauthenticated"},
+		{http.StatusForbidden, "forbidden"},
+		{http.StatusServiceUnavailable, "unavailable"},
+	}
+	commands := [][]string{{"audit", "list"}, {"ca", "show"}}
+
+	for _, r := range refusals {
+		for _, command := range commands {
+			t.Run(fmt.Sprintf("%s %d", strings.Join(command, " "), r.status), func(t *testing.T) {
+				svc, srv, ca := startFakeService(t)
+				svc.refuseStatus, svc.refuseType = r.status, r.errorType
+
+				stdout, stderr, exit := runFleetctl(t, nil, append(command, connFlags(srv, ca)...)...)
+				if exit != 1 {
+					t.Errorf("exit = %d, want 1; stderr: %s", exit, stderr)
+				}
+				var env errorEnvelope
+				decodeOneJSON(t, stdout, &env)
+				if env.Error == nil {
+					t.Fatalf("stdout is not an error envelope: %s", stdout)
+				}
+				if env.Error.Code != r.status || env.Error.ErrorType != r.errorType {
+					t.Errorf("error = {code %d, error_type %q}, want {code %d, error_type %q}",
+						env.Error.Code, env.Error.ErrorType, r.status, r.errorType)
+				}
+				if env.Error.Message != "refused by the test server" {
+					t.Errorf("message = %q, want the server's", env.Error.Message)
+				}
+			})
+		}
+	}
+}
+
+func TestAuditListSendsOnlyTheFiltersGiven(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want url.Values
+	}{
+		{"no filter", nil, url.Values{}},
+		{"user and limit", []string{"--user", "u-1", "--limit", "5"}, url.Values{"user": {"u-1"}, "limit": {"5"}}},
+		{"every filter", []string{
+			"--since", "2026-12-01T00:00:00Z", "--user", "u-1", "--resource", "users/u-1",
+			"--limit", "10", "--cursor", "abc",
+		}, url.Values{
+			"since": {"2026-12-01T00:00:00Z"}, "user": {"u-1"}, "resource": {"users/u-1"},
+			"limit": {"10"}, "cursor": {"abc"},
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc, srv, ca := startFakeService(t)
+			args := append(append([]string{"audit", "list"}, tt.args...), connFlags(srv, ca)...)
+			stdout, stderr, exit := runFleetctl(t, nil, args...)
+			if exit != 0 {
+				t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
+			}
+			reqs := svc.received()
+			if len(reqs) != 1 {
+				t.Fatalf("fleet service got %d requests, want 1", len(reqs))
+			}
+			if got := reqs[0].URL.Query(); got.Encode() != tt.want.Encode() {
+				t.Errorf("query = %q, want %q", got.Encode(), tt.want.Encode())
+			}
+		})
+	}
+}

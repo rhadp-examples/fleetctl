@@ -6,12 +6,11 @@ import (
 	"os"
 
 	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/cli"
 )
 
 func main() {
-	root := apikit.RootCommand()
-	root.Use = "fleetctl"
-	err := root.Execute()
+	err := cli.NewRoot().Execute()
 	apikit.CLIPrintError(err)
 	os.Exit(apikit.CLIExitCode(err))
 }
