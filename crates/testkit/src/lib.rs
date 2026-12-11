@@ -137,6 +137,12 @@ impl Program {
         }
     }
 
+    /// The program's process id.
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     /// How long ago the program was started.
     #[must_use]
     pub fn elapsed(&self) -> Duration {

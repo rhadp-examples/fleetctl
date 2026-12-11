@@ -1,0 +1,95 @@
+//! The asking side of the link.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use serde::de::DeserializeOwned;
+use up_rust::communication::{
+    CallOptions, InMemoryRpcClient, RpcClient, ServiceInvocationError, UPayload,
+};
+use up_rust::{UPayloadFormat, UStatus};
+use up_transport_zenoh::UPTransportZenoh;
+
+use crate::{config, host_resource, qm, Operation, Signals, Status, QM_AUTHORITY};
+
+/// How long the host agent has to answer a request, in milliseconds.
+pub const ANSWER_LIMIT_MS: u32 = 5_000;
+
+/// A connection to the host agent over the shared socket.
+pub struct Link {
+    client: InMemoryRpcClient,
+    // Kept so that the session lives as long as the link.
+    _transport: Arc<UPTransportZenoh>,
+}
+
+impl Link {
+    /// Connects to the host agent's socket as the QM agent.
+    ///
+    /// # Errors
+    ///
+    /// The transport's status when the socket cannot be connected.
+    pub async fn connect(socket: &Path) -> Result<Link, UStatus> {
+        let transport = UPTransportZenoh::builder(QM_AUTHORITY)?
+            .with_config(config::connecting(socket)?)
+            .build()
+            .await
+            .map(Arc::new)?;
+        let client = InMemoryRpcClient::new(transport.clone(), Arc::new(qm()))
+            .await
+            .map_err(|e| UStatus::fail(e.to_string()))?;
+        Ok(Link {
+            client,
+            _transport: transport,
+        })
+    }
+
+    /// Sends a request to a resource of the host agent, with a JSON payload
+    /// or none, and returns the answer's payload.
+    ///
+    /// # Errors
+    ///
+    /// The host agent's refusal, or `DeadlineExceeded` when it did not
+    /// answer within `ttl_ms`.
+    pub async fn request(
+        &self,
+        resource_id: u16,
+        payload: Option<&serde_json::Value>,
+        ttl_ms: u32,
+    ) -> Result<Option<UPayload>, ServiceInvocationError> {
+        let payload =
+            payload.map(|p| UPayload::new(p.to_string(), UPayloadFormat::UPAYLOAD_FORMAT_JSON));
+        let options = CallOptions::for_rpc_request(ttl_ms, None, None, None);
+        self.client
+            .invoke_method(host_resource(resource_id), options, payload)
+            .await
+    }
+
+    async fn ask<T: DeserializeOwned>(&self, op: Operation) -> Result<T, ServiceInvocationError> {
+        let answer = self
+            .request(op.resource_id(), None, ANSWER_LIMIT_MS)
+            .await?
+            .ok_or_else(|| ServiceInvocationError::Internal("the answer is empty".into()))?;
+        serde_json::from_slice(&answer.payload()).map_err(|e| {
+            ServiceInvocationError::Internal(format!("the answer is not readable: {e}"))
+        })
+    }
+
+    /// Asks the host agent for the device's DID and architecture.
+    ///
+    /// # Errors
+    ///
+    /// As [`Link::request`].
+    pub async fn read_status(&self) -> Result<Status, ServiceInvocationError> {
+        self.ask(Operation::ReadStatus).await
+    }
+
+    /// Asks the host agent for every signal of the device.
+    ///
+    /// # Errors
+    ///
+    /// As [`Link::request`]; `Unavailable` while the device-state service
+    /// does not answer the host agent.
+    pub async fn read_signals(&self) -> Result<Signals, ServiceInvocationError> {
+        self.ask(Operation::ReadSignals).await
+    }
+}

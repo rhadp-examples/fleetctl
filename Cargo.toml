@@ -12,9 +12,14 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+async-trait = "0.1"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 signal-hook = "0.3"
 tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 toml = "0.8"
+up-rust = { version = "0.9", features = ["communication"] }
+up-transport-zenoh = "0.9.1"
+zenoh = "1.10"
