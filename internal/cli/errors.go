@@ -21,6 +21,13 @@ const (
 	// signed neither by the CA file's authorities nor by one the system
 	// trusts; neither the request nor the credential was sent.
 	ErrorTypeUntrustedCertificate = "untrusted-certificate"
+	// ErrorTypeUnreadableFile is the file of a create command that cannot be
+	// read, is empty, or does not hold exactly one JSON object; nothing was
+	// sent.
+	ErrorTypeUnreadableFile = "unreadable-file"
+	// ErrorTypeConfirmRequired is a delete given without --confirm; nothing
+	// was sent and nothing deleted.
+	ErrorTypeConfirmRequired = "confirm-required"
 )
 
 // clientErrorCode is the code of a ClientError, and fleetctl's exit code for one.

@@ -27,6 +27,8 @@ func NewRoot() *cobra.Command {
 		apikit.AdminCmd(),
 		newCACmd(),
 		newAuditCmd(),
+		newDeviceTypeCmd(),
+		newReleaseCmd(),
 	)
 
 	resolve := root.PersistentPreRunE

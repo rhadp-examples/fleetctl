@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -190,4 +191,84 @@ func send(t *testing.T, method, url, token, body string) (int, []byte) {
 		t.Fatalf("read answer: %v", err)
 	}
 	return resp.StatusCode, raw
+}
+
+func TestOperatorDefinesADeviceTypeAndAReleaseAndMakesItTheDefault(t *testing.T) {
+	endpoint, adminToken, _ := startFleetService(t)
+	as := []string{"--endpoint-url", endpoint, "--api-key", adminToken}
+	run := func(want int, args ...string) string {
+		t.Helper()
+		stdout, stderr, exit := runFleetctl(t, nil, append(args, as...)...)
+		if exit != want {
+			t.Fatalf("%s: exit %d, want %d; stdout %s; stderr %s", strings.Join(args, " "), exit, want, stdout, stderr)
+		}
+		return stdout
+	}
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+		return path
+	}
+	digest := func(c string) string { return "sha256:" + strings.Repeat(c, 64) }
+
+	typeFile := write("demo-a.json", `{"name":"demo-a","os_image_repository":"quay.io/example/demo-os","architecture":"aarch64"}`)
+	releaseFile := write("r1.json", `{"name":"r1","device_type":"demo-a","os_image_digest":"`+digest("a")+`",
+		"apps":[{"name":"ticker","class":"independent","image":"quay.io/example/ticker@`+digest("b")+`","activation":"restart"}]}`)
+
+	var created struct {
+		Name           string  `json:"name"`
+		DefaultRelease *string `json:"default_release"`
+	}
+	testutil.DecodeOneJSON(t, run(0, "device-type", "create", typeFile), &created)
+	if created.Name != "demo-a" || created.DefaultRelease != nil {
+		t.Errorf("device-type create printed %+v, want demo-a without a default release", created)
+	}
+	var release struct {
+		Name       string `json:"name"`
+		DeviceType string `json:"device_type"`
+	}
+	testutil.DecodeOneJSON(t, run(0, "release", "create", releaseFile), &release)
+	if release.Name != "r1" || release.DeviceType != "demo-a" {
+		t.Errorf("release create printed %+v, want r1 of demo-a", release)
+	}
+
+	run(0, "device-type", "set", "demo-a", "--default-release", "r1")
+	var shown struct {
+		DefaultRelease *string `json:"default_release"`
+	}
+	testutil.DecodeOneJSON(t, run(0, "device-type", "show", "demo-a"), &shown)
+	if shown.DefaultRelease == nil || *shown.DefaultRelease != "r1" {
+		t.Errorf("device-type show printed default_release %v, want r1", shown.DefaultRelease)
+	}
+
+	var refused errorEnvelope
+	testutil.DecodeOneJSON(t, run(1, "release", "delete", "r1", "--confirm"), &refused)
+	if refused.Error == nil || refused.Error.ErrorType != "in-use" || !strings.Contains(refused.Error.Message, "demo-a") {
+		t.Errorf("release delete printed %+v, want error_type in-use naming demo-a", refused.Error)
+	}
+	testutil.DecodeOneJSON(t, run(0, "release", "show", "r1"), &release)
+	if release.Name != "r1" {
+		t.Errorf("release show after the refused delete printed %+v, want r1", release)
+	}
+
+	var listed struct {
+		Items []struct {
+			Action   string `json:"action"`
+			Resource string `json:"resource"`
+		} `json:"items"`
+	}
+	testutil.DecodeOneJSON(t, run(0, "audit", "list", "--resource", "device-types/demo-a"), &listed)
+	actions := map[string]bool{}
+	for _, e := range listed.Items {
+		actions[e.Action] = true
+	}
+	for _, want := range []string{"device-type.create", "device-type.set"} {
+		if !actions[want] {
+			t.Errorf("audit list --resource device-types/demo-a lacks %s: %+v", want, listed.Items)
+		}
+	}
 }
