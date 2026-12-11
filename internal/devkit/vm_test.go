@@ -2,6 +2,7 @@ package devkit_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"net"
@@ -160,6 +161,16 @@ func standInQEMU(t *testing.T) string {
 // Every process it started is killed when the test ends.
 func standInAir(t *testing.T, failFor string) (air, callLog string) {
 	t.Helper()
+	return standInAirDeafTo(t, failFor, "")
+}
+
+// standInAirDeafTo is standInAir where a call whose arguments hold deafFor,
+// when that is not empty, ignores SIGTERM, and its child with it. Every other
+// call ends at SIGTERM as air does: it notes its process id in the log
+// terminatedBy reads and takes its child along. The child does not hold the
+// process id file open, as QEMU does not hold air's.
+func standInAirDeafTo(t *testing.T, failFor, deafFor string) (air, callLog string) {
+	t.Helper()
 	dir := t.TempDir()
 	callLog = filepath.Join(dir, "calls.log")
 	air = filepath.Join(dir, "air")
@@ -167,12 +178,19 @@ func standInAir(t *testing.T, failFor string) (air, callLog string) {
 	if failFor != "" {
 		fail = "case \"$*\" in *'" + failFor + "'*) sleep 1; echo 'air: no firmware found' >&2; exit 1 ;; esac\n"
 	}
+	deaf := ""
+	if deafFor != "" {
+		deaf = "case \"$*\" in *'" + deafFor + "'*) trap '' TERM ;; esac\n"
+	}
 	script := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$*\" >> '" + callLog + "'\n" +
 		"echo \"air: booting $*\"\n" +
 		fail +
-		"sleep 300 &\n" +
-		"echo \"$$ $!\" >> '" + callLog + ".pids'\n" +
+		"trap 'echo $$ >> \"" + callLog + ".terminated\"; kill $child 2>/dev/null; exit 143' TERM\n" +
+		deaf +
+		"sleep 300 3>&- &\n" +
+		"child=$!\n" +
+		"echo \"$$ $child\" >> '" + callLog + ".pids'\n" +
 		"wait\n"
 	if err := os.WriteFile(air, []byte(script), 0o755); err != nil {
 		t.Fatalf("write air stand-in: %v", err)
@@ -187,6 +205,63 @@ func standInAir(t *testing.T, failFor string) (air, callLog string) {
 		}
 	})
 	return air, callLog
+}
+
+// terminatedBy are the process ids of the air stand-ins that ended at a
+// SIGTERM.
+func terminatedBy(t *testing.T, callLog string) []int {
+	t.Helper()
+	var pids []int
+	for _, line := range logged(t, callLog+".terminated") {
+		pid, err := strconv.Atoi(strings.TrimSpace(line))
+		if err != nil {
+			t.Fatalf("the air stand-in noted the SIGTERM of %q", line)
+		}
+		pids = append(pids, pid)
+	}
+	return pids
+}
+
+// recordedPID is the process id the device with the index i has in its
+// process id file under dir.
+func recordedPID(t *testing.T, dir string, i int) int {
+	t.Helper()
+	pidFile := filepath.Join(dir, ".vms", strconv.Itoa(i), "pid")
+	pid, err := strconv.Atoi(strings.TrimSpace(readFile(t, pidFile)))
+	if err != nil || pid <= 1 {
+		t.Fatalf("%s records %q, want a process id", pidFile, readFile(t, pidFile))
+	}
+	return pid
+}
+
+// listed is a device as `devkit vm list` prints one, decoded: did is the
+// device's DID, or nil while its serial log names none.
+func listed(index int, did any, state string) map[string]any {
+	return map[string]any{
+		"index":    float64(index),
+		"did":      did,
+		"state":    state,
+		"ssh_port": float64(2221 + index),
+		"log":      ".vms/" + strconv.Itoa(index) + "/serial.log",
+	}
+}
+
+// devicesOf decodes what `devkit vm list` printed: one JSON array and
+// nothing else.
+func devicesOf(t *testing.T, stdout string) []map[string]any {
+	t.Helper()
+	var devices []map[string]any
+	dec := json.NewDecoder(strings.NewReader(stdout))
+	if err := dec.Decode(&devices); err != nil {
+		t.Fatalf("stdout is no JSON array (%v): %q", err, stdout)
+	}
+	if dec.More() {
+		t.Fatalf("stdout holds more than one JSON array: %q", stdout)
+	}
+	if devices == nil {
+		t.Fatalf("stdout is null, want an array: %q", stdout)
+	}
+	return devices
 }
 
 // airProcess is a stand-in for air that stays: its process and the child
@@ -400,11 +475,21 @@ func TestVMUpStartsEachDeviceWithItsOwnDiskLogPortAndSeed(t *testing.T) {
 	env := vmEnv(t, []string{standInQEMU(t)},
 		"DEVKIT_AIR="+air, "FLEETCTL_API_KEY="+f.credential(t, "enrollments:write"))
 
-	_, stderr, exit := runDevkit(t, dir, env, f.vmUpArgs("2")...)
+	stdout, stderr, exit := runDevkit(t, dir, env, f.vmUpArgs("2")...)
 	if exit != 0 {
 		t.Fatalf("devkit vm up exit = %d, want 0; stderr: %s", exit, stderr)
 	}
 	checkDevices(t, f, dir, image, airLog, 2)
+
+	// The command ends by printing the devices it started, as `vm list`
+	// prints them: neither has written its DID to its serial log yet.
+	want := []map[string]any{listed(1, nil, "Running"), listed(2, nil, "Running")}
+	if got := devicesOf(t, stdout); !reflect.DeepEqual(got, want) {
+		t.Errorf("devkit vm up printed\n%v\nwant\n%v", got, want)
+	}
+	if list, listErr, exit := runDevkit(t, dir, env, "vm", "list"); exit != 0 || list != stdout {
+		t.Errorf("devkit vm list: exit %d, printed\n%s\nwant what vm up printed:\n%s\nstderr: %s", exit, list, stdout, listErr)
+	}
 
 	// The devices keep running after the command returned, each in a
 	// session of its own, and each recorded by a process id file it holds
@@ -784,5 +869,232 @@ func TestMakeVMUpRunsDevkitWithTheCountAndTheDeviceType(t *testing.T) {
 	root := testutil.RepoRoot(t)
 	if !strings.Contains(run, "PATH="+filepath.Join(root, "bin")+":") {
 		t.Errorf("`%s` does not put %s first on PATH", run, filepath.Join(root, "bin"))
+	}
+}
+
+func TestVMListPrintsEachDeviceWithItsDIDStateSSHPortAndLog(t *testing.T) {
+	f := startLocalFleet(t)
+	dir, _ := vmWorkDir(t)
+	air, _ := standInAir(t, "")
+	env := vmEnv(t, []string{standInQEMU(t)},
+		"DEVKIT_AIR="+air, "FLEETCTL_API_KEY="+f.credential(t, "enrollments:write"))
+	if _, stderr, exit := runDevkit(t, dir, env, f.vmUpArgs("2")...); exit != 0 {
+		t.Fatalf("devkit vm up exit = %d, want 0; stderr: %s", exit, stderr)
+	}
+
+	// The first device has booted and written its DID to its console; the
+	// second one's process has ended.
+	const did = "0123456789abcdef0123456789abcdef"
+	serial, err := os.OpenFile(filepath.Join(dir, ".vms", "1", "serial.log"), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := serial.WriteString("fleet-device did=" + did + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	serial.Close()
+	second := recordedPID(t, dir, 2)
+	if err := syscall.Kill(second, syscall.SIGKILL); err != nil {
+		t.Fatalf("end the second device's process %d: %v", second, err)
+	}
+	if left := goneWithin([]int{second}, 5*time.Second); len(left) != 0 {
+		t.Fatalf("the second device's process %d did not end", second)
+	}
+
+	stdout, stderr, exit := runDevkit(t, dir, env, "vm", "list")
+	if exit != 0 {
+		t.Fatalf("devkit vm list exit = %d, want 0; stderr: %s", exit, stderr)
+	}
+	want := []map[string]any{listed(1, did, "Running"), listed(2, nil, "Stopped")}
+	if got := devicesOf(t, stdout); !reflect.DeepEqual(got, want) {
+		t.Errorf("devkit vm list printed\n%v\nwant\n%v", got, want)
+	}
+}
+
+func TestVMListReadsADevicesDIDFromTheLastLineOfItsSerialLogThatNamesOne(t *testing.T) {
+	const first, last = "ffffffffffffffffffffffffffffffff", "0123456789abcdef0123456789abcdef"
+	// Each serial log is that of the device with its index, counted from 1;
+	// none of the devices has a process.
+	logs := []struct {
+		name, log string
+		want      any
+	}{
+		{"no line names a DID", "air: booting\n[  OK  ] Reached target Multi-User System.\n", nil},
+		{"one line names it", "air: booting\nfleet-device did=" + last + "\nlogin: ", last},
+		{"the console ends its lines with a carriage return", "fleet-device did=" + last + "\r\nlogin: \r\n", last},
+		{"every boot wrote a line", "fleet-device did=" + first + "\nrebooting\nfleet-device did=" + last + "\n", last},
+		{"the line holds no machine id yet", "fleet-device did=\n", nil},
+		{"the line holds something shorter than a machine id", "fleet-device did=0123456789abcdef\n", nil},
+		{"the line holds something longer than a machine id", "fleet-device did=" + last + "0\n", nil},
+	}
+	dir := t.TempDir()
+	var want []map[string]any
+	for i, l := range logs {
+		vm := filepath.Join(dir, ".vms", strconv.Itoa(i+1))
+		if err := os.MkdirAll(vm, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(vm, "serial.log"), []byte(l.log), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, listed(i+1, l.want, "Stopped"))
+	}
+	// A device without a serial log has no DID either, and what is no
+	// device's directory is no device.
+	if err := os.MkdirAll(filepath.Join(dir, ".vms", strconv.Itoa(len(logs)+1)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want = append(want, listed(len(logs)+1, nil, "Stopped"))
+	if err := os.WriteFile(filepath.Join(dir, ".vms", "notes.txt"), []byte("fleet-device did="+last+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, stderr, exit := runDevkit(t, dir, vmEnv(t, nil), "vm", "list")
+	if exit != 0 {
+		t.Fatalf("devkit vm list exit = %d, want 0; stderr: %s", exit, stderr)
+	}
+	got := devicesOf(t, stdout)
+	if len(got) != len(want) {
+		t.Fatalf("devkit vm list printed %d devices, want %d:\n%s", len(got), len(want), stdout)
+	}
+	for i := range want {
+		name := "a device without a serial log"
+		if i < len(logs) {
+			name = logs[i].name
+		}
+		if !reflect.DeepEqual(got[i], want[i]) {
+			t.Errorf("%s: devkit vm list printed\n%v\nwant\n%v", name, got[i], want[i])
+		}
+	}
+}
+
+func TestVMListAndVMDownDoNothingWhereNoDeviceExists(t *testing.T) {
+	dir := t.TempDir()
+	env := vmEnv(t, nil)
+
+	stdout, stderr, exit := runDevkit(t, dir, env, "vm", "list")
+	if exit != 0 {
+		t.Errorf("devkit vm list exit = %d, want 0; stderr: %s", exit, stderr)
+	}
+	if strings.TrimSpace(stdout) != "[]" {
+		t.Errorf("devkit vm list printed %q, want []", stdout)
+	}
+
+	stdout, stderr, exit = runDevkit(t, dir, env, "vm", "down")
+	if exit != 0 {
+		t.Errorf("devkit vm down exit = %d, want 0; stderr: %s", exit, stderr)
+	}
+	if stdout != "" || stderr != "" {
+		t.Errorf("devkit vm down printed %q and, on stderr, %q, want nothing", stdout, stderr)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		t.Errorf("%s exists after a vm list and a vm down without devices", e.Name())
+	}
+}
+
+func TestVMDownStopsEveryDeviceAndDeletesTheirFiles(t *testing.T) {
+	f := startLocalFleet(t)
+	dir, image := vmWorkDir(t)
+	before, err := os.Stat(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imageBytes := readFile(t, image)
+	// The second device's air ignores SIGTERM, and so does its child.
+	air, airLog := standInAirDeafTo(t, "", ".vms/2/disk.qcow2")
+	env := vmEnv(t, []string{standInQEMU(t)},
+		"DEVKIT_AIR="+air, "FLEETCTL_API_KEY="+f.credential(t, "enrollments:write"))
+	if _, stderr, exit := runDevkit(t, dir, env, f.vmUpArgs("3")...); exit != 0 {
+		t.Fatalf("devkit vm up exit = %d, want 0; stderr: %s", exit, stderr)
+	}
+	started := airProcesses(t, airLog)
+	if len(started) != 3 {
+		t.Fatalf("%d air stand-ins stay, want 3", len(started))
+	}
+	first, second, third := recordedPID(t, dir, 1), recordedPID(t, dir, 2), recordedPID(t, dir, 3)
+	var pids []int
+	for _, p := range started {
+		pids = append(pids, p.air, p.child)
+	}
+	// The third device's air has ended on its own and left its child, as an
+	// air that crashed leaves QEMU.
+	if err := syscall.Kill(third, syscall.SIGKILL); err != nil {
+		t.Fatalf("end the third device's air %d: %v", third, err)
+	}
+	if left := goneWithin([]int{third}, 5*time.Second); len(left) != 0 {
+		t.Fatalf("the third device's air %d did not end", third)
+	}
+
+	start := time.Now()
+	stdout, stderr, exit := runDevkit(t, dir, env, "vm", "down")
+	took := time.Since(start)
+	if exit != 0 {
+		t.Errorf("devkit vm down exit = %d, want 0; stderr: %s", exit, stderr)
+	}
+	if stdout != "" {
+		t.Errorf("devkit vm down printed %q, want nothing", stdout)
+	}
+	// The device that ignores SIGTERM is given 10 s before it is killed.
+	if took < 9*time.Second || took > 15*time.Second {
+		t.Errorf("devkit vm down took %s, want the 10 s a device has to end and less than 15 s", took.Round(time.Millisecond))
+	}
+	if left := goneWithin(pids, 2*time.Second); len(left) != 0 {
+		t.Errorf("processes of the devices are left: %v of %v", left, pids)
+	}
+	// The first device ended at its SIGTERM; the second did not, and the
+	// third had no air to take one.
+	if got := terminatedBy(t, airLog); !reflect.DeepEqual(got, []int{first}) {
+		t.Errorf("the air processes %v ended at a SIGTERM, want the first device's, %d, alone (the second is %d)", got, first, second)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, ".vms")); !os.IsNotExist(err) {
+		t.Errorf(".vms/ exists after vm down: %v", err)
+	}
+	after, err := os.Stat(image)
+	if err != nil {
+		t.Fatalf("the image is gone: %v", err)
+	}
+	if readFile(t, image) != imageBytes || !after.ModTime().Equal(before.ModTime()) {
+		t.Errorf("the image changed: modified %s, was %s", after.ModTime(), before.ModTime())
+	}
+	states := f.tokenStates(t)
+	if len(states) != 3 || slices.ContainsFunc(states, func(s string) bool { return s != "unused" }) {
+		t.Errorf("the fleet service holds the enrollment tokens %v, want the 3 unused ones of the devices", states)
+	}
+
+	// Nothing is left to list, and nothing to stop a second time.
+	if list, _, exit := runDevkit(t, dir, env, "vm", "list"); exit != 0 || strings.TrimSpace(list) != "[]" {
+		t.Errorf("devkit vm list after vm down: exit %d, printed %q, want []", exit, list)
+	}
+}
+
+func TestMakeVMListAndVMDownRunDevkit(t *testing.T) {
+	env := testutil.MakeEnv(makeSettings, "PATH="+os.Getenv("PATH"))
+	for _, tt := range []struct{ target, run string }{
+		{"vm-list", "bin/devkit vm list"},
+		{"vm-down", "bin/devkit vm down"},
+	} {
+		t.Run(tt.target, func(t *testing.T) {
+			stdout, stderr, exit := testutil.RunMake(t, env, devkitTimeout, "-n", tt.target)
+			if exit != 0 {
+				t.Fatalf("make -n %s exit = %d, want 0; stderr: %s", tt.target, exit, stderr)
+			}
+			if !strings.Contains(stdout, "-o bin/devkit ./cmd/devkit") {
+				t.Errorf("make -n %s does not build `-o bin/devkit ./cmd/devkit`:\n%s", tt.target, stdout)
+			}
+			var runs []string
+			for _, line := range strings.Split(stdout, "\n") {
+				if strings.Contains(line, "bin/devkit vm ") {
+					runs = append(runs, strings.TrimSpace(line))
+				}
+			}
+			if !reflect.DeepEqual(runs, []string{tt.run}) {
+				t.Errorf("make -n %s runs %q, want `%s` alone", tt.target, runs, tt.run)
+			}
+		})
 	}
 }

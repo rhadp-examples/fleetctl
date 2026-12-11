@@ -52,6 +52,12 @@ Read at aib 1.3.10 and at autosd-example 77bc8fd:
   drive with the label `FLEETSEED`. The image's seed unit mounts the
   virtiofs tag `host` when there is one, and the drive with that label
   otherwise; what it copies to `/var/lib/fleet/seed` is the same.
+- A device is `air`, started in a session of its own, and the QEMU it
+  starts. `.vms/<i>/pid` holds `air`'s process id, which is its group's,
+  and `air` holds the file locked while it lives: the device is `Running`
+  exactly that long. `devkit vm down` signals the group, and also kills a
+  group whose leader is gone while the file still names it, so that a QEMU
+  that outlived its `air` does not keep the device's SSH port.
 
 ## Consequences
 

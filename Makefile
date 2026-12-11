@@ -91,12 +91,29 @@ device-images: ## Build and push the OS image of DEVICE_TYPE and ticker's (DEVIC
 # certificate and a one-time enrollment token, which the built fleetctl
 # creates with the caller's credential (FLEETCTL_API_KEY or fleetctl's
 # configuration), which needs enrollments:write. devkit finds that fleetctl
-# on PATH.
+# on PATH. It ends by printing the devices as `make vm-list` does.
 .PHONY: vm-up
 vm-up: ## Start N devices of DEVICE_TYPE in QEMU against the local fleet service (N=... DEVICE_TYPE=... required)
 	@go build -o bin/devkit ./cmd/devkit >&2
 	@go build -ldflags "$(FLEETCTL_LDFLAGS)" -o bin/fleetctl ./cmd/fleetctl >&2
 	@PATH="$(CURDIR)/bin:$$PATH" bin/devkit vm up --count "$(N)" --device-type "$(DEVICE_TYPE)" --state-dir $(STATE_DIR)
+
+# `make vm-list` prints the devices under .vms/ as one JSON array, the only
+# thing on stdout: each one's index, its DID once its serial log names it,
+# whether it is Running or Stopped, its SSH port and the path of its serial
+# log. Without devices it prints [].
+.PHONY: vm-list
+vm-list: ## Print the devices `make vm-up` started as JSON: index, DID, state, SSH port and serial log
+	@go build -o bin/devkit ./cmd/devkit >&2
+	@bin/devkit vm list
+
+# `make vm-down` stops every device, with SIGKILL for one that has not ended
+# 10 s after SIGTERM, and deletes .vms/ with every disk, serial log and seed.
+# The images and the enrollment tokens stay. Without devices it does nothing.
+.PHONY: vm-down
+vm-down: ## Stop the devices `make vm-up` started and delete their disks, logs and seeds
+	@go build -o bin/devkit ./cmd/devkit >&2
+	@bin/devkit vm down
 
 # The checks that build a device image and boot devices from it in QEMU: they
 # need rootful Podman, QEMU and tens of minutes. `make check` skips them.

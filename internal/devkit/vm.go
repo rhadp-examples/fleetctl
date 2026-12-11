@@ -103,7 +103,8 @@ type VMUpOptions struct {
 // own forwarded SSH port and a seed of its own: the address of the local
 // fleet service as a device sees it, the fleet service's CA certificate and
 // a one-time enrollment token, which fleetctl creates with the caller's
-// credential. The devices keep running when it returns.
+// credential. The devices keep running when it returns, and it returns them
+// as VMList lists them.
 //
 // It refuses, before anything is created, a count that is not 1 to
 // MaxDevices, a machine without QEMU, a device type without an image, a
@@ -111,13 +112,13 @@ type VMUpOptions struct {
 // devices of an earlier run. When a device ends within startWatch of the
 // run's last start, it stops every device it started and deletes their
 // files.
-func VMUp(opts VMUpOptions) error {
+func VMUp(opts VMUpOptions) ([]Device, error) {
 	count, err := deviceCount(opts.Count)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := CheckDeviceType(opts.DeviceType); err != nil {
-		return err
+		return nil, err
 	}
 	if opts.StateDir == "" {
 		opts.StateDir = DefaultStateDir
@@ -129,7 +130,7 @@ func VMUp(opts VMUpOptions) error {
 		opts.TLSPort = DefaultTLSPort
 	}
 	if opts.TLSPort < 1 || opts.TLSPort > 65535 {
-		return &Error{Type: "invalid-port", Message: fmt.Sprintf("%d is not a port, a number from 1 to 65535", opts.TLSPort), Code: ExitUsage}
+		return nil, &Error{Type: "invalid-port", Message: fmt.Sprintf("%d is not a port, a number from 1 to 65535", opts.TLSPort), Code: ExitUsage}
 	}
 	if opts.Stderr == nil {
 		opts.Stderr = io.Discard
@@ -137,29 +138,29 @@ func VMUp(opts VMUpOptions) error {
 
 	arch, ok := architectures[runtime.GOARCH]
 	if !ok {
-		return failure("unsupported-architecture", "no device runs on %s, only on arm64 and amd64", runtime.GOARCH)
+		return nil, failure("unsupported-architecture", "no device runs on %s, only on arm64 and amd64", runtime.GOARCH)
 	}
 	if qemu := "qemu-system-" + arch; !onPath(qemu) {
-		return failure("missing-tool", "%s is not on PATH: the devices run in QEMU", qemu)
+		return nil, failure("missing-tool", "%s is not on PATH: the devices run in QEMU", qemu)
 	}
 	image := ImagePath(opts.DeviceType, arch)
 	if info, err := os.Stat(image); err != nil || !info.Mode().IsRegular() {
-		return failure("no-image", "%s does not exist: build it with `make image DEVICE_TYPE=%s`", image, opts.DeviceType)
+		return nil, failure("no-image", "%s does not exist: build it with `make image DEVICE_TYPE=%s`", image, opts.DeviceType)
 	}
 	caFile := filepath.Join(opts.StateDir, caCertFile)
 	caPEM, err := checkFleetService(caFile, opts.TLSPort)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if entries, err := os.ReadDir(opts.VMDir); err == nil && len(entries) > 0 {
-		return failure("devices-exist", "%s holds the devices of an earlier run: stop and delete them with `make vm-down` first", opts.VMDir)
+		return nil, failure("devices-exist", "%s holds the devices of an earlier run: stop and delete them with `make vm-down` first", opts.VMDir)
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return failure("devices-exist", "%s cannot be read (%v): delete it with `make vm-down` first", opts.VMDir, err)
+		return nil, failure("devices-exist", "%s cannot be read (%v): delete it with `make vm-down` first", opts.VMDir, err)
 	}
 
 	tokens, err := createTokens(count, localEndpoint(opts.TLSPort), caFile, opts.Stderr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// Every device's files are written before the first one starts, so that
@@ -174,7 +175,7 @@ func VMUp(opts VMUpOptions) error {
 		seed["token"] = []byte(tokens[i] + "\n")
 		if err := devices[i].prepare(image, seed); err != nil {
 			_ = os.RemoveAll(opts.VMDir)
-			return failure("start-failed", "device %d: %v", devices[i].index, err)
+			return nil, failure("start-failed", "device %d: %v", devices[i].index, err)
 		}
 	}
 
@@ -186,18 +187,18 @@ func VMUp(opts VMUpOptions) error {
 	for i, d := range devices {
 		if err := d.start(firstSSHPort+i, ended); err != nil {
 			undo(devices[:i])
-			return failure("start-failed", "device %d: %v", d.index, err)
+			return nil, failure("start-failed", "device %d: %v", d.index, err)
 		}
 	}
 	select {
 	case d := <-ended:
 		tail := d.logTail()
 		undo(devices)
-		return failure("start-failed", "device %d: air ended within %s of its start (%v); the end of its serial log: %s",
+		return nil, failure("start-failed", "device %d: air ended within %s of its start (%v); the end of its serial log: %s",
 			d.index, startWatch, d.waitErr, tail)
 	case <-time.After(startWatch):
 	}
-	return nil
+	return VMList(opts.VMDir)
 }
 
 // deviceCount is the number of devices count asks for, and refuses one that

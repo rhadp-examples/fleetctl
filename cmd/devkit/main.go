@@ -4,6 +4,8 @@
 //	devkit image --device-type <type>
 //	devkit device-images --device-type <type> --version <version> --namespace <namespace> [--registry <registry>]
 //	devkit vm up --count <n> --device-type <type> [--state-dir <dir>] [--vm-dir <dir>] [--tls-port <port>]
+//	devkit vm list [--vm-dir <dir>]
+//	devkit vm down [--vm-dir <dir>]
 //
 // It exits 2 for a mistake in how it was called, 1 for a failure and 0
 // otherwise, and names a refusal or a failure in one line on stderr,
@@ -28,7 +30,10 @@ commands:
   device-images --device-type <type> --version <version> --namespace <namespace> [--registry <registry>]
                                build and push the images a release names, and print them as JSON
   vm up --count <n> --device-type <type> [--state-dir <dir>] [--vm-dir <dir>] [--tls-port <port>]
-                               start n devices in QEMU from the image of the device type, against the local fleet service
+                               start n devices in QEMU from the image of the device type, against the local fleet service,
+                               and print them as vm list does
+  vm list [--vm-dir <dir>]     print the devices as a JSON array: index, did, state, ssh_port and log of each
+  vm down [--vm-dir <dir>]     stop every device and delete the devices' files
 `
 
 func main() {
@@ -112,6 +117,10 @@ func vm(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "up":
 		return vmUp(args[1:], stdout, stderr)
+	case "list":
+		return vmList(args[1:], stdout, stderr)
+	case "down":
+		return vmDown(args[1:], stderr)
 	default:
 		fmt.Fprintf(stderr, "devkit: unknown command %q\n\n%s", "vm "+args[0], usage)
 		return devkit.ExitUsage
@@ -119,8 +128,9 @@ func vm(args []string, stdout, stderr io.Writer) int {
 }
 
 // vmUp starts devices in QEMU from the image of a device type, each with
-// what it needs to find the local fleet service at its first boot.
-func vmUp(args []string, _, stderr io.Writer) int {
+// what it needs to find the local fleet service at its first boot, and
+// prints them as vmList does.
+func vmUp(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("vm up", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	opts := devkit.VMUpOptions{Stderr: stderr}
@@ -135,7 +145,51 @@ func vmUp(args []string, _, stderr io.Writer) int {
 		return code
 	}
 
-	if err := devkit.VMUp(opts); err != nil {
+	devices, err := devkit.VMUp(opts)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	return printDevices(devices, stdout, stderr)
+}
+
+// vmList prints the devices of the vm directory as one JSON array, the only
+// thing on stdout: `[]` where there is none.
+func vmList(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("vm list", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	vmDir := fs.String("vm-dir", devkit.DefaultVMDir, "the directory the devices' files are in")
+	if code, ok := parse(fs, args, stderr); !ok {
+		return code
+	}
+
+	devices, err := devkit.VMList(*vmDir)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	return printDevices(devices, stdout, stderr)
+}
+
+// vmDown stops every device of the vm directory and deletes the directory.
+// It prints nothing.
+func vmDown(args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("vm down", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	vmDir := fs.String("vm-dir", devkit.DefaultVMDir, "the directory the devices' files are in")
+	if code, ok := parse(fs, args, stderr); !ok {
+		return code
+	}
+
+	if err := devkit.VMDown(*vmDir); err != nil {
+		return fail(stderr, err)
+	}
+	return 0
+}
+
+// printDevices writes devices to stdout as one JSON array, in their order.
+func printDevices(devices []devkit.Device, stdout, stderr io.Writer) int {
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(devices); err != nil {
 		return fail(stderr, err)
 	}
 	return 0

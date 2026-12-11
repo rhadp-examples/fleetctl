@@ -3,7 +3,7 @@
   "spec_id": "08",
   "spec_name": "device_image",
   "schema_version": 3,
-  "updated_at": "2026-12-11T20:43:03Z",
+  "updated_at": "2026-12-11T20:53:03Z",
   "tasks": [
     {
       "id": 1,
@@ -510,7 +510,101 @@
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-5.1",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMListPrintsEachDeviceWithItsDIDStateSSHPortAndLog",
+              "failed": {
+                "at": "2026-12-11T20:47:17Z",
+                "tree": "d4327042fe0ca73aa592a16bda0c642668b974cb"
+              },
+              "passed": {
+                "at": "2026-12-11T20:52:30Z",
+                "tree": "229a460591eee31166c54173af4717a4fb50b45f"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestVMListReadsADevicesDIDFromTheLastLineOfItsSerialLogThatNamesOne",
+              "failed": {
+                "at": "2026-12-11T20:47:17Z",
+                "tree": "d4327042fe0ca73aa592a16bda0c642668b974cb"
+              },
+              "passed": {
+                "at": "2026-12-11T20:52:30Z",
+                "tree": "229a460591eee31166c54173af4717a4fb50b45f"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestVMUpStartsEachDeviceWithItsOwnDiskLogPortAndSeed",
+              "failed": {
+                "at": "2026-12-11T20:47:17Z",
+                "tree": "d4327042fe0ca73aa592a16bda0c642668b974cb"
+              },
+              "passed": {
+                "at": "2026-12-11T20:52:30Z",
+                "tree": "229a460591eee31166c54173af4717a4fb50b45f"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestMakeVMListAndVMDownRunDevkit",
+              "failed": {
+                "at": "2026-12-11T20:47:17Z",
+                "tree": "d4327042fe0ca73aa592a16bda0c642668b974cb"
+              },
+              "passed": {
+                "at": "2026-12-11T20:52:30Z",
+                "tree": "229a460591eee31166c54173af4717a4fb50b45f"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.2",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMListAndVMDownDoNothingWhereNoDeviceExists",
+              "failed": {
+                "at": "2026-12-11T20:47:17Z",
+                "tree": "d4327042fe0ca73aa592a16bda0c642668b974cb"
+              },
+              "passed": {
+                "at": "2026-12-11T20:52:30Z",
+                "tree": "229a460591eee31166c54173af4717a4fb50b45f"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.3",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMDownStopsEveryDeviceAndDeletesTheirFiles",
+              "failed": {
+                "at": "2026-12-11T20:47:17Z",
+                "tree": "d4327042fe0ca73aa592a16bda0c642668b974cb"
+              },
+              "passed": {
+                "at": "2026-12-11T20:52:30Z",
+                "tree": "229a460591eee31166c54173af4717a4fb50b45f"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestMakeVMListAndVMDownRunDevkit",
+              "failed": {
+                "at": "2026-12-11T20:47:17Z",
+                "tree": "d4327042fe0ca73aa592a16bda0c642668b974cb"
+              },
+              "passed": {
+                "at": "2026-12-11T20:52:30Z",
+                "tree": "229a460591eee31166c54173af4717a4fb50b45f"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,
