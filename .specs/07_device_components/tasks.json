@@ -1,0 +1,131 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "07",
+  "spec_name": "device_components",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./..."
+  },
+  "dependencies": [
+    {
+      "spec": "01",
+      "reason": "extends `make check` and `make build` of the Makefile it set up, and the README's section on building and checking"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Set up the Cargo workspace with ticker and put it under make check",
+      "criteria": [
+        "REQ-1",
+        "REQ-2"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: what `make -n check` and `make -n build` name, the Rust checks failing on a crate with a formatting defect, a clippy warning and a failing test, and ticker's lines, health check, defaults, refusals and signals",
+        "Add a Cargo workspace at the repository's root with resolver 2, its members the directories under `crates/`, a committed `Cargo.lock`, and `target/` in `.gitignore`; `cargo build` at the root needs no Go and `go build ./...` needs no Cargo",
+        "Add the crate `crates/ticker` with the binary `ticker`: `ticker --config <path>` (default `/etc/ticker/config.toml`) and `ticker health --config <path>`",
+        "Read the TOML config strictly: `message` required and non-empty, `name` default `ticker`, `interval_seconds` 1 to 3600 default 10, `health_listen` default `127.0.0.1:8080`, any other key refused; a config that cannot be used ends the program with exit 2 and one line on stderr naming the file and the key, before anything is bound or printed",
+        "Bind `health_listen` before the first line is written, exit 1 naming the address when it cannot be bound, then write `<name>: <message>` to stdout at start and once per interval, flushing each line, and answer `GET /healthz` with 200 and the JSON body of name and status `ok`",
+        "Make `ticker health` ask `GET /healthz` on the config's `health_listen` with a 2 s limit and exit 0 on a 200, else 1 with one line on stderr naming the address",
+        "End with exit 0 within 2 s on SIGTERM and SIGINT",
+        "Extend `make check` with three Rust targets run after the Go ones, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`, each failing the target when it fails, and `make build` with `cargo build --workspace --release`; keep each of them a target of its own so that the Rust part can be run alone",
+        "Update what the change makes wrong: the paragraph of `AGENTS.md` that says what `make check` runs today, the README's section on building and checking (Rust 1.88 or later with rustfmt and clippy beside Go), and add `docs/device.md` with a section on the workspace and one on ticker: its config keys, its lines, its health check and its exit codes"
+      ],
+      "touches": [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".gitignore",
+        "Makefile",
+        "crates/ticker",
+        "crates/ticker/tests/run.rs",
+        "test/check/check_test.go",
+        "AGENTS.md",
+        "README.md",
+        "docs/device.md"
+      ],
+      "done_when": [
+        "`make check` passes and its output shows the three cargo commands running",
+        "`make build` leaves `target/release/ticker`"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Hold the device's signals in the device-state service",
+      "criteria": [
+        "REQ-3"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: set and get with their JSON output, the accepted and refused pairs, the unreachable service, the restart with no signals, the second service on a held socket, and the limit of 256 signals",
+        "Add the crate `crates/device-state` with the binary `device-state` and a library part that the host agent uses as the service's client: `serve`, `set <name>=<value>...` and `get`, the socket taken from `--socket`, else `DEVICE_STATE_SOCKET`, else `/run/device-state/device-state.sock`",
+        "Hold the signals in memory in a store that validates a pair (name: one lowercase letter and up to 63 lowercase letters, digits and hyphens; value: 1 to 256 characters, no control character; an argument is split at its first `=`), applies a set of pairs wholly or not at all, and refuses a set that would bring it above 256 signals",
+        "Serve on the Unix socket: each connection carries one request as one line of JSON, `set` with its pairs or `get`, and is answered with one line of JSON, the signals or an error with its type; a connection that sends nothing for 2 s is closed, and no request can end the service",
+        "At start, find out whether a service answers on the socket path: when one does, exit 1 naming the socket and leave it running; when the file is left over from a service that is gone, replace it; create the socket's directory when it is missing and the socket with mode 0600",
+        "Make `set` and `get` validate their arguments before they connect (exit 2 naming the argument at fault), give the service 2 s to answer (exit 1 with `device-state service unreachable at <socket>`), print `{\"signals\": {...}}` with the names in ascending order, and turn the service's `too-many-signals` into exit 1 naming the limit",
+        "Log one JSON object per line on stderr with `level`, `event` and the event's fields: the start with the socket path, every set with the names it changed and never the values, and the stop; end with exit 0 within 2 s on SIGTERM and SIGINT, removing the socket file",
+        "Add a section on the device-state service to `docs/device.md`: its commands, the socket, the rules for names and values, its output and exit codes, and that signals do not outlive the service"
+      ],
+      "touches": [
+        "crates/device-state",
+        "crates/device-state/src/signals.rs",
+        "crates/device-state/tests/cli.rs",
+        "Cargo.toml",
+        "Cargo.lock",
+        "docs/device.md"
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Serve the host agent's five operations on the shared socket and refuse everything else",
+      "criteria": [
+        "REQ-4"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: the Zenoh configuration of the listening side, read status, read signals with and without a device-state service, the three operations answered as not implemented, the refusal of other resource ids, and the refusal to start on a bad machine-id file",
+        "Confirm before use what the package marks unverified: that zenoh 1.10.2 takes the endpoint `unixsock-stream/<absolute path>`, and that a session with one such listen endpoint, no connect endpoint and multicast and gossip scouting off opens no other socket; when it does not hold, say so in the handoff note instead of working round it silently",
+        "Add the crate `crates/hostlink`, the one place both agents take the local link from: the uProtocol names (the host agent is authority `host`, entity 1, version 1; the QM agent is authority `qm`, entity 2, version 1), the five operations as the host agent's resources 1 read status, 2 stage, 3 activate, 4 roll back, 5 read signals, the JSON payloads of read status (`did`, `architecture`) and read signals (`signals`), the socket path taken from `--socket`, else `HOSTLINK_SOCKET`, else `/run/hostlink/hostlink.sock`, and the two Zenoh configurations: the listening one for the host agent and the connecting one for the QM agent, each with exactly one Unix-socket endpoint, the other endpoint list empty, and multicast and gossip scouting off",
+        "Depend on `up-rust` 0.9 with its feature `communication`, `up-transport-zenoh` 0.9.1 and `zenoh` 1.10; build the transport with `UPTransportZenoh::builder(authority)`, `with_config` and `build`",
+        "Add the crate `crates/host-agent` with the binary `host-agent`: at start read the machine-id file (`--machine-id-file`, default `/etc/machine-id`), strip one trailing newline, and exit 1 naming the file unless it holds 32 lowercase hexadecimal characters, before any socket is created",
+        "Answer read status with the DID and the architecture the program was built for, as `aarch64` or `x86_64`",
+        "Answer read signals by asking the device-state service through the client of `crates/device-state` (`--device-state-socket`, else `DEVICE_STATE_SOCKET`, else its default) with a 2 s limit; answer UNAVAILABLE with the message `device-state-unavailable` when it does not answer, and keep serving",
+        "Answer stage, activate and roll back with UNIMPLEMENTED and the message `not-implemented`, whatever their payload, without starting a process or writing a file",
+        "Answer a request for any other resource of the host agent with PERMISSION_DENIED and the message `operation-not-allowed`, and log it with the event `refused` and the resource id; `InMemoryRpcServer` leaves a resource nobody registered unanswered, so the refusal needs a listener of the agent's own for the requests its five endpoints do not take",
+        "Log one JSON object per line on stderr with `level`, `event` and the event's fields; end with exit 0 within 2 s on SIGTERM and SIGINT, removing the socket file",
+        "Add a section on the host agent to `docs/device.md`: the shared socket, the five operations with their resource ids, payloads and answers, the refusal of everything else, and that it listens on nothing but the socket"
+      ],
+      "touches": [
+        "crates/hostlink",
+        "crates/hostlink/src/config.rs",
+        "crates/host-agent",
+        "crates/host-agent/tests/boundary.rs",
+        "Cargo.toml",
+        "Cargo.lock",
+        "docs/device.md"
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Start the QM agent against the host agent over the shared socket",
+      "criteria": [
+        "REQ-5"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: the Zenoh configuration of the connecting side, the unreachable host agent and the recovery once one starts, the end on a signal, and the smoke test with the three programs",
+        "Add the crate `crates/qm-agent` with the binary `qm-agent`, which takes the socket path, the names, the operations and the connecting Zenoh configuration from `crates/hostlink`",
+        "At start, send read status and read signals to the host agent, each with a time-to-live of 5 s, and log one JSON line on stderr for each answer: the event `host-status` with `did` and `architecture`, and the event `signals` with the object the host agent answered",
+        "When a request is not answered within 5 s, or the socket cannot be connected, log one line with level `warn` and the event `host-agent-unreachable`, keep running, and ask again every 10 s until both answers are logged; an answer of UNAVAILABLE to read signals is logged with the event `signals-unavailable` and asked again the same way",
+        "Open no listener and no other connection, and end with exit 0 within 2 s on SIGTERM and SIGINT, also while a request is waiting",
+        "Make the tests that need the other programs find their built binaries in the workspace's target directory, building them first when they are missing",
+        "Add a section on the QM agent to `docs/device.md`: what it asks and logs in this version, what it does when the host agent is silent, and how to run the three programs by hand on a developer machine with sockets in a directory of one's own"
+      ],
+      "touches": [
+        "crates/qm-agent",
+        "crates/qm-agent/tests/link.rs",
+        "crates/qm-agent/tests/smoke.rs",
+        "Cargo.toml",
+        "Cargo.lock",
+        "docs/device.md"
+      ]
+    }
+  ]
+}
