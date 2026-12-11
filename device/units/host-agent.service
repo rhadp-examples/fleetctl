@@ -1,0 +1,23 @@
+# The host agent: it listens on the socket in /run/hostlink, the one
+# directory of the host's /run that QM is shown, and answers the QM agent.
+#
+# systemd makes /run/hostlink before the agent starts and keeps it when the
+# agent stops: the QM container mounts the directory when it starts, and a
+# directory made anew by a restarted agent would not be the one it mounted.
+# The agent is started before QM for the same reason.
+
+[Unit]
+Description=Host agent
+After=device-state.service systemd-machine-id-commit.service
+Requires=device-state.service
+Before=qm.service
+
+[Service]
+ExecStart=/usr/bin/host-agent --socket /run/hostlink/hostlink.sock --device-state-socket /run/device-state/device-state.sock --machine-id-file /etc/machine-id
+RuntimeDirectory=hostlink
+RuntimeDirectoryPreserve=yes
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

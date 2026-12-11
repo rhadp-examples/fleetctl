@@ -3,27 +3,626 @@
   "spec_id": "08",
   "spec_name": "device_image",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-11T21:26:51Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestImageCallsTheBuilderOnceAndPrintsTheImagePath",
+              "failed": {
+                "at": "2026-12-11T20:19:41Z",
+                "tree": "b8394e06cae145286329b21611c73a1b3b09744b"
+              },
+              "passed": {
+                "at": "2026-12-11T20:24:24Z",
+                "tree": "1190bd728dcfa87852b7f991b7616a0c97344f02"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestMakeImageRunsDevkitImageWithTheDeviceType",
+              "failed": {
+                "at": "2026-12-11T20:19:41Z",
+                "tree": "b8394e06cae145286329b21611c73a1b3b09744b"
+              },
+              "passed": {
+                "at": "2026-12-11T20:24:24Z",
+                "tree": "1190bd728dcfa87852b7f991b7616a0c97344f02"
+              }
+            },
+            {
+              "test": "./test/check:TestBuildBuildsTheGoProgramsAndTheRustWorkspace",
+              "failed": {
+                "at": "2026-12-11T20:19:41Z",
+                "tree": "b8394e06cae145286329b21611c73a1b3b09744b"
+              },
+              "passed": {
+                "at": "2026-12-11T20:24:24Z",
+                "tree": "1190bd728dcfa87852b7f991b7616a0c97344f02"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestImageBuilderCallsDifferOnlyInTheDeviceType",
+              "failed": {
+                "at": "2026-12-11T20:19:41Z",
+                "tree": "b8394e06cae145286329b21611c73a1b3b09744b"
+              },
+              "passed": {
+                "at": "2026-12-11T20:24:24Z",
+                "tree": "1190bd728dcfa87852b7f991b7616a0c97344f02"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestImageRefusesWhereTheBuildCannotRun",
+              "failed": {
+                "at": "2026-12-11T20:19:41Z",
+                "tree": "b8394e06cae145286329b21611c73a1b3b09744b"
+              },
+              "passed": {
+                "at": "2026-12-11T20:24:24Z",
+                "tree": "1190bd728dcfa87852b7f991b7616a0c97344f02"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.4",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestImageDeletesTheImageWhenTheBuildFails",
+              "failed": {
+                "at": "2026-12-11T20:19:41Z",
+                "tree": "b8394e06cae145286329b21611c73a1b3b09744b"
+              },
+              "passed": {
+                "at": "2026-12-11T20:24:24Z",
+                "tree": "1190bd728dcfa87852b7f991b7616a0c97344f02"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.5",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestImageRefusesADeviceTypeThatIsNotAName",
+              "failed": {
+                "at": "2026-12-11T20:19:41Z",
+                "tree": "b8394e06cae145286329b21611c73a1b3b09744b"
+              },
+              "passed": {
+                "at": "2026-12-11T20:24:24Z",
+                "tree": "1190bd728dcfa87852b7f991b7616a0c97344f02"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestManifestRunsDeviceStateAndTheHostAgentAsEnabledHostServices",
+              "failed": {
+                "at": "2026-12-11T20:19:41Z",
+                "tree": "b8394e06cae145286329b21611c73a1b3b09744b"
+              },
+              "passed": {
+                "at": "2026-12-11T20:24:24Z",
+                "tree": "1190bd728dcfa87852b7f991b7616a0c97344f02"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestManifestHoldsTickerAndTheQMAgentAsQuadletsInQM",
+              "failed": {
+                "at": "2026-12-11T20:19:41Z",
+                "tree": "b8394e06cae145286329b21611c73a1b3b09744b"
+              },
+              "passed": {
+                "at": "2026-12-11T20:24:24Z",
+                "tree": "1190bd728dcfa87852b7f991b7616a0c97344f02"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestManifestSharesOnlyTheHostLinkDirectoryOfRunIntoQM",
+              "failed": {
+                "at": "2026-12-11T20:19:41Z",
+                "tree": "b8394e06cae145286329b21611c73a1b3b09744b"
+              },
+              "passed": {
+                "at": "2026-12-11T20:24:24Z",
+                "tree": "1190bd728dcfa87852b7f991b7616a0c97344f02"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestManifestTakesTheDeviceTypeFromTheBuildAndNamesNone",
+              "failed": {
+                "at": "2026-12-11T20:19:41Z",
+                "tree": "b8394e06cae145286329b21611c73a1b3b09744b"
+              },
+              "passed": {
+                "at": "2026-12-11T20:24:24Z",
+                "tree": "1190bd728dcfa87852b7f991b7616a0c97344f02"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestImageWritesTheDeviceTypeFileAndLabelsTheContainerImage",
+              "failed": {
+                "at": "2026-12-11T20:19:41Z",
+                "tree": "b8394e06cae145286329b21611c73a1b3b09744b"
+              },
+              "passed": {
+                "at": "2026-12-11T20:24:24Z",
+                "tree": "1190bd728dcfa87852b7f991b7616a0c97344f02"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.5",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestManifestAllowsRootToLogInWithTheDocumentedPassword",
+              "failed": {
+                "at": "2026-12-11T20:19:41Z",
+                "tree": "b8394e06cae145286329b21611c73a1b3b09744b"
+              },
+              "passed": {
+                "at": "2026-12-11T20:24:24Z",
+                "tree": "1190bd728dcfa87852b7f991b7616a0c97344f02"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.6",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestManifestWritesTheMachineIDToTheConsoleAtEveryBoot",
+              "failed": {
+                "at": "2026-12-11T20:19:41Z",
+                "tree": "b8394e06cae145286329b21611c73a1b3b09744b"
+              },
+              "passed": {
+                "at": "2026-12-11T20:24:24Z",
+                "tree": "1190bd728dcfa87852b7f991b7616a0c97344f02"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.7",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestManifestCopiesTheSeedOnceAndShowsItReadOnlyInQM",
+              "failed": {
+                "at": "2026-12-11T20:19:41Z",
+                "tree": "b8394e06cae145286329b21611c73a1b3b09744b"
+              },
+              "passed": {
+                "at": "2026-12-11T20:24:24Z",
+                "tree": "1190bd728dcfa87852b7f991b7616a0c97344f02"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestDeviceImagesBuildsPushesAndPrintsTheImagesOfARelease",
+              "failed": {
+                "at": "2026-12-11T20:28:03Z",
+                "tree": "8dd0815d3b7eb72ead04b5e805ca109d810baa2c"
+              },
+              "passed": {
+                "at": "2026-12-11T20:30:42Z",
+                "tree": "a29b27b2e172a6e2028a133737ebb652bcaf00a9"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestMakeDeviceImagesRunsDevkitWithTheVariables",
+              "failed": {
+                "at": "2026-12-11T20:28:03Z",
+                "tree": "8dd0815d3b7eb72ead04b5e805ca109d810baa2c"
+              },
+              "passed": {
+                "at": "2026-12-11T20:30:42Z",
+                "tree": "a29b27b2e172a6e2028a133737ebb652bcaf00a9"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestDeviceImagesPushesToQuayUnlessARegistryIsGiven",
+              "failed": {
+                "at": "2026-12-11T20:28:03Z",
+                "tree": "8dd0815d3b7eb72ead04b5e805ca109d810baa2c"
+              },
+              "passed": {
+                "at": "2026-12-11T20:30:42Z",
+                "tree": "a29b27b2e172a6e2028a133737ebb652bcaf00a9"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestMakeDeviceImagesRunsDevkitWithTheVariables",
+              "failed": {
+                "at": "2026-12-11T20:28:03Z",
+                "tree": "8dd0815d3b7eb72ead04b5e805ca109d810baa2c"
+              },
+              "passed": {
+                "at": "2026-12-11T20:30:42Z",
+                "tree": "a29b27b2e172a6e2028a133737ebb652bcaf00a9"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestMakeDeviceImagesRefusesWithoutAVersionOrANamespace",
+              "failed": {
+                "at": "2026-12-11T20:28:03Z",
+                "tree": "8dd0815d3b7eb72ead04b5e805ca109d810baa2c"
+              },
+              "passed": {
+                "at": "2026-12-11T20:30:42Z",
+                "tree": "a29b27b2e172a6e2028a133737ebb652bcaf00a9"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestDeviceImagesRefusesWithoutAVersionOrANamespace",
+              "failed": {
+                "at": "2026-12-11T20:28:03Z",
+                "tree": "8dd0815d3b7eb72ead04b5e805ca109d810baa2c"
+              },
+              "passed": {
+                "at": "2026-12-11T20:30:42Z",
+                "tree": "a29b27b2e172a6e2028a133737ebb652bcaf00a9"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.4",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestDeviceImagesReportsAPushTheRegistryRefuses",
+              "failed": {
+                "at": "2026-12-11T20:28:03Z",
+                "tree": "8dd0815d3b7eb72ead04b5e805ca109d810baa2c"
+              },
+              "passed": {
+                "at": "2026-12-11T20:30:42Z",
+                "tree": "a29b27b2e172a6e2028a133737ebb652bcaf00a9"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-6.1",
+          "tests": [
+            {
+              "test": "./internal/local:TestUpIssuesTheServerCertificateForTheAddressQEMUDevicesCall",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.2",
+          "tests": [
+            {
+              "test": "./internal/local:TestUpReissuesAServerCertificateThatDoesNotNameTheAddressQEMUDevicesCall",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.3",
+          "no_red": "written and seen failing with the target in task 1 (step 1.7), commit db5c121",
+          "tests": [
+            {
+              "test": "./test/check:TestDeviceChecksRunOnlyWhenAskedForWithADeviceType",
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMUpStartsEachDeviceWithItsOwnDiskLogPortAndSeed",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestAirArgumentsShareTheSeedAsTheOperatingSystemCan",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestMakeVMUpRunsDevkitWithTheCountAndTheDeviceType",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMUpGivesEightDevicesDifferentDisksLogsPortsAndTokens",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.3",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMUpRefusesACountThatIsNotOneToEight",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.4",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMUpRefusesWithoutQEMUAnImageAFleetServiceOrWithDevices",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.5",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMUpPassesOnTheRefusalOfACredentialWithoutEnrollmentsWrite",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.6",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMUpUndoesTheRunWhenADeviceEndsAtOnce",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-5.1",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMListPrintsEachDeviceWithItsDIDStateSSHPortAndLog",
+              "failed": {
+                "at": "2026-12-11T20:47:17Z",
+                "tree": "d4327042fe0ca73aa592a16bda0c642668b974cb"
+              },
+              "passed": {
+                "at": "2026-12-11T20:52:30Z",
+                "tree": "229a460591eee31166c54173af4717a4fb50b45f"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestVMListReadsADevicesDIDFromTheLastLineOfItsSerialLogThatNamesOne",
+              "failed": {
+                "at": "2026-12-11T20:47:17Z",
+                "tree": "d4327042fe0ca73aa592a16bda0c642668b974cb"
+              },
+              "passed": {
+                "at": "2026-12-11T20:52:30Z",
+                "tree": "229a460591eee31166c54173af4717a4fb50b45f"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestVMUpStartsEachDeviceWithItsOwnDiskLogPortAndSeed",
+              "failed": {
+                "at": "2026-12-11T20:47:17Z",
+                "tree": "d4327042fe0ca73aa592a16bda0c642668b974cb"
+              },
+              "passed": {
+                "at": "2026-12-11T20:52:30Z",
+                "tree": "229a460591eee31166c54173af4717a4fb50b45f"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestMakeVMListAndVMDownRunDevkit",
+              "failed": {
+                "at": "2026-12-11T20:47:17Z",
+                "tree": "d4327042fe0ca73aa592a16bda0c642668b974cb"
+              },
+              "passed": {
+                "at": "2026-12-11T20:52:30Z",
+                "tree": "229a460591eee31166c54173af4717a4fb50b45f"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.2",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMListAndVMDownDoNothingWhereNoDeviceExists",
+              "failed": {
+                "at": "2026-12-11T20:47:17Z",
+                "tree": "d4327042fe0ca73aa592a16bda0c642668b974cb"
+              },
+              "passed": {
+                "at": "2026-12-11T20:52:30Z",
+                "tree": "229a460591eee31166c54173af4717a4fb50b45f"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.3",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMDownStopsEveryDeviceAndDeletesTheirFiles",
+              "failed": {
+                "at": "2026-12-11T20:47:17Z",
+                "tree": "d4327042fe0ca73aa592a16bda0c642668b974cb"
+              },
+              "passed": {
+                "at": "2026-12-11T20:52:30Z",
+                "tree": "229a460591eee31166c54173af4717a4fb50b45f"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestMakeVMListAndVMDownRunDevkit",
+              "failed": {
+                "at": "2026-12-11T20:47:17Z",
+                "tree": "d4327042fe0ca73aa592a16bda0c642668b974cb"
+              },
+              "passed": {
+                "at": "2026-12-11T20:52:30Z",
+                "tree": "229a460591eee31166c54173af4717a4fb50b45f"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "tests": [
+            {
+              "test": "./test/e2e:TestOperatorBuildsTheImageAndStartsTwoDevicesThatBootWithTheirSeed",
+              "passed": {
+                "at": "2026-12-11T21:24:44Z",
+                "tree": "a63b1c5d14fc52b9fa2a719a3d907b7c2f6954b0"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

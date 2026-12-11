@@ -1,0 +1,17 @@
+# Copies what the device was given for its first boot (the fleet service's
+# URL, its CA certificate and a one-time enrollment token) to
+# /var/lib/fleet/seed, once, and makes that directory in any case: the QM
+# container mounts it, so it has to exist before QM starts.
+
+[Unit]
+Description=Copy the device's seed to /var/lib/fleet/seed
+RequiresMountsFor=/var/lib/fleet
+Before=qm.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/fleet/copy-seed
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,20 @@
+# The QM agent, run by QM's Podman from the image the device image holds. Of
+# QM it is shown the directory of the socket it reaches the host agent on,
+# and the device's seed, read-only.
+
+[Unit]
+Description=QM agent
+
+[Container]
+ContainerName=qm-agent
+Image=localhost/fleet-qm-agent:latest
+Pull=never
+Volume=/run/hostlink:/run/hostlink
+Volume=/etc/fleet/seed:/etc/fleet/seed:ro
+
+[Service]
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,5 +1,13 @@
-bin/
+# Build output of the Go programs. Anchored: device/bin holds helpers that
+# are part of the repository.
+/bin/
 .fleetd/
 
 # Cargo build output
 target/
+
+# Device images, the devices started from them, and what a device image's
+# build takes from the programs' build
+/images/
+/.vms/
+/device/build/

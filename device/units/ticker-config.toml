@@ -1,0 +1,4 @@
+# The config of ticker in a device image: /etc/ticker/config.toml in QM.
+message = "tick"
+name = "ticker"
+interval_seconds = 10

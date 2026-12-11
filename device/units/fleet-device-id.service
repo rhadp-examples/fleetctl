@@ -1,0 +1,17 @@
+# Writes the device's id, the machine id systemd made at the first boot of
+# this disk, to the console at every boot. Whoever started the device reads
+# it from the serial log, without a login and without the fleet service.
+
+[Unit]
+Description=Write the device's id to the console
+After=systemd-machine-id-commit.service
+
+[Service]
+Type=oneshot
+# The line goes to every console the kernel has: /dev/console is the last
+# one the kernel was given, and on a device that is the display, not the
+# serial line. $$ is a dollar sign to systemd, so that the shell substitutes.
+ExecStart=/bin/sh -c 'for c in $$(cat /sys/class/tty/console/active); do echo "fleet-device did=$$(cat /etc/machine-id)" > /dev/$$c; done'
+
+[Install]
+WantedBy=multi-user.target

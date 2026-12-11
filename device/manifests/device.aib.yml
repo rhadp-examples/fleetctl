@@ -1,0 +1,112 @@
+# The device image: a minimal AutoSD bootc image with a QM partition. The
+# host runs the device-state service and the host agent; QM runs the QM agent
+# and the demo workload ticker.
+#
+# `devkit image` builds it, and before that everything under ../build: the
+# host's two programs, built for Linux by ../Containerfile, and the file that
+# holds the device type the image is built for. The same build leaves QM's
+# two container images in Podman's storage. This manifest names no device
+# type, so one manifest serves them all.
+#
+# The image ships no /etc/machine-id: every copy of the disk gets its own at
+# its first boot.
+
+name: fleet-device
+
+content:
+  rpms:
+    - openssh-server
+    # A QEMU device has no clock that keeps the time: without the time of
+    # day it trusts no certificate.
+    - chrony
+  make_dirs:
+    - path: /usr/lib/fleet
+      parents: true
+      exist_ok: true
+    - path: /usr/libexec/fleet
+      parents: true
+      exist_ok: true
+    - path: /etc/qmc.conf.d
+      parents: true
+      exist_ok: true
+  add_files:
+    - path: /usr/bin/device-state
+      source_path: ../build/device-state
+    - path: /usr/bin/host-agent
+      source_path: ../build/host-agent
+    # What the host agent reports as the booted image's device type.
+    - path: /usr/lib/fleet/device-type
+      source_path: ../build/device-type
+    - path: /usr/lib/systemd/system/device-state.service
+      source_path: ../units/device-state.service
+    - path: /usr/lib/systemd/system/host-agent.service
+      source_path: ../units/host-agent.service
+    - path: /usr/lib/systemd/system/fleet-device-id.service
+      source_path: ../units/fleet-device-id.service
+    - path: /usr/lib/systemd/system/fleet-seed.service
+      source_path: ../units/fleet-seed.service
+    - path: /usr/libexec/fleet/copy-seed
+      source_path: ../units/copy-seed.sh
+    # What of the host the QM container is shown, as QM's launcher reads it:
+    # the directory of the socket the two agents talk over, and the device's
+    # seed, read-only. Nothing else of the host's /run is shared: the
+    # device-state service's socket stays on the host.
+    - path: /etc/qmc.conf.d/fleet.conf
+      source_path: ../units/qm-fleet.conf
+  chmod_files:
+    - path: /usr/bin/device-state
+      mode: "0755"
+    - path: /usr/bin/host-agent
+      mode: "0755"
+    - path: /usr/libexec/fleet/copy-seed
+      mode: "0755"
+  systemd:
+    enabled_services:
+      - sshd.service
+      - chronyd.service
+      - device-state.service
+      - host-agent.service
+      - fleet-device-id.service
+      - fleet-seed.service
+
+qm:
+  content:
+    container_images:
+      - source: localhost/fleet-ticker
+        tag: latest
+        name: localhost/fleet-ticker
+        containers-transport: containers-storage
+      - source: localhost/fleet-qm-agent
+        tag: latest
+        name: localhost/fleet-qm-agent
+        containers-transport: containers-storage
+    make_dirs:
+      - path: /etc/ticker
+        parents: true
+        exist_ok: true
+      # Where the QM agent's container finds what the host shows QM.
+      - path: /etc/fleet/seed
+        parents: true
+        exist_ok: true
+    add_files:
+      - path: /etc/containers/systemd/ticker.container
+        source_path: ../units/ticker.container
+      - path: /etc/containers/systemd/qm-agent.container
+        source_path: ../units/qm-agent.container
+      - path: /etc/ticker/config.toml
+        source_path: ../units/ticker-config.toml
+
+image:
+  # QM's SELinux policy lets a container of QM reach the host through
+  # programs and sockets of its own types only, which a manifest cannot give
+  # the host agent and the seed. Until the image carries a policy for them it
+  # logs what the policy would deny and denies nothing.
+  selinux_mode: permissive
+
+auth:
+  # A development image: root logs in on the serial console and over SSH
+  # with the password docs/device.md documents.
+  root_password: $6$xoLqEUz0cGGJRx01$H3H/bFm0myJPULNMtbSsOFd/2BnHqHkMD92Sfxd.EKM9hXTWSmELG8cf205l6dktomuTcgKGGtGDgtvHVXSWU.
+  sshd_config:
+    PasswordAuthentication: true
+    PermitRootLogin: true

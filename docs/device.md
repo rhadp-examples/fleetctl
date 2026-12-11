@@ -6,8 +6,10 @@ under `crates/`. This page describes the four programs the workspace builds
 and how they talk to each other. Nothing in them names a vehicle: signals
 are `name=value` data, and `ticker` stands for any workload.
 
-They are not yet built into a device image. They run where they are built,
-started by hand or by a test.
+`make image` builds them into a device image, a bootc system with a QM
+partition, and `make vm-up` starts devices from it in QEMU: see
+[The device image](#the-device-image) and what follows it. They also run
+where they are built, started by hand or by a test.
 
 ## The workspace
 
@@ -209,3 +211,224 @@ and prints one JSON line per test, `{"test": <identifier>, "status":
 all Go tests. `cargo:<crate>:<target>:<test>` is a Rust test, the target
 being `lib`, `bin` or the name of a file under the crate's `tests/`; any
 other identifier is a Go test, `<package>:<Test>[/<subtest>]`.
+
+## The device image
+
+```sh
+make image DEVICE_TYPE=demo-a     # writes images/demo-a-<arch>.qcow2
+```
+
+`make image` builds the device image of one device type: a minimal AutoSD
+bootc image for QEMU with a QM partition, as a QCOW2 disk. `<arch>` is
+`aarch64` or `x86_64`, as the machine that builds is. The image's path is
+the last line of stdout; everything the build prints goes to stderr. The
+make targets run `bin/devkit` (`cmd/devkit`), the Go program behind them.
+
+What the image holds, from `device/manifests/device.aib.yml` and the units
+under `device/units/`:
+
+| Where | What |
+|---|---|
+| host | `device-state.service` (`device-state serve`, socket `/run/device-state/device-state.sock`) and `host-agent.service` (socket `/run/hostlink/hostlink.sock`), enabled at boot |
+| host | `/usr/lib/fleet/device-type`: one line, the device type the image was built for |
+| host | `fleet-device-id.service`: at every boot it writes `fleet-device did=<machine id>` to every console of the kernel, so to the serial console |
+| host | `fleet-seed.service`: copies the device's seed to `/var/lib/fleet/seed`, once (see [Devices in QEMU](#devices-in-qemu)) |
+| host | `sshd` with root login, and `chronyd`: a QEMU device has no clock the kernel reads, and without the time of day it trusts no certificate |
+| QM | the container images `localhost/fleet-ticker` and `localhost/fleet-qm-agent`, started by the quadlets `ticker.container` (config `/etc/ticker/config.toml`, health check `ticker health`) and `qm-agent.container` |
+| QM | of the host, `/run/hostlink` and, read-only at `/etc/fleet/seed`, `/var/lib/fleet/seed`, through `/etc/qmc.conf.d/fleet.conf`; nothing else of the host's `/run` |
+
+The image ships no `/etc/machine-id`: every copy of the disk gets one of its
+own at its first boot, and that is the device's DID. Nothing but the device
+type differs between the images of two device types. The bootc container
+image the disk is made from stays in Podman's storage as
+`localhost/fleet-device-<type>:latest`, with the label `device.type=<type>`.
+
+The image runs SELinux in permissive mode: QM's policy would deny the QM
+agent the host agent's socket and QM the seed
+([ADR 10](adr/10-build-the-device-image-as-aib-builds-a-bootc-image.md)).
+Run a command in QM with `qmc exec -- <command>`.
+
+The build needs Podman and nothing else installed: the device programs are
+built for Linux in a container (`device/Containerfile`), and the image by
+`automotive-image-builder` in its own container
+(`quay.io/centos-sig-automotive/automotive-image-builder:latest`), through
+`device/bin/auto-image-builder.sh`. On Linux Podman has to be able to run a
+privileged container; on macOS a rootful Podman machine has to be running
+(`podman machine set --rootful`, `podman machine start`). A first build
+takes about 20 minutes; `device/build/` holds what the manifest takes from
+the programs' build, and the file `lock`, which a build holds locked from
+its first step to its last: a `make image` or `make device-images` started
+while another runs waits for it, so that no image is built with the device
+type of another build. When the builder fails with `Unknown pipeline`, as it
+does at the first build after a file of the image changed, `devkit` runs its
+`build` once more and says so; any other failure of the builder is
+`devkit: build-failed: ...`.
+
+The exit codes in the tables of this page are those of `bin/devkit`. `make`
+itself exits 2 for any target that failed, whichever code `devkit` exited
+with, and adds a line of its own, `make: *** [...] Error <devkit's exit
+code>`, after `devkit`'s.
+
+| Refusal | Exit | stderr |
+|---|---|---|
+| `DEVICE_TYPE` missing or not a name of the catalog (1 to 63 of `a-z`, `0-9`, `.`, `_`, `-`, starting with a letter or digit) | 2 | `devkit: invalid-device-type: ...` |
+| `podman` is not on `PATH` | 1 | `devkit: missing-tool: ...` |
+| Podman works through a machine that does not run or is not rootful | 1 | `devkit: no-rootful-podman: ...` |
+| run inside a container | 1 | `devkit: inside-container: ...` |
+| a build step fails: every image of that device type under `images/` is deleted | 1 | the tool's output, then `devkit: build-failed: ...` |
+
+`DEVKIT_BUILDER` names a program to run instead of
+`device/bin/auto-image-builder.sh`, and `DEVKIT_AIR` one instead of
+`device/bin/air`; the tests of `make check` use them and build nothing.
+
+The two helpers under `device/bin/`, `auto-image-builder.sh` and `air`, are
+copied unchanged from
+[github.com/rhadp-examples/autosd-example](https://github.com/rhadp-examples/autosd-example)
+at commit 77bc8fd, where they are `bin/auto-image-builder.sh` and `bin/air`.
+
+## The images a release names
+
+```sh
+make device-images DEVICE_TYPE=demo-a VERSION=1 NAMESPACE=<ns>   # REGISTRY=quay.io unless set
+```
+
+It builds the OS image of the device type as a bootc container image
+`<registry>/<ns>/<type>-os:<version>` with the labels `device.type=<type>`
+and `version=<version>`, names ticker's image `<registry>/<ns>/ticker:<version>`,
+pushes both with the login Podman already holds, and prints one JSON object,
+the only thing on stdout, once both pushes succeeded:
+
+```json
+{
+  "device_type": "demo-a",
+  "version": "1",
+  "os_image": {"repository": "quay.io/<ns>/demo-a-os", "digest": "sha256:<64 hex>"},
+  "apps": [{"name": "ticker", "image": "quay.io/<ns>/ticker@sha256:<64 hex>"}]
+}
+```
+
+Each digest is the one the registry reported for the push. The object feeds
+`fleetctl`'s files: `os_image.repository` is the device type's
+`os_image_repository`, `os_image.digest` the release's `os_image_digest`,
+and each entry of `apps` an app of the release, to which `class` and
+`activation` are added ([docs/cli.md](cli.md)).
+
+`make device-images` refuses a `VERSION` or `NAMESPACE` that was not given
+(`VERSION is not set: ...`, exit 2) before anything is built; `devkit
+device-images` itself exits 2 with `devkit: missing-variable: ...`. A push
+the registry refuses ends with what Podman printed and `devkit:
+push-refused: ...` naming the image, exit 1, and an empty stdout, also when
+the other image was pushed. The refusals of `make image` apply as well.
+
+## Devices in QEMU
+
+```sh
+ADMIN_EMAIL=you@example.com make cloud-up
+FLEETCTL_API_KEY=$(cat .fleetd/admin-token) make vm-up N=2 DEVICE_TYPE=demo-a
+make vm-list
+make vm-down
+```
+
+`make vm-up` starts `N` devices (1 to 8) from the image `make image` built,
+against the local fleet service of `STATE_DIR` (`.fleetd`) on port 8443. It
+needs `qemu-system-<arch>` on `PATH`. In this order, and before anything is
+created, it checks the count, QEMU, the image, `/readyz` of
+`https://localhost:8443` under the state directory's CA, that `.vms/` holds
+nothing of an earlier run, and that the devices' SSH ports are free. It then
+makes `.vms/` its own (see below), creates one enrollment token per device
+with the built
+`fleetctl enrollment token create`, with the caller's credential, which
+needs `enrollments:write`, and starts each device through `device/bin/air`.
+A device's files are under `.vms/<index>/`, the index counting from 1:
+
+| File | |
+|---|---|
+| `disk.qcow2` | the device's own copy of the image, which stays unchanged |
+| `serial.log` | the device's serial console |
+| `seed/endpoint`, `seed/ca.crt`, `seed/token` | the seed: `https://10.0.2.2:8443` (QEMU's address for the machine that runs it, which the local server certificate names), the local CA certificate, and the device's one-time enrollment token |
+| `pid` | the process id of the device's `air` |
+
+`.vms/` itself holds the file `lock` beside the devices' directories. A
+`make vm-up` makes the directory, or takes one that holds nothing but that
+file, and holds the file locked until it returns; of two started at once,
+one starts its devices and the other is refused. `make vm-down` waits for
+the lock before it looks for devices, so it stops every device of a
+`make vm-up` that was still running. The file stays, unlocked, and is no
+device.
+
+Device `<index>` has its SSH port forwarded to `2221 + <index>` of this
+machine. `make vm-up` refuses to start when one of these ports is taken:
+`air` would forward the next free port instead, and `ssh_port` below would
+be wrong. The device is given its seed directory at its first boot: on Linux
+shared through `air --sharedir`, elsewhere as a read-only drive with the
+label `FLEETSEED`. `fleet-seed.service` copies the three files to
+`/var/lib/fleet/seed`, where they stay, the token readable by root alone
+(mode 0600), and QM reads them at `/etc/fleet/seed`, read-only. The drive
+can appear after the unit started, so a device without a shared directory
+waits up to 10 s for it before it boots on as one without a seed. In this
+version the QM agent does not read them yet.
+
+`make vm-up` ends by printing what `make vm-list` prints, one JSON array in
+index order, `[]` without devices:
+
+```json
+[
+  {"index": 1, "did": "dea5284ef1994437915d709c76dcdd39", "state": "Running", "ssh_port": 2222, "log": ".vms/1/serial.log"},
+  {"index": 2, "did": null, "state": "Stopped", "ssh_port": 2223, "log": ".vms/2/serial.log"}
+]
+```
+
+`did` is the machine id of the last `fleet-device did=` line of the serial
+log, `null` while there is none; `state` is `Running` while the device's
+`air` lives. `make vm-down` stops every device, with SIGKILL for one that
+has not ended 10 s after SIGTERM, and deletes `.vms/`; the images and the
+enrollment tokens stay. A `.vms/` that holds no device's directory it leaves
+as it is and exits 0, except one that holds nothing, or nothing but the file
+`lock`, which it deletes.
+
+| Refusal of `make vm-up` | Exit | stderr |
+|---|---|---|
+| `N` above 8 | 2 | `devkit: too-many-devices: ...` |
+| `N` below 1 or not a whole number | 2 | `devkit: invalid-count: ...` |
+| no `qemu-system-<arch>` on `PATH` | 1 | `devkit: missing-tool: ...` |
+| no image for the device type | 1 | `devkit: no-image: ...`, naming the path and `make image` |
+| the local fleet service does not answer `/readyz` | 1 | `devkit: no-fleet-service: ...`, naming `make cloud-up` |
+| devices of an earlier `make vm-up` exist, or another `make vm-up` or `make vm-down` holds `.vms/lock` | 1 | `devkit: devices-exist: ...`, naming `make vm-down` |
+| `.vms/` holds something that is no device's and not the file `lock` | 1 | `devkit: devices-exist: ...`, naming what it holds; `.vms/` is left as it is |
+| one of the ports `2222` to `2221 + N` is taken | 1 | `devkit: port-in-use: ...`, naming the port and `make vm-down` |
+| `fleetctl` created no tokens, as with a credential without `enrollments:write` | 1 | the fleet service's error envelope (`"error_type":"forbidden"`), then `devkit: no-tokens: ...`; `.vms/` is not created |
+| a device's `air` ends within 5 s of the run's last start | 1 | `devkit: start-failed: ...` with the device's index and the end of its serial log; every device of the run is stopped and `.vms/` deleted |
+
+The two waits are options of `devkit`, which the make targets do not pass:
+`devkit vm up --start-watch-seconds <n>` (default 5) is how long the started
+devices are watched for one whose `air` ends at once, and
+`devkit vm down --term-seconds <n>` (default 10) is how long a device has to
+end after SIGTERM. Both are whole seconds from 1 to 3600; another value is
+refused with exit 2 and `devkit: invalid-wait: ...`. The tests of
+`internal/devkit` shorten them.
+
+A state directory made before 10.0.2.2 was in the server certificate gets a
+new certificate, under the same CA, at the next `make cloud-up`.
+
+`make e2e-device DEVICE_TYPE=<type>` runs `make build` and then the tests of
+`./test/e2e/` with `FLEETD_E2E_DEVICE_TYPE="<type>"`, `go test ./test/e2e/
+-count=1 -v -timeout 120m`. Of these, the check that builds the image and
+boots two devices (`test/e2e/device_test.go`) runs with that variable. The
+OpenShift checks of the same directory that need a cluster read
+`FLEETD_E2E_NAMESPACE` and are skipped without it
+([docs/openshift.md](openshift.md)); the tests there that need neither run
+as well. `make check` sets neither variable, so it skips both. The device
+check needs rootful Podman, QEMU, the ports 8080, 8443,
+2222 and 2223, an empty or missing `.vms/`, and network access for the build
+and for the devices' clocks.
+
+## Logging in
+
+The device image is a development image: `root` logs in on the serial
+console and over SSH with the password `password`. The manifest,
+`device/manifests/device.aib.yml`, holds it as the hash `auth.root_password`:
+
+```yaml
+auth:
+  root_password: $6$xoLqEUz0cGGJRx01$H3H/bFm0myJPULNMtbSsOFd/2BnHqHkMD92Sfxd.EKM9hXTWSmELG8cf205l6dktomuTcgKGGtGDgtvHVXSWU.
+```
