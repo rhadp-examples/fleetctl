@@ -3,7 +3,7 @@
   "spec_id": "01",
   "spec_name": "fleet_service_core",
   "schema_version": 3,
-  "updated_at": "2026-12-11T10:20:48Z",
+  "updated_at": "2026-12-11T10:21:32Z",
   "tasks": [
     {
       "id": 1,
@@ -31,7 +31,7 @@
     },
     {
       "id": 7,
-      "state": "pending"
+      "state": "done"
     }
   ]
 }
