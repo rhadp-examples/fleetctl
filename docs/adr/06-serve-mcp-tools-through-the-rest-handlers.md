@@ -21,7 +21,7 @@ that comes through the proxy.
 
 - Each tool does its action by sending the action's REST request to the
   fleet service's own Echo handler, in process (`internal/mcpserver`,
-  `action.handle`): the path under `/api/v1`, the caller's `Authorization`
+  `Action.handle` and `Action.send`): the path under `/api/v1`, the caller's `Authorization`
   header copied from the MCP request, and no `X-Request-ID`, so that the
   request gets an id of its own. apikit's authentication, the permission
   checks, the error-type middleware and the audit middleware run on that

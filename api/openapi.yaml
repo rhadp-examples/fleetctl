@@ -1174,6 +1174,38 @@ paths:
               schema: {$ref: "#/components/schemas/Error"}
         "503":
           $ref: "#/components/responses/Unavailable"
+  /mcp:
+    post:
+      summary: The MCP server, one tool for every action of the REST API
+      description: >-
+        The Model Context Protocol over streamable HTTP, stateless, with JSON
+        responses: one JSON-RPC message per request (initialize, tools/list,
+        tools/call). A tool sends its action's REST request to the fleet
+        service's own handlers with the caller's credential; its result and
+        its refusals are in the JSON-RPC answer (docs/mcp.md). The credential
+        is checked before the message is read. Any other method is answered
+        405.
+      operationId: mcp
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: A JSON-RPC 2.0 message of the Model Context Protocol.
+      responses:
+        "200":
+          description: The JSON-RPC answer.
+          content:
+            application/json:
+              schema: {type: object}
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          description: The credential of a blocked user (error_type forbidden).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
 components:
   parameters:
     Limit:

@@ -6,7 +6,8 @@ root, and the fleet service's own endpoints below. It speaks plain HTTP on a
 loopback address unless told otherwise; TLS ends in front of it (locally at
 `fleetd proxy`). [api/openapi.yaml](../api/openapi.yaml) describes the fleet
 service's own endpoints, the device's enrollment endpoints and the probes in
-OpenAPI 3.1.
+OpenAPI 3.1. The same port serves the MCP server at `/mcp`, with one tool for
+every action below and the same credentials ([mcp.md](mcp.md)).
 
 ## Probes
 
@@ -93,8 +94,10 @@ configured: FLEETD_CA_CERT_FILE is not set`).
 The fleet service records one entry for every request under `/api/v1` whose
 method is not GET, HEAD or OPTIONS, that carries an operator credential, and
 that is answered with a 2xx status: the changes apikit's own handlers make
-(users, keys, tokens) included. Reads, refusals and requests without a
-credential are not recorded. An entry:
+(users, keys, tokens) included, and the changes an MCP tool makes, whose REST
+request goes through the same handlers with the caller's credential and a
+request id of its own. Reads, refusals and requests without a credential are
+not recorded, nor are the requests to `/mcp` themselves. An entry:
 
 ```json
 {

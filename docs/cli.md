@@ -242,7 +242,8 @@ fleetd local up [--state-dir dir] [--port port] [--tls-port port]
 fleetd local down [--state-dir dir]
 ```
 
-- `serve` serves the REST API over plain HTTP until SIGTERM or SIGINT. The
+- `serve` serves the REST API, and the MCP server at `/mcp`
+  ([mcp.md](mcp.md)), over plain HTTP until SIGTERM or SIGINT. The
   address is `--addr`, else `FLEETD_ADDR`, else `127.0.0.1:8080`; the
   database is `--db`, else `FLEETD_DB`, else apikit's `database.path`; both
   win over `config.toml` ([ADR 03](adr/03-take-fleetds-address-from-its-own-setting.md)).
