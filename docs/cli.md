@@ -1,0 +1,95 @@
+# The command line: `fleetctl` and `fleetd`
+
+## fleetctl
+
+`fleetctl` is apikit's command tree (v0.5.0), named `fleetctl`, with apikit's
+commands and the fleet service's own. `make build` links it with apikit's
+token prefix `fleetctl`; the settings below hold only in a binary linked that
+way.
+
+| Command | What it does |
+|---|---|
+| `login`, `user`, `keys`, `tokens`, `admin`, `version` | apikit's commands, unchanged (`admin users create`, `admin tokens create <user> --name <n> --permissions <list> [--expires 0\|30\|60\|90]`, …) |
+| `ca show` | `GET /api/v1/ca`: the CA certificates the fleet service trusts |
+| `audit list [--since <time>] [--user <id>] [--resource <kind>/<name>] [--limit <n>] [--cursor <c>]` | `GET /api/v1/audit`: audit entries, newest first, with the filters given |
+
+There is no `orgs` command: organizations are unused.
+
+### Settings
+
+The endpoint, the credential and the CA file come from the flags
+`--endpoint-url`, `--api-key` and `--ca-file`, else from
+`FLEETCTL_ENDPOINT_URL`, `FLEETCTL_API_KEY` and `FLEETCTL_CA_FILE`, else from
+`endpoint_url`, `api_key` and `ca_file` in `$HOME/.fleetctl/config.toml`
+(`$FLEETCTL_CONFIG_DIR/config.toml` when set). The CA file's certificates are
+trusted in addition to the system's.
+
+### Output and exit codes
+
+`fleetctl` writes JSON and nothing else to stdout, human-readable messages to
+stderr, and never reads from the terminal. `fleetctl <command> --help --json`
+prints the command's arguments, flags and subcommands as one JSON object;
+`fleetctl --help --json` prints the whole command tree.
+
+| Exit | When | stdout |
+|---|---|---|
+| 0 | success | the answer's JSON |
+| 1 | the fleet service refused or failed the request | the fleet service's error envelope |
+| 2 | a mistake on the client side, or the fleet service could not be reached or trusted | an error envelope |
+
+The error envelope is `{"error": {"code": N, "message": "…", "error_type":
+"…"}}`. For `ca show` and `audit list` it carries the fleet service's
+`error_type` (see [api.md](api.md#errors)) or one of the client side's:
+
+| `error_type` | When | `code` |
+|---|---|---|
+| `usage` | a mistake found before the command runs: an unknown command or flag, a flag value of the wrong kind, a wrong number of arguments, a missing required flag, no endpoint or credential from any source; in `ca show` and `audit list` also an unusable CA file or endpoint URL | 2 |
+| `unreachable` | `ca show` or `audit list` got no answer; the message names the endpoint URL (`cannot reach the fleet service at <url>: <reason>`) | 2 |
+| `untrusted-certificate` | `ca show` or `audit list` reached a server whose certificate is signed neither by the CA file nor by a CA the system trusts; neither the request nor the credential was sent (`server certificate is not trusted: <url>: <reason>`) | 2 |
+
+Each request of `ca show` and `audit list` gives up after 30 s.
+
+apikit's own commands are unchanged ([ADR 02](adr/02-type-client-mistakes-before-a-command-runs.md)):
+a mistake found before they run is `usage` as above, but an error they meet
+while running is printed in apikit's form, `{"error": {"code": N, "message":
+"…"}}` without an `error_type`, and a refusal of the fleet service through
+them carries its `code` and `message` but not its `error_type`.
+
+## fleetd
+
+```
+fleetd serve [--addr host:port] [--db path] [--admin-email email]
+fleetd proxy --listen [host]:port --upstream host:port --cert file --key file
+fleetd local up [--state-dir dir] [--port port] [--tls-port port]
+fleetd local down [--state-dir dir]
+```
+
+- `serve` serves the REST API over plain HTTP until SIGTERM or SIGINT. The
+  address is `--addr`, else `FLEETD_ADDR`, else `127.0.0.1:8080`; the
+  database is `--db`, else `FLEETD_DB`, else apikit's `database.path`; both
+  win over `config.toml` ([ADR 03](adr/03-take-fleetds-address-from-its-own-setting.md)).
+  apikit's `config.toml` is read from `$XDG_CONFIG_HOME`, else the working
+  directory. With `--admin-email` (else `ADMIN_EMAIL`) on a database that
+  never started, it does apikit's first start: it writes the admin token to
+  `admin_token` beside `config.toml`, names that file on stderr and exits 0
+  without serving. `FLEETD_CA_CERT_FILE` names the CA certificate
+  `GET /api/v1/ca` serves.
+- `proxy` ends TLS with the given certificate and passes every request to the
+  upstream's plain address; a request that does not arrive over TLS is
+  answered 400 by the TLS listener and never passed on.
+- `local up` runs the fleet service on this machine (`make cloud-up`, state
+  directory `.fleetd`, ports 8080 and 8443). On the first run, which
+  `ADMIN_EMAIL` must be set for, it does the first start and moves the admin
+  token to `admin-token` (mode 0600), and creates `ca.crt`/`ca.key` (ECDSA
+  P-256, 10 years) and `server.crt`/`server.key` for `localhost`,
+  `127.0.0.1`, `::1` and the machine's addresses; keys are mode 0600. It
+  checks both ports are free before starting anything, starts `serve` on
+  `127.0.0.1:<port>` and `proxy` on `:<tls-port>` in the background (process
+  ids in `fleetd.pid` and `proxy.pid`, logs in `fleetd.log` and `proxy.log`),
+  waits up to 30 s for `/readyz` through the proxy, and prints
+  `{"endpoint_url","admin_token_file","ca_file"}`. Later runs reuse the CA,
+  the admin token and the database; the server certificate is reused unless
+  it expires within 30 days ([ADR 04](adr/04-renew-the-local-server-certificate-under-the-same-ca.md)).
+  When a step fails it stops what it started and exits non-zero.
+- `local down` (`make cloud-down`) stops both processes and keeps the state
+  directory; it exits 0 when nothing runs.

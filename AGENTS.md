@@ -54,9 +54,9 @@ is set up for the other.
   non-zero when any of them fails.
 - It covers only the languages that have code: until the first Rust crate
   exists it runs the Go checks alone, and the other way round.
-- The `Makefile` does not exist yet. The first change that adds code creates
-  it with `make check`; every later change that adds a language or a kind of
-  check extends that target instead of adding another command.
+- Today it runs `gofmt -l .` (failing when it lists a file), `go vet ./...`
+  and `go test ./... -count=1`. Every later change that adds a language or a
+  kind of check extends that target instead of adding another command.
 - Run `make check` before every commit of code. A documentation-only change
   does not need it.
 
