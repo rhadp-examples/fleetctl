@@ -1,0 +1,234 @@
+package catalog
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"reflect"
+	"regexp"
+	"strings"
+
+	"github.com/labstack/echo/v4"
+	"github.com/sirupsen/logrus"
+	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/audit"
+)
+
+// The error types the catalog's handlers name themselves; the fleet service
+// gives every other refusal one from its status.
+const (
+	errorTypeInvalidRequest    = "invalid-request"
+	errorTypeAlreadyExists     = "already-exists"
+	errorTypeUnknownDeviceType = "unknown-device-type"
+	errorTypeUnavailable       = "unavailable"
+	errorTypeInternal          = "internal"
+)
+
+// The architectures a device type may have.
+const (
+	ArchitectureAArch64 = "aarch64"
+	ArchitectureX86_64  = "x86_64"
+)
+
+// namePattern is what a name of the catalog is: 1 to 63 characters of a-z,
+// 0-9, '.', '_' and '-', starting with a letter or a digit.
+var namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+
+// Register adds the catalog's routes to api, the fleet service's API group,
+// whose routes run behind apikit's authentication.
+func Register(api *echo.Group, store *Store) {
+	h := &handlers{store: store}
+	api.POST("/device-types", h.createDeviceType)
+	api.GET("/device-types/:name", h.showDeviceType)
+	api.DELETE("/device-types/:name", h.deleteDeviceType)
+}
+
+// handlers serves the catalog from its store.
+type handlers struct {
+	store *Store
+}
+
+// deviceTypeBody is the body of POST /device-types; a field that is nil was
+// not given.
+type deviceTypeBody struct {
+	Name              *string `json:"name"`
+	OSImageRepository *string `json:"os_image_repository"`
+	Architecture      *string `json:"architecture"`
+}
+
+// createDeviceType serves POST /device-types for credentials with
+// device_types:write: it creates the device type the body describes and
+// answers it with 201.
+func (h *handlers) createDeviceType(c echo.Context) error {
+	if err := apikit.RequirePermission(c, "device_types", "write"); err != nil {
+		return err
+	}
+	var body deviceTypeBody
+	if err := decodeBody(c.Request().Body, &body); err != nil {
+		return invalidRequest(c, err)
+	}
+	dt, err := body.deviceType()
+	if err != nil {
+		return invalidRequest(c, err)
+	}
+
+	created, err := h.store.CreateDeviceType(c.Request().Context(), dt)
+	if errors.Is(err, ErrDeviceTypeExists) {
+		return apikit.WriteAPIErrorWithType(c, http.StatusConflict,
+			fmt.Sprintf("device type %q exists already", dt.Name), errorTypeAlreadyExists)
+	}
+	if err != nil {
+		return writeFailed(c, err)
+	}
+	audit.Name(c, "device-type.create", deviceTypeResource(created.Name))
+	return c.JSON(http.StatusCreated, created)
+}
+
+// showDeviceType serves GET /device-types/:name for credentials with
+// device_types:read.
+func (h *handlers) showDeviceType(c echo.Context) error {
+	if err := apikit.RequirePermission(c, "device_types", "read"); err != nil {
+		return err
+	}
+	name := c.Param("name")
+	dt, err := h.store.DeviceType(c.Request().Context(), name)
+	if errors.Is(err, ErrUnknownDeviceType) {
+		return unknownDeviceType(c, name)
+	}
+	if err != nil {
+		return readFailed(c, err)
+	}
+	return c.JSON(http.StatusOK, dt)
+}
+
+// deleteDeviceType serves DELETE /device-types/:name for credentials with
+// device_types:write, and answers 204 with no body.
+func (h *handlers) deleteDeviceType(c echo.Context) error {
+	if err := apikit.RequirePermission(c, "device_types", "write"); err != nil {
+		return err
+	}
+	name := c.Param("name")
+	err := h.store.DeleteDeviceType(c.Request().Context(), name)
+	if errors.Is(err, ErrUnknownDeviceType) {
+		return unknownDeviceType(c, name)
+	}
+	if err != nil {
+		return writeFailed(c, err)
+	}
+	audit.Name(c, "device-type.delete", deviceTypeResource(name))
+	return c.NoContent(http.StatusNoContent)
+}
+
+// deviceType checks every field of b and returns the device type it
+// describes. Its error names the first field it cannot use.
+func (b deviceTypeBody) deviceType() (DeviceType, error) {
+	if b.Name == nil {
+		return DeviceType{}, errors.New("missing name: a device type needs a name")
+	}
+	if err := validateName("name", *b.Name); err != nil {
+		return DeviceType{}, err
+	}
+	if b.OSImageRepository == nil {
+		return DeviceType{}, errors.New("missing os_image_repository: a device type needs the repository of its OS image")
+	}
+	if strings.TrimSpace(*b.OSImageRepository) == "" {
+		return DeviceType{}, errors.New("invalid os_image_repository: must not be empty")
+	}
+	if b.Architecture == nil {
+		return DeviceType{}, errors.New("missing architecture: a device type needs an architecture, aarch64 or x86_64")
+	}
+	if a := *b.Architecture; a != ArchitectureAArch64 && a != ArchitectureX86_64 {
+		return DeviceType{}, fmt.Errorf("invalid architecture: %q is not %s or %s", a, ArchitectureAArch64, ArchitectureX86_64)
+	}
+	return DeviceType{Name: *b.Name, OSImageRepository: *b.OSImageRepository, Architecture: *b.Architecture}, nil
+}
+
+// validateName checks that value, the field field of a body, is a name of the
+// catalog.
+func validateName(field, value string) error {
+	if !namePattern.MatchString(value) {
+		return fmt.Errorf(`invalid %s: %q is not 1 to 63 characters of a-z, 0-9, ".", "_" and "-", starting with a letter or a digit`, field, value)
+	}
+	return nil
+}
+
+// decodeBody reads one JSON object from r into v, refusing a field v does not
+// have. Its error names the field it cannot use, or "body" when r does not
+// hold one JSON object.
+func decodeBody(r io.Reader, v any) error {
+	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		switch {
+		case errors.Is(err, io.EOF):
+			return errors.New("invalid body: empty, want a JSON object")
+		case errors.As(err, &typeErr) && typeErr.Field != "":
+			return fmt.Errorf("invalid %s: a JSON %s, want a %s", typeErr.Field, typeErr.Value, jsonKind(typeErr.Type))
+		case errors.As(err, &typeErr):
+			return fmt.Errorf("invalid body: a JSON %s, want a JSON object", typeErr.Value)
+		case strings.HasPrefix(err.Error(), "json: unknown field "):
+			return fmt.Errorf("invalid body: unknown field %s", strings.TrimPrefix(err.Error(), "json: unknown field "))
+		}
+		return fmt.Errorf("invalid body: not JSON: %s", strings.TrimPrefix(err.Error(), "json: "))
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("invalid body: more than one JSON value")
+	}
+	return nil
+}
+
+// jsonKind names the JSON type a value of Go type t is decoded from.
+func jsonKind(t reflect.Type) string {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.String:
+		return "string"
+	case reflect.Bool:
+		return "boolean"
+	case reflect.Slice, reflect.Array:
+		return "array"
+	case reflect.Map, reflect.Struct:
+		return "object"
+	}
+	return "number"
+}
+
+// deviceTypeResource is the resource the audit log names a device type by.
+func deviceTypeResource(name string) string { return "device-types/" + name }
+
+// invalidRequest answers 400 invalid-request with err's message.
+func invalidRequest(c echo.Context, err error) error {
+	return apikit.WriteAPIErrorWithType(c, http.StatusBadRequest, err.Error(), errorTypeInvalidRequest)
+}
+
+// unknownDeviceType answers 404 unknown-device-type naming name.
+func unknownDeviceType(c echo.Context, name string) error {
+	return apikit.WriteAPIErrorWithType(c, http.StatusNotFound,
+		fmt.Sprintf("unknown device type %q", name), errorTypeUnknownDeviceType)
+}
+
+// writeFailed logs err, a change the database did not take, and answers 503
+// unavailable.
+func writeFailed(c echo.Context, err error) error {
+	logrus.WithFields(logrus.Fields{
+		"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
+		"error":      err.Error(),
+	}).Error("catalog change not written")
+	return apikit.WriteAPIErrorWithType(c, http.StatusServiceUnavailable,
+		"the change could not be written to the database; try again later", errorTypeUnavailable)
+}
+
+// readFailed logs err, a read of the database that failed, and answers 500
+// internal.
+func readFailed(c echo.Context, err error) error {
+	logrus.WithFields(logrus.Fields{
+		"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
+		"error":      err.Error(),
+	}).Error("catalog read failed")
+	return apikit.WriteAPIErrorWithType(c, http.StatusInternalServerError, "internal server error", errorTypeInternal)
+}
