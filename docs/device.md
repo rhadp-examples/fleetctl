@@ -272,6 +272,7 @@ code>`, after `devkit`'s.
 | Refusal | Exit | stderr |
 |---|---|---|
 | `DEVICE_TYPE` missing or not a name of the catalog (1 to 63 of `a-z`, `0-9`, `.`, `_`, `-`, starting with a letter or digit) | 2 | `devkit: invalid-device-type: ...` |
+| `DEVICE_TYPE` is a name of the catalog that the name of a container image cannot hold: it ends with `.`, `_` or `-`, or separates letters and digits by anything but one `.`, one or two `_`, or `-` (`a..b`, `a.-b`, `a___b`) | 2 | `devkit: invalid-device-type: ...` |
 | `podman` is not on `PATH` | 1 | `devkit: missing-tool: ...` |
 | Podman works through a machine that does not run or is not rootful | 1 | `devkit: no-rootful-podman: ...` |
 | run inside a container | 1 | `devkit: inside-container: ...` |

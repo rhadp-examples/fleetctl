@@ -610,10 +610,21 @@ func TestImageRefusesADeviceTypeThatIsNotAName(t *testing.T) {
 		{name: "a space", args: []string{"image", "--device-type", "a b"}},
 		{name: "a slash", args: []string{"image", "--device-type", "a/b"}},
 		{name: "64 characters", args: []string{"image", "--device-type", long + "a"}},
+		// A device type is part of the names of its container images, and
+		// these are no part of an image name.
+		{name: "a trailing dot", args: []string{"image", "--device-type", "a."}},
+		{name: "a trailing underscore", args: []string{"image", "--device-type", "a_"}},
+		{name: "a trailing hyphen", args: []string{"image", "--device-type", "a-"}},
+		{name: "two dots in a row", args: []string{"image", "--device-type", "a..b"}},
+		{name: "a dot before a hyphen", args: []string{"image", "--device-type", "a.-b"}},
+		{name: "an underscore before a dot", args: []string{"image", "--device-type", "a_.b"}},
+		{name: "three underscores in a row", args: []string{"image", "--device-type", "a___b"}},
+		{name: "an image name in device-images", args: []string{"device-images", "--version", "1", "--namespace", "ns", "--device-type", "a..b"}},
 		{name: "a name", args: []string{"image", "--device-type", "demo-a"}, ok: true},
 		{name: "one character", args: []string{"image", "--device-type", "a"}, ok: true},
 		{name: "a digit first, with a dot and an underscore", args: []string{"image", "--device-type", "0a.b_c-d"}, ok: true},
 		{name: "63 characters", args: []string{"image", "--device-type", long}, ok: true},
+		{name: "two underscores and two hyphens in a row", args: []string{"image", "--device-type", "a__b--c"}, ok: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
