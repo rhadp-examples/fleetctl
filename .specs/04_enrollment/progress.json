@@ -3,7 +3,7 @@
   "spec_id": "04",
   "spec_name": "enrollment",
   "schema_version": 3,
-  "updated_at": "2026-12-11T12:35:27Z",
+  "updated_at": "2026-12-11T12:37:18Z",
   "tasks": [
     {
       "id": 1,
@@ -27,7 +27,7 @@
     },
     {
       "id": 6,
-      "state": "pending"
+      "state": "done"
     }
   ]
 }
