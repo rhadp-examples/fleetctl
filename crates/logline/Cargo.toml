@@ -1,0 +1,11 @@
+[package]
+name = "logline"
+description = "The log of the device programs: one JSON object per line on stderr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true

@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use up_rust::{StaticUriProvider, UUri};
 
 pub use link::Link;
+pub use logline::log;
 
 /// The host agent's uProtocol authority on the link.
 pub const HOST_AUTHORITY: &str = "host";
@@ -162,16 +163,6 @@ fn socket_path_from(flag: Option<&str>, env: Option<std::ffi::OsString>) -> Path
             .filter(|v| !v.is_empty())
             .map_or_else(|| PathBuf::from(DEFAULT_SOCKET), PathBuf::from),
     }
-}
-
-/// Writes one JSON object as one line to stderr: an agent's log. `fields`
-/// is an object; `level` and `event` are added to it.
-pub fn log(level: &str, event: &str, mut fields: serde_json::Value) {
-    if let Some(object) = fields.as_object_mut() {
-        object.insert("level".into(), level.into());
-        object.insert("event".into(), event.into());
-    }
-    eprintln!("{fields}");
 }
 
 #[cfg(test)]

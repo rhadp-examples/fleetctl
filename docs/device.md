@@ -18,7 +18,8 @@ started by hand or by a test.
 | `crates/hostlink` | the link between the two agents: names, operations, payloads, the socket, the Zenoh configuration, and the asking side (`Link`) |
 | `crates/host-agent` | the program `host-agent` |
 | `crates/qm-agent` | the program `qm-agent` |
-| `crates/testkit` | what the tests of the programs share: building and starting a program, reading its lines, signals |
+| `crates/logline` | the log of the programs: one JSON object per line on stderr |
+| `crates/testkit` | what the tests of the programs share: a device in a temporary directory, starting a program, reading its lines, signals |
 
 `cargo build` at the root builds all of them; `make build` runs
 `cargo build --workspace --release` after the Go builds and leaves the
@@ -26,6 +27,11 @@ programs under `target/release/`. `make check` runs, after the Go checks,
 the targets `rust-fmt-check` (`cargo fmt --all --check`), `rust-clippy`
 (`cargo clippy --workspace --all-targets -- -D warnings`) and `rust-test`
 (`cargo test --workspace`); each can be run alone.
+
+Where Rust is installed with rustup, `cargo` finds its toolchain under the
+user's home directory. A run with another `HOME`, such as a check in a
+clean environment, names the installation with `RUSTUP_HOME` and
+`CARGO_HOME`.
 
 Every program exits 2 for a mistake in how it was called or configured, 1
 for a failure, and 0 when SIGTERM or SIGINT ends it, within 2 s. `ticker`

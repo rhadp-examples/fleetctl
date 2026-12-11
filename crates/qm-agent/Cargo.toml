@@ -14,5 +14,4 @@ tokio.workspace = true
 up-rust.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 testkit = { path = "../testkit" }

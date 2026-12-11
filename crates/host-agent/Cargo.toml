@@ -17,5 +17,4 @@ up-rust.workspace = true
 up-transport-zenoh.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 testkit = { path = "../testkit" }

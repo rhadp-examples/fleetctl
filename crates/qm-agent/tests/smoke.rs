@@ -1,13 +1,10 @@
 //! The three device programs together: an operator sets signals on the
 //! host, and the QM agent reads them through the host agent.
 
-mod common;
-
 use std::time::Duration;
 
-use common::{event, network_sockets, Device, DID};
 use serde_json::json;
-use testkit::SIGTERM;
+use testkit::{event, network_sockets, Device, DID, SIGTERM};
 
 #[test]
 fn the_qm_agent_reads_the_signals_an_operator_set_through_the_host_agent() {

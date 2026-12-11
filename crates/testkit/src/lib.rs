@@ -13,9 +13,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub use libc::{SIGINT, SIGKILL, SIGTERM};
+
+mod device;
+
+pub use device::{event, network_sockets, wait_started, Device, DID};
 
 /// How often a wait looks again.
 const POLL: Duration = Duration::from_millis(20);
@@ -28,35 +32,87 @@ fn workspace_root() -> PathBuf {
         .expect("the workspace root exists")
 }
 
-/// Builds the program `name` of the workspace crate `krate` as the tests'
-/// own profile builds it, once per test process, and returns its path.
+/// When the newest source of the workspace's crates was changed: every
+/// `Cargo.toml` and every file under a crate's `src/`.
+fn newest_source(root: &Path) -> Option<SystemTime> {
+    fn newest_in(dir: &Path, newest: &mut Option<SystemTime>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                newest_in(&path, newest);
+            } else if let Ok(changed) = entry.metadata().and_then(|m| m.modified()) {
+                *newest = (*newest).max(Some(changed));
+            }
+        }
+    }
+    let mut newest = std::fs::metadata(root.join("Cargo.toml"))
+        .and_then(|m| m.modified())
+        .ok();
+    for krate in std::fs::read_dir(root.join("crates")).ok()?.flatten() {
+        if let Ok(changed) =
+            std::fs::metadata(krate.path().join("Cargo.toml")).and_then(|m| m.modified())
+        {
+            newest = newest.max(Some(changed));
+        }
+        newest_in(&krate.path().join("src"), &mut newest);
+    }
+    newest
+}
+
+/// The path of the program `name` of the workspace crate `krate`, built as
+/// the tests' own profile builds it.
+///
+/// `cargo test --workspace` has built every program before a test runs, and
+/// that build is used as it is. Only when the program is missing, or older
+/// than a source of the workspace, as after `cargo test -p <one crate>`, is
+/// it built here, once per test process. That build runs without the
+/// variables cargo sets for the test: with them it would not match the
+/// build that started the test, and each would undo the other's work.
 ///
 /// # Panics
 ///
 /// Panics when cargo cannot build the program.
 pub fn program(krate: &str, name: &str) -> PathBuf {
-    static BUILT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    static CHECKED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let root = workspace_root();
-    let target = std::env::var_os("CARGO_TARGET_DIR")
+    let binary = std::env::var_os("CARGO_TARGET_DIR")
         .map_or_else(|| root.join("target"), PathBuf::from)
-        .join("debug");
-    let mut built = BUILT
+        .join("debug")
+        .join(name);
+    let mut checked = CHECKED
         .get_or_init(|| Mutex::new(HashSet::new()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if built.insert(format!("{krate}/{name}")) {
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let status = Command::new(cargo)
-            .args(["build", "--quiet", "-p", krate, "--bin", name])
-            .current_dir(&root)
-            .status()
-            .expect("cargo runs");
-        assert!(
-            status.success(),
-            "cargo build -p {krate} --bin {name} failed"
-        );
+    if !checked.insert(format!("{krate}/{name}")) {
+        return binary;
     }
-    target.join(name)
+    let built = std::fs::metadata(&binary).and_then(|m| m.modified()).ok();
+    if built.is_some() && built >= newest_source(&root) {
+        return binary;
+    }
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut build = Command::new(cargo);
+    build
+        .args(["build", "--quiet", "-p", krate, "--bin", name])
+        .current_dir(&root);
+    for (variable, _) in std::env::vars_os() {
+        let text = variable.to_string_lossy();
+        let cargos =
+            text.starts_with("CARGO") && text != "CARGO_HOME" && text != "CARGO_TARGET_DIR";
+        let rustcs = text.starts_with("RUSTC") || text == "RUSTFLAGS" || text == "RUSTDOCFLAGS";
+        if cargos || rustcs {
+            build.env_remove(&variable);
+        }
+    }
+    let status = build.status().expect("cargo runs");
+    assert!(
+        status.success(),
+        "cargo build -p {krate} --bin {name} failed"
+    );
+    binary
 }
 
 /// A port of 127.0.0.1 nothing listens on at the time of the call.

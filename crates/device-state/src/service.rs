@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
+use logline::log;
 use serde_json::json;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -17,15 +18,6 @@ use crate::protocol::{
     Answer, Refusal, Request, INVALID_REQUEST, LIMIT, MAX_LINE, TOO_MANY_SIGNALS,
 };
 use crate::signals::{check_name, check_value, Store};
-
-/// Writes one JSON object as one line to stderr: the service's log.
-fn log(level: &str, event: &str, mut fields: serde_json::Value) {
-    if let Some(object) = fields.as_object_mut() {
-        object.insert("level".into(), level.into());
-        object.insert("event".into(), event.into());
-    }
-    eprintln!("{fields}");
-}
 
 /// Serves the signals on `socket` until SIGTERM or SIGINT, which end the
 /// process with exit code 0. It returns only with the reason it could not
