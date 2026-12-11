@@ -1,6 +1,7 @@
 // Command fleetd is the fleet service.
 //
 //	fleetd serve [--addr host:port] [--db path] [--admin-email email]
+//	fleetd bootstrap [--db path] [--admin-email email]
 //	fleetd proxy --listen [host]:port --upstream host:port --cert file --key file
 //	fleetd local up [--state-dir dir] [--port port] [--tls-port port]
 //	fleetd local down [--state-dir dir]
@@ -19,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/txsvc/fleetctl/internal/bootstrap"
 	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/local"
 )
@@ -27,6 +29,7 @@ const usage = `usage: fleetd <command> [flags]
 
 commands:
   serve        serve the fleet service's REST API over plain HTTP
+  bootstrap    do the first start in a cluster and store the admin token in a Secret
   proxy        end TLS in front of the fleet service
   local up     start the fleet service on this machine behind the TLS proxy
   local down   stop the fleet service and the TLS proxy local up started
@@ -53,6 +56,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "serve":
 		return serve(args[1:], stderr)
+	case "bootstrap":
+		return bootstrapCmd(args[1:], stderr)
 	case "proxy":
 		return proxy(args[1:], stderr)
 	case "local":
@@ -104,6 +109,30 @@ func serve(args []string, stderr io.Writer) int {
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "fleetd serve: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// bootstrapCmd is the one-time Job of a cluster: it does the first start on
+// the volume and stores the admin token in the Secret fleetd-admin-token of
+// its namespace, or does nothing when the Secret exists. It never prints the
+// token.
+func bootstrapCmd(args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("bootstrap", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	opts := bootstrap.Options{Log: stderr}
+	fs.StringVar(&opts.DBPath, "db", "", "database file (default $FLEETD_DB, else apikit's database.path)")
+	fs.StringVar(&opts.AdminEmail, "admin-email", "", "the admin's email, for the first start (default $ADMIN_EMAIL)")
+	if code, ok := parse(fs, args, stderr); !ok {
+		return code
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	if err := bootstrap.Run(ctx, opts); err != nil {
+		fmt.Fprintf(stderr, "fleetd bootstrap: %v\n", err)
 		return 1
 	}
 	return 0
