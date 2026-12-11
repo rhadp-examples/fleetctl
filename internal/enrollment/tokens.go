@@ -11,6 +11,7 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/audit"
 	"github.com/txsvc/fleetctl/internal/catalog"
 )
 
@@ -64,7 +65,8 @@ type tokenBody struct {
 
 // createTokens serves POST /enrollment-tokens for credentials with
 // enrollments:write: it makes the tokens the body asks for and answers each
-// with its plaintext, which nothing answers again, with 201.
+// with its plaintext, which nothing answers again, with 201. Its audit entry
+// names the token it made, or the collection when it made several.
 func (h *handlers) createTokens(c echo.Context) error {
 	if err := apikit.RequirePermission(c, "enrollments", "write"); err != nil {
 		return err
@@ -81,6 +83,11 @@ func (h *handlers) createTokens(c echo.Context) error {
 	if err != nil {
 		return writeFailed(c, err)
 	}
+	resource := tokenList
+	if len(tokens) == 1 {
+		resource = tokenList + "/" + tokens[0].ID
+	}
+	audit.Name(c, "enrollment-token.create", resource)
 	return c.JSON(http.StatusCreated, map[string]any{"items": tokens})
 }
 
@@ -125,6 +132,7 @@ func (h *handlers) revokeToken(c echo.Context) error {
 	case err != nil:
 		return writeFailed(c, err)
 	}
+	audit.Name(c, "enrollment-token.revoke", tokenList+"/"+id)
 	return c.NoContent(http.StatusNoContent)
 }
 

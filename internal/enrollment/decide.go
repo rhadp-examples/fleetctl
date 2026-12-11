@@ -10,6 +10,7 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/audit"
 	"github.com/txsvc/fleetctl/internal/catalog"
 	"github.com/txsvc/fleetctl/internal/fleets"
 )
@@ -103,6 +104,7 @@ func (h *handlers) approve(c echo.Context) error {
 	case err != nil:
 		return decisionFailed(c, did, "approved", StatePending, err)
 	}
+	audit.Name(c, "enrollment.approve", requestList+"/"+did)
 	return c.JSON(http.StatusOK, decisionAnswer{DID: r.DID, State: r.State})
 }
 
@@ -125,6 +127,7 @@ func (h *handlers) deny(c echo.Context) error {
 	if err != nil {
 		return decisionFailed(c, did, "denied", StatePending, err)
 	}
+	audit.Name(c, "enrollment.deny", requestList+"/"+did)
 	return c.JSON(http.StatusOK, decisionAnswer{DID: r.DID, State: r.State, Reason: r.Reason})
 }
 
@@ -140,6 +143,7 @@ func (h *handlers) reopen(c echo.Context) error {
 	if err != nil {
 		return decisionFailed(c, did, "reopened", StateRejected, err)
 	}
+	audit.Name(c, "enrollment.reopen", requestList+"/"+did)
 	return c.JSON(http.StatusOK, decisionAnswer{DID: r.DID, State: r.State})
 }
 
