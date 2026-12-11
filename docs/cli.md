@@ -32,13 +32,21 @@ way.
 | `device override set <did> [--release <r>] [--update-mode automatic\|safe]` | `PUT /api/v1/devices/<did>/override` with the parts given, which replace the override |
 | `device override clear <did>` | `DELETE /api/v1/devices/<did>/override` |
 | `device delete <did> --confirm` | `DELETE /api/v1/devices/<did>`; prints `{}` |
+| `enrollment token create [--count <n>] [--ttl <duration>]` | `POST /api/v1/enrollment-tokens` with the flags given; prints the tokens with their plaintexts, which no later command prints |
+| `enrollment token list [--limit <n>] [--cursor <c>]` | `GET /api/v1/enrollment-tokens`: a page of tokens with their states, newest first |
+| `enrollment token revoke <id>` | `DELETE /api/v1/enrollment-tokens/<id>`; prints `{}` |
+| `enrollment list [--state Pending\|Approved\|Rejected] [--limit <n>] [--cursor <c>]` | `GET /api/v1/enrollments`: a page of enrollment requests, newest first |
+| `enrollment approve <did> [--label k=v …]` | `POST /api/v1/enrollments/<did>/approve` with the labels given: the device gets its certificate and is added |
+| `enrollment deny <did> --reason <text>` | `POST /api/v1/enrollments/<did>/deny` |
+| `enrollment reopen <did>` | `POST /api/v1/enrollments/<did>/reopen`: a rejected request is pending again |
 
 There is no `orgs` command: organizations are unused. The device-type and
 release commands are described in [Device types and
 releases](#device-types-and-releases), the fleet and device commands in
-[Fleets and devices](#fleets-and-devices); the endpoints they call, in
-[api.md](api.md#device-types-and-releases) and
-[api.md](api.md#fleets-and-devices).
+[Fleets and devices](#fleets-and-devices), the enrollment commands in
+[Enrollment](#enrollment); the endpoints they call, in
+[api.md](api.md#device-types-and-releases),
+[api.md](api.md#fleets-and-devices) and [api.md](api.md#enrollment).
 
 ### Settings
 
@@ -201,6 +209,30 @@ A device in `fleet-conflict` is no member and is not waited for; a member
 with a `render-error` keeps its earlier change number, so a wait for it runs
 out.
 
+### Enrollment
+
+An operator, person or agent, admits a device with two commands and no
+prompt: one token for the device, then the approval of its request
+([enrollment.md](enrollment.md)):
+
+```
+fleetctl enrollment token create --count 1 --ttl 24h
+fleetctl enrollment list --state Pending
+fleetctl enrollment approve 0123456789abcdef0123456789abcdef --label region=eu
+fleetctl device show 0123456789abcdef0123456789abcdef
+```
+
+`token create` sends `{}` without flags, so the fleet service's defaults (one
+token, valid for 24 h) apply; `--ttl` is a duration such as `48h` or `7d`. It
+prints the fleet service's answer, `{"items": [{"id", "token", "expires_at",
+"created_at"}]}`; `token` is shown this once. `approve` sends `{"labels":
+{…}}` only with `--label`, and no body without. A `--count` that is not an
+integer, a `--label` that is not `k=v` with a non-empty key and value (`k-`
+included), or `deny` without `--reason`, is `usage` (exit 2) naming the flag,
+and nothing is sent. A refusal of the fleet service (`wrong-state`,
+`unknown-enrollment`, `unknown-device-type`, `unavailable`, …) is printed
+unchanged with exit 1.
+
 ## fleetd
 
 ```
@@ -219,7 +251,12 @@ fleetd local down [--state-dir dir]
   never started, it does apikit's first start: it writes the admin token to
   `admin_token` beside `config.toml`, names that file on stderr and exits 0
   without serving. `FLEETD_CA_CERT_FILE` names the CA certificate
-  `GET /api/v1/ca` serves.
+  `GET /api/v1/ca` serves. Device certificates are issued by the signer
+  `FLEETD_SIGNER` names, `local` when unset and the only one so far; any
+  other value stops `serve` at start, naming the variable. The local signer
+  signs with the CA key in the file `FLEETD_CA_KEY_FILE` names, under the
+  certificate of `FLEETD_CA_CERT_FILE`, both read at each approval
+  ([enrollment.md](enrollment.md#approval-and-the-signer)).
 - `proxy` ends TLS with the given certificate and passes every request to the
   upstream's plain address; a request that does not arrive over TLS is
   answered 400 by the TLS listener and never passed on. When the upstream
@@ -232,7 +269,8 @@ fleetd local down [--state-dir dir]
   P-256, 10 years) and `server.crt`/`server.key` for `localhost`,
   `127.0.0.1`, `::1` and the machine's addresses; keys are mode 0600. It
   checks both ports are free before starting anything, starts `serve` on
-  `127.0.0.1:<port>` and `proxy` on `:<tls-port>` in the background (process
+  `127.0.0.1:<port>` with `FLEETD_CA_CERT_FILE` and `FLEETD_CA_KEY_FILE` naming
+  `ca.crt` and `ca.key`, and `proxy` on `:<tls-port>` in the background (process
   ids in `fleetd.pid` and `proxy.pid`, each locked by its process while it
   runs, logs in `fleetd.log` and `proxy.log`),
   waits up to 30 s for `/readyz` through the proxy, and prints

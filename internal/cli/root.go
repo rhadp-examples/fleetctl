@@ -31,6 +31,7 @@ func NewRoot() *cobra.Command {
 		newReleaseCmd(),
 		newFleetCmd(),
 		newDeviceCmd(),
+		newEnrollmentCmd(),
 	)
 
 	resolve := root.PersistentPreRunE

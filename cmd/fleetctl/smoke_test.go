@@ -1,10 +1,22 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"maps"
 	"net/http"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +27,7 @@ import (
 	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/txsvc/fleetctl/internal/fleets"
+	"github.com/txsvc/fleetctl/internal/pki"
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
@@ -363,5 +376,321 @@ func TestOperatorGivesAFleetAReleaseAndWaitsUntilEveryMemberIsTold(t *testing.T)
 	}
 	if d.Desired.Release == nil || *d.Desired.Release != "r0" {
 		t.Errorf("the device labelled region=us has desired release %v, want the type's default r0", d.Desired.Release)
+	}
+}
+
+// enrollingDevice is a device that enrolls as the device's own software
+// would: a P-256 key, a signing request whose common name is its DID, and
+// requests for the outcome signed with that key.
+type enrollingDevice struct {
+	did string
+	key *ecdsa.PrivateKey
+	csr string
+}
+
+// newEnrollingDevice makes the key and the signing request of the device did.
+func newEnrollingDevice(t *testing.T, did string) enrollingDevice {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate device key: %v", err)
+	}
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: did}}, key)
+	if err != nil {
+		t.Fatalf("create signing request: %v", err)
+	}
+	return enrollingDevice{did: did, key: key, csr: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}))}
+}
+
+// requestEnrollment sends the device's enrollment request with token, without
+// an operator credential, and returns the status and the answer.
+func (d enrollingDevice) requestEnrollment(t *testing.T, endpoint, token, deviceType string) (int, []byte) {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{
+		"token": token, "did": d.did, "device_type": deviceType, "architecture": "aarch64", "csr": d.csr,
+	})
+	if err != nil {
+		t.Fatalf("marshal enrollment request: %v", err)
+	}
+	resp, err := http.Post(endpoint+"/enroll/requests", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST /enroll/requests: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read answer: %v", err)
+	}
+	return resp.StatusCode, raw
+}
+
+// askOutcome sends the device's signed request for the outcome and returns
+// the status and the answer.
+func (d enrollingDevice) askOutcome(t *testing.T, endpoint string) (int, []byte) {
+	t.Helper()
+	path := "/enroll/requests/" + d.did
+	stamp := time.Now().UTC().Format(time.RFC3339)
+	digest := sha256.Sum256([]byte("GET " + path + "\n" + stamp))
+	sig, err := ecdsa.SignASN1(rand.Reader, d.key, digest[:])
+	if err != nil {
+		t.Fatalf("sign request for the outcome: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodGet, endpoint+path, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("X-Fleet-Timestamp", stamp)
+	req.Header.Set("X-Fleet-Signature", base64.StdEncoding.EncodeToString(sig))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", path, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read answer: %v", err)
+	}
+	return resp.StatusCode, raw
+}
+
+func TestDeviceEnrollsWithATokenIsApprovedAndReceivesItsCertificate(t *testing.T) {
+	useCAOnDisk(t)
+	endpoint, adminToken, srv := startFleetService(t)
+	run := operator(t, endpoint, adminToken)
+	auditCount := func() int {
+		t.Helper()
+		page, err := srv.AuditLog().List(context.Background(), audit.Filter{Limit: audit.MaxLimit})
+		if err != nil {
+			t.Fatalf("list the audit log: %v", err)
+		}
+		return len(page.Items)
+	}
+	createDemoCatalog(t, run)
+	// The fleet's release has no config file to fill in, so the device needs
+	// no label but the one the approval gives.
+	run(0, "release", "create", writeFile(t, "r-eu.json",
+		`{"name":"r-eu","device_type":"demo-a","os_image_digest":"sha256:`+strings.Repeat("e", 64)+`","apps":[]}`))
+	run(0, "fleet", "create", writeFile(t, "f1.json",
+		`{"name":"f1","device_type":"demo-a","selector":{"region":"eu"},"release":"r-eu"}`))
+
+	// The operator issues a token and gives it to the device.
+	var issued struct {
+		Items []struct {
+			ID    string `json:"id"`
+			Token string `json:"token"`
+		} `json:"items"`
+	}
+	testutil.DecodeOneJSON(t, run(0, "enrollment", "token", "create"), &issued)
+	if len(issued.Items) != 1 || issued.Items[0].Token == "" {
+		t.Fatalf("enrollment token create printed %+v, want one token", issued)
+	}
+	token := issued.Items[0]
+
+	// The device asks to enroll; neither of its requests is audited.
+	const did = "0123456789abcdef0123456789abcdef"
+	device := newEnrollingDevice(t, did)
+	before := auditCount()
+	if status, answer := device.requestEnrollment(t, endpoint, token.Token, "demo-a"); status != http.StatusAccepted {
+		t.Fatalf("enrollment request: status %d, want 202: %s", status, answer)
+	}
+	if got := auditCount(); got != before {
+		t.Errorf("the enrollment request made %d audit entries, want none", got-before)
+	}
+
+	// The operator finds it pending and approves it with a label.
+	var pending struct {
+		Items []struct {
+			DID        string `json:"did"`
+			State      string `json:"state"`
+			DeviceType string `json:"device_type"`
+		} `json:"items"`
+	}
+	testutil.DecodeOneJSON(t, run(0, "enrollment", "list", "--state", "Pending"), &pending)
+	if len(pending.Items) != 1 || pending.Items[0].DID != did || pending.Items[0].DeviceType != "demo-a" {
+		t.Fatalf("enrollment list --state Pending printed %+v, want the device's request", pending.Items)
+	}
+	var approved struct {
+		DID   string `json:"did"`
+		State string `json:"state"`
+	}
+	testutil.DecodeOneJSON(t, run(0, "enrollment", "approve", did, "--label", "region=eu"), &approved)
+	if approved.DID != did || approved.State != "Approved" {
+		t.Fatalf("enrollment approve printed %+v, want %s Approved", approved, did)
+	}
+
+	// The device's next signed request for the outcome carries its certificate.
+	afterApproval := auditCount()
+	status, answer := device.askOutcome(t, endpoint)
+	if status != http.StatusOK {
+		t.Fatalf("request for the outcome: status %d, want 200: %s", status, answer)
+	}
+	if got := auditCount(); got != afterApproval {
+		t.Errorf("the request for the outcome made %d audit entries, want none", got-afterApproval)
+	}
+	var outcome struct {
+		State          string `json:"state"`
+		Certificate    string `json:"certificate"`
+		CACertificates string `json:"ca_certificates"`
+	}
+	fleetdtest.Decode(t, answer, &outcome)
+	if outcome.State != "Approved" {
+		t.Fatalf("the outcome is %q, want Approved: %s", outcome.State, answer)
+	}
+	assertDeviceCertificate(t, outcome.Certificate, device, shownCA(t, run))
+
+	// The operator sees an enrolled member of the fleet with its release desired.
+	assertEnrolledMember(t, run, did, "demo-a", map[string]string{"region": "eu"}, "f1", "r-eu")
+
+	// The token is used up by the device.
+	assertTokenUsedBy(t, run, token.ID, did)
+
+	// The audit log holds the token's creation and the approval.
+	assertEnrollmentAudited(t, srv, token.ID, did)
+}
+
+// useCAOnDisk writes a new CA's certificate and key to files and has the fleet
+// service the test starts next sign with them, through the local signer.
+func useCAOnDisk(t *testing.T) {
+	t.Helper()
+	caDir := t.TempDir()
+	ca, err := pki.NewCA(time.Now())
+	if err != nil {
+		t.Fatalf("make CA: %v", err)
+	}
+	caCert, caKey := filepath.Join(caDir, "ca.crt"), filepath.Join(caDir, "ca.key")
+	if err := ca.Write(caCert, caKey); err != nil {
+		t.Fatalf("write CA: %v", err)
+	}
+	t.Setenv("FLEETD_CA_CERT_FILE", caCert)
+	t.Setenv("FLEETD_CA_KEY_FILE", caKey)
+	t.Setenv("FLEETD_SIGNER", "")
+}
+
+// operator returns a runner of fleetctl against endpoint with the admin
+// token, which fails the test unless the command exits want and returns its
+// stdout.
+func operator(t *testing.T, endpoint, adminToken string) func(want int, args ...string) string {
+	t.Helper()
+	as := []string{"--endpoint-url", endpoint, "--api-key", adminToken}
+	return func(want int, args ...string) string {
+		t.Helper()
+		stdout, stderr, exit := runFleetctl(t, nil, append(args, as...)...)
+		if exit != want {
+			t.Fatalf("%s: exit %d, want %d; stdout %s; stderr %s", strings.Join(args, " "), exit, want, stdout, stderr)
+		}
+		return stdout
+	}
+}
+
+// shownCA returns the PEM CA certificates fleetctl ca show prints.
+func shownCA(t *testing.T, run func(want int, args ...string) string) []string {
+	t.Helper()
+	var shownCA struct {
+		Certificates []struct {
+			PEM string `json:"pem"`
+		} `json:"certificates"`
+	}
+	testutil.DecodeOneJSON(t, run(0, "ca", "show"), &shownCA)
+	var caPEMs []string
+	for _, c := range shownCA.Certificates {
+		caPEMs = append(caPEMs, c.PEM)
+	}
+	return caPEMs
+}
+
+// assertDeviceCertificate fails the test unless certificate, a PEM
+// certificate, is the device's: its DID as common name, valid for 365 days
+// from now within a minute, for client authentication alone, for the key of
+// its signing request, and verifying against the CA certificates caPEMs.
+func assertDeviceCertificate(t *testing.T, certificate string, device enrollingDevice, caPEMs []string) {
+	t.Helper()
+	block, _ := pem.Decode([]byte(certificate))
+	if block == nil {
+		t.Fatalf("the outcome's certificate is not PEM: %q", certificate)
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("parse the device's certificate: %v", err)
+	}
+	if cert.Subject.CommonName != device.did {
+		t.Errorf("the certificate's common name is %q, want the DID %s", cert.Subject.CommonName, device.did)
+	}
+	if left := time.Until(cert.NotAfter); left < 365*24*time.Hour-time.Minute || left > 365*24*time.Hour+time.Minute {
+		t.Errorf("the certificate is valid for another %s, want 365 days within a minute", left)
+	}
+	if !slices.Equal(cert.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}) {
+		t.Errorf("the certificate's extended key usages are %v, want client authentication", cert.ExtKeyUsage)
+	}
+	if !device.key.PublicKey.Equal(cert.PublicKey) {
+		t.Error("the certificate does not carry the key of the signing request")
+	}
+
+	roots := x509.NewCertPool()
+	for _, c := range caPEMs {
+		roots.AppendCertsFromPEM([]byte(c))
+	}
+	if _, err := cert.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+		t.Errorf("the device's certificate does not verify against the CA of ca show: %v", err)
+	}
+}
+
+// assertEnrolledMember fails the test unless fleetctl device show prints the
+// device did as Enrolled with deviceType and labels, a member of fleet with
+// release desired.
+func assertEnrolledMember(t *testing.T, run func(want int, args ...string) string, did, deviceType string, labels map[string]string, fleet, release string) {
+	t.Helper()
+	var shown struct {
+		State      string            `json:"state"`
+		DeviceType string            `json:"device_type"`
+		Labels     map[string]string `json:"labels"`
+		Fleet      *string           `json:"fleet"`
+		Desired    struct {
+			Release *string `json:"release"`
+		} `json:"desired"`
+	}
+	testutil.DecodeOneJSON(t, run(0, "device", "show", did), &shown)
+	if shown.State != "Enrolled" || shown.DeviceType != deviceType || !maps.Equal(shown.Labels, labels) {
+		t.Errorf("device show printed state %q, type %q, labels %v; want Enrolled, %s, %v", shown.State, shown.DeviceType, shown.Labels, deviceType, labels)
+	}
+	if shown.Fleet == nil || *shown.Fleet != fleet || shown.Desired.Release == nil || *shown.Desired.Release != release {
+		t.Errorf("device show printed fleet %v and desired release %v, want %s and its release %s", shown.Fleet, shown.Desired.Release, fleet, release)
+	}
+}
+
+// assertTokenUsedBy fails the test unless fleetctl enrollment token list
+// prints the one token tokenID as used by did.
+func assertTokenUsedBy(t *testing.T, run func(want int, args ...string) string, tokenID, did string) {
+	t.Helper()
+	var tokens struct {
+		Items []struct {
+			ID     string  `json:"id"`
+			State  string  `json:"state"`
+			UsedBy *string `json:"used_by"`
+		} `json:"items"`
+	}
+	testutil.DecodeOneJSON(t, run(0, "enrollment", "token", "list"), &tokens)
+	if len(tokens.Items) != 1 || tokens.Items[0].ID != tokenID || tokens.Items[0].State != "used" ||
+		tokens.Items[0].UsedBy == nil || *tokens.Items[0].UsedBy != did {
+		t.Errorf("enrollment token list printed %+v, want the token used by %s", tokens.Items, did)
+	}
+}
+
+// assertEnrollmentAudited fails the test unless the audit log of srv names the
+// creation of the token tokenID and the approval of did.
+func assertEnrollmentAudited(t *testing.T, srv *fleetd.Server, tokenID, did string) {
+	t.Helper()
+	page, err := srv.AuditLog().List(context.Background(), audit.Filter{Limit: audit.MaxLimit})
+	if err != nil {
+		t.Fatalf("list the audit log: %v", err)
+	}
+	actions := map[string]string{}
+	for _, e := range page.Items {
+		actions[e.Action] = e.Resource
+	}
+	if got := actions["enrollment-token.create"]; got != "enrollment-tokens/"+tokenID {
+		t.Errorf("the audit log's enrollment-token.create entry names %q, want enrollment-tokens/%s", got, tokenID)
+	}
+	if got := actions["enrollment.approve"]; got != "enrollments/"+did {
+		t.Errorf("the audit log's enrollment.approve entry names %q, want enrollments/%s", got, did)
 	}
 }

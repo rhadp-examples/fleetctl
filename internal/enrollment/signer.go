@@ -1,0 +1,127 @@
+package enrollment
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"os"
+	"time"
+
+	"github.com/txsvc/fleetctl/internal/pki"
+)
+
+// The settings of the signer.
+const (
+	// SignerEnv names the signer that issues device certificates; unset is
+	// SignerLocal.
+	SignerEnv = "FLEETD_SIGNER"
+	// CAKeyFileEnv names the file with the CA's private key, a PKCS#8 PEM
+	// "PRIVATE KEY", that the local signer signs with.
+	CAKeyFileEnv = "FLEETD_CA_KEY_FILE"
+	// CACertFileEnv names the file with the CA certificates the fleet
+	// service runs under: the first is the one the local signer signs
+	// under, and every one is answered to an approved device.
+	CACertFileEnv = "FLEETD_CA_CERT_FILE"
+)
+
+// SignerLocal is the one signer there is: the fleet service signs with the
+// CA key it is given.
+const SignerLocal = "local"
+
+// DefaultSignTimeout is how long an approval waits for the signer.
+const DefaultSignTimeout = 30 * time.Second
+
+// DeviceCertValidity is how long a device certificate is valid.
+const DeviceCertValidity = 365 * 24 * time.Hour
+
+// deviceCertBackdate moves a device certificate's NotBefore into the past, so
+// that a device whose clock runs a little behind accepts it at once.
+const deviceCertBackdate = 30 * time.Second
+
+// ErrSignerUnavailable is what errors.Is finds in the error of a signer that
+// cannot issue now: its key or certificate is not configured or cannot be
+// read, or it did not answer in time. An approval it refuses can be tried
+// again later.
+var ErrSignerUnavailable = errors.New("the signer cannot issue a certificate")
+
+// Signer issues device certificates under the fleet service's CA.
+type Signer interface {
+	// Sign returns, as PEM, a client certificate for the key of csr, which
+	// the caller has checked, with did as its common name, valid for
+	// DeviceCertValidity from now. Its error is of ErrSignerUnavailable when
+	// the signer cannot issue now.
+	Sign(ctx context.Context, csr *x509.CertificateRequest, did string) ([]byte, error)
+}
+
+// NewSigner returns the signer name names: SignerLocal, or the empty name
+// for it. now is the clock certificates are issued at, nil for time.Now.
+// Any other name is an error naming SignerEnv.
+func NewSigner(name string, now func() time.Time) (Signer, error) {
+	switch name {
+	case "", SignerLocal:
+		return NewLocalSigner(now), nil
+	}
+	return nil, fmt.Errorf("%s=%q names no signer; the one signer is %q", SignerEnv, name, SignerLocal)
+}
+
+// NewLocalSigner returns the signer that signs with the CA key in the file
+// FLEETD_CA_KEY_FILE names, under the first certificate of the file
+// FLEETD_CA_CERT_FILE names, reading both at each issue so that changed
+// files are used without a restart. now is the clock certificates are
+// issued at, nil for time.Now.
+func NewLocalSigner(now func() time.Time) Signer {
+	if now == nil {
+		now = time.Now
+	}
+	return &localSigner{now: now}
+}
+
+// localSigner signs with the CA key on disk.
+type localSigner struct {
+	now func() time.Time
+}
+
+// Sign issues the certificate for csr's key: the DID as common name, a
+// random 128-bit serial, valid for DeviceCertValidity, for digital
+// signatures and client authentication alone. A CA key or certificate that
+// is not configured or cannot be read is an error of ErrSignerUnavailable
+// naming its setting.
+func (s *localSigner) Sign(ctx context.Context, csr *x509.CertificateRequest, did string) ([]byte, error) {
+	keyFile, certFile := os.Getenv(CAKeyFileEnv), os.Getenv(CACertFileEnv)
+	switch {
+	case keyFile == "":
+		return nil, fmt.Errorf("%w: %s is not set", ErrSignerUnavailable, CAKeyFileEnv)
+	case certFile == "":
+		return nil, fmt.Errorf("%w: %s is not set", ErrSignerUnavailable, CACertFileEnv)
+	}
+	ca, err := pki.Load(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("%w: the CA of %s and %s cannot be read: %v", ErrSignerUnavailable, CACertFileEnv, CAKeyFileEnv, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrSignerUnavailable, err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, fmt.Errorf("making a serial number: %w", err)
+	}
+	now := s.now()
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: did},
+		NotBefore:    now.Add(-deviceCertBackdate),
+		NotAfter:     now.Add(DeviceCertValidity),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.Cert, csr.PublicKey, ca.Key)
+	if err != nil {
+		return nil, fmt.Errorf("signing the certificate of %s: %w", did, err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), nil
+}

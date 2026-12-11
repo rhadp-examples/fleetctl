@@ -10,14 +10,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleetd"
 )
 
@@ -30,6 +33,10 @@ type Service struct {
 	URL string
 	// AdminToken is the admin token its first start made.
 	AdminToken string
+	// Dir is the directory of its database and of apikit's configuration.
+	Dir string
+
+	stop func(testing.TB)
 }
 
 // ErrorBody is the error envelope every refusal of the fleet service carries.
@@ -46,15 +53,51 @@ type ErrorBody struct {
 // loopback port. The service is stopped when the test ends.
 func Start(t testing.TB) *Service {
 	t.Helper()
-	dir := t.TempDir()
+	return StartWith(t, Config{})
+}
+
+// Config is how StartWith starts the fleet service.
+type Config struct {
+	// Dir is the directory of the database and of apikit's configuration;
+	// a new temporary directory when empty. When it holds the database of an
+	// earlier start, the fleet service starts again on it, with no first
+	// start.
+	Dir string
+	// AdminToken is the admin token of the database in Dir when the fleet
+	// service starts again on it, which only its first start answered.
+	AdminToken string
+	// Now is the clock of the fleet service's enrollment; time.Now when nil.
+	Now func() time.Time
+	// Signer issues the certificates of approved devices; the signer
+	// FLEETD_SIGNER names when nil.
+	Signer enrollment.Signer
+	// SignTimeout is how long an approval waits for the signer; 30 s when 0.
+	SignTimeout time.Duration
+}
+
+// StartWith starts the fleet service as cfg says on a free loopback port: on
+// a fresh database that it bootstraps, or again on the database of an
+// earlier start. The service is stopped when the test ends, unless the test
+// stopped it before.
+func StartWith(t testing.TB, cfg Config) *Service {
+	t.Helper()
+	dir := cfg.Dir
+	if dir == "" {
+		dir = t.TempDir()
+	}
 	t.Setenv("XDG_CONFIG_HOME", dir)
 	dbPath := filepath.Join(dir, "fleetd.db")
 
-	token, err := fleetd.Bootstrap(fleetd.Options{DBPath: dbPath, AdminEmail: "admin@example.invalid"})
-	if err != nil {
-		t.Fatalf("first start: %v", err)
+	token := cfg.AdminToken
+	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
+		token, err = fleetd.Bootstrap(fleetd.Options{DBPath: dbPath, AdminEmail: "admin@example.invalid"})
+		if err != nil {
+			t.Fatalf("first start: %v", err)
+		}
 	}
-	srv, err := fleetd.New(fleetd.Options{DBPath: dbPath, Addr: "127.0.0.1:0"})
+	srv, err := fleetd.New(fleetd.Options{
+		DBPath: dbPath, Addr: "127.0.0.1:0", Now: cfg.Now, Signer: cfg.Signer, SignTimeout: cfg.SignTimeout,
+	})
 	if err != nil {
 		t.Fatalf("fleetd.New: %v", err)
 	}
@@ -75,15 +118,23 @@ func Start(t testing.TB) *Service {
 	}
 
 	var once sync.Once
-	t.Cleanup(func() {
+	stop := func(t testing.TB) {
 		once.Do(func() {
 			_ = srv.Shutdown(context.Background())
 			if err := <-errc; err != nil {
 				t.Errorf("Start: %v", err)
 			}
 		})
-	})
-	return &Service{Server: srv, URL: "http://" + srv.Addr(), AdminToken: token}
+	}
+	t.Cleanup(func() { stop(t) })
+	return &Service{Server: srv, URL: "http://" + srv.Addr(), AdminToken: token, Dir: dir, stop: stop}
+}
+
+// Stop shuts the fleet service down and closes its database, so that a test
+// can read the database file or start the service again on Dir.
+func (s *Service) Stop(t testing.TB) {
+	t.Helper()
+	s.stop(t)
 }
 
 // Do sends one request to path, such as /api/v1/device-types, with an

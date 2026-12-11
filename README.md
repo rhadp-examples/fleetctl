@@ -8,7 +8,8 @@ v0.5.0:
 
 - `fleetd`, the fleet service: apikit's REST API under `/api/v1` with the
   fleet's permissions, the CA endpoint, the audit log, device types and
-  releases, and fleets and devices with each device's desired state, plus
+  releases, fleets and devices with each device's desired state, and the
+  enrollment of devices with one-time tokens and operator approval, plus
   the commands that run it locally behind a TLS proxy.
 - `fleetctl`, the CLI people and AI agents drive the fleet service with. It
   prints JSON only on stdout and never prompts.
@@ -66,4 +67,6 @@ put `endpoint_url`, `api_key` and `ca_file` in `~/.fleetctl/config.toml`.
   service's own endpoints.
 - [docs/desired-state.md](docs/desired-state.md): fleet membership and how
   each device's desired state is worked out.
+- [docs/enrollment.md](docs/enrollment.md): how a device enrolls, its
+  endpoints, the signed request for the outcome, and the signer.
 - [docs/adr/](docs/adr/): the decisions the code alone does not show.

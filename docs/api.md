@@ -5,7 +5,8 @@ tokens, organizations, OAuth login) under `/api/v1`, apikit's probes at the
 root, and the fleet service's own endpoints below. It speaks plain HTTP on a
 loopback address unless told otherwise; TLS ends in front of it (locally at
 `fleetd proxy`). [api/openapi.yaml](../api/openapi.yaml) describes the fleet
-service's own endpoints and the probes in OpenAPI 3.1.
+service's own endpoints, the device's enrollment endpoints and the probes in
+OpenAPI 3.1.
 
 ## Probes
 
@@ -48,9 +49,10 @@ TLS proxy answers 502 with the envelope and `error_type` `unavailable`. The
 fleet service's own handlers name their `error_type` where the status alone
 does not say enough (`unknown-device-type`, `unknown-release`,
 `unknown-fleet`, `unknown-device`, `already-exists`, `not-pinned`,
-`type-mismatch`, `in-use`; see [Device types and
-releases](#device-types-and-releases) and [Fleets and
-devices](#fleets-and-devices)). apikit's own handlers answer
+`type-mismatch`, `in-use`, `unknown-enrollment-token`, `unknown-enrollment`,
+`wrong-state`, `invalid-enrollment-token`, `did-in-use`, `too-many-pending`;
+see [Device types and releases](#device-types-and-releases), [Fleets and
+devices](#fleets-and-devices) and [Enrollment](#enrollment)). apikit's own handlers answer
 without an `error_type`; the fleet service adds one from the status, keeping
 `code` and `message`, and keeps an `error_type` a handler set:
 
@@ -146,8 +148,9 @@ such as 2026-12-01T00:00:00Z`, `invalid limit: "<v>" is not an integer from
 ## Lists
 
 Every list of the fleet service's own resources (device types, releases,
-fleets and devices; the audit log pages newest first, as above) answers one
-page in the order of the items' names, devices in the order of their DIDs:
+fleets and devices; the audit log, the enrollment tokens and the enrollment
+requests page newest first) answers one page in the order of the items'
+names, devices in the order of their DIDs:
 
 ```json
 {"items": [ … ], "next_cursor": "djE6ZGV2aWNlLXR5cGVzOmRlbW8tYQ"}
@@ -378,8 +381,10 @@ change and a delete.
 }
 ```
 
-A device is added when its enrollment is approved (`fleets.Store.AddDevice`);
-no request of this API adds one. Its DID is 32 lowercase hexadecimal
+A device is added when its enrollment is approved ([Enrollment](#enrollment));
+no other request of this API adds one. Deleting a device also removes the
+enrollment request of its DID, so the device can enroll again with a new
+token. Its DID is 32 lowercase hexadecimal
 characters. `state` is `Enrolled`, the one device state so far. `fleet` is
 null for a device in no fleet; `override` is null, or `{"release",
 "update_mode"}` with the part it does not set null. `conditions` and
@@ -404,3 +409,90 @@ that label, and `state` the devices in that state. A `label` that is not
 `key=value` with both sides non-empty (`invalid label: "region" is not
 key=value`), or a `state` that is not a device state (`invalid state:
 "Sleeping" is not a device state (Enrolled)`), is 400 `invalid-request`.
+
+## Enrollment
+
+How a device enrolls, its two endpoints outside `/api/v1`, the signing rule
+of a request for the outcome and the signer are described in
+[enrollment.md](enrollment.md). The operator's endpoints below need
+`enrollments:read` for a list and `enrollments:write` for everything else; a
+PAT without it is refused with 403 `forbidden` before anything else is
+looked at, and nothing changes. A body is one JSON object and a field the
+endpoint does not know is refused with 400 `invalid-request`; reopen reads no
+body. Both lists
+answer newest first, paged as every list is (see [Lists](#lists)). A change
+the database does not take is 503 `unavailable`.
+
+Every change is in the audit log with its own action and resource; the
+device's requests are never recorded, whatever their answer:
+
+| Request | `action` | `resource` |
+|---|---|---|
+| `POST /api/v1/enrollment-tokens` | `enrollment-token.create` | `enrollment-tokens/<id>` for one token, `enrollment-tokens` for several (one entry) |
+| `DELETE /api/v1/enrollment-tokens/<id>` | `enrollment-token.revoke` | `enrollment-tokens/<id>` |
+| `POST /api/v1/enrollments/<did>/approve` | `enrollment.approve` | `enrollments/<did>` |
+| `POST /api/v1/enrollments/<did>/deny` | `enrollment.deny` | `enrollments/<did>` |
+| `POST /api/v1/enrollments/<did>/reopen` | `enrollment.reopen` | `enrollments/<did>` |
+
+No answer but the creation's, no audit entry and no log line holds a token's
+plaintext; the fleet service keeps only its SHA-256.
+
+### Enrollment tokens
+
+| Request | Answer |
+|---|---|
+| `POST /api/v1/enrollment-tokens` with optionally `count` and `ttl` (`{}` for the defaults) | 201 `{"items": [{"id", "token", "expires_at", "created_at"}]}`: `count` tokens (1 to 100, 1 when left out), each valid for `ttl` (a Go duration such as `90m` or `48h`, or whole days such as `7d`; 1 minute to 7 days, `24h` when left out). `token` is the plaintext, answered here only |
+| `GET /api/v1/enrollment-tokens` | 200, a page of `{"id", "state", "expires_at", "created_at", "used_by"}`, newest first; `state` is `unused`, `used`, `revoked` or `expired`, `used_by` the DID that used the token or null |
+| `DELETE /api/v1/enrollment-tokens/<id>` | 204 with no body; the token admits no request any more |
+
+A `count` that is not an integer from 1 to 100 is 400 (`invalid count: 0 is
+not an integer from 1 to 100`, or `invalid count: …` for a value that is not
+a number); a `ttl` outside its range or not a duration is 400 (`invalid ttl:
+"8d" is not a duration from 1m to 7d, such as 24h or 7d`); no token is made.
+Revoking an id no token has is 404 `unknown-enrollment-token` (`unknown
+enrollment token "<id>"`); revoking a token that is not unused is 409
+`wrong-state` (`enrollment token "<id>" is used; only an unused token can be
+revoked`).
+
+### Enrollment requests
+
+```json
+{
+  "did": "0123456789abcdef0123456789abcdef",
+  "state": "Rejected",
+  "device_type": "demo-a",
+  "architecture": "aarch64",
+  "reason": "not one of ours",
+  "requested_at": "2026-12-11T09:30:00Z",
+  "decided_at": "2026-12-11T09:31:00Z"
+}
+```
+
+`reason` is set only while the request is `Rejected`, `decided_at` while it
+is `Approved` or `Rejected`; each is null otherwise.
+
+| Request | Answer |
+|---|---|
+| `GET /api/v1/enrollments[?state=Pending\|Approved\|Rejected]` | 200, a page of requests, newest first, only those in `state` when it is given; any other `state` is 400 (`invalid state: "Maybe" is not Pending, Approved or Rejected`) |
+| `POST /api/v1/enrollments/<did>/approve` with optionally `{"labels": {"k": "v"}}` | 200 `{"did", "state": "Approved"}`: the device certificate is issued and the device added with the request's device type and the labels, in state `Enrolled` with its desired state worked out |
+| `POST /api/v1/enrollments/<did>/deny` with `{"reason": "…"}` | 200 `{"did", "state": "Rejected", "reason"}`; no device is added and the token stays used |
+| `POST /api/v1/enrollments/<did>/reopen` | 200 `{"did", "state": "Pending"}`; no new token is needed |
+
+A DID with no enrollment request, or a path segment that is not a DID, is
+404 `unknown-enrollment` (`unknown enrollment request "<did>": no enrollment
+request has this did`). Approve and deny need a `Pending` request, reopen a
+`Rejected` one; otherwise 409 `wrong-state` (`the enrollment request of <did>
+is Approved; only a Pending request can be approved`). A label key or value
+that is empty or longer than 63 characters is 400 (`invalid labels: key ""
+is empty`); a reason that is missing, empty or longer than 500 characters is
+400 (`invalid reason: give a reason of 1 to 500 characters`). A body that is
+not one JSON object, has an unknown field or a field of the wrong JSON type
+is refused first, with 400; then the request's state is checked, and then
+the labels' and the reason's values.
+
+Approving a request whose device type does not exist is 404
+`unknown-device-type` (`unknown device type "ghost": create it, then approve
+the enrollment request of <did> again`); a signer that is not configured,
+cannot read the CA or does not answer within 30 s is 503 `unavailable`; a
+DID that has a device by then is 409 `did-in-use`. Each leaves the request
+`Pending`, with no device and no certificate.

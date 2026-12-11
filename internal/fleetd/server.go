@@ -17,6 +17,7 @@ import (
 	"github.com/txsvc/apikit"
 	"github.com/txsvc/fleetctl/internal/audit"
 	"github.com/txsvc/fleetctl/internal/catalog"
+	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleets"
 )
 
@@ -39,6 +40,16 @@ type Options struct {
 	// AdminEmail is the admin's email for apikit's first start; else
 	// ADMIN_EMAIL. It is ignored once the database has an admin token.
 	AdminEmail string
+	// Now is the clock enrollment reads, for the creation and the expiry of
+	// enrollment tokens and the validity of device certificates; time.Now
+	// when nil.
+	Now func() time.Time
+	// Signer issues the certificates of approved devices; else the signer
+	// FLEETD_SIGNER names, the local signer when it is unset or "local".
+	Signer enrollment.Signer
+	// SignTimeout is how long an approval waits for the signer;
+	// enrollment.DefaultSignTimeout, 30 s, when 0.
+	SignTimeout time.Duration
 }
 
 // BootstrapCompleteError is what New returns when apikit's first start made
@@ -57,23 +68,28 @@ func (e *BootstrapCompleteError) Unwrap() error { return apikit.ErrBootstrapComp
 
 // Server is the fleet service on its open database.
 type Server struct {
-	api     *apikit.Server
-	db      *apikit.DB
-	cfg     *apikit.Config
-	audit   *auditRecorder
-	purger  *purger
-	catalog *catalog.Store
-	fleets  *fleets.Store
+	api        *apikit.Server
+	db         *apikit.DB
+	cfg        *apikit.Config
+	audit      *auditRecorder
+	purger     *purger
+	catalog    *catalog.Store
+	fleets     *fleets.Store
+	enrollment *enrollment.Store
 }
 
-// New loads apikit's configuration, opens the database and runs apikit's
-// first start. When that start made the admin token, New returns a
+// New loads apikit's configuration, picks the signer of device certificates,
+// opens the database and runs apikit's first start. A FLEETD_SIGNER that
+// names no signer is an error naming it, returned before the database is
+// opened. When that start made the admin token, New returns a
 // *BootstrapCompleteError and no server. Otherwise it returns the fleet
 // service, ready to Start: apikit's REST API under /api/v1 with the fleet's
 // permissions, the probes, an error_type on every error answer, and the
 // audit log: every change an operator makes is recorded, and GET /api/v1/audit
 // lists the entries; the catalog of device types and releases under /api/v1;
-// and the fleets under /api/v1.
+// the fleets under /api/v1; the enrollment tokens and the operator's
+// decisions on enrollment requests under /api/v1; and the device's
+// enrollment endpoints under /enroll.
 func New(opts Options) (*Server, error) {
 	cfg, err := apikit.LoadConfig()
 	if err != nil {
@@ -88,12 +104,19 @@ func New(opts Options) (*Server, error) {
 	cfg.Server.Port = port
 	cfg.Database.Path = firstOf(opts.DBPath, os.Getenv("FLEETD_DB"), cfg.Database.Path)
 
+	signer := opts.Signer
+	if signer == nil {
+		if signer, err = enrollment.NewSigner(os.Getenv(enrollment.SignerEnv), opts.Now); err != nil {
+			return nil, err
+		}
+	}
+
 	db, err := apikit.OpenDatabase(cfg.Database.Path)
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
 
-	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")))
+	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -101,7 +124,7 @@ func New(opts Options) (*Server, error) {
 	return srv, nil
 }
 
-func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string) (*Server, error) {
+func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration) (*Server, error) {
 	err := apikit.Bootstrap(context.Background(), db, apikit.BootstrapOptions{AdminEmail: adminEmail})
 	if errors.Is(err, apikit.ErrBootstrapComplete) {
 		return nil, &BootstrapCompleteError{TokenFile: tokenFile()}
@@ -131,6 +154,11 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string) (*Server, e
 		return nil, err
 	}
 
+	enroll, err := enrollment.NewStore(db, fl, now, signer, signTimeout)
+	if err != nil {
+		return nil, err
+	}
+
 	api := apikit.NewServer(cfg, check)
 	// The audit middleware runs outside the error-type middleware, which
 	// answers returned errors, so that it sees the status that was sent.
@@ -144,7 +172,17 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string) (*Server, e
 	registerAudit(api.APIGroup(), store)
 	catalog.Register(api.APIGroup(), cat)
 	fleets.Register(api.APIGroup(), fl)
-	return &Server{api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store, purgeInterval), catalog: cat, fleets: fl}, nil
+	enrollment.Register(api.APIGroup(), enroll)
+	enrollment.RegisterDecisions(api.APIGroup(), enroll)
+	// The device's endpoints are outside /api/v1: a device has no operator
+	// credential.
+	if err := enrollment.RegisterDevice(api.Echo(), enroll); err != nil {
+		return nil, err
+	}
+	return &Server{
+		api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store, purgeInterval),
+		catalog: cat, fleets: fl, enrollment: enroll,
+	}, nil
 }
 
 // Bootstrap runs apikit's first start on the database opts names and returns
@@ -213,6 +251,10 @@ func (s *Server) Catalog() *catalog.Store { return s.catalog }
 // Fleets is the fleet service's fleets, kept in the same database as the
 // catalog.
 func (s *Server) Fleets() *fleets.Store { return s.fleets }
+
+// Enrollment is the fleet service's enrollment: the enrollment tokens and
+// requests.
+func (s *Server) Enrollment() *enrollment.Store { return s.enrollment }
 
 // DB is the fleet service's database.
 func (s *Server) DB() *apikit.DB { return s.db }
