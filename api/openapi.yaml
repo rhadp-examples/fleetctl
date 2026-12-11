@@ -826,6 +826,352 @@ paths:
           $ref: "#/components/responses/UnknownDevice"
         "503":
           $ref: "#/components/responses/Unavailable"
+  /api/v1/enrollment-tokens:
+    post:
+      summary: Make enrollment tokens, each answered with its plaintext once
+      description: >-
+        Needs enrollments:write. fleetctl enrollment token create. Audit action
+        enrollment-token.create, resource enrollment-tokens/<id> for one token
+        and enrollment-tokens for several. Only the SHA-256 of a token is kept.
+      operationId: enrollment.token.create
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                count: {type: integer, minimum: 1, maximum: 100, default: 1}
+                ttl:
+                  type: string
+                  default: 24h
+                  description: A Go duration (90m, 48h) or whole days (7d), from 1 minute to 7 days.
+      responses:
+        "201":
+          description: The tokens made.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, token, expires_at, created_at]
+                      properties:
+                        id: {type: string}
+                        token: {type: string, description: The plaintext; no later answer carries it}
+                        expires_at: {type: string, format: date-time}
+                        created_at: {type: string, format: date-time}
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    get:
+      summary: Enrollment tokens with their states, newest first
+      description: Needs enrollments:read. fleetctl enrollment token list. No item carries a plaintext.
+      operationId: enrollment.token.list
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of tokens.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Page"
+                  - properties:
+                      items:
+                        items:
+                          $ref: "#/components/schemas/EnrollmentToken"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /api/v1/enrollment-tokens/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string}
+    delete:
+      summary: Revoke an unused enrollment token
+      description: Needs enrollments:write. fleetctl enrollment token revoke. Audit action enrollment-token.revoke.
+      operationId: enrollment.token.revoke
+      responses:
+        "204":
+          description: Revoked; the token admits no enrollment request.
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No token has the id (error_type unknown-enrollment-token).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          $ref: "#/components/responses/WrongState"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/enrollments:
+    get:
+      summary: Enrollment requests, newest first
+      description: Needs enrollments:read. fleetctl enrollment list.
+      operationId: enrollment.list
+      parameters:
+        - name: state
+          in: query
+          description: Only the requests in this state; any other value is 400.
+          schema: {$ref: "#/components/schemas/EnrollmentState"}
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of enrollment requests.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Page"
+                  - properties:
+                      items:
+                        items:
+                          $ref: "#/components/schemas/EnrollmentRequest"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /api/v1/enrollments/{did}/approve:
+    parameters:
+      - $ref: "#/components/parameters/EnrollmentDID"
+    post:
+      summary: Approve a pending request; the device gets its certificate and is added
+      description: >-
+        Needs enrollments:write. fleetctl enrollment approve. Audit action
+        enrollment.approve. The certificate is issued under the fleet
+        service's CA for the key of the signing request, with the DID as
+        common name, valid for 365 days, for client authentication; the device
+        is added with the request's device type and the labels, in state
+        Enrolled. Every refusal leaves the request Pending with no device.
+      operationId: enrollment.approve
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                labels: {$ref: "#/components/schemas/Pairs"}
+      responses:
+        "200":
+          description: Approved.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Decision"}
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: >-
+            No enrollment request has the DID (error_type unknown-enrollment),
+            or the request's device type does not exist (error_type
+            unknown-device-type).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: >-
+            The request is not Pending (error_type wrong-state, naming its
+            state), or a device has the DID (error_type did-in-use).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "503":
+          description: >-
+            The signer is not configured, cannot read the CA or did not answer
+            within 30 s, or the database did not take the change (error_type
+            unavailable).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+  /api/v1/enrollments/{did}/deny:
+    parameters:
+      - $ref: "#/components/parameters/EnrollmentDID"
+    post:
+      summary: Deny a pending request with a reason
+      description: Needs enrollments:write. fleetctl enrollment deny. Audit action enrollment.deny. It stays Rejected until reopened.
+      operationId: enrollment.deny
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: {type: string, minLength: 1, maxLength: 500}
+      responses:
+        "200":
+          description: Rejected.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Decision"}
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownEnrollment"
+        "409":
+          $ref: "#/components/responses/WrongState"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/enrollments/{did}/reopen:
+    parameters:
+      - $ref: "#/components/parameters/EnrollmentDID"
+    post:
+      summary: Put a rejected request back to Pending, with no new token
+      description: Needs enrollments:write. fleetctl enrollment reopen. Audit action enrollment.reopen.
+      operationId: enrollment.reopen
+      responses:
+        "200":
+          description: Pending again.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Decision"}
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownEnrollment"
+        "409":
+          $ref: "#/components/responses/WrongState"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /enroll/requests:
+    post:
+      summary: A device asks to enroll
+      description: >-
+        Takes no operator credential and is never audited (docs/enrollment.md).
+        A request with the same token, DID and signing request as one accepted
+        before is answered 202 with that request's current state. Every
+        refusal stores nothing and leaves the token unused.
+      operationId: enrollment.request
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token, did, device_type, architecture, csr]
+              properties:
+                token: {type: string, description: The enrollment token's plaintext}
+                did: {$ref: "#/components/schemas/DID"}
+                device_type: {type: string, minLength: 1}
+                architecture: {type: string, enum: [aarch64, x86_64]}
+                csr:
+                  type: string
+                  description: A PEM CERTIFICATE REQUEST for an ECDSA P-256 key whose common name is the DID.
+      responses:
+        "202":
+          description: Accepted, or a repeat answered with the request's current state.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Decision"}
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          description: No token, or one that is unknown, expired, revoked or used by another request (error_type invalid-enrollment-token).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "409":
+          description: The DID has an enrollment request or a device (error_type did-in-use).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "413":
+          description: A body over 16 KiB (error_type too-large).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "429":
+          description: 1000 requests are Pending (error_type too-many-pending).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+  /enroll/requests/{did}:
+    parameters:
+      - name: did
+        in: path
+        required: true
+        schema: {$ref: "#/components/schemas/DID"}
+      - name: X-Fleet-Timestamp
+        in: header
+        required: true
+        description: An RFC 3339 time within 300 s of the fleet service's clock.
+        schema: {type: string}
+      - name: X-Fleet-Signature
+        in: header
+        required: true
+        description: >-
+          Standard base64 of the ASN.1 ECDSA signature, by the key of the
+          stored signing request, over the SHA-256 of
+          "GET /enroll/requests/<did>", a line feed and the timestamp as sent.
+        schema: {type: string}
+    get:
+      summary: A device asks for the outcome of its enrollment request
+      description: Takes no operator credential and is never audited (docs/enrollment.md).
+      operationId: enrollment.outcome
+      security: []
+      responses:
+        "200":
+          description: The request's state; with the reason when Rejected, and the certificate and the CA certificates when Approved.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [did, state]
+                properties:
+                  did: {$ref: "#/components/schemas/DID"}
+                  state: {$ref: "#/components/schemas/EnrollmentState"}
+                  reason: {type: string}
+                  certificate: {type: string, description: PEM}
+                  ca_certificates: {type: string, description: PEM, every certificate of FLEETD_CA_CERT_FILE}
+        "401":
+          description: >-
+            Not signed in time by the key of an enrollment request for this
+            DID, the DID unknown included; one body for every case
+            (error_type unauthenticated).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "503":
+          $ref: "#/components/responses/Unavailable"
 components:
   parameters:
     Limit:
@@ -842,6 +1188,12 @@ components:
       in: path
       required: true
       description: The device's DID; anything else is 404 unknown-device.
+      schema: {$ref: "#/components/schemas/DID"}
+    EnrollmentDID:
+      name: did
+      in: path
+      required: true
+      description: The DID of an enrollment request; anything else is 404 unknown-enrollment.
       schema: {$ref: "#/components/schemas/DID"}
   securitySchemes:
     bearer:
@@ -903,6 +1255,18 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    UnknownEnrollment:
+      description: No enrollment request has the DID, or the path segment is not a DID (error_type unknown-enrollment).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    WrongState:
+      description: The token or the request is not in the state the action needs (error_type wrong-state); the message names its state.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
   schemas:
     Health:
       type: object
@@ -920,7 +1284,7 @@ components:
             message: {type: string}
             error_type:
               type: string
-              examples: [invalid-request, unauthenticated, forbidden, not-found, conflict, too-large, rate-limited, unavailable, internal, unknown-device-type, unknown-release, unknown-fleet, unknown-device, already-exists, not-pinned, type-mismatch, in-use]
+              examples: [invalid-request, unauthenticated, forbidden, not-found, conflict, too-large, rate-limited, unavailable, internal, unknown-device-type, unknown-release, unknown-fleet, unknown-device, already-exists, not-pinned, type-mismatch, in-use, unknown-enrollment-token, unknown-enrollment, wrong-state, invalid-enrollment-token, did-in-use, too-many-pending]
     AuditEntry:
       type: object
       required: [id, time, user, credential, action, resource, request_id]
@@ -1066,3 +1430,37 @@ components:
             change: {type: integer, format: int64, description: The number of the change this desired state was worked out by}
         change: {type: integer, format: int64, description: The number of the device's last change}
         created_at: {type: string, format: date-time}
+    EnrollmentState:
+      type: string
+      enum: [Pending, Approved, Rejected]
+    EnrollmentToken:
+      type: object
+      required: [id, state, expires_at, created_at, used_by]
+      properties:
+        id: {type: string}
+        state: {type: string, enum: [unused, used, revoked, expired]}
+        expires_at: {type: string, format: date-time}
+        created_at: {type: string, format: date-time}
+        used_by:
+          description: The DID that used the token, or null.
+          oneOf:
+            - $ref: "#/components/schemas/DID"
+            - type: "null"
+    EnrollmentRequest:
+      type: object
+      required: [did, state, device_type, architecture, reason, requested_at, decided_at]
+      properties:
+        did: {$ref: "#/components/schemas/DID"}
+        state: {$ref: "#/components/schemas/EnrollmentState"}
+        device_type: {type: string}
+        architecture: {type: string, enum: [aarch64, x86_64]}
+        reason: {type: [string, "null"], description: Set while Rejected}
+        requested_at: {type: string, format: date-time}
+        decided_at: {type: [string, "null"], format: date-time, description: Set while Approved or Rejected}
+    Decision:
+      type: object
+      required: [did, state]
+      properties:
+        did: {$ref: "#/components/schemas/DID"}
+        state: {$ref: "#/components/schemas/EnrollmentState"}
+        reason: {type: string, description: Present when Rejected}
