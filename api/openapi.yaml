@@ -152,7 +152,311 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /api/v1/device-types:
+    get:
+      summary: Device types, in the order of their names
+      description: Needs device_types:read. fleetctl device-type list.
+      operationId: device-type.list
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of device types.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Page"
+                  - properties:
+                      items:
+                        items:
+                          $ref: "#/components/schemas/DeviceType"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      summary: Create a device type
+      description: Needs device_types:write. fleetctl device-type create. Audit action device-type.create.
+      operationId: device-type.create
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, os_image_repository, architecture]
+              properties:
+                name: {$ref: "#/components/schemas/Name"}
+                os_image_repository: {type: string, minLength: 1}
+                architecture: {type: string, enum: [aarch64, x86_64]}
+      responses:
+        "201":
+          description: The device type, without a default release.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceType"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: The name is taken (error_type already-exists).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/device-types/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: {$ref: "#/components/schemas/Name"}
+    get:
+      summary: Show a device type
+      description: Needs device_types:read. fleetctl device-type show.
+      operationId: device-type.show
+      responses:
+        "200":
+          description: The device type.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceType"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownDeviceType"
+    patch:
+      summary: Set or clear a device type's default release
+      description: >-
+        Needs device_types:write. fleetctl device-type set --default-release.
+        The body carries default_release and nothing else. Audit action
+        device-type.set.
+      operationId: device-type.set
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [default_release]
+              properties:
+                default_release:
+                  description: A release of this device type, or null to clear the default.
+                  oneOf:
+                    - $ref: "#/components/schemas/Name"
+                    - type: "null"
+      responses:
+        "200":
+          description: The device type with its default release.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceType"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: >-
+            No device type has the name (error_type unknown-device-type), or no
+            release has the name default_release gives (error_type
+            unknown-release).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: The release is of another device type (error_type type-mismatch).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    delete:
+      summary: Delete a device type nothing refers to
+      description: Needs device_types:write. fleetctl device-type delete --confirm. Audit action device-type.delete.
+      operationId: device-type.delete
+      responses:
+        "204":
+          description: Deleted.
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownDeviceType"
+        "409":
+          $ref: "#/components/responses/InUse"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/releases:
+    get:
+      summary: Releases, in the order of their names
+      description: Needs releases:read. fleetctl release list.
+      operationId: release.list
+      parameters:
+        - name: type
+          in: query
+          description: Only the releases of this device type; an empty page for one that does not exist.
+          schema: {$ref: "#/components/schemas/Name"}
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of releases.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Page"
+                  - properties:
+                      items:
+                        items:
+                          $ref: "#/components/schemas/Release"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      summary: Create a release
+      description: >-
+        Needs releases:write. fleetctl release create. Audit action
+        release.create. A release is never changed after it is created.
+      operationId: release.create
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, device_type, os_image_digest, apps]
+              properties:
+                name: {$ref: "#/components/schemas/Name"}
+                device_type: {$ref: "#/components/schemas/Name"}
+                os_image_digest: {$ref: "#/components/schemas/Digest"}
+                apps:
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [name, class, activation]
+                    properties:
+                      name: {type: string, minLength: 1, description: Unique in the release}
+                      class: {type: string, enum: [platform-bound, independent, feature-on-demand]}
+                      image:
+                        type: string
+                        description: >-
+                          A full image reference ending in @sha256: and 64
+                          hexadecimal characters. Required for independent and
+                          feature-on-demand apps, refused for platform-bound ones.
+                      config_files:
+                        type: array
+                        items:
+                          type: object
+                          additionalProperties: false
+                          required: [path]
+                          properties:
+                            path: {type: string, minLength: 1}
+                            content: {type: string, default: ""}
+                      activation: {type: string, enum: [restart, reload, none]}
+                      min_os_version: {type: string, minLength: 1}
+      responses:
+        "201":
+          description: The release.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Release"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownDeviceType"
+        "409":
+          description: >-
+            The name is taken by a release of any device type (error_type
+            already-exists), or an image is named by a tag instead of a digest
+            (error_type not-pinned, naming the app or os_image_digest).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/releases/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: {$ref: "#/components/schemas/Name"}
+    get:
+      summary: Show a release
+      description: Needs releases:read. fleetctl release show. There is no PUT or PATCH.
+      operationId: release.show
+      responses:
+        "200":
+          description: The release, exactly as it was created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Release"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownRelease"
+    delete:
+      summary: Delete a release nothing refers to
+      description: Needs releases:write. fleetctl release delete --confirm. Audit action release.delete.
+      operationId: release.delete
+      responses:
+        "204":
+          description: Deleted.
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownRelease"
+        "409":
+          $ref: "#/components/responses/InUse"
+        "503":
+          $ref: "#/components/responses/Unavailable"
 components:
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema: {type: integer, minimum: 1, maximum: 1000, default: 100}
+    Cursor:
+      name: cursor
+      in: query
+      description: The next_cursor of the previous page of the same list.
+      schema: {type: string}
   securitySchemes:
     bearer:
       type: http
@@ -161,6 +465,42 @@ components:
   responses:
     Unauthenticated:
       description: No credential, an unknown one, or an expired one (error_type unauthenticated).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    InvalidRequest:
+      description: A body or parameter the fleet service cannot use, named in the message (error_type invalid-request).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: A personal access token without the permission the action needs (error_type forbidden); nothing changes.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    UnknownDeviceType:
+      description: No device type has the name (error_type unknown-device-type).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    UnknownRelease:
+      description: No release has the name (error_type unknown-release).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    InUse:
+      description: Something refers to the object (error_type in-use); the message names up to 10 references and their number, and nothing is deleted.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unavailable:
+      description: The database did not take the change (error_type unavailable).
       content:
         application/json:
           schema:
@@ -182,7 +522,7 @@ components:
             message: {type: string}
             error_type:
               type: string
-              examples: [invalid-request, unauthenticated, forbidden, not-found, conflict, too-large, rate-limited, unavailable, internal]
+              examples: [invalid-request, unauthenticated, forbidden, not-found, conflict, too-large, rate-limited, unavailable, internal, unknown-device-type, unknown-release, already-exists, not-pinned, type-mismatch, in-use]
     AuditEntry:
       type: object
       required: [id, time, user, credential, action, resource, request_id]
@@ -199,3 +539,58 @@ components:
         action: {type: string, examples: ["POST /api/v1/users"]}
         resource: {type: string, examples: [users]}
         request_id: {type: string, description: The answer's X-Request-ID}
+    Name:
+      type: string
+      pattern: "^[a-z0-9][a-z0-9._-]{0,62}$"
+      description: 1 to 63 characters of a-z, 0-9, ".", "_" and "-", starting with a letter or a digit.
+    Digest:
+      type: string
+      pattern: "^sha256:[0-9a-f]{64}$"
+    Page:
+      type: object
+      required: [items]
+      properties:
+        items: {type: array, description: "[] when nothing matches"}
+        next_cursor:
+          type: string
+          description: Present when more items follow; opaque, and valid only for the list that issued it.
+    DeviceType:
+      type: object
+      required: [name, os_image_repository, architecture, default_release, created_at]
+      properties:
+        name: {$ref: "#/components/schemas/Name"}
+        os_image_repository: {type: string}
+        architecture: {type: string, enum: [aarch64, x86_64]}
+        default_release:
+          description: The release the device type's devices run by default, or null.
+          oneOf:
+            - $ref: "#/components/schemas/Name"
+            - type: "null"
+        created_at: {type: string, format: date-time}
+    Release:
+      type: object
+      required: [name, device_type, os_image_digest, apps, created_at]
+      properties:
+        name: {$ref: "#/components/schemas/Name"}
+        device_type: {$ref: "#/components/schemas/Name"}
+        os_image_digest: {$ref: "#/components/schemas/Digest"}
+        apps:
+          type: array
+          items:
+            type: object
+            required: [name, class, image, config_files, activation, min_os_version]
+            properties:
+              name: {type: string}
+              class: {type: string, enum: [platform-bound, independent, feature-on-demand]}
+              image: {type: [string, "null"], description: Null for a platform-bound app}
+              config_files:
+                type: array
+                items:
+                  type: object
+                  required: [path, content]
+                  properties:
+                    path: {type: string}
+                    content: {type: string}
+              activation: {type: string, enum: [restart, reload, none]}
+              min_os_version: {type: [string, "null"]}
+        created_at: {type: string, format: date-time}

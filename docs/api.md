@@ -44,9 +44,13 @@ Every error answer is apikit's envelope with an `error_type`:
 ```
 
 `code` is the HTTP status. Locally, when `fleetd serve` does not answer, the
-TLS proxy answers 502 with the envelope and `error_type` `unavailable`. apikit's own handlers answer without an
-`error_type`; the fleet service adds one from the status, keeping `code` and
-`message`, and keeps an `error_type` a handler set:
+TLS proxy answers 502 with the envelope and `error_type` `unavailable`. The
+fleet service's own handlers name their `error_type` where the status alone
+does not say enough (`unknown-device-type`, `unknown-release`,
+`already-exists`, `not-pinned`, `type-mismatch`, `in-use`; see [Device types
+and releases](#device-types-and-releases)). apikit's own handlers answer
+without an `error_type`; the fleet service adds one from the status, keeping
+`code` and `message`, and keeps an `error_type` a handler set:
 
 | Status | `error_type` |
 |---|---|
@@ -104,8 +108,9 @@ credential are not recorded. An entry:
 - `credential.kind`: `admin_token`, `api_key` or `pat`; `credential.id`: the
   key's or the token's id (empty for the admin token).
 - `action` and `resource`: what the handler named with `audit.Name(c,
-  action, resource)` (package `internal/audit`), otherwise the method and the
-  route, and the request's path below `/api/v1`.
+  action, resource)` (package `internal/audit`), such as `device-type.create`
+  and `device-types/demo-a`; otherwise the method and the route, and the
+  request's path below `/api/v1`.
 - `request_id`: the answer's `X-Request-ID` header.
 
 A failed write of an entry is logged and counted and never changes the
@@ -135,3 +140,145 @@ once. A parameter the fleet service cannot use is refused with 400
 `invalid-request` naming it: `invalid since: "<v>" is not an RFC 3339 time,
 such as 2026-12-01T00:00:00Z`, `invalid limit: "<v>" is not an integer from
 1 to 1000`, `invalid cursor: not a cursor this service issued`.
+
+## Lists
+
+Every list of the fleet service's own resources (device types and releases;
+the audit log pages newest first, as above) answers one page in the order of
+the items' names:
+
+```json
+{"items": [ … ], "next_cursor": "djE6ZGV2aWNlLXR5cGVzOmRlbW8tYQ"}
+```
+
+| Parameter | Meaning |
+|---|---|
+| `limit` | 1 to 1000; 100 when left out |
+| `cursor` | the `next_cursor` of the previous page of the same list |
+
+`items` is `[]` when nothing matches. `next_cursor` is left out on the last
+page; following the cursors gives every item once, also when items are
+created between the calls with names before the cursor. A cursor is opaque
+and belongs to the list that issued it. A `limit` that is not an integer from
+1 to 1000, or a cursor the list did not issue, is refused with 400
+`invalid-request` naming the parameter: `invalid limit: "<v>" is not an
+integer from 1 to 1000`, `invalid cursor: not a cursor the fleet service
+issued for this list`.
+
+## Device types and releases
+
+A device type is a kind of device; a release is what devices of one device
+type run, pinned by digest, and is never changed once it is created. Both
+need `device_types:<read|write>` or `releases:<read|write>`: `read` for a list
+and a show, `write` for everything else. A PAT without it is refused with 403
+`forbidden` before anything else is looked at.
+
+Names of device types and releases are 1 to 63 characters of `a-z`, `0-9`,
+`.`, `_` and `-`, starting with a letter or a digit. A body is one JSON
+object; a field the endpoint does not know is refused. Every invalid body is
+refused with 400 `invalid-request` and a message naming the field
+(`body` when it is not one JSON object), for example `invalid architecture:
+"arm" is not aarch64 or x86_64`, `missing apps[0].class: …` or `invalid
+body: unknown field "default_release"`.
+
+A change that the database does not take is refused with 503 `unavailable`
+(`the change could not be written to the database; try again later`); a
+read that fails is 500 `internal`.
+
+Every change is in the audit log with its own action and resource:
+
+| Request | `action` | `resource` |
+|---|---|---|
+| `POST /api/v1/device-types` | `device-type.create` | `device-types/<name>` |
+| `PATCH /api/v1/device-types/<name>` | `device-type.set` | `device-types/<name>` |
+| `DELETE /api/v1/device-types/<name>` | `device-type.delete` | `device-types/<name>` |
+| `POST /api/v1/releases` | `release.create` | `releases/<name>` |
+| `DELETE /api/v1/releases/<name>` | `release.delete` | `releases/<name>` |
+
+### Device types
+
+```json
+{
+  "name": "demo-a",
+  "os_image_repository": "quay.io/example/demo-os",
+  "architecture": "aarch64",
+  "default_release": null,
+  "created_at": "2026-12-11T09:30:00Z"
+}
+```
+
+| Request | Answer |
+|---|---|
+| `POST /api/v1/device-types` with `name`, `os_image_repository` (not empty) and `architecture` (`aarch64` or `x86_64`) | 201 with the device type, `default_release` null; 409 `already-exists` when the name is taken |
+| `GET /api/v1/device-types` | 200, a page of device types (see [Lists](#lists)) |
+| `GET /api/v1/device-types/<name>` | 200 with the device type |
+| `PATCH /api/v1/device-types/<name>` with exactly `{"default_release": "<release>"}` or `{"default_release": null}` | 200 with the device type, its default release set, or cleared by null; 404 `unknown-release` for a name no release has; 409 `type-mismatch` for a release of another device type; 400 `invalid-request` for any other field |
+| `DELETE /api/v1/device-types/<name>` | 204 with no body; 409 `in-use` while a release is of it |
+
+A name no device type has is 404 `unknown-device-type` (`unknown device type
+"<name>"`), for a show, a change, a delete, and a release that names it.
+
+### Releases
+
+```json
+{
+  "name": "r1",
+  "device_type": "demo-a",
+  "os_image_digest": "sha256:<64 hexadecimal characters>",
+  "apps": [
+    {
+      "name": "ticker",
+      "class": "independent",
+      "image": "quay.io/example/ticker@sha256:<64 hexadecimal characters>",
+      "config_files": [{"path": "/etc/ticker.conf", "content": "interval=5\n"}],
+      "activation": "restart",
+      "min_os_version": null
+    }
+  ],
+  "created_at": "2026-12-11T09:31:00Z"
+}
+```
+
+| Request | Answer |
+|---|---|
+| `POST /api/v1/releases` | 201 with the release; 404 `unknown-device-type` when `device_type` names none; 409 `already-exists` when the name is taken, by a release of any device type |
+| `GET /api/v1/releases[?type=<device type>]` | 200, a page of releases (see [Lists](#lists)), only those of the device type when `type` is given (an empty page for one that does not exist) |
+| `GET /api/v1/releases/<name>` | 200 with the release, exactly as it was created |
+| `DELETE /api/v1/releases/<name>` | 204 with no body; 409 `in-use` while a device type names it as its default |
+
+There is no request that changes a release: `PUT` and `PATCH` are not
+served. A name no release has is 404 `unknown-release` (`unknown release
+"<name>"`), for a show, a delete, and a default release that names it.
+
+The body of `POST /api/v1/releases` holds `name`, `device_type`,
+`os_image_digest` and `apps` (`[]` for none). Each app has:
+
+- `name`, unique in the release;
+- `class`: `platform-bound` (comes with the OS image, and has no `image`),
+  `independent` or `feature-on-demand` (both need an `image`);
+- `image`: a full image reference ending in `@sha256:` and 64 hexadecimal
+  characters;
+- `config_files` (optional): a list of `{"path", "content"}`, `path` not
+  empty, `content` `""` when left out;
+- `activation`: `restart`, `reload` or `none`;
+- `min_os_version` (optional): not empty when given.
+
+In the answer, `config_files` is always a list and `image` and
+`min_os_version` are null when not given.
+
+An image named by a tag instead of a digest is refused with 409 `not-pinned`
+naming it, once the rest of the body is valid: an `os_image_digest` that is a
+tag (`latest`, `9.0`), or an app `image` that is a reference without a digest
+(`quay.io/ns/ticker:1.0`, `quay.io/ns/ticker`). A value that is neither a
+digest nor a tag, or an `image` that is not an image reference, is 400
+`invalid-request`.
+
+### Deleting what is referred to
+
+A delete is refused with 409 `in-use` while anything refers to the object,
+and nothing is deleted. The message names up to 10 of the references, as
+resources, and their number: `device type "demo-a" is in use by 12
+references: releases/r01, …, releases/r10 and 2 more`. A device type is
+referred to by its releases; a release by the device types whose default it
+is. Other resources register their references with the catalog
+(`catalog.Store.RegisterReferences`), and every delete asks all of them.
