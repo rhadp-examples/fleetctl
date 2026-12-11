@@ -1,0 +1,125 @@
+//! What the host agent answers to a request over the shared socket.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use hostlink::{
+    Operation, Signals, Status, DEVICE_STATE_UNAVAILABLE, NOT_IMPLEMENTED, OPERATION_NOT_ALLOWED,
+};
+use serde_json::json;
+use up_rust::communication::ServiceInvocationError;
+use up_rust::{UListener, UMessage, UMessageBuilder, UPayloadFormat, UStatus, UTransport};
+
+/// The listener for every request addressed to the host agent.
+pub struct Requests {
+    transport: Arc<dyn UTransport>,
+    did: String,
+    device_state: PathBuf,
+}
+
+impl Requests {
+    /// A listener that answers over `transport` for the device `did`, and
+    /// reads the signals from the device-state service at `device_state`.
+    pub fn new(transport: Arc<dyn UTransport>, did: String, device_state: PathBuf) -> Requests {
+        Requests {
+            transport,
+            did,
+            device_state,
+        }
+    }
+
+    /// The answer to a request for the resource `resource_id`: a JSON
+    /// payload, or the status the caller gets instead.
+    ///
+    /// Whatever the request's payload says, nothing here starts a process
+    /// or writes a file.
+    async fn answer(&self, resource_id: u16) -> Result<serde_json::Value, ServiceInvocationError> {
+        let Some(operation) = Operation::from_resource_id(resource_id) else {
+            hostlink::log(
+                "warn",
+                "refused",
+                json!({"resource_id": resource_id, "reason": OPERATION_NOT_ALLOWED}),
+            );
+            return Err(ServiceInvocationError::PermissionDenied(
+                OPERATION_NOT_ALLOWED.into(),
+            ));
+        };
+        match operation {
+            Operation::ReadStatus => Ok(json!(Status {
+                did: self.did.clone(),
+                architecture: std::env::consts::ARCH.into(),
+            })),
+            Operation::ReadSignals => {
+                let socket = self.device_state.clone();
+                // The client blocks for up to two seconds.
+                let asked = tokio::task::spawn_blocking(move || device_state::client::get(&socket));
+                match asked.await {
+                    Ok(Ok(signals)) => Ok(json!(Signals { signals })),
+                    Ok(Err(_)) | Err(_) => {
+                        hostlink::log(
+                            "warn",
+                            DEVICE_STATE_UNAVAILABLE,
+                            json!({"socket": self.device_state}),
+                        );
+                        Err(ServiceInvocationError::Unavailable(
+                            DEVICE_STATE_UNAVAILABLE.into(),
+                        ))
+                    }
+                }
+            }
+            Operation::Stage | Operation::Activate | Operation::RollBack => {
+                hostlink::log(
+                    "info",
+                    NOT_IMPLEMENTED,
+                    json!({"operation": operation.name()}),
+                );
+                Err(ServiceInvocationError::Unimplemented(
+                    NOT_IMPLEMENTED.into(),
+                ))
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl UListener for Requests {
+    async fn on_receive(&self, msg: UMessage) {
+        if !msg.is_request() {
+            return;
+        }
+        let Some(attributes) = msg.attributes.as_ref() else {
+            return;
+        };
+        let Some(resource_id) = attributes.sink.as_ref().map(up_rust::UUri::resource_id) else {
+            return;
+        };
+        let mut response = UMessageBuilder::response_for_request(attributes);
+        let message = match self.answer(resource_id).await {
+            Ok(payload) => response
+                .build_with_payload(payload.to_string(), UPayloadFormat::UPAYLOAD_FORMAT_JSON),
+            Err(refusal) => {
+                let status = UStatus::from(refusal);
+                response
+                    .with_comm_status(status.get_code())
+                    .build_with_protobuf_payload(&status)
+            }
+        };
+        match message {
+            Ok(message) => {
+                if let Err(err) = self.transport.send(message).await {
+                    hostlink::log(
+                        "warn",
+                        "answer-not-sent",
+                        json!({"resource_id": resource_id, "reason": err.to_string()}),
+                    );
+                }
+            }
+            Err(err) => hostlink::log(
+                "warn",
+                "answer-not-built",
+                json!({"resource_id": resource_id, "reason": err.to_string()}),
+            ),
+        }
+    }
+}

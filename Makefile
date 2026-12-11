@@ -21,9 +21,10 @@ help: ## Show this help
 	@grep -hE '^[a-zA-Z0-9_-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*##"}; {printf "  %-14s %s\n", $$1, $$2}'
 
 .PHONY: build
-build: ## Build bin/fleetd and bin/fleetctl
+build: ## Build bin/fleetd and bin/fleetctl, and the device programs under target/release
 	go build -ldflags "$(FLEETD_LDFLAGS)" -o bin/fleetd ./cmd/fleetd
 	go build -ldflags "$(FLEETCTL_LDFLAGS)" -o bin/fleetctl ./cmd/fleetctl
+	cargo build --workspace --release
 
 # The fleet service's image: `make images NAMESPACE=<namespace>` builds it
 # with CONTAINER_TOOL for PLATFORM, the platform of the cluster's nodes, pushes
@@ -57,7 +58,7 @@ e2e-openshift: ## Run the OpenShift checks in FLEETD_E2E_NAMESPACE (FLEETD_E2E_I
 		go test ./test/e2e/ -count=1 -v -timeout 30m
 
 .PHONY: check
-check: fmt-check vet test ## Check formatting, vet and run every test
+check: fmt-check vet test rust-fmt-check rust-clippy rust-test ## Check formatting, lint and run every test, Go then Rust
 
 .PHONY: fmt-check
 fmt-check: ## Fail when gofmt would change a file
@@ -71,6 +72,20 @@ vet: ## go vet ./...
 .PHONY: test
 test: ## Run every test
 	go test ./... -count=1
+
+# The Rust workspace's part of `make check`, each a target of its own so that
+# it can be run alone.
+.PHONY: rust-fmt-check
+rust-fmt-check: ## Fail when cargo fmt would change a file
+	cargo fmt --all --check
+
+.PHONY: rust-clippy
+rust-clippy: ## cargo clippy on every crate and target, warnings as errors
+	cargo clippy --workspace --all-targets -- -D warnings
+
+.PHONY: rust-test
+rust-test: ## Run every Rust test
+	cargo test --workspace
 
 # The state directory of the local fleet service: database, admin token, CA,
 # server certificate, process ids and logs.

@@ -3,27 +3,557 @@
   "spec_id": "07",
   "spec_name": "device_components",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-11T17:24:53Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "./test/check:TestCheckRunsTheGoChecksThenTheRustChecks",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "tests": [
+            {
+              "test": "./test/check:TestRustChecksFailOnADefectAndPassWithoutIt",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "./test/check:TestBuildBuildsTheGoProgramsAndTheRustWorkspace",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "cargo:ticker:run:logs_its_line_at_start_and_once_per_interval",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "cargo:ticker:run:answers_its_health_check_while_it_runs",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "tests": [
+            {
+              "test": "cargo:ticker:run:health_reports_a_workload_that_does_not_answer",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "tests": [
+            {
+              "test": "cargo:ticker:bin:config::tests::names_only_a_message_and_gets_the_defaults",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.5",
+          "tests": [
+            {
+              "test": "cargo:ticker:run:refuses_a_config_it_cannot_use",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            },
+            {
+              "test": "cargo:ticker:bin:config::tests::refuses_what_it_cannot_use_and_names_the_key",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            },
+            {
+              "test": "cargo:ticker:bin:config::tests::accepts_the_shortest_and_the_longest_interval",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.6",
+          "tests": [
+            {
+              "test": "cargo:ticker:run:refuses_to_start_when_the_health_address_is_taken",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.7",
+          "tests": [
+            {
+              "test": "cargo:ticker:run:ends_on_a_signal",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "cargo:device-state:cli:set_stores_every_pair_and_prints_every_signal",
+              "failed": {
+                "at": "2026-12-11T16:58:25Z",
+                "tree": "886004bcb40661583ab3676091fe7acf22038143"
+              },
+              "passed": {
+                "at": "2026-12-11T17:00:39Z",
+                "tree": "02133876093aaff2afa348366e793b656323ed9e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "cargo:device-state:cli:get_prints_every_signal",
+              "failed": {
+                "at": "2026-12-11T16:58:25Z",
+                "tree": "886004bcb40661583ab3676091fe7acf22038143"
+              },
+              "passed": {
+                "at": "2026-12-11T17:00:39Z",
+                "tree": "02133876093aaff2afa348366e793b656323ed9e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "cargo:device-state:lib:signals::tests::holds_any_valid_pair_as_it_was_given",
+              "failed": {
+                "at": "2026-12-11T16:58:25Z",
+                "tree": "886004bcb40661583ab3676091fe7acf22038143"
+              },
+              "passed": {
+                "at": "2026-12-11T17:00:39Z",
+                "tree": "02133876093aaff2afa348366e793b656323ed9e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.4",
+          "tests": [
+            {
+              "test": "cargo:device-state:cli:set_refuses_a_call_with_an_invalid_argument",
+              "failed": {
+                "at": "2026-12-11T16:58:25Z",
+                "tree": "886004bcb40661583ab3676091fe7acf22038143"
+              },
+              "passed": {
+                "at": "2026-12-11T17:00:39Z",
+                "tree": "02133876093aaff2afa348366e793b656323ed9e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.5",
+          "tests": [
+            {
+              "test": "cargo:device-state:cli:reports_a_service_that_does_not_answer",
+              "failed": {
+                "at": "2026-12-11T16:58:25Z",
+                "tree": "886004bcb40661583ab3676091fe7acf22038143"
+              },
+              "passed": {
+                "at": "2026-12-11T17:00:39Z",
+                "tree": "02133876093aaff2afa348366e793b656323ed9e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.6",
+          "tests": [
+            {
+              "test": "cargo:device-state:cli:starts_again_on_a_left_over_socket_with_no_signals",
+              "failed": {
+                "at": "2026-12-11T16:58:25Z",
+                "tree": "886004bcb40661583ab3676091fe7acf22038143"
+              },
+              "passed": {
+                "at": "2026-12-11T17:00:39Z",
+                "tree": "02133876093aaff2afa348366e793b656323ed9e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.7",
+          "tests": [
+            {
+              "test": "cargo:device-state:cli:a_second_service_on_a_held_socket_is_refused",
+              "failed": {
+                "at": "2026-12-11T16:58:25Z",
+                "tree": "886004bcb40661583ab3676091fe7acf22038143"
+              },
+              "passed": {
+                "at": "2026-12-11T17:00:39Z",
+                "tree": "02133876093aaff2afa348366e793b656323ed9e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.8",
+          "tests": [
+            {
+              "test": "cargo:device-state:cli:set_refuses_to_go_above_256_signals",
+              "failed": {
+                "at": "2026-12-11T16:58:25Z",
+                "tree": "886004bcb40661583ab3676091fe7acf22038143"
+              },
+              "passed": {
+                "at": "2026-12-11T17:00:39Z",
+                "tree": "02133876093aaff2afa348366e793b656323ed9e"
+              }
+            },
+            {
+              "test": "cargo:device-state:lib:signals::tests::applies_a_set_wholly_or_not_at_all",
+              "failed": {
+                "at": "2026-12-11T16:58:25Z",
+                "tree": "886004bcb40661583ab3676091fe7acf22038143"
+              },
+              "passed": {
+                "at": "2026-12-11T17:00:39Z",
+                "tree": "02133876093aaff2afa348366e793b656323ed9e"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "cargo:host-agent:boundary:answers_read_status_with_the_did_and_the_architecture",
+              "failed": {
+                "at": "2026-12-11T17:04:23Z",
+                "tree": "e1d357f24f8ee8f82b7874643b54425660e9f685"
+              },
+              "passed": {
+                "at": "2026-12-11T17:07:16Z",
+                "tree": "fc672dfbffafcdb0c75dd2069fc6fe26ac29a4a7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "tests": [
+            {
+              "test": "cargo:host-agent:boundary:answers_read_signals_with_what_the_device_state_service_holds",
+              "failed": {
+                "at": "2026-12-11T17:04:23Z",
+                "tree": "e1d357f24f8ee8f82b7874643b54425660e9f685"
+              },
+              "passed": {
+                "at": "2026-12-11T17:07:16Z",
+                "tree": "fc672dfbffafcdb0c75dd2069fc6fe26ac29a4a7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.3",
+          "tests": [
+            {
+              "test": "cargo:host-agent:boundary:answers_unavailable_while_the_device_state_service_is_silent",
+              "failed": {
+                "at": "2026-12-11T17:04:23Z",
+                "tree": "e1d357f24f8ee8f82b7874643b54425660e9f685"
+              },
+              "passed": {
+                "at": "2026-12-11T17:07:16Z",
+                "tree": "fc672dfbffafcdb0c75dd2069fc6fe26ac29a4a7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.4",
+          "tests": [
+            {
+              "test": "cargo:host-agent:boundary:accepts_stage_activate_and_roll_back_without_doing_them",
+              "failed": {
+                "at": "2026-12-11T17:04:23Z",
+                "tree": "e1d357f24f8ee8f82b7874643b54425660e9f685"
+              },
+              "passed": {
+                "at": "2026-12-11T17:07:16Z",
+                "tree": "fc672dfbffafcdb0c75dd2069fc6fe26ac29a4a7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.5",
+          "tests": [
+            {
+              "test": "cargo:host-agent:boundary:refuses_every_resource_that_is_not_one_of_the_five_operations",
+              "failed": {
+                "at": "2026-12-11T17:04:23Z",
+                "tree": "e1d357f24f8ee8f82b7874643b54425660e9f685"
+              },
+              "passed": {
+                "at": "2026-12-11T17:07:16Z",
+                "tree": "fc672dfbffafcdb0c75dd2069fc6fe26ac29a4a7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.6",
+          "tests": [
+            {
+              "test": "cargo:hostlink:lib:config::tests::the_host_agent_listens_on_the_socket_and_on_nothing_else",
+              "failed": {
+                "at": "2026-12-11T17:04:23Z",
+                "tree": "e1d357f24f8ee8f82b7874643b54425660e9f685"
+              },
+              "passed": {
+                "at": "2026-12-11T17:07:16Z",
+                "tree": "fc672dfbffafcdb0c75dd2069fc6fe26ac29a4a7"
+              }
+            },
+            {
+              "test": "cargo:host-agent:boundary:listens_on_the_shared_socket_alone_and_removes_it_at_its_end",
+              "failed": {
+                "at": "2026-12-11T17:04:23Z",
+                "tree": "e1d357f24f8ee8f82b7874643b54425660e9f685"
+              },
+              "passed": {
+                "at": "2026-12-11T17:07:16Z",
+                "tree": "fc672dfbffafcdb0c75dd2069fc6fe26ac29a4a7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.7",
+          "tests": [
+            {
+              "test": "cargo:host-agent:boundary:refuses_to_start_on_a_machine_id_file_it_cannot_use",
+              "failed": {
+                "at": "2026-12-11T17:04:23Z",
+                "tree": "e1d357f24f8ee8f82b7874643b54425660e9f685"
+              },
+              "passed": {
+                "at": "2026-12-11T17:07:16Z",
+                "tree": "fc672dfbffafcdb0c75dd2069fc6fe26ac29a4a7"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-5.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:smoke:the_qm_agent_reads_the_signals_an_operator_set_through_the_host_agent",
+              "failed": {
+                "at": "2026-12-11T17:08:28Z",
+                "tree": "4680f5ca0f06ea0c44b172f2ce50b84693693421"
+              },
+              "passed": {
+                "at": "2026-12-11T17:16:53Z",
+                "tree": "f1719402ff569461c0c5c7a82c69af70d74784e2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:link:logs_a_silent_host_agent_keeps_running_and_recovers_when_one_starts",
+              "failed": {
+                "at": "2026-12-11T17:08:28Z",
+                "tree": "4680f5ca0f06ea0c44b172f2ce50b84693693421"
+              },
+              "passed": {
+                "at": "2026-12-11T17:16:53Z",
+                "tree": "f1719402ff569461c0c5c7a82c69af70d74784e2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.3",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:link:takes_the_socket_from_the_flag_then_from_the_variable",
+              "failed": {
+                "at": "2026-12-11T17:08:28Z",
+                "tree": "4680f5ca0f06ea0c44b172f2ce50b84693693421"
+              },
+              "passed": {
+                "at": "2026-12-11T17:16:53Z",
+                "tree": "f1719402ff569461c0c5c7a82c69af70d74784e2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.4",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:link:ends_on_a_signal_whether_or_not_the_host_agent_is_reachable",
+              "failed": {
+                "at": "2026-12-11T17:08:28Z",
+                "tree": "4680f5ca0f06ea0c44b172f2ce50b84693693421"
+              },
+              "passed": {
+                "at": "2026-12-11T17:16:53Z",
+                "tree": "f1719402ff569461c0c5c7a82c69af70d74784e2"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:smoke:the_qm_agent_reads_the_signals_an_operator_set_through_the_host_agent",
+              "passed": {
+                "at": "2026-12-11T17:24:04Z",
+                "tree": "e7ba7bbd10c30f378f8c3a28cf6055ec382cfed2"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
