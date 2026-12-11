@@ -25,6 +25,26 @@ build: ## Build bin/fleetd and bin/fleetctl
 	go build -ldflags "$(FLEETD_LDFLAGS)" -o bin/fleetd ./cmd/fleetd
 	go build -ldflags "$(FLEETCTL_LDFLAGS)" -o bin/fleetctl ./cmd/fleetctl
 
+# The fleet service's image: `make images NAMESPACE=<namespace>` builds it
+# with CONTAINER_TOOL for PLATFORM, the platform of the cluster's nodes, pushes
+# it to IMAGE and prints IMAGE as the last line of stdout; everything the tool
+# prints goes to stderr.
+REGISTRY       ?= quay.io
+TAG            ?= $(COMMIT)
+CONTAINER_TOOL ?= podman
+PLATFORM       ?= linux/amd64
+IMAGE           = $(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)
+
+.PHONY: images
+images: ## Build the fleet service's image and push it to REGISTRY/NAMESPACE (NAMESPACE=... required)
+	$(if $(strip $(NAMESPACE)),,$(error NAMESPACE is not set: make images NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/fleetd:$(TAG)))
+	$(CONTAINER_TOOL) build --platform $(PLATFORM) -f deploy/Containerfile \
+		--build-arg "FLEETD_LDFLAGS=$(FLEETD_LDFLAGS)" \
+		--build-arg "FLEETCTL_LDFLAGS=$(FLEETCTL_LDFLAGS)" \
+		-t $(IMAGE) . >&2
+	$(CONTAINER_TOOL) push $(IMAGE) >&2
+	@echo $(IMAGE)
+
 .PHONY: check
 check: fmt-check vet test ## Check formatting, vet and run every test
 
