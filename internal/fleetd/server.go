@@ -70,7 +70,8 @@ type Server struct {
 // service, ready to Start: apikit's REST API under /api/v1 with the fleet's
 // permissions, the probes, an error_type on every error answer, and the
 // audit log: every change an operator makes is recorded, and GET /api/v1/audit
-// lists the entries; and the catalog of device types under /api/v1.
+// lists the entries; and the catalog of device types and releases under
+// /api/v1.
 func New(opts Options) (*Server, error) {
 	cfg, err := apikit.LoadConfig()
 	if err != nil {
@@ -197,7 +198,8 @@ func (s *Server) AuditLog() *audit.Store { return s.audit.store }
 // write since it was made; each is also logged.
 func (s *Server) AuditWriteFailures() int64 { return s.audit.failures.Load() }
 
-// Catalog is the fleet service's catalog: the kinds of device that exist.
+// Catalog is the fleet service's catalog: the device types and their
+// releases. Resources that refer to them register their references on it.
 func (s *Server) Catalog() *catalog.Store { return s.catalog }
 
 // DB is the fleet service's database.

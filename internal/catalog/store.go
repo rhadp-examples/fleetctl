@@ -215,10 +215,11 @@ func (s *Store) ListDeviceTypes(ctx context.Context, after string, limit int) ([
 
 // SetDefaultRelease makes release the default release of the device type
 // name, or clears it when release is nil, and returns the device type as
-// stored. A device type that does not exist is ErrUnknownDeviceType, a
+// stored, read in the same transaction as the change. A device type that does not exist is ErrUnknownDeviceType, a
 // release that does not exist ErrUnknownRelease, and a release of another
 // device type a *TypeMismatchError; each leaves the device type as it is.
 func (s *Store) SetDefaultRelease(ctx context.Context, name string, release *string) (DeviceType, error) {
+	var dt DeviceType
 	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
 		if err := deviceTypeExists(ctx, tx, name); err != nil {
 			return err
@@ -243,12 +244,18 @@ func (s *Store) SetDefaultRelease(ctx context.Context, name string, release *str
 		if _, err := tx.ExecContext(ctx, `UPDATE device_types SET default_release = ? WHERE name = ?`, value, name); err != nil {
 			return fmt.Errorf("setting the default release of device type %q: %w", name, err)
 		}
+		var err error
+		dt, err = scanDeviceType(tx.QueryRowContext(ctx,
+			`SELECT `+deviceTypeColumns+` FROM device_types WHERE name = ?`, name))
+		if err != nil {
+			return fmt.Errorf("reading device type %q: %w", name, err)
+		}
 		return nil
 	})
 	if err != nil {
 		return DeviceType{}, err
 	}
-	return s.DeviceType(ctx, name)
+	return dt, nil
 }
 
 // DeleteDeviceType removes the device type name. A device type that does not

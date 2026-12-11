@@ -64,7 +64,7 @@ func TestDeviceTypeWithReleasesIsNotDeleted(t *testing.T) {
 					t.Errorf("message %q names releases/%s: %v, want %v", msg, name, named, i < tc.named)
 				}
 			}
-			if !strings.Contains(msg, fmt.Sprintf("%d", tc.releases)) {
+			if !strings.Contains(msg, fmt.Sprintf("in use by %d references", tc.releases)) {
 				t.Errorf("message %q does not say there are %d", msg, tc.releases)
 			}
 

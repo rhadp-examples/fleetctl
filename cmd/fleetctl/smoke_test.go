@@ -5,66 +5,27 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
 	"github.com/txsvc/fleetctl/internal/audit"
 	"github.com/txsvc/fleetctl/internal/fleetd"
+	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
 // startFleetService runs the fleet service in this process on a fresh database
-// after its first start, with no identity provider configured, and returns its
-// URL and the admin token. It is stopped when the test ends. It sets
-// XDG_CONFIG_HOME, so the tests that use it do not run in parallel.
-// internal/fleetd's own tests start the service with helpers of their own:
-// they are in package fleetd, which cannot import a helper that imports it.
+// after its first start, with no identity provider configured
+// (fleetdtest.Start), and returns its URL, the admin token and the server. It
+// is stopped when the test ends. It sets XDG_CONFIG_HOME, so the tests that
+// use it do not run in parallel.
 func startFleetService(t *testing.T) (endpointURL, adminToken string, srv *fleetd.Server) {
 	t.Helper()
 	logrus.SetOutput(io.Discard)
-	dir := t.TempDir()
-	// apikit's configuration directory: no config.toml, so no identity provider.
-	t.Setenv("XDG_CONFIG_HOME", dir)
-	dbPath := filepath.Join(dir, "fleetd.db")
-
-	token, err := fleetd.Bootstrap(fleetd.Options{DBPath: dbPath, AdminEmail: "admin@example.invalid"})
-	if err != nil {
-		t.Fatalf("first start: %v", err)
-	}
-	srv, err = fleetd.New(fleetd.Options{DBPath: dbPath, Addr: "127.0.0.1:0"})
-	if err != nil {
-		t.Fatalf("fleetd.New: %v", err)
-	}
-	errc := make(chan error, 1)
-	go func() { errc <- srv.Start() }()
-	deadline := time.Now().Add(10 * time.Second)
-	for srv.Addr() == "" {
-		select {
-		case err := <-errc:
-			t.Fatalf("Start returned before listening: %v", err)
-		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the fleet service did not listen within 10s")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	var once sync.Once
-	t.Cleanup(func() {
-		once.Do(func() {
-			_ = srv.Shutdown(context.Background())
-			if err := <-errc; err != nil {
-				t.Errorf("Start: %v", err)
-			}
-		})
-	})
-	return "http://" + srv.Addr(), token, srv
+	svc := fleetdtest.Start(t)
+	return svc.URL, svc.AdminToken, svc.Server
 }
 
 func TestAdminGivesAnAgentATokenAndTheAuditLogShowsWhoDidWhat(t *testing.T) {
@@ -204,19 +165,10 @@ func TestOperatorDefinesADeviceTypeAndAReleaseAndMakesItTheDefault(t *testing.T)
 		}
 		return stdout
 	}
-	dir := t.TempDir()
-	write := func(name, content string) string {
-		t.Helper()
-		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			t.Fatalf("write %s: %v", path, err)
-		}
-		return path
-	}
 	digest := func(c string) string { return "sha256:" + strings.Repeat(c, 64) }
 
-	typeFile := write("demo-a.json", `{"name":"demo-a","os_image_repository":"quay.io/example/demo-os","architecture":"aarch64"}`)
-	releaseFile := write("r1.json", `{"name":"r1","device_type":"demo-a","os_image_digest":"`+digest("a")+`",
+	typeFile := writeFile(t, "demo-a.json", `{"name":"demo-a","os_image_repository":"quay.io/example/demo-os","architecture":"aarch64"}`)
+	releaseFile := writeFile(t, "r1.json", `{"name":"r1","device_type":"demo-a","os_image_digest":"`+digest("a")+`",
 		"apps":[{"name":"ticker","class":"independent","image":"quay.io/example/ticker@`+digest("b")+`","activation":"restart"}]}`)
 
 	var created struct {
