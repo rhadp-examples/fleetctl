@@ -496,6 +496,8 @@ the labels' and the reason's values.
 Approving a request whose device type does not exist is 404
 `unknown-device-type` (`unknown device type "ghost": create it, then approve
 the enrollment request of <did> again`); a signer that is not configured,
-cannot read the CA or does not answer within 30 s is 503 `unavailable`; a
+cannot read the CA, refuses (the cert-manager signer's message then carries
+cert-manager's reason, [enrollment.md](enrollment.md#the-cert-manager-signer))
+or does not answer within 30 s is 503 `unavailable`; a
 DID that has a device by then is 409 `did-in-use`. Each leaves the request
 `Pending`, with no device and no certificate.

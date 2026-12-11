@@ -116,8 +116,9 @@ type certificateRequestCond struct {
 // namespace, reads it every PollInterval until cert-manager issued the
 // certificate, refused it, or Timeout or ctx ended the wait, and returns the
 // certificate cert-manager issued. The request is deleted in every case,
-// also when ctx is done. Every error is of ErrSignerUnavailable; a refusal
-// by cert-manager is a *SignerRefusedError with its reason.
+// also when ctx is done, even while the request was being created. Every
+// error is of ErrSignerUnavailable; a refusal by cert-manager is a
+// *SignerRefusedError with its reason.
 func (s *certManagerSigner) Sign(ctx context.Context, csr *x509.CertificateRequest, did string) ([]byte, error) {
 	ns, err := s.kube.Namespace()
 	if err != nil {
@@ -133,8 +134,11 @@ func (s *certManagerSigner) Sign(ctx context.Context, csr *x509.CertificateReque
 	req.Spec.Usages = certificateRequestUsages
 	req.Spec.IssuerRef = issuerRef{Name: s.cfg.Issuer, Kind: "Issuer", Group: "cert-manager.io"}
 
+	// The POST does not end with ctx, which the Kubernetes client bounds by
+	// its timeout: a request created while the answer was on its way would
+	// otherwise be left behind without its name.
 	var created certificateRequest
-	if err := s.kube.Post(ctx, collection, req, &created); err != nil {
+	if err := s.kube.Post(context.WithoutCancel(ctx), collection, req, &created); err != nil {
 		return nil, fmt.Errorf("%w: asking cert-manager for the certificate of %s: %v", ErrSignerUnavailable, did, err)
 	}
 	name := created.Metadata.Name
@@ -143,6 +147,9 @@ func (s *certManagerSigner) Sign(ctx context.Context, csr *x509.CertificateReque
 	}
 	path := collection + "/" + url.PathEscape(name)
 	defer s.delete(ctx, ns, name, path)
+	if ctx.Err() != nil {
+		return nil, s.notIssued(ctx, ns, name)
+	}
 
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
 	defer cancel()

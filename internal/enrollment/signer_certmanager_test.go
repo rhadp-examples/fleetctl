@@ -1,11 +1,13 @@
 package enrollment_test
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -22,6 +24,7 @@ import (
 	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/txsvc/fleetctl/internal/kube"
+	"github.com/txsvc/fleetctl/internal/kube/kubetest"
 	"github.com/txsvc/fleetctl/internal/pki"
 )
 
@@ -79,14 +82,16 @@ type fakeCertManager struct {
 	srv *httptest.Server
 	dir string
 
-	mu       sync.Mutex
-	mode     string
-	posted   []postedRequest
-	stored   map[string]postedRequest
-	deleted  []string
-	issued   map[string]string
-	refusals []string
-	next     int
+	mu      sync.Mutex
+	mode    string
+	posted  []postedRequest
+	stored  map[string]postedRequest
+	deleted []string
+	issued  map[string]string
+	next    int
+	// postDelay holds back the answer to a POST, after the request is
+	// created, by as long.
+	postDelay time.Duration
 }
 
 // newFakeCertManager starts the fake API, which issues until it is switched,
@@ -96,17 +101,7 @@ func newFakeCertManager(t *testing.T) *fakeCertManager {
 	f := &fakeCertManager{t: t, mode: certManagerIssues, stored: map[string]postedRequest{}, issued: map[string]string{}}
 	f.srv = httptest.NewTLSServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
-	f.dir = t.TempDir()
-	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: f.srv.Certificate().Raw})
-	for name, content := range map[string][]byte{
-		"token":     []byte(fakeSAToken),
-		"ca.crt":    caPEM,
-		"namespace": []byte(fakeNamespace + "\n"),
-	} {
-		if err := os.WriteFile(filepath.Join(f.dir, name), content, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	f.dir = kubetest.ServiceAccountDir(t, f.srv, fakeNamespace, fakeSAToken)
 	return f
 }
 
@@ -130,6 +125,14 @@ func (f *fakeCertManager) set(mode string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.mode = mode
+}
+
+// delayPostAnswers holds back the answer to each POST by d once the
+// request is created.
+func (f *fakeCertManager) delayPostAnswers(d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.postDelay = d
 }
 
 // snapshot returns what the fake was posted, which names it deleted and
@@ -164,13 +167,13 @@ func (f *fakeCertManager) waitUntilAllDeleted(t *testing.T) {
 func (f *fakeCertManager) serve(w http.ResponseWriter, r *http.Request) {
 	raw, _ := io.ReadAll(r.Body)
 	if r.Header.Get("Authorization") != "Bearer "+fakeSAToken {
-		writeKubeStatus(w, http.StatusUnauthorized, "Unauthorized", "Unauthorized")
+		kubetest.WriteStatus(w, http.StatusUnauthorized, "Unauthorized", "Unauthorized")
 		return
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.mode == certManagerForbid {
-		writeKubeStatus(w, http.StatusForbidden, "Forbidden", `certificaterequests.cert-manager.io is forbidden: User "system:serviceaccount:fleet-ns:fleetd" cannot create resource "certificaterequests"`)
+		kubetest.WriteStatus(w, http.StatusForbidden, "Forbidden", `certificaterequests.cert-manager.io is forbidden: User "system:serviceaccount:fleet-ns:fleetd" cannot create resource "certificaterequests"`)
 		return
 	}
 	name, _ := strings.CutPrefix(r.URL.Path, certificateRequestPath+"/")
@@ -178,14 +181,19 @@ func (f *fakeCertManager) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && r.URL.Path == certificateRequestPath:
 		var cr postedRequest
 		if err := json.Unmarshal(raw, &cr); err != nil {
-			writeKubeStatus(w, http.StatusBadRequest, "BadRequest", err.Error())
+			kubetest.WriteStatus(w, http.StatusBadRequest, "BadRequest", err.Error())
 			return
 		}
 		f.posted = append(f.posted, cr)
 		f.next++
 		cr.Metadata.Name = fmt.Sprintf("%s%05d", cr.Metadata.GenerateName, f.next)
 		f.stored[cr.Metadata.Name] = cr
-		writeKubeJSON(w, http.StatusCreated, map[string]any{
+		if delay := f.postDelay; delay > 0 {
+			f.mu.Unlock()
+			time.Sleep(delay)
+			f.mu.Lock()
+		}
+		kubetest.WriteJSON(w, http.StatusCreated, map[string]any{
 			"apiVersion": cr.APIVersion, "kind": cr.Kind,
 			"metadata": map[string]any{"name": cr.Metadata.Name, "namespace": fakeNamespace},
 			"spec":     cr.Spec,
@@ -193,10 +201,10 @@ func (f *fakeCertManager) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && name != r.URL.Path:
 		cr, ok := f.stored[name]
 		if !ok {
-			writeKubeStatus(w, http.StatusNotFound, "NotFound", "certificaterequests.cert-manager.io "+name+" not found")
+			kubetest.WriteStatus(w, http.StatusNotFound, "NotFound", "certificaterequests.cert-manager.io "+name+" not found")
 			return
 		}
-		writeKubeJSON(w, http.StatusOK, map[string]any{
+		kubetest.WriteJSON(w, http.StatusOK, map[string]any{
 			"apiVersion": cr.APIVersion, "kind": cr.Kind,
 			"metadata": map[string]any{"name": name, "namespace": fakeNamespace},
 			"spec":     cr.Spec,
@@ -204,14 +212,14 @@ func (f *fakeCertManager) serve(w http.ResponseWriter, r *http.Request) {
 		})
 	case r.Method == http.MethodDelete && name != r.URL.Path:
 		if _, ok := f.stored[name]; !ok {
-			writeKubeStatus(w, http.StatusNotFound, "NotFound", "certificaterequests.cert-manager.io "+name+" not found")
+			kubetest.WriteStatus(w, http.StatusNotFound, "NotFound", "certificaterequests.cert-manager.io "+name+" not found")
 			return
 		}
 		delete(f.stored, name)
 		f.deleted = append(f.deleted, name)
-		writeKubeJSON(w, http.StatusOK, map[string]any{"kind": "Status", "apiVersion": "v1", "status": "Success"})
+		kubetest.WriteJSON(w, http.StatusOK, map[string]any{"kind": "Status", "apiVersion": "v1", "status": "Success"})
 	default:
-		writeKubeStatus(w, http.StatusNotFound, "NotFound", "the server could not find the requested resource")
+		kubetest.WriteStatus(w, http.StatusNotFound, "NotFound", "the server could not find the requested resource")
 	}
 }
 
@@ -292,21 +300,6 @@ func (f *fakeCertManager) sign(cr postedRequest) string {
 		return ""
 	}
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
-}
-
-// writeKubeJSON answers with v as JSON.
-func writeKubeJSON(w http.ResponseWriter, code int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-// writeKubeStatus answers with a Kubernetes Status object.
-func writeKubeStatus(w http.ResponseWriter, code int, reason, message string) {
-	writeKubeJSON(w, code, map[string]any{
-		"kind": "Status", "apiVersion": "v1", "status": "Failure",
-		"message": message, "reason": reason, "code": code,
-	})
 }
 
 // caRoots returns the CA certificates GET /api/v1/ca answers as a pool.
@@ -466,4 +459,26 @@ func TestCertManagerSignerThatCannotReachTheAPILeavesTheRequestPending(t *testin
 			}
 		})
 	}
+}
+
+func TestCertManagerSignerDeletesTheCertificateRequestWhenTheCallerGivesUpDuringItsCreation(t *testing.T) {
+	fake := newFakeCertManager(t)
+	fake.set(certManagerNever)
+	fake.delayPostAnswers(300 * time.Millisecond)
+	did := didOf(3)
+	csr, err := x509.ParseCertificateRequest(csrDER(t, newDeviceKey(t), did))
+	if err != nil {
+		t.Fatalf("parse signing request: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	cert, err := fake.signer().Sign(ctx, csr, did)
+	if cert != nil || !errors.Is(err, enrollment.ErrSignerUnavailable) {
+		t.Fatalf("Sign = %d bytes, %v; want no certificate and the signer unavailable", len(cert), err)
+	}
+	if posted, _, _ := fake.snapshot(); len(posted) != 1 {
+		t.Fatalf("%d CertificateRequests posted, want 1", len(posted))
+	}
+	fake.waitUntilAllDeleted(t)
 }

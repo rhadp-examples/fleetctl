@@ -89,6 +89,12 @@ capability dropped, no privilege escalation, `seccompProfile: RuntimeDefault`,
 a read-only root filesystem with the volume as the only writable path
 (`TMPDIR` points at it), and requests and limits.
 
+The route reads its certificate from the Secret `fleetd-tls`, which
+cert-manager creates after the apply has begun. Not yet tried on a cluster:
+whether OpenShift refuses a route whose `externalCertificate` Secret does not
+exist yet. If it does, the first `oc apply -k` exits non-zero on the Route
+alone, and applying again once `fleetd-tls` exists creates it.
+
 TLS ends at the route. From the route to the pod, inside the cluster, the
 request is plain HTTP; the pod's port is reached only through the Service and
 the route (no `NodePort`, `LoadBalancer` or `hostPort`).
@@ -113,7 +119,13 @@ service account (token, CA and namespace from
 to 30 s. It never prints the admin token. Its outcomes, in the order it
 checks them:
 
-1. **The Secret `fleetd-admin-token` exists:** it does nothing and exits 0.
+1. **The Secret `fleetd-admin-token` exists:** it writes nothing at the API,
+   leaves the database alone and exits 0. When the admin token's file of an
+   earlier run is still on the volume (its Secret was stored but the answer
+   was lost, or the file could not be removed), it removes the file if the
+   Secret holds the same token, so that `fleetd serve` can start; if they
+   differ, it leaves both and exits 1 with
+   `the admin token in <file> and the Secret fleetd-admin-token of namespace <ns> disagree: …`.
 2. **The admin token's file of an earlier, unfinished run is on the volume**
    (`admin_token` in `$XDG_CONFIG_HOME`): it stores that token in the Secret,
    removes the file and exits 0.

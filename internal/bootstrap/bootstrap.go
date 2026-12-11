@@ -4,7 +4,8 @@
 // nowhere else.
 //
 // A run decides from what it finds, in this order: the Secret exists, so
-// there is nothing to do; a token file an earlier, unfinished run left on
+// there is nothing to do but remove a token file an earlier run left once the
+// Secret held its token; a token file an earlier, unfinished run left on
 // the volume is there, so that token is published; the database went through
 // its first start without leaving a token, so it fails rather than make a
 // second admin token; else it does apikit's first start and publishes the
@@ -76,16 +77,18 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 	secrets := "/api/v1/namespaces/" + url.PathEscape(ns) + "/secrets"
-	err = client.Get(ctx, secrets+"/"+SecretName, nil)
+	tokenFile := filepath.Join(apikit.ConfigDir(), tokenFileName)
+	var existing struct {
+		Data map[string]string `json:"data"`
+	}
+	err = client.Get(ctx, secrets+"/"+SecretName, &existing)
 	switch {
 	case err == nil:
-		logger.Printf("the Secret %s exists in namespace %s: nothing to do", SecretName, ns)
-		return nil
+		return settle(logger, ns, tokenFile, existing.Data[SecretKey])
 	case !kube.IsNotFound(err):
 		return fmt.Errorf("looking up the Secret %s: %w", SecretName, err)
 	}
 
-	tokenFile := filepath.Join(apikit.ConfigDir(), tokenFileName)
 	token, err := readToken(tokenFile)
 	switch {
 	case err == nil:
@@ -120,6 +123,34 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	logger.Printf("first start of %s done; the admin token is in %s until the Secret holds it", dbPath, tokenFile)
 	return publish(ctx, client, logger, secrets, ns, tokenFile, token)
+}
+
+// settle finishes a run that found the Secret, whose admin-token is encoded,
+// in namespace ns. With no token file there is nothing to do. A token file an
+// earlier run left after the Secret was stored, which `fleetd serve` would
+// not start beside, is removed when the Secret holds its token; when they
+// disagree, both are left and the run fails. It changes nothing at the API
+// and in the database.
+func settle(logger *log.Logger, ns, tokenFile, encoded string) error {
+	token, err := readToken(tokenFile)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		logger.Printf("the Secret %s exists in namespace %s: nothing to do", SecretName, ns)
+		return nil
+	case err != nil:
+		return err
+	}
+	stored, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || strings.TrimSpace(string(stored)) != token {
+		return fmt.Errorf("the admin token in %s and the Secret %s of namespace %s disagree: "+
+			"both are left as they are; find out which token the database holds, keep that one in the Secret and remove %s",
+			tokenFile, SecretName, ns, tokenFile)
+	}
+	if err := os.Remove(tokenFile); err != nil {
+		return fmt.Errorf("the Secret %s holds the admin token, but removing %s failed: %w", SecretName, tokenFile, err)
+	}
+	logger.Printf("the Secret %s of namespace %s holds the admin token an earlier run left in %s: removed the file", SecretName, ns, tokenFile)
+	return nil
 }
 
 // publish creates the Secret with token and then removes the token's file.

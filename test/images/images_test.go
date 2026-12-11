@@ -37,63 +37,11 @@ var makeSettings = []string{
 	"VERSION", "COMMIT", "BUILD_TIME",
 }
 
-// repoRoot is the directory that holds go.mod, found by walking up from the
-// test's working directory.
-func repoRoot(t *testing.T) string {
-	t.Helper()
-	dir, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("working directory: %v", err)
-	}
-	for {
-		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			t.Fatal("no go.mod above the working directory")
-		}
-		dir = parent
-	}
-}
-
-// makeEnv is the test process's environment without makeSettings, with
-// extra added.
-func makeEnv(extra ...string) []string {
-	var env []string
-	for _, kv := range os.Environ() {
-		name, _, _ := strings.Cut(kv, "=")
-		skip := false
-		for _, s := range makeSettings {
-			if name == s {
-				skip = true
-				break
-			}
-		}
-		if !skip {
-			env = append(env, kv)
-		}
-	}
-	return append(env, extra...)
-}
-
-// runMake runs make with args in the repository's root, in env, and returns
-// its stdout, stderr and exit code.
-func runMake(t *testing.T, env []string, timeout time.Duration, args ...string) (stdout, stderr string, exit int) {
-	t.Helper()
-	makeBin, err := exec.LookPath("make")
-	if err != nil {
-		t.Skip("make is not on PATH")
-	}
-	args = append([]string{"--no-print-directory", "-C", repoRoot(t)}, args...)
-	return testutil.Run(t, makeBin, env, nil, timeout, args...)
-}
-
 // shortCommit is the short id of the commit the repository is at, the tag
 // `make images` uses unless TAG is set.
 func shortCommit(t *testing.T) string {
 	t.Helper()
-	out, err := exec.Command("git", "-C", repoRoot(t), "rev-parse", "--short", "HEAD").Output()
+	out, err := exec.Command("git", "-C", testutil.RepoRoot(t), "rev-parse", "--short", "HEAD").Output()
 	if err != nil {
 		t.Skipf("no commit id from git: %v", err)
 	}
@@ -214,7 +162,7 @@ func TestImagesBuildsAndPushesTheImageNamedAfterRegistryNamespaceAndTag(t *testi
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			args := append([]string{"-n", "images"}, tt.args...)
-			stdout, stderr, exit := runMake(t, makeEnv(), makeTimeout, args...)
+			stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings), makeTimeout, args...)
 			if exit != 0 {
 				t.Fatalf("make %v exit = %d, want 0; stderr: %s", args, exit, stderr)
 			}
@@ -235,7 +183,7 @@ func TestImagesBuildsAndPushesTheImageNamedAfterRegistryNamespaceAndTag(t *testi
 
 func TestImagesBuildsThenPushesAndPrintsTheReferenceLast(t *testing.T) {
 	tool, log := fakeContainerTool(t, "")
-	stdout, stderr, exit := runMake(t, makeEnv(), makeTimeout,
+	stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings), makeTimeout,
 		"images", "NAMESPACE=acme", "REGISTRY=ghcr.io", "TAG=t1", "CONTAINER_TOOL="+tool)
 	if exit != 0 {
 		t.Fatalf("make images exit = %d, want 0; stdout: %s; stderr: %s", exit, stdout, stderr)
@@ -264,7 +212,7 @@ func TestImagesBuildsThenPushesAndPrintsTheReferenceLast(t *testing.T) {
 func TestImagesWithoutNamespaceBuildsAndPushesNothing(t *testing.T) {
 	t.Run("run", func(t *testing.T) {
 		tool, log := fakeContainerTool(t, "")
-		stdout, stderr, exit := runMake(t, makeEnv(), makeTimeout, "images", "CONTAINER_TOOL="+tool)
+		stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings), makeTimeout, "images", "CONTAINER_TOOL="+tool)
 		if exit == 0 {
 			t.Fatalf("make images without NAMESPACE exit = 0, want non-zero; stdout: %s", stdout)
 		}
@@ -276,7 +224,7 @@ func TestImagesWithoutNamespaceBuildsAndPushesNothing(t *testing.T) {
 		}
 	})
 	t.Run("container tool false", func(t *testing.T) {
-		stdout, stderr, exit := runMake(t, makeEnv(), makeTimeout, "images", "CONTAINER_TOOL=false")
+		stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings), makeTimeout, "images", "CONTAINER_TOOL=false")
 		if exit == 0 {
 			t.Fatalf("make images without NAMESPACE exit = 0, want non-zero; stdout: %s", stdout)
 		}
@@ -288,7 +236,7 @@ func TestImagesWithoutNamespaceBuildsAndPushesNothing(t *testing.T) {
 		}
 	})
 	t.Run("dry run", func(t *testing.T) {
-		stdout, stderr, exit := runMake(t, makeEnv(), makeTimeout, "-n", "images")
+		stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings), makeTimeout, "-n", "images")
 		if exit == 0 {
 			t.Fatalf("make -n images without NAMESPACE exit = 0, want non-zero; stdout: %s", stdout)
 		}
@@ -327,7 +275,7 @@ func TestImageRunsTheFleetServiceAsAnyUserID(t *testing.T) {
 	}
 	tag := "test-" + hex.EncodeToString(suffix)
 	ref := "localhost/fleetctl-test/fleetd:" + tag
-	stdout, stderr, exit := runMake(t, makeEnv(), imageBuildTimeout,
+	stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings), imageBuildTimeout,
 		"images", "NAMESPACE=fleetctl-test", "REGISTRY=localhost", "TAG="+tag,
 		"CONTAINER_TOOL="+tool, "PLATFORM=linux/"+runtime.GOARCH)
 	t.Cleanup(func() {

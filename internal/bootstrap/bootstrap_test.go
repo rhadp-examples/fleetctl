@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"io"
 	"io/fs"
@@ -21,6 +20,7 @@ import (
 	"github.com/txsvc/fleetctl/internal/bootstrap"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/txsvc/fleetctl/internal/kube"
+	"github.com/txsvc/fleetctl/internal/kube/kubetest"
 )
 
 // The fake API's namespace and service account token.
@@ -44,6 +44,9 @@ type fakeAPI struct {
 	postStatus int
 	// hangPost makes every POST wait until the client gives up.
 	hangPost bool
+	// loseAnswer makes every POST store the Secret and then wait until the
+	// client gives up, as an answer lost on its way does.
+	loseAnswer bool
 }
 
 func newFakeAPI(t *testing.T) *fakeAPI {
@@ -57,11 +60,11 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 func (a *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	a.requests = append(a.requests, r.Method+" "+r.URL.Path)
-	postStatus, hang := a.postStatus, a.hangPost
+	postStatus, hang, lose := a.postStatus, a.hangPost, a.loseAnswer
 	a.mu.Unlock()
 
 	if r.Header.Get("Authorization") != "Bearer "+serviceAccountToken {
-		writeStatus(w, http.StatusUnauthorized, "Unauthorized", "Unauthorized")
+		kubetest.WriteStatus(w, http.StatusUnauthorized, "Unauthorized", "Unauthorized")
 		return
 	}
 	switch {
@@ -70,10 +73,10 @@ func (a *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		secret, ok := a.secrets[strings.TrimPrefix(r.URL.Path, secretsPath+"/")]
 		a.mu.Unlock()
 		if !ok {
-			writeStatus(w, http.StatusNotFound, "NotFound", `secrets "`+strings.TrimPrefix(r.URL.Path, secretsPath+"/")+`" not found`)
+			kubetest.WriteStatus(w, http.StatusNotFound, "NotFound", `secrets "`+strings.TrimPrefix(r.URL.Path, secretsPath+"/")+`" not found`)
 			return
 		}
-		writeJSON(w, http.StatusOK, secret)
+		kubetest.WriteJSON(w, http.StatusOK, secret)
 	case r.Method == http.MethodPost && r.URL.Path == secretsPath:
 		if hang {
 			// The server sees the client go only once the body was read.
@@ -82,38 +85,32 @@ func (a *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if postStatus != 0 {
-			writeStatus(w, postStatus, "Forbidden", `secrets is forbidden: User "system:serviceaccount:`+namespace+`:fleetd-bootstrap" cannot create resource "secrets"`)
+			kubetest.WriteStatus(w, postStatus, "Forbidden", `secrets is forbidden: User "system:serviceaccount:`+namespace+`:fleetd-bootstrap" cannot create resource "secrets"`)
 			return
 		}
 		var secret map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&secret); err != nil {
-			writeStatus(w, http.StatusBadRequest, "BadRequest", err.Error())
+			kubetest.WriteStatus(w, http.StatusBadRequest, "BadRequest", err.Error())
 			return
 		}
 		name, _ := secret["metadata"].(map[string]any)["name"].(string)
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if _, ok := a.secrets[name]; ok {
-			writeStatus(w, http.StatusConflict, "AlreadyExists", `secrets "`+name+`" already exists`)
+			kubetest.WriteStatus(w, http.StatusConflict, "AlreadyExists", `secrets "`+name+`" already exists`)
 			return
 		}
 		a.secrets[name] = secret
-		writeJSON(w, http.StatusCreated, secret)
+		if lose {
+			a.mu.Unlock()
+			<-r.Context().Done()
+			a.mu.Lock()
+			return
+		}
+		kubetest.WriteJSON(w, http.StatusCreated, secret)
 	default:
-		writeStatus(w, http.StatusMethodNotAllowed, "MethodNotAllowed", r.Method+" "+r.URL.Path)
+		kubetest.WriteStatus(w, http.StatusMethodNotAllowed, "MethodNotAllowed", r.Method+" "+r.URL.Path)
 	}
-}
-
-func writeJSON(w http.ResponseWriter, code int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeStatus(w http.ResponseWriter, code int, reason, message string) {
-	writeJSON(w, code, map[string]any{
-		"kind": "Status", "apiVersion": "v1", "status": "Failure", "message": message, "reason": reason, "code": code,
-	})
 }
 
 // writes are the requests that would change something at the API.
@@ -145,6 +142,12 @@ func (a *fakeAPI) setFailure(postStatus int, hang bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.postStatus, a.hangPost = postStatus, hang
+}
+
+func (a *fakeAPI) setLoseAnswer(lose bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.loseAnswer = lose
 }
 
 // adminToken is the token in the Secret fleetd-admin-token, and fails the
@@ -186,15 +189,7 @@ func (v *volume) tokenFile() string { return filepath.Join(v.dir, "admin_token")
 func newVolume(t *testing.T) *volume {
 	t.Helper()
 	api := newFakeAPI(t)
-	sa := t.TempDir()
-	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: api.srv.Certificate().Raw})
-	for name, content := range map[string][]byte{
-		"token": []byte(serviceAccountToken), "ca.crt": caPEM, "namespace": []byte(namespace),
-	} {
-		if err := os.WriteFile(filepath.Join(sa, name), content, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	sa := kubetest.ServiceAccountDir(t, api.srv, namespace, serviceAccountToken)
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
 	t.Setenv("FLEETD_DB", "")
@@ -407,5 +402,84 @@ func TestBootstrapKeepsTheTokenWhenTheSecretCannotBeStoredAndPublishesItOnTheNex
 			v.assertNoFileHolds(t, token)
 			v.assertAuthenticatesAsAdmin(t, token)
 		})
+	}
+}
+
+func TestBootstrapRemovesTheTokenFileWhenTheSecretAlreadyHoldsItsToken(t *testing.T) {
+	v := newVolume(t)
+	v.opts.Kube.Timeout = 200 * time.Millisecond
+	v.api.setLoseAnswer(true)
+
+	if err := v.run(t); err == nil {
+		t.Fatal("bootstrap succeeded although the API's answer was lost")
+	}
+	token := v.api.adminToken(t)
+	if _, err := os.Stat(v.tokenFile()); err != nil {
+		t.Fatalf("the token file is gone although the run did not learn that the Secret was stored: %v", err)
+	}
+
+	v.api.setLoseAnswer(false)
+	v.api.forgetRequests()
+	if err := v.run(t); err != nil {
+		t.Fatalf("bootstrap with the Secret stored and the token file left: %v", err)
+	}
+
+	if w := v.api.writes(); len(w) != 0 {
+		t.Errorf("writes at the API = %v, want none", w)
+	}
+	if got := v.api.adminToken(t); got != token {
+		t.Error("the Secret's token changed")
+	}
+	if _, err := os.Stat(v.tokenFile()); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the token file %s is still there: %v", v.tokenFile(), err)
+	}
+	v.assertNoFileHolds(t, token)
+	if strings.Contains(v.log.String(), token) {
+		t.Errorf("the output shows the admin token: %s", v.log)
+	}
+	v.assertAuthenticatesAsAdmin(t, token)
+}
+
+func TestBootstrapFailsWhenTheTokenFileAndTheSecretDisagree(t *testing.T) {
+	v := newVolume(t)
+	if err := v.run(t); err != nil {
+		t.Fatalf("first bootstrap: %v", err)
+	}
+	token := v.api.adminToken(t)
+	const other = "a-token-the-secret-does-not-hold"
+	if err := os.WriteFile(v.tokenFile(), []byte(other+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := v.files(t)
+	v.api.forgetRequests()
+
+	err := v.run(t)
+	if err == nil {
+		t.Fatal("bootstrap succeeded although the token file and the Secret disagree")
+	}
+	for _, want := range []string{v.tokenFile(), bootstrap.SecretName, "disagree"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not say %q", err, want)
+		}
+	}
+	for _, secret := range []string{token, other} {
+		if strings.Contains(err.Error(), secret) || strings.Contains(v.log.String(), secret) {
+			t.Error("the error or the output shows a token")
+		}
+	}
+	if w := v.api.writes(); len(w) != 0 {
+		t.Errorf("writes at the API = %v, want none", w)
+	}
+	if got := v.api.adminToken(t); got != token {
+		t.Error("the Secret's token changed")
+	}
+	after := v.files(t)
+	if len(after) != len(before) {
+		t.Errorf("files on the volume: %d before, %d after", len(before), len(after))
+	}
+	for path, raw := range before {
+		if !bytes.Equal(after[path], raw) {
+			t.Errorf("%s changed", path)
+		}
 	}
 }

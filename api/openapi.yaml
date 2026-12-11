@@ -1006,9 +1006,10 @@ paths:
               schema: {$ref: "#/components/schemas/Error"}
         "503":
           description: >-
-            The signer is not configured, cannot read the CA or did not answer
-            within 30 s, or the database did not take the change (error_type
-            unavailable).
+            The signer is not configured, cannot read the CA, refused (the
+            cert-manager signer's message carries cert-manager's reason) or
+            did not answer within 30 s, or the database did not take the
+            change (error_type unavailable).
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}

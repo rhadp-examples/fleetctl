@@ -463,7 +463,7 @@ func TestAnotherImageChangesTheDeploymentAndLeavesTheBootstrapJobAsItWas(t *test
 func TestOverlaysSetTheNamespaceImageAdminEmailAndRouteHost(t *testing.T) {
 	kubeTool(t)
 	t.Run("example", func(t *testing.T) {
-		objs := render(t, filepath.Join(repoRoot(t), "deploy", "openshift", "overlays", "example"))
+		objs := render(t, filepath.Join(testutil.RepoRoot(t), "deploy", "openshift", "overlays", "example"))
 		ns := objs[0].Metadata.Namespace
 		if ns == "" {
 			t.Fatal("the example overlay sets no namespace")
@@ -477,7 +477,7 @@ func TestOverlaysSetTheNamespaceImageAdminEmailAndRouteHost(t *testing.T) {
 	t.Run("e2e without a value", func(t *testing.T) {
 		values := clone(renderValues)
 		delete(values, routeHostEnv)
-		if _, err := expandE2EOverlay(repoRoot(t), t.TempDir(), values); err == nil || !strings.Contains(err.Error(), routeHostEnv) {
+		if _, err := expandE2EOverlay(testutil.RepoRoot(t), t.TempDir(), values); err == nil || !strings.Contains(err.Error(), routeHostEnv) {
 			t.Errorf("expanding the e2e overlay without %s: error %v, want one naming it", routeHostEnv, err)
 		}
 	})
@@ -527,7 +527,7 @@ func assertOverlayValues(t *testing.T, objs []object, want map[string]string) {
 }
 
 func TestMakeE2EOpenShiftRefusesWithoutANamespace(t *testing.T) {
-	stdout, stderr, exit := runMake(t, makeEnv(), "-n", "e2e-openshift")
+	stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings), renderTimeout, "-n", "e2e-openshift")
 	if exit == 0 {
 		t.Fatalf("make -n e2e-openshift without %s exit = 0, want non-zero; stdout: %s", namespaceEnv, stdout)
 	}
@@ -540,7 +540,7 @@ func TestMakeE2EOpenShiftRefusesWithoutANamespace(t *testing.T) {
 }
 
 func TestMakeE2EOpenShiftBuildsFleetctlAndRunsTheClusterChecks(t *testing.T) {
-	stdout, stderr, exit := runMake(t, makeEnv(namespaceEnv+"=acme"), "-n", "e2e-openshift")
+	stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings, namespaceEnv+"=acme"), renderTimeout, "-n", "e2e-openshift")
 	if exit != 0 {
 		t.Fatalf("make -n e2e-openshift exit = %d, want 0; stderr: %s", exit, stderr)
 	}
@@ -620,45 +620,16 @@ func TestAnOperatorDeploysTheFleetServiceAndEnrollsADeviceUnderCertManagersCA(t 
 	}
 
 	did := randomHex(t, 16)
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: did}}, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a := d.httpsJSON(t, http.MethodPost, "/enroll/requests", map[string]string{
-		"token":        issued.Items[0].Token,
-		"did":          did,
-		"device_type":  deviceType,
-		"architecture": "aarch64",
-		"csr":          string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr})),
-	}, nil); a.status != http.StatusAccepted {
-		t.Fatalf("the device's enrollment request: status %d, want 202: %s", a.status, a.body)
-	}
+	key := d.requestEnrollment(t, issued.Items[0].Token, did, deviceType)
 
 	// The operator approves; the fleet service has cert-manager sign the
 	// device's certificate and answers it to the device.
 	d.mustFleetctl(t, d.AdminToken, "enrollment", "approve", did)
-	stamp := time.Now().UTC().Format(time.RFC3339)
-	digest := sha256.Sum256([]byte("GET /enroll/requests/" + did + "\n" + stamp))
-	sig, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
-	if err != nil {
-		t.Fatal(err)
+	state, certificate := d.enrollmentOutcome(t, key, did)
+	if state != "Approved" {
+		t.Fatalf("the device's outcome is %q, want Approved", state)
 	}
-	a := d.httpsJSON(t, http.MethodGet, "/enroll/requests/"+did, nil, map[string]string{
-		"X-Fleet-Timestamp": stamp,
-		"X-Fleet-Signature": base64.StdEncoding.EncodeToString(sig),
-	})
-	var outcome struct {
-		State       string `json:"state"`
-		Certificate string `json:"certificate"`
-	}
-	if err := json.Unmarshal(a.body, &outcome); a.status != http.StatusOK || err != nil || outcome.State != "Approved" {
-		t.Fatalf("the device's outcome: status %d, %s, want 200 Approved", a.status, a.body)
-	}
-	cert := parseOneCertificate(t, []byte(outcome.Certificate))
+	cert := parseOneCertificate(t, []byte(certificate))
 	if cert.Subject.CommonName != did {
 		t.Errorf("the device's certificate has the common name %q, want the DID %s", cert.Subject.CommonName, did)
 	}
@@ -1114,7 +1085,7 @@ func forEachOverlay(t *testing.T, check func(t *testing.T, objs []object)) {
 	t.Helper()
 	kubeTool(t)
 	t.Run("example", func(t *testing.T) {
-		check(t, render(t, filepath.Join(repoRoot(t), "deploy", "openshift", "overlays", "example")))
+		check(t, render(t, filepath.Join(testutil.RepoRoot(t), "deploy", "openshift", "overlays", "example")))
 	})
 	t.Run("e2e", func(t *testing.T) {
 		check(t, render(t, writeE2EOverlay(t, t.TempDir(), renderValues)))
@@ -1147,7 +1118,7 @@ func render(t *testing.T, dir string) []object {
 // the e2e overlay with values, and returns the overlay's directory.
 func writeE2EOverlay(t testing.TB, dir string, values map[string]string) string {
 	t.Helper()
-	overlay, err := expandE2EOverlay(repoRoot(t), dir, values)
+	overlay, err := expandE2EOverlay(testutil.RepoRoot(t), dir, values)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1565,6 +1536,56 @@ func (d *deployment) httpsJSON(t *testing.T, method, path string, body any, head
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	return httpsAnswer{status: resp.StatusCode, body: raw}
+}
+
+// requestEnrollment sends, as a device does, the enrollment request of did as
+// a device of deviceType with token and the signing request of a new P-256
+// key, which it returns; an answer other than 202 fails the test.
+func (d *deployment) requestEnrollment(t *testing.T, token, did, deviceType string) *ecdsa.PrivateKey {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: did}}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := d.httpsJSON(t, http.MethodPost, "/enroll/requests", map[string]string{
+		"token":        token,
+		"did":          did,
+		"device_type":  deviceType,
+		"architecture": "aarch64",
+		"csr":          string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr})),
+	}, nil); a.status != http.StatusAccepted {
+		t.Fatalf("the device's enrollment request: status %d, want 202: %s", a.status, a.body)
+	}
+	return key
+}
+
+// enrollmentOutcome asks, as a device does, for the outcome of did's
+// enrollment request, signed with key, and returns its state and
+// certificate; an answer other than 200 fails the test.
+func (d *deployment) enrollmentOutcome(t *testing.T, key *ecdsa.PrivateKey, did string) (state, certificate string) {
+	t.Helper()
+	stamp := time.Now().UTC().Format(time.RFC3339)
+	digest := sha256.Sum256([]byte("GET /enroll/requests/" + did + "\n" + stamp))
+	sig, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := d.httpsJSON(t, http.MethodGet, "/enroll/requests/"+did, nil, map[string]string{
+		"X-Fleet-Timestamp": stamp,
+		"X-Fleet-Signature": base64.StdEncoding.EncodeToString(sig),
+	})
+	var outcome struct {
+		State       string `json:"state"`
+		Certificate string `json:"certificate"`
+	}
+	if err := json.Unmarshal(a.body, &outcome); a.status != http.StatusOK || err != nil {
+		t.Fatalf("the device's outcome: status %d, want 200: %s", a.status, a.body)
+	}
+	return outcome.State, outcome.Certificate
 }
 
 // keysOf returns the keys of m, sorted.
@@ -2300,55 +2321,10 @@ func envOr(name, fallback string) string {
 // The repository and make.
 // ---------------------------------------------------------------------------
 
-// repoRoot is the directory that holds go.mod, found by walking up from the
-// test's working directory.
-func repoRoot(t testing.TB) string {
-	t.Helper()
-	dir, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("working directory: %v", err)
-	}
-	for {
-		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			t.Fatal("no go.mod above the working directory")
-		}
-		dir = parent
-	}
-}
-
 // makeSettings are the variables of make itself and of the cluster checks
 // that the test process may have in its environment: each test sets the ones
 // it means.
 var makeSettings = []string{
 	"MAKEFLAGS", "MAKELEVEL", "MFLAGS", "MAKEOVERRIDES",
 	namespaceEnv, imageEnv, bootstrapImageEnv, routeHostEnv, adminEmailEnv, fleetctlEnv,
-}
-
-// makeEnv is the test process's environment without makeSettings, with extra
-// added.
-func makeEnv(extra ...string) []string {
-	var env []string
-	for _, kv := range os.Environ() {
-		name, _, _ := strings.Cut(kv, "=")
-		if !slices.Contains(makeSettings, name) {
-			env = append(env, kv)
-		}
-	}
-	return append(env, extra...)
-}
-
-// runMake runs make with args in the repository's root, in env, and returns
-// its stdout, stderr and exit code.
-func runMake(t *testing.T, env []string, args ...string) (stdout, stderr string, exit int) {
-	t.Helper()
-	makeBin, err := exec.LookPath("make")
-	if err != nil {
-		t.Skip("make is not on PATH")
-	}
-	args = append([]string{"--no-print-directory", "-C", repoRoot(t)}, args...)
-	return testutil.Run(t, makeBin, env, nil, renderTimeout, args...)
 }

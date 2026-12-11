@@ -164,7 +164,8 @@ It reads the request once a second: it is issued when its `Ready` condition is
 `True` and `status.certificate` holds the certificate; it is refused when its
 `Denied` or `InvalidRequest` condition is `True`, or `Ready` is `False` with
 the reason `Denied` or `Failed`. It deletes the `CertificateRequest` in every
-case, also when the approval ended first. The Kubernetes API is reached with
+case, also when the approval ended first: the request that creates it is not
+cut short by the approval, so its name is always learned. The Kubernetes API is reached with
 the pod's service account, read at each approval; the one right it needs is
 `create`, `get` and `delete` on `certificaterequests.cert-manager.io` in its
 namespace.

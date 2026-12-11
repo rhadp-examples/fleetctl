@@ -3,7 +3,6 @@ package kube_test
 import (
 	"context"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
@@ -15,44 +14,16 @@ import (
 	"time"
 
 	"github.com/txsvc/fleetctl/internal/kube"
+	"github.com/txsvc/fleetctl/internal/kube/kubetest"
 	"github.com/txsvc/fleetctl/internal/pki"
 )
 
 // serviceAccountToken is the token of the service account the tests write.
 const serviceAccountToken = "sa-token-of-the-test"
 
-// serviceAccount writes a service account directory for srv: its token, the
-// PEM of srv's certificate as ca.crt and namespace, and returns the
-// directory.
-func serviceAccount(t *testing.T, srv *httptest.Server, namespace string) string {
-	t.Helper()
-	dir := t.TempDir()
-	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
-	for name, content := range map[string][]byte{
-		"token":     []byte(serviceAccountToken),
-		"ca.crt":    caPEM,
-		"namespace": []byte(namespace + "\n"),
-	} {
-		if err := os.WriteFile(filepath.Join(dir, name), content, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return dir
-}
-
 // hostOf is the host:port srv listens on.
 func hostOf(srv *httptest.Server) string {
 	return strings.TrimPrefix(srv.URL, "https://")
-}
-
-// writeStatus answers with a Kubernetes Status object.
-func writeStatus(w http.ResponseWriter, code int, reason, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"kind": "Status", "apiVersion": "v1", "status": "Failure",
-		"message": message, "reason": reason, "code": code,
-	})
 }
 
 // request is one request a fake API received.
@@ -80,7 +51,7 @@ func TestClientSendsJSONRequestsWithTheServiceAccountTokenAndDecodesTheAnswer(t 
 		_, _ = io.WriteString(w, `{"metadata":{"name":"answered"}}`)
 	}))
 	defer srv.Close()
-	c := kube.New(kube.Config{ServiceAccountDir: serviceAccount(t, srv, "fleet"), Host: hostOf(srv)})
+	c := kube.New(kube.Config{ServiceAccountDir: kubetest.ServiceAccountDir(t, srv, "fleet", serviceAccountToken), Host: hostOf(srv)})
 
 	type object struct {
 		Metadata struct {
@@ -131,7 +102,7 @@ func TestClientSendsJSONRequestsWithTheServiceAccountTokenAndDecodesTheAnswer(t 
 func TestClientReadsTheNamespaceOfItsServiceAccount(t *testing.T) {
 	srv := httptest.NewTLSServer(http.NotFoundHandler())
 	defer srv.Close()
-	c := kube.New(kube.Config{ServiceAccountDir: serviceAccount(t, srv, "fleet-ns"), Host: hostOf(srv)})
+	c := kube.New(kube.Config{ServiceAccountDir: kubetest.ServiceAccountDir(t, srv, "fleet-ns", serviceAccountToken), Host: hostOf(srv)})
 	ns, err := c.Namespace()
 	if err != nil {
 		t.Fatal(err)
@@ -153,14 +124,14 @@ func TestClientReportsAnAnswerThatIsNotASuccessWithItsStatusAndMessage(t *testin
 		{
 			name: "forbidden",
 			handler: func(w http.ResponseWriter, r *http.Request) {
-				writeStatus(w, http.StatusForbidden, "Forbidden", `secrets is forbidden: User "system:serviceaccount:fleet:x" cannot create resource "secrets"`)
+				kubetest.WriteStatus(w, http.StatusForbidden, "Forbidden", `secrets is forbidden: User "system:serviceaccount:fleet:x" cannot create resource "secrets"`)
 			},
 			code: 403, reason: "Forbidden", message: "secrets is forbidden",
 		},
 		{
 			name: "not found",
 			handler: func(w http.ResponseWriter, r *http.Request) {
-				writeStatus(w, http.StatusNotFound, "NotFound", `secrets "one" not found`)
+				kubetest.WriteStatus(w, http.StatusNotFound, "NotFound", `secrets "one" not found`)
 			},
 			code: 404, reason: "NotFound", message: `secrets "one" not found`, wantNotFound: true,
 		},
@@ -175,7 +146,7 @@ func TestClientReportsAnAnswerThatIsNotASuccessWithItsStatusAndMessage(t *testin
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewTLSServer(tc.handler)
 			defer srv.Close()
-			c := kube.New(kube.Config{ServiceAccountDir: serviceAccount(t, srv, "fleet"), Host: hostOf(srv)})
+			c := kube.New(kube.Config{ServiceAccountDir: kubetest.ServiceAccountDir(t, srv, "fleet", serviceAccountToken), Host: hostOf(srv)})
 
 			err := c.Get(context.Background(), "/api/v1/namespaces/fleet/secrets/one", nil)
 			var apiErr *kube.APIError
@@ -207,7 +178,7 @@ func TestClientGivesUpOnAnAPIThatDoesNotAnswerWithinItsTimeout(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer srv.Close()
-	c := kube.New(kube.Config{ServiceAccountDir: serviceAccount(t, srv, "fleet"), Host: hostOf(srv), Timeout: 100 * time.Millisecond})
+	c := kube.New(kube.Config{ServiceAccountDir: kubetest.ServiceAccountDir(t, srv, "fleet", serviceAccountToken), Host: hostOf(srv), Timeout: 100 * time.Millisecond})
 
 	start := time.Now()
 	err := c.Post(context.Background(), "/api/v1/namespaces/fleet/secrets", map[string]any{}, nil)
@@ -227,7 +198,7 @@ func TestClientReadsTheServiceAccountAtEachRequest(t *testing.T) {
 		_, _ = io.WriteString(w, `{}`)
 	}))
 	defer srv.Close()
-	dir := serviceAccount(t, srv, "fleet")
+	dir := kubetest.ServiceAccountDir(t, srv, "fleet", serviceAccountToken)
 	tokenFile := filepath.Join(dir, "token")
 	if err := os.Remove(tokenFile); err != nil {
 		t.Fatal(err)
@@ -252,7 +223,7 @@ func TestClientRefusesAnAPIWhoseCertificateIsNotUnderTheServiceAccountCA(t *test
 		t.Error("the request reached an API the client must not trust")
 	}))
 	defer srv.Close()
-	dir := serviceAccount(t, srv, "fleet")
+	dir := kubetest.ServiceAccountDir(t, srv, "fleet", serviceAccountToken)
 	// The service account's CA is another one than the API's.
 	other, err := pki.NewCA(time.Now())
 	if err != nil {
@@ -274,7 +245,7 @@ func TestClientTakesTheAPIAddressFromThePodsEnvironment(t *testing.T) {
 		_, _ = io.WriteString(w, `{}`)
 	}))
 	defer srv.Close()
-	dir := serviceAccount(t, srv, "fleet")
+	dir := kubetest.ServiceAccountDir(t, srv, "fleet", serviceAccountToken)
 	host, port, _ := strings.Cut(hostOf(srv), ":")
 
 	t.Run("set", func(t *testing.T) {
