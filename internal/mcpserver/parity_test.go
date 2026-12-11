@@ -3,6 +3,7 @@ package mcpserver_test
 import (
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/txsvc/fleetctl/internal/cli"
+	"github.com/txsvc/fleetctl/internal/enrollment"
+	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/txsvc/fleetctl/internal/mcpserver"
 )
 
@@ -263,5 +266,258 @@ func TestEveryFleetctlCommandHasExactlyOneToolOfItsNameAndNoToolIsWithoutOne(t *
 		if route, ok := routes[name]; ok && route != command {
 			t.Errorf("tool %s sends %s %s, its command %s %s", name, route.Method, route.Path, command.Method, command.Path)
 		}
+	}
+}
+
+// restRequest is a request to the REST API: its method, its path with the
+// query, and its body, nil for none.
+type restRequest struct {
+	method string
+	path   string
+	body   any
+}
+
+// variesByCall are the keys whose values differ from one request to the
+// next for the same action: ids, times, a new enrollment token's plaintext
+// and the change numbers that each change takes.
+var variesByCall = map[string]bool{
+	"id": true, "token": true, "created_at": true, "expires_at": true, "requested_at": true,
+	"decided_at": true, "time": true, "request_id": true, "change": true,
+}
+
+// normalised returns the JSON raw with every value that differs by call
+// replaced by a placeholder, and every string that is one of names replaced
+// by one placeholder, so that the answers of two requests that act on
+// different objects of the same kind compare equal.
+func normalised(t *testing.T, raw []byte, names ...string) string {
+	t.Helper()
+	var v any
+	if len(raw) == 0 {
+		raw = []byte("{}")
+	}
+	fleetdtest.Decode(t, raw, &v)
+	var walk func(v any) any
+	walk = func(v any) any {
+		switch v := v.(type) {
+		case map[string]any:
+			for k, inner := range v {
+				if variesByCall[k] {
+					v[k] = "<varies>"
+				} else {
+					v[k] = walk(inner)
+				}
+			}
+			return v
+		case []any:
+			for i, inner := range v {
+				v[i] = walk(inner)
+			}
+			return v
+		case string:
+			for _, name := range names {
+				if name != "" && v == name {
+					return "<name>"
+				}
+			}
+			return v
+		default:
+			return v
+		}
+	}
+	out, err := json.Marshal(walk(v))
+	if err != nil {
+		t.Fatalf("marshal %s: %v", raw, err)
+	}
+	return string(out)
+}
+
+// parityFleet is the fleet service the parity table runs on, seeded once,
+// and the personal access token of an agent that holds every permission.
+type parityFleet struct {
+	svc   *fleetdtest.Service
+	token string
+	// tokens are the ids of two unused enrollment tokens.
+	tokens [2]string
+}
+
+// seedParityFleet starts the fleet service and seeds it: the device type
+// demo-a, its releases r1 and r2, the fleet prod, the devices 1 and 2,
+// two unused enrollment tokens, and enrollment requests in every state:
+// Approved for devices 1 and 2, Pending for 3 to 6, and Rejected for 7 and
+// 8.
+func seedParityFleet(t *testing.T) parityFleet {
+	t.Helper()
+	svc := fleetdtest.Start(t)
+	createDeviceType(t, svc, "demo-a")
+	createRelease(t, svc, "r1", "demo-a")
+	createRelease(t, svc, "r2", "demo-a")
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{
+		"name": "prod", "device_type": "demo-a", "selector": map[string]any{"env": "prod"},
+	}, http.StatusCreated)
+	enrollDevice(t, svc, did(1), "demo-a")
+	enrollDevice(t, svc, did(2), "demo-a")
+	for n := 3; n <= 8; n++ {
+		svc.RequestEnrollment(t, did(n), "demo-a")
+	}
+	for n := 7; n <= 8; n++ {
+		mustDo(t, svc, http.MethodPost, "/api/v1/enrollments/"+did(n)+"/deny", map[string]any{"reason": "unknown site"}, http.StatusOK)
+	}
+	var issued struct {
+		Items []struct {
+			ID string `json:"id"`
+		} `json:"items"`
+	}
+	fleetdtest.Decode(t, mustDo(t, svc, http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{"count": 2}, http.StatusCreated), &issued)
+	if len(issued.Items) != 2 {
+		t.Fatalf("issued %d enrollment tokens, want 2", len(issued.Items))
+	}
+	return parityFleet{
+		svc:    svc,
+		token:  svc.CreateToken(t, svc.CreateLocalUser(t, "agent"), everyPermissionBut("")...),
+		tokens: [2]string{issued.Items[0].ID, issued.Items[1].ID},
+	}
+}
+
+func TestEveryToolReturnsWhatItsEndpointReturnsToTheSameCaller(t *testing.T) {
+	f := seedParityFleet(t)
+	session := connect(t, f.svc, f.token)
+	get := func(path string) restRequest { return restRequest{http.MethodGet, "/api/v1" + path, nil} }
+	post := func(path string, body any) restRequest { return restRequest{http.MethodPost, "/api/v1" + path, body} }
+	patch := func(path string, body any) restRequest { return restRequest{http.MethodPatch, "/api/v1" + path, body} }
+	put := func(path string, body any) restRequest { return restRequest{http.MethodPut, "/api/v1" + path, body} }
+	del := func(path string) restRequest { return restRequest{http.MethodDelete, "/api/v1" + path, nil} }
+	deviceType := func(name string) map[string]any {
+		return map[string]any{"name": name, "os_image_repository": "quay.io/ns/os", "architecture": "aarch64"}
+	}
+	release := func(name string) map[string]any {
+		return map[string]any{"name": name, "device_type": "demo-a", "os_image_digest": digest("a"), "apps": []any{}}
+	}
+	fleet := func(name string) map[string]any {
+		return map[string]any{"name": name, "device_type": "demo-a", "selector": map[string]any{"fleet": name}}
+	}
+
+	// Each row calls the tool and sends the REST request it stands for, then
+	// does the same with arguments the endpoint refuses. A row whose tool
+	// creates, changes the state of or deletes an object acts on one object
+	// through the tool and on another of the same kind through REST; names
+	// are the two, which compare as one.
+	tests := []struct {
+		tool        string
+		arguments   map[string]any
+		rest        restRequest
+		names       []string
+		refused     map[string]any
+		refusedREST restRequest
+		// whileRefused, when set, makes the fleet service refuse the call
+		// for a reason other than its arguments.
+		whileRefused func(t *testing.T)
+	}{
+		{tool: "ca_show", arguments: map[string]any{}, rest: get("/ca"),
+			refused: map[string]any{}, refusedREST: get("/ca"),
+			whileRefused: func(t *testing.T) {
+				t.Setenv(enrollment.CACertFileEnv, filepath.Join(t.TempDir(), "missing.crt"))
+			}},
+		{tool: "audit_list", arguments: map[string]any{"limit": 5}, rest: get("/audit?limit=5"),
+			refused: map[string]any{"since": "yesterday"}, refusedREST: get("/audit?since=yesterday")},
+		{tool: "device_type_list", arguments: map[string]any{}, rest: get("/device-types"),
+			refused: map[string]any{"cursor": "nope"}, refusedREST: get("/device-types?cursor=nope")},
+		{tool: "device_type_show", arguments: map[string]any{"name": "demo-a"}, rest: get("/device-types/demo-a"),
+			refused: map[string]any{"name": "nope"}, refusedREST: get("/device-types/nope")},
+		{tool: "release_list", arguments: map[string]any{"type": "demo-a"}, rest: get("/releases?type=demo-a"),
+			refused: map[string]any{"cursor": "nope"}, refusedREST: get("/releases?cursor=nope")},
+		{tool: "release_show", arguments: map[string]any{"name": "r1"}, rest: get("/releases/r1"),
+			refused: map[string]any{"name": "nope"}, refusedREST: get("/releases/nope")},
+		{tool: "fleet_list", arguments: map[string]any{}, rest: get("/fleets"),
+			refused: map[string]any{"cursor": "nope"}, refusedREST: get("/fleets?cursor=nope")},
+		{tool: "fleet_show", arguments: map[string]any{"name": "prod"}, rest: get("/fleets/prod"),
+			refused: map[string]any{"name": "nope"}, refusedREST: get("/fleets/nope")},
+		{tool: "device_list", arguments: map[string]any{"type": "demo-a"}, rest: get("/devices?type=demo-a"),
+			refused: map[string]any{"label": []string{"nope"}}, refusedREST: get("/devices?label=nope")},
+		{tool: "device_show", arguments: map[string]any{"did": did(1)}, rest: get("/devices/" + did(1)),
+			refused: map[string]any{"did": did(99)}, refusedREST: get("/devices/" + did(99))},
+		{tool: "enrollment_token_list", arguments: map[string]any{}, rest: get("/enrollment-tokens"),
+			refused: map[string]any{"cursor": "nope"}, refusedREST: get("/enrollment-tokens?cursor=nope")},
+		{tool: "enrollment_list", arguments: map[string]any{"state": "Pending"}, rest: get("/enrollments?state=Pending"),
+			refused: map[string]any{"state": "Gone"}, refusedREST: get("/enrollments?state=Gone")},
+
+		{tool: "device_type_create", arguments: deviceType("t-mcp"), rest: post("/device-types", deviceType("t-rest")),
+			names:   []string{"t-mcp", "t-rest"},
+			refused: deviceType("demo-a"), refusedREST: post("/device-types", deviceType("demo-a"))},
+		{tool: "device_type_set", arguments: map[string]any{"name": "demo-a", "default_release": "r1"},
+			rest:    patch("/device-types/demo-a", map[string]any{"default_release": "r1"}),
+			refused: map[string]any{"name": "nope", "default_release": "r1"}, refusedREST: patch("/device-types/nope", map[string]any{"default_release": "r1"})},
+		{tool: "release_create", arguments: release("r-mcp"), rest: post("/releases", release("r-rest")),
+			names:   []string{"r-mcp", "r-rest"},
+			refused: release("r1"), refusedREST: post("/releases", release("r1"))},
+		{tool: "fleet_create", arguments: fleet("f-mcp"), rest: post("/fleets", fleet("f-rest")),
+			names:   []string{"f-mcp", "f-rest"},
+			refused: fleet("prod"), refusedREST: post("/fleets", fleet("prod"))},
+		{tool: "fleet_set", arguments: map[string]any{"name": "prod", "update_mode": "safe"},
+			rest:    patch("/fleets/prod", map[string]any{"update_mode": "safe"}),
+			refused: map[string]any{"name": "nope", "update_mode": "safe"}, refusedREST: patch("/fleets/nope", map[string]any{"update_mode": "safe"})},
+		{tool: "device_label", arguments: map[string]any{"did": did(1), "labels": map[string]any{"site": "berlin"}},
+			rest:    patch("/devices/"+did(1)+"/labels", map[string]any{"site": "berlin"}),
+			refused: map[string]any{"did": did(99), "labels": map[string]any{"site": "berlin"}}, refusedREST: patch("/devices/"+did(99)+"/labels", map[string]any{"site": "berlin"})},
+		{tool: "device_override_set", arguments: map[string]any{"did": did(1), "release": "r2"},
+			rest:    put("/devices/"+did(1)+"/override", map[string]any{"release": "r2"}),
+			refused: map[string]any{"did": did(99), "release": "r2"}, refusedREST: put("/devices/"+did(99)+"/override", map[string]any{"release": "r2"})},
+		{tool: "device_override_clear", arguments: map[string]any{"did": did(1)}, rest: del("/devices/" + did(1) + "/override"),
+			refused: map[string]any{"did": did(99)}, refusedREST: del("/devices/" + did(99) + "/override")},
+		{tool: "enrollment_token_create", arguments: map[string]any{"count": 1, "ttl": "1h"},
+			rest:    post("/enrollment-tokens", map[string]any{"count": 1, "ttl": "1h"}),
+			refused: map[string]any{"ttl": "soon"}, refusedREST: post("/enrollment-tokens", map[string]any{"ttl": "soon"})},
+		{tool: "enrollment_token_revoke", arguments: map[string]any{"id": f.tokens[0]}, rest: del("/enrollment-tokens/" + f.tokens[1]),
+			refused: map[string]any{"id": "nope"}, refusedREST: del("/enrollment-tokens/nope")},
+		{tool: "enrollment_approve", arguments: map[string]any{"did": did(3)}, rest: post("/enrollments/"+did(4)+"/approve", map[string]any{}),
+			names:   []string{did(3), did(4)},
+			refused: map[string]any{"did": did(1)}, refusedREST: post("/enrollments/"+did(1)+"/approve", map[string]any{})},
+		{tool: "enrollment_deny", arguments: map[string]any{"did": did(5), "reason": "unknown site"},
+			rest:    post("/enrollments/"+did(6)+"/deny", map[string]any{"reason": "unknown site"}),
+			names:   []string{did(5), did(6)},
+			refused: map[string]any{"did": did(1), "reason": "unknown site"}, refusedREST: post("/enrollments/"+did(1)+"/deny", map[string]any{"reason": "unknown site"})},
+		{tool: "enrollment_reopen", arguments: map[string]any{"did": did(7)}, rest: post("/enrollments/"+did(8)+"/reopen", nil),
+			names:   []string{did(7), did(8)},
+			refused: map[string]any{"did": did(1)}, refusedREST: post("/enrollments/"+did(1)+"/reopen", nil)},
+
+		{tool: "device_type_delete", arguments: map[string]any{"name": "t-mcp", "confirm": true}, rest: del("/device-types/t-rest"),
+			refused: map[string]any{"name": "nope", "confirm": true}, refusedREST: del("/device-types/nope")},
+		{tool: "release_delete", arguments: map[string]any{"name": "r-mcp", "confirm": true}, rest: del("/releases/r-rest"),
+			refused: map[string]any{"name": "nope", "confirm": true}, refusedREST: del("/releases/nope")},
+		{tool: "fleet_delete", arguments: map[string]any{"name": "f-mcp", "confirm": true}, rest: del("/fleets/f-rest"),
+			refused: map[string]any{"name": "nope", "confirm": true}, refusedREST: del("/fleets/nope")},
+		{tool: "device_delete", arguments: map[string]any{"did": did(3), "confirm": true}, rest: del("/devices/" + did(4)),
+			refused: map[string]any{"did": did(99), "confirm": true}, refusedREST: del("/devices/" + did(99))},
+	}
+
+	var covered []string
+	for _, tt := range tests {
+		covered = append(covered, tt.tool)
+		t.Run(tt.tool, func(t *testing.T) {
+			got := resultJSON(t, callTool(t, session, tt.tool, tt.arguments))
+			status, want := f.svc.Do(t, tt.rest.method, tt.rest.path, f.token, tt.rest.body)
+			if status/100 != 2 {
+				t.Fatalf("%s %s: status %d: %s", tt.rest.method, tt.rest.path, status, want)
+			}
+			if g, w := normalised(t, got, tt.names...), normalised(t, want, tt.names...); g != w {
+				t.Errorf("tool result\n%s\nwant what %s %s answers\n%s", g, tt.rest.method, tt.rest.path, w)
+			}
+
+			if tt.whileRefused != nil {
+				tt.whileRefused(t)
+			}
+			res := callTool(t, session, tt.tool, tt.refused)
+			status, raw := f.svc.Do(t, tt.refusedREST.method, tt.refusedREST.path, f.token, tt.refusedREST.body)
+			if status < 400 {
+				t.Fatalf("%s %s: status %d, want a refusal: %s", tt.refusedREST.method, tt.refusedREST.path, status, raw)
+			}
+			e, w := toolError(t, res), fleetdtest.DecodeError(t, raw)
+			if e.Error.Code != status || e.Error != w.Error {
+				t.Errorf("tool error %+v, want the REST API's %d %+v", e.Error, status, w.Error)
+			}
+		})
+	}
+	sort.Strings(covered)
+	if !reflect.DeepEqual(covered, everyTool) {
+		t.Errorf("the table covers %v, want every tool %v", covered, everyTool)
 	}
 }

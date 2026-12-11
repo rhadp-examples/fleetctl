@@ -80,6 +80,12 @@ type Config struct {
 	Signer enrollment.Signer
 	// SignTimeout is how long an approval waits for the signer; 30 s when 0.
 	SignTimeout time.Duration
+	// Extensions are parts of the fleet service beyond its own, such as a
+	// test's routes and the MCP tools of their actions.
+	Extensions []fleetd.Extension
+	// Commands are the names of fleetctl's commands every MCP tool needs one
+	// of; fleetctl's own when nil.
+	Commands []string
 }
 
 // StartWith starts the fleet service as cfg says on a free loopback port: on
@@ -104,6 +110,7 @@ func StartWith(t testing.TB, cfg Config) *Service {
 	}
 	srv, err := fleetd.New(fleetd.Options{
 		DBPath: dbPath, Addr: "127.0.0.1:0", Now: cfg.Now, Signer: cfg.Signer, SignTimeout: cfg.SignTimeout,
+		Extensions: cfg.Extensions, Commands: cfg.Commands,
 	})
 	if err != nil {
 		t.Fatalf("fleetd.New: %v", err)

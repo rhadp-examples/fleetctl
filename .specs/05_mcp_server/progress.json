@@ -3,7 +3,7 @@
   "spec_id": "05",
   "spec_name": "mcp_server",
   "schema_version": 3,
-  "updated_at": "2026-12-11T13:07:45Z",
+  "updated_at": "2026-12-11T13:16:52Z",
   "tasks": [
     {
       "id": 1,
@@ -15,7 +15,7 @@
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done"
     },
     {
       "id": 4,

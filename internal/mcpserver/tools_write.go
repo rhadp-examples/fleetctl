@@ -4,10 +4,10 @@ import "net/http"
 
 // The arguments of the actions that change a fleet or a device.
 var (
-	releaseNameArg = arg{name: "release", kind: kindNullableString, description: "The release of the fleet's members, one of the fleet's device type; null for none."}
-	updateModeArg  = arg{name: "update_mode", kind: kindString, description: "How the fleet's members take an update: automatic or safe."}
-	selectorArg    = arg{name: "selector", kind: kindStringMap, description: "The labels, key to value, a device of the fleet's type must all have to be a member; {} for every device of the type."}
-	configArg      = arg{name: "config_values", kind: kindStringMap, description: "The fleet's config values, key to value, which the config files of its release's apps are rendered with; {} for none."}
+	releaseNameArg = Arg{Name: "release", Kind: KindNullableString, Description: "The release of the fleet's members, one of the fleet's device type; null for none."}
+	updateModeArg  = Arg{Name: "update_mode", Kind: KindString, Description: "How the fleet's members take an update: automatic or safe."}
+	selectorArg    = Arg{Name: "selector", Kind: KindStringMap, Description: "The labels, key to value, a device of the fleet's type must all have to be a member; {} for every device of the type."}
+	configArg      = Arg{Name: "config_values", Kind: KindStringMap, Description: "The fleet's config values, key to value, which the config files of its release's apps are rendered with; {} for none."}
 )
 
 // appSchema is the JSON schema of one app of a release, as release_create
@@ -55,77 +55,77 @@ var appSchema = map[string]any{
 // approve, deny and reopen of enrollment requests. The create actions take
 // the object itself as their arguments, as the JSON file of fleetctl's create
 // commands holds it.
-func writeActions() []action {
-	return []action{
+func writeActions() []Action {
+	return []Action{
 		{
-			name:        "device_type_create",
-			description: "Create a device type: a kind of device with one OS image repository and one architecture. Needs device_types:write.",
-			method:      http.MethodPost,
-			path:        "/device-types",
-			args: []arg{
-				{name: "name", kind: kindString, required: true, description: "The device type's name: 1 to 63 characters of a-z, 0-9, '.', '_' and '-', starting with a letter or a digit."},
-				{name: "os_image_repository", kind: kindString, required: true, description: "The repository of the device type's OS images, such as quay.io/ns/os."},
-				{name: "architecture", kind: kindString, required: true, description: "The device type's architecture: aarch64 or x86_64."},
+			Name:        "device_type_create",
+			Description: "Create a device type: a kind of device with one OS image repository and one architecture. Needs device_types:write.",
+			Method:      http.MethodPost,
+			Path:        "/device-types",
+			Args: []Arg{
+				{Name: "name", Kind: KindString, Required: true, Description: "The device type's name: 1 to 63 characters of a-z, 0-9, '.', '_' and '-', starting with a letter or a digit."},
+				{Name: "os_image_repository", Kind: KindString, Required: true, Description: "The repository of the device type's OS images, such as quay.io/ns/os."},
+				{Name: "architecture", Kind: KindString, Required: true, Description: "The device type's architecture: aarch64 or x86_64."},
 			},
 		},
 		{
-			name:        "device_type_set",
-			description: "Set or clear the default release of a device type, which its devices run when neither a fleet nor an override names one. Needs device_types:write.",
-			method:      http.MethodPatch,
-			path:        "/device-types/:name",
-			args: []arg{
+			Name:        "device_type_set",
+			Description: "Set or clear the default release of a device type, which its devices run when neither a fleet nor an override names one. Needs device_types:write.",
+			Method:      http.MethodPatch,
+			Path:        "/device-types/:name",
+			Args: []Arg{
 				nameArg("device type"),
-				{name: "default_release", kind: kindNullableString, required: true, description: "A release of this device type, or null to clear the default."},
+				{Name: "default_release", Kind: KindNullableString, Required: true, Description: "A release of this device type, or null to clear the default."},
 			},
 		},
 		{
-			name:        "device_type_delete",
-			description: "Delete a device type nothing refers to. Needs device_types:write.",
-			method:      http.MethodDelete,
-			path:        "/device-types/:name",
-			args:        []arg{nameArg("device type")},
-			confirms:    "device type",
+			Name:        "device_type_delete",
+			Description: "Delete a device type nothing refers to. Needs device_types:write.",
+			Method:      http.MethodDelete,
+			Path:        "/device-types/:name",
+			Args:        []Arg{nameArg("device type")},
+			Confirms:    "device type",
 		},
 		{
-			name:        "release_create",
-			description: "Create a release: an OS image and apps, each image pinned by its digest, for one device type. A release never changes after it is created. Needs releases:write.",
-			method:      http.MethodPost,
-			path:        "/releases",
-			args: []arg{
-				{name: "name", kind: kindString, required: true, description: "The release's name: 1 to 63 characters of a-z, 0-9, '.', '_' and '-', starting with a letter or a digit."},
-				{name: "device_type", kind: kindString, required: true, description: "The device type the release is for."},
-				{name: "os_image_digest", kind: kindString, required: true, description: "The digest of the OS image: sha256: and 64 hexadecimal characters."},
-				{name: "apps", kind: kindObjectList, required: true, items: appSchema, description: "The release's apps; [] for none."},
+			Name:        "release_create",
+			Description: "Create a release: an OS image and apps, each image pinned by its digest, for one device type. A release never changes after it is created. Needs releases:write.",
+			Method:      http.MethodPost,
+			Path:        "/releases",
+			Args: []Arg{
+				{Name: "name", Kind: KindString, Required: true, Description: "The release's name: 1 to 63 characters of a-z, 0-9, '.', '_' and '-', starting with a letter or a digit."},
+				{Name: "device_type", Kind: KindString, Required: true, Description: "The device type the release is for."},
+				{Name: "os_image_digest", Kind: KindString, Required: true, Description: "The digest of the OS image: sha256: and 64 hexadecimal characters."},
+				{Name: "apps", Kind: KindObjectList, Required: true, Items: appSchema, Description: "The release's apps; [] for none."},
 			},
 		},
 		{
-			name:        "release_delete",
-			description: "Delete a release nothing refers to. Needs releases:write.",
-			method:      http.MethodDelete,
-			path:        "/releases/:name",
-			args:        []arg{nameArg("release")},
-			confirms:    "release",
+			Name:        "release_delete",
+			Description: "Delete a release nothing refers to. Needs releases:write.",
+			Method:      http.MethodDelete,
+			Path:        "/releases/:name",
+			Args:        []Arg{nameArg("release")},
+			Confirms:    "release",
 		},
 		{
-			name:        "fleet_create",
-			description: "Create a fleet: the devices of one type whose labels match its selector, with the release, update mode and config values they share. Every member's desired state is worked out before the answer. Needs fleets:write.",
-			method:      http.MethodPost,
-			path:        "/fleets",
-			args: []arg{
-				{name: "name", kind: kindString, required: true, description: "The fleet's name: 1 to 63 characters of a-z, 0-9, '.', '_' and '-', starting with a letter or a digit."},
-				{name: "device_type", kind: kindString, required: true, description: "The device type of the fleet's members."},
+			Name:        "fleet_create",
+			Description: "Create a fleet: the devices of one type whose labels match its selector, with the release, update mode and config values they share. Every member's desired state is worked out before the answer. Needs fleets:write.",
+			Method:      http.MethodPost,
+			Path:        "/fleets",
+			Args: []Arg{
+				{Name: "name", Kind: KindString, Required: true, Description: "The fleet's name: 1 to 63 characters of a-z, 0-9, '.', '_' and '-', starting with a letter or a digit."},
+				{Name: "device_type", Kind: KindString, Required: true, Description: "The device type of the fleet's members."},
 				selectorArg,
 				releaseNameArg,
-				{name: "update_mode", kind: kindString, description: "How the fleet's members take an update: automatic or safe; automatic when left out."},
+				{Name: "update_mode", Kind: KindString, Description: "How the fleet's members take an update: automatic or safe; automatic when left out."},
 				configArg,
 			},
 		},
 		{
-			name:        "fleet_set",
-			description: "Change the release, update mode, selector or config values of a fleet; each argument given replaces that part alone, and at least one is needed. Every member's desired state is worked out before the answer, whose change is the change's number. Needs fleets:write.",
-			method:      http.MethodPatch,
-			path:        "/fleets/:name",
-			args: []arg{
+			Name:        "fleet_set",
+			Description: "Change the release, update mode, selector or config values of a fleet; each argument given replaces that part alone, and at least one is needed. Every member's desired state is worked out before the answer, whose change is the change's number. Needs fleets:write.",
+			Method:      http.MethodPatch,
+			Path:        "/fleets/:name",
+			Args: []Arg{
 				nameArg("fleet"),
 				releaseNameArg,
 				selectorArg,
@@ -134,94 +134,94 @@ func writeActions() []action {
 			},
 		},
 		{
-			name:        "fleet_delete",
-			description: "Delete a fleet; its members are left in no fleet. Needs fleets:write.",
-			method:      http.MethodDelete,
-			path:        "/fleets/:name",
-			args:        []arg{nameArg("fleet")},
-			confirms:    "fleet",
+			Name:        "fleet_delete",
+			Description: "Delete a fleet; its members are left in no fleet. Needs fleets:write.",
+			Method:      http.MethodDelete,
+			Path:        "/fleets/:name",
+			Args:        []Arg{nameArg("fleet")},
+			Confirms:    "fleet",
 		},
 		{
-			name:        "device_label",
-			description: "Set or remove labels of a device; the labels not named stay. Needs devices:write.",
-			method:      http.MethodPatch,
-			path:        "/devices/:did/labels",
-			args: []arg{
+			Name:        "device_label",
+			Description: "Set or remove labels of a device; the labels not named stay. Needs devices:write.",
+			Method:      http.MethodPatch,
+			Path:        "/devices/:did/labels",
+			Args: []Arg{
 				didArg,
-				{name: "labels", kind: kindNullableStringMap, required: true, body: true, description: "The label changes, key to value: a value sets the label, null removes it; at least one."},
+				{Name: "labels", Kind: KindNullableStringMap, Required: true, Body: true, Description: "The label changes, key to value: a value sets the label, null removes it; at least one."},
 			},
 		},
 		{
-			name:        "device_override_set",
-			description: "Replace the override of a device: the release and update mode it runs whatever its fleet says. A part left out or null is not set. Needs devices:write.",
-			method:      http.MethodPut,
-			path:        "/devices/:did/override",
-			args: []arg{
+			Name:        "device_override_set",
+			Description: "Replace the override of a device: the release and update mode it runs whatever its fleet says. A part left out or null is not set. Needs devices:write.",
+			Method:      http.MethodPut,
+			Path:        "/devices/:did/override",
+			Args: []Arg{
 				didArg,
-				{name: "release", kind: kindNullableString, description: "The release the device runs, one of its device type; null or left out for none."},
-				{name: "update_mode", kind: kindNullableString, description: "How the device takes an update: automatic or safe; null or left out for none."},
+				{Name: "release", Kind: KindNullableString, Description: "The release the device runs, one of its device type; null or left out for none."},
+				{Name: "update_mode", Kind: KindNullableString, Description: "How the device takes an update: automatic or safe; null or left out for none."},
 			},
 		},
 		{
-			name:        "device_override_clear",
-			description: "Clear the override of a device, so that its fleet's release and update mode apply again. Needs devices:write.",
-			method:      http.MethodDelete,
-			path:        "/devices/:did/override",
-			args:        []arg{didArg},
+			Name:        "device_override_clear",
+			Description: "Clear the override of a device, so that its fleet's release and update mode apply again. Needs devices:write.",
+			Method:      http.MethodDelete,
+			Path:        "/devices/:did/override",
+			Args:        []Arg{didArg},
 		},
 		{
-			name:        "device_delete",
-			description: "Delete a device; it must enroll again, with a new enrollment token, to come back. Needs devices:write.",
-			method:      http.MethodDelete,
-			path:        "/devices/:did",
-			args:        []arg{didArg},
-			confirms:    "device",
+			Name:        "device_delete",
+			Description: "Delete a device; it must enroll again, with a new enrollment token, to come back. Needs devices:write.",
+			Method:      http.MethodDelete,
+			Path:        "/devices/:did",
+			Args:        []Arg{didArg},
+			Confirms:    "device",
 		},
 		{
-			name:        "enrollment_token_create",
-			description: "Issue one-time enrollment tokens, each admitting one enrollment request; the answer holds their plaintexts, which no later answer shows. Needs enrollments:write.",
-			method:      http.MethodPost,
-			path:        "/enrollment-tokens",
-			args: []arg{
-				{name: "count", kind: kindInteger, description: "How many tokens to issue, 1 to 100; 1 when left out."},
-				{name: "ttl", kind: kindString, description: "How long each token stays valid, as a duration such as 90m or 48h or as days such as 7d, from 1 minute to 7 days; 24h when left out."},
+			Name:        "enrollment_token_create",
+			Description: "Issue one-time enrollment tokens, each admitting one enrollment request; the answer holds their plaintexts, which no later answer shows. Needs enrollments:write.",
+			Method:      http.MethodPost,
+			Path:        "/enrollment-tokens",
+			Args: []Arg{
+				{Name: "count", Kind: KindInteger, Description: "How many tokens to issue, 1 to 100; 1 when left out."},
+				{Name: "ttl", Kind: KindString, Description: "How long each token stays valid, as a duration such as 90m or 48h or as days such as 7d, from 1 minute to 7 days; 24h when left out."},
 			},
 		},
 		{
-			name:        "enrollment_token_revoke",
-			description: "Revoke an unused enrollment token, so that it admits no request. Needs enrollments:write.",
-			method:      http.MethodDelete,
-			path:        "/enrollment-tokens/:id",
-			args: []arg{
-				{name: "id", kind: kindString, required: true, description: "The id of the enrollment token."},
+			Name:        "enrollment_token_revoke",
+			Description: "Revoke an unused enrollment token, so that it admits no request. Needs enrollments:write.",
+			Method:      http.MethodDelete,
+			Path:        "/enrollment-tokens/:id",
+			Args: []Arg{
+				{Name: "id", Kind: KindString, Required: true, Description: "The id of the enrollment token."},
 			},
 		},
 		{
-			name:        "enrollment_approve",
-			description: "Approve a pending enrollment request: the device's certificate is signed and the device is added, with the labels given, in state Enrolled. Needs enrollments:write.",
-			method:      http.MethodPost,
-			path:        "/enrollments/:did/approve",
-			args: []arg{
+			Name:        "enrollment_approve",
+			Description: "Approve a pending enrollment request: the device's certificate is signed and the device is added, with the labels given, in state Enrolled. Needs enrollments:write.",
+			Method:      http.MethodPost,
+			Path:        "/enrollments/:did/approve",
+			Args: []Arg{
 				didArg,
-				{name: "labels", kind: kindStringMap, description: "The labels the device gets, key to value."},
+				{Name: "labels", Kind: KindStringMap, Description: "The labels the device gets, key to value."},
 			},
 		},
 		{
-			name:        "enrollment_deny",
-			description: "Reject a pending enrollment request with a reason; it stays rejected until it is reopened. Needs enrollments:write.",
-			method:      http.MethodPost,
-			path:        "/enrollments/:did/deny",
-			args: []arg{
+			Name:        "enrollment_deny",
+			Description: "Reject a pending enrollment request with a reason; it stays rejected until it is reopened. Needs enrollments:write.",
+			Method:      http.MethodPost,
+			Path:        "/enrollments/:did/deny",
+			Args: []Arg{
 				didArg,
-				{name: "reason", kind: kindString, required: true, description: "Why the request is rejected, 1 to 500 characters."},
+				{Name: "reason", Kind: KindString, Required: true, Description: "Why the request is rejected, 1 to 500 characters."},
 			},
 		},
 		{
-			name:        "enrollment_reopen",
-			description: "Make a rejected enrollment request pending again, with no new token. Needs enrollments:write.",
-			method:      http.MethodPost,
-			path:        "/enrollments/:did/reopen",
-			args:        []arg{didArg},
+			Name:        "enrollment_reopen",
+			Description: "Make a rejected enrollment request pending again, with no new token. Needs enrollments:write.",
+			Method:      http.MethodPost,
+			Path:        "/enrollments/:did/reopen",
+			Args:        []Arg{didArg},
 		},
 	}
 }

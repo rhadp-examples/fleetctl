@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,95 +19,177 @@ import (
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/spf13/cobra"
+	"github.com/txsvc/fleetctl/internal/cli"
 )
 
 // apiPrefix is where the REST API's routes are, in front of every action's
 // path.
 const apiPrefix = "/api/v1"
 
-// argKind is the JSON type of an argument.
-type argKind int
+// ArgKind is the JSON type of an argument.
+type ArgKind int
 
 const (
-	// kindString is a JSON string.
-	kindString argKind = iota
-	// kindInteger is a JSON number without a fraction.
-	kindInteger
-	// kindStringList is a JSON array of strings; in a query, each string is
+	// KindString is a JSON string.
+	KindString ArgKind = iota
+	// KindInteger is a JSON number without a fraction.
+	KindInteger
+	// KindStringList is a JSON array of strings; in a query, each string is
 	// one more parameter of the argument's name.
-	kindStringList
-	// kindBoolean is true or false.
-	kindBoolean
-	// kindNullableString is a JSON string or null; null clears what the
+	KindStringList
+	// KindBoolean is true or false.
+	KindBoolean
+	// KindNullableString is a JSON string or null; null clears what the
 	// argument names.
-	kindNullableString
-	// kindStringMap is a JSON object whose values are strings, such as a
+	KindNullableString
+	// KindStringMap is a JSON object whose values are strings, such as a
 	// selector or config values.
-	kindStringMap
-	// kindNullableStringMap is a JSON object whose values are strings or
+	KindStringMap
+	// KindNullableStringMap is a JSON object whose values are strings or
 	// null, such as label changes, where null removes a label.
-	kindNullableStringMap
-	// kindObjectList is a JSON array of objects, such as a release's apps;
+	KindNullableStringMap
+	// KindObjectList is a JSON array of objects, such as a release's apps;
 	// the fleet service checks the objects themselves.
-	kindObjectList
+	KindObjectList
 )
 
 // confirmName is the name of the boolean argument a tool that deletes an
 // object needs, set to true, before it deletes anything.
 const confirmName = "confirm"
 
-// arg is one argument of an action, as its tool's input schema names it.
-type arg struct {
-	name        string
-	kind        argKind
-	description string
-	required    bool
-	// body is set for the argument whose value is the request's whole JSON
+// Arg is one argument of an action, as its tool's input schema names it. An
+// argument whose name is a segment ":name" of the action's path goes into the
+// path; the others go into the query of a GET and into the JSON body of a
+// POST, PUT or PATCH.
+type Arg struct {
+	// Name is the argument's name in the tool's input schema, and the name
+	// of the path segment, query parameter or body field it fills.
+	Name string
+	// Kind is the argument's JSON type, which a call is checked against
+	// before any REST request is made.
+	Kind ArgKind
+	// Description says what the argument is, for the agent that calls the
+	// tool.
+	Description string
+	// Required is set for an argument every call must carry.
+	Required bool
+	// Body is set for the argument whose value is the request's whole JSON
 	// body, rather than one field of it.
-	body bool
-	// items is the JSON schema of each object of a kindObjectList argument.
-	items map[string]any
+	Body bool
+	// Items is the JSON schema of each object of a KindObjectList argument;
+	// any object when nil.
+	Items map[string]any
 }
 
-// action is one action of the fleet service, described once: the name and
+// Action is one action of the fleet service, described once: the name and
 // description of its tool, the REST method and path it sends, and its
-// arguments. An argument whose name is a segment ":name" of the path goes
-// into the path; the others go into the query of a GET and into the JSON
-// body of a POST, PUT or PATCH.
-type action struct {
-	name        string
-	description string
-	method      string
-	// path is the action's path below /api/v1, such as /devices/:did.
-	path string
-	args []arg
-	// confirms is the kind of object the action deletes, such as "device
+// arguments. The tool of an action does what the action's REST request does,
+// sent to the fleet service's own handlers with the caller's credential, so
+// that authentication, permissions, refusals and the audit log are the REST
+// API's. A part of the fleet service registers its actions in Config.Actions.
+type Action struct {
+	// Name is the tool's name: the words of the fleetctl command of the
+	// action joined with underscores, a hyphen becoming an underscore, such
+	// as device_type_set for "fleetctl device-type set".
+	Name string
+	// Description says what the action does and the permission it needs; the
+	// tool's description adds whether it only reads, changes or deletes.
+	Description string
+	// Method is the REST request's method, which also gives the tool's
+	// annotations: GET only reads, DELETE destroys, any other changes.
+	Method string
+	// Path is the action's path below /api/v1, such as /devices/:did.
+	Path string
+	// Args are the action's arguments.
+	Args []Arg
+	// Confirms is the kind of object the action deletes, such as "device
 	// type", when its tool deletes only with the argument confirm set to
 	// true; empty for an action that needs no confirmation.
-	confirms string
+	Confirms string
 }
 
 // actions are the actions the MCP server offers a tool for.
-func actions() []action {
+func actions() []Action {
 	return append(readActions(), writeActions()...)
+}
+
+// apikitCommands are the commands of fleetctl's root that apikit or cobra
+// add. Their actions are apikit's own, and no tool stands for them.
+var apikitCommands = map[string]bool{
+	"login": true, "user": true, "keys": true, "tokens": true, "admin": true,
+	"version": true, "help": true, "completion": true,
+}
+
+// FleetctlCommands returns the name of every command this repository adds to
+// fleetctl, as the name of its tool: the words of the command below the root
+// joined with underscores, a hyphen becoming an underscore, such as
+// device_type_set for "fleetctl device-type set". apikit's commands are not
+// among them.
+func FleetctlCommands() []string {
+	var names []string
+	var walk func(cmd *cobra.Command, words []string)
+	walk = func(cmd *cobra.Command, words []string) {
+		if !cmd.HasSubCommands() {
+			names = append(names, strings.ReplaceAll(strings.Join(words, "_"), "-", "_"))
+			return
+		}
+		for _, sub := range cmd.Commands() {
+			walk(sub, append(append([]string(nil), words...), sub.Name()))
+		}
+	}
+	for _, cmd := range cli.NewRoot().Commands() {
+		if !apikitCommands[cmd.Name()] {
+			walk(cmd, []string{cmd.Name()})
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// checkActions reports an error naming every tool of actions that cannot be
+// offered: one whose name another action has too, or one whose name is not
+// among commands, the names of fleetctl's commands. A tool is the command of
+// the same name for an agent, so one without a command, or two of one name,
+// would be a fleet service whose agents and operators disagree.
+func checkActions(actions []Action, commands []string) error {
+	isCommand := map[string]bool{}
+	for _, name := range commands {
+		isCommand[name] = true
+	}
+	var errs []error
+	first := map[string]Action{}
+	for _, a := range actions {
+		if earlier, ok := first[a.Name]; ok {
+			errs = append(errs, fmt.Errorf("tool %q is registered twice: for %s %s and for %s %s",
+				a.Name, earlier.Method, earlier.Path, a.Method, a.Path))
+			continue
+		}
+		first[a.Name] = a
+		if !isCommand[a.Name] {
+			errs = append(errs, fmt.Errorf("tool %q, for %s %s, has no fleetctl command of its name", a.Name, a.Method, a.Path))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // arguments are every argument of the action's tool: the action's own, and
 // confirm for an action that deletes only when confirmed.
-func (a action) arguments() []arg {
-	if a.confirms == "" {
-		return a.args
+func (a Action) arguments() []Arg {
+	if a.Confirms == "" {
+		return a.Args
 	}
-	return append(append([]arg(nil), a.args...), arg{
-		name:        confirmName,
-		kind:        kindBoolean,
-		required:    true,
-		description: "Must be true: the " + a.confirms + " is deleted only then.",
+	return append(append([]Arg(nil), a.Args...), Arg{
+		Name:        confirmName,
+		Kind:        KindBoolean,
+		Required:    true,
+		Description: "Must be true: the " + a.Confirms + " is deleted only then.",
 	})
 }
 
-// Tools returns the tools the MCP server offers, as tools/list answers them,
-// in the order of their names.
+// Tools returns the tools of the package's own actions, as tools/list answers
+// them, in the order of their names; the actions other parts of the fleet
+// service register come in addition.
 func Tools() []*mcp.Tool {
 	var tools []*mcp.Tool
 	for _, a := range actions() {
@@ -118,12 +201,12 @@ func Tools() []*mcp.Tool {
 
 // tool is the action's tool: its name, its description with what the action
 // does to the fleet service, its input schema and its annotations.
-func (a action) tool() *mcp.Tool {
+func (a Action) tool() *mcp.Tool {
 	return &mcp.Tool{
-		Name:        a.name,
-		Description: a.description + " " + effect(a.method),
+		Name:        a.Name,
+		Description: a.Description + " " + effect(a.Method),
 		InputSchema: a.inputSchema(),
-		Annotations: annotations(a.method),
+		Annotations: annotations(a.Method),
 	}
 }
 
@@ -160,13 +243,13 @@ func annotations(method string) *mcp.ToolAnnotations {
 // inputSchema is the JSON schema of the action's arguments: an object that
 // names each argument with its type and description, lists the required ones
 // and allows no other.
-func (a action) inputSchema() map[string]any {
+func (a Action) inputSchema() map[string]any {
 	properties := map[string]any{}
 	required := []string{}
 	for _, ar := range a.arguments() {
-		properties[ar.name] = ar.schema()
-		if ar.required {
-			required = append(required, ar.name)
+		properties[ar.Name] = ar.schema()
+		if ar.Required {
+			required = append(required, ar.Name)
 		}
 	}
 	schema := map[string]any{
@@ -181,28 +264,28 @@ func (a action) inputSchema() map[string]any {
 }
 
 // schema is the JSON schema of one argument.
-func (ar arg) schema() map[string]any {
-	switch ar.kind {
-	case kindInteger:
-		return map[string]any{"type": "integer", "description": ar.description}
-	case kindStringList:
-		return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": ar.description}
-	case kindBoolean:
-		return map[string]any{"type": "boolean", "description": ar.description}
-	case kindNullableString:
-		return map[string]any{"type": []string{"string", "null"}, "description": ar.description}
-	case kindStringMap:
-		return map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": ar.description}
-	case kindNullableStringMap:
-		return map[string]any{"type": "object", "additionalProperties": map[string]any{"type": []string{"string", "null"}}, "description": ar.description}
-	case kindObjectList:
-		items := ar.items
+func (ar Arg) schema() map[string]any {
+	switch ar.Kind {
+	case KindInteger:
+		return map[string]any{"type": "integer", "description": ar.Description}
+	case KindStringList:
+		return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": ar.Description}
+	case KindBoolean:
+		return map[string]any{"type": "boolean", "description": ar.Description}
+	case KindNullableString:
+		return map[string]any{"type": []string{"string", "null"}, "description": ar.Description}
+	case KindStringMap:
+		return map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": ar.Description}
+	case KindNullableStringMap:
+		return map[string]any{"type": "object", "additionalProperties": map[string]any{"type": []string{"string", "null"}}, "description": ar.Description}
+	case KindObjectList:
+		items := ar.Items
 		if items == nil {
 			items = map[string]any{"type": "object"}
 		}
-		return map[string]any{"type": "array", "items": items, "description": ar.description}
+		return map[string]any{"type": "array", "items": items, "description": ar.Description}
 	default:
-		return map[string]any{"type": "string", "description": ar.description}
+		return map[string]any{"type": "string", "description": ar.Description}
 	}
 }
 
@@ -219,7 +302,7 @@ func (e *argumentError) Error() string { return e.message }
 // there, and each has its type. It returns the arguments by name, or an
 // *argumentError naming the first argument that does not match. A missing
 // confirm is left to the confirm rule, which refuses it as such.
-func (a action) checkArguments(raw json.RawMessage) (map[string]json.RawMessage, error) {
+func (a Action) checkArguments(raw json.RawMessage) (map[string]json.RawMessage, error) {
 	args := map[string]json.RawMessage{}
 	if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 		if trimmed[0] != '{' || json.Unmarshal(trimmed, &args) != nil {
@@ -229,7 +312,7 @@ func (a action) checkArguments(raw json.RawMessage) (map[string]json.RawMessage,
 
 	known := map[string]bool{}
 	for _, ar := range a.arguments() {
-		known[ar.name] = true
+		known[ar.Name] = true
 	}
 	var unknown []string
 	for name := range args {
@@ -239,14 +322,14 @@ func (a action) checkArguments(raw json.RawMessage) (map[string]json.RawMessage,
 	}
 	if len(unknown) > 0 {
 		sort.Strings(unknown)
-		return nil, &argumentError{fmt.Sprintf("unknown argument %q: %s takes no such argument", unknown[0], a.name)}
+		return nil, &argumentError{fmt.Sprintf("unknown argument %q: %s takes no such argument", unknown[0], a.Name)}
 	}
 
 	for _, ar := range a.arguments() {
-		value, ok := args[ar.name]
+		value, ok := args[ar.Name]
 		if !ok {
-			if ar.required && ar.name != confirmName {
-				return nil, &argumentError{fmt.Sprintf("missing required argument %q", ar.name)}
+			if ar.Required && ar.Name != confirmName {
+				return nil, &argumentError{fmt.Sprintf("missing required argument %q", ar.Name)}
 			}
 			continue
 		}
@@ -260,8 +343,8 @@ func (a action) checkArguments(raw json.RawMessage) (map[string]json.RawMessage,
 // confirmed reports whether args, checked by checkArguments, let the action
 // do what it does: always for an action that needs no confirmation, and for
 // one that does only when confirm is true.
-func (a action) confirmed(args map[string]json.RawMessage) bool {
-	if a.confirms == "" {
+func (a Action) confirmed(args map[string]json.RawMessage) bool {
+	if a.Confirms == "" {
 		return true
 	}
 	var confirm bool
@@ -270,68 +353,68 @@ func (a action) confirmed(args map[string]json.RawMessage) bool {
 
 // unconfirmed is the message of the refusal of a call of the action without
 // confirm set to true: what it would have deleted, and that nothing was.
-func (a action) unconfirmed(args map[string]json.RawMessage) string {
+func (a Action) unconfirmed(args map[string]json.RawMessage) string {
 	var object string
-	for _, seg := range strings.Split(a.path, "/") {
+	for _, seg := range strings.Split(a.Path, "/") {
 		if name, ok := strings.CutPrefix(seg, ":"); ok {
 			_ = json.Unmarshal(args[name], &object)
 		}
 	}
-	return fmt.Sprintf("deleting %s %q needs the argument %s set to true; nothing was deleted", a.confirms, object, confirmName)
+	return fmt.Sprintf("deleting %s %q needs the argument %s set to true; nothing was deleted", a.Confirms, object, confirmName)
 }
 
 // check reports an *argumentError when value is not of the argument's type.
-func (ar arg) check(value json.RawMessage) error {
-	switch ar.kind {
-	case kindInteger:
+func (ar Arg) check(value json.RawMessage) error {
+	switch ar.Kind {
+	case KindInteger:
 		var n json.Number
 		dec := json.NewDecoder(bytes.NewReader(value))
 		dec.UseNumber()
 		if dec.Decode(&n) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be an integer", ar.name)}
+			return &argumentError{fmt.Sprintf("argument %q must be an integer", ar.Name)}
 		}
 		if _, err := n.Int64(); err != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be an integer", ar.name)}
+			return &argumentError{fmt.Sprintf("argument %q must be an integer", ar.Name)}
 		}
-	case kindStringList:
+	case KindStringList:
 		var list []string
 		if !startsWith(value, '[') || json.Unmarshal(value, &list) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be an array of strings", ar.name)}
+			return &argumentError{fmt.Sprintf("argument %q must be an array of strings", ar.Name)}
 		}
-	case kindBoolean:
+	case KindBoolean:
 		var b bool
 		if isNull(value) || json.Unmarshal(value, &b) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be true or false", ar.name)}
+			return &argumentError{fmt.Sprintf("argument %q must be true or false", ar.Name)}
 		}
-	case kindNullableString:
+	case KindNullableString:
 		var s *string
 		if !(startsWith(value, '"') || isNull(value)) || json.Unmarshal(value, &s) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be a string or null", ar.name)}
+			return &argumentError{fmt.Sprintf("argument %q must be a string or null", ar.Name)}
 		}
-	case kindStringMap:
+	case KindStringMap:
 		var m map[string]string
 		if !startsWith(value, '{') || json.Unmarshal(value, &m) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be an object whose values are strings", ar.name)}
+			return &argumentError{fmt.Sprintf("argument %q must be an object whose values are strings", ar.Name)}
 		}
-	case kindNullableStringMap:
+	case KindNullableStringMap:
 		var m map[string]*string
 		if !startsWith(value, '{') || json.Unmarshal(value, &m) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be an object whose values are strings or null", ar.name)}
+			return &argumentError{fmt.Sprintf("argument %q must be an object whose values are strings or null", ar.Name)}
 		}
-	case kindObjectList:
+	case KindObjectList:
 		var list []map[string]json.RawMessage
 		if !startsWith(value, '[') || json.Unmarshal(value, &list) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be an array of objects", ar.name)}
+			return &argumentError{fmt.Sprintf("argument %q must be an array of objects", ar.Name)}
 		}
 		for i, item := range list {
 			if item == nil {
-				return &argumentError{fmt.Sprintf("argument %q must be an array of objects: item %d is null", ar.name, i)}
+				return &argumentError{fmt.Sprintf("argument %q must be an array of objects: item %d is null", ar.Name, i)}
 			}
 		}
 	default:
 		var s string
 		if !startsWith(value, '"') || json.Unmarshal(value, &s) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be a string", ar.name)}
+			return &argumentError{fmt.Sprintf("argument %q must be a string", ar.Name)}
 		}
 	}
 	return nil
@@ -351,9 +434,9 @@ func startsWith(raw json.RawMessage, c byte) bool {
 // request is the REST request of the action with args, checked by
 // checkArguments, sent with authorization as its Authorization header. The
 // tool's own arguments, such as confirm, are not sent.
-func (a action) request(ctx context.Context, args map[string]json.RawMessage, authorization string) (*http.Request, error) {
+func (a Action) request(ctx context.Context, args map[string]json.RawMessage, authorization string) (*http.Request, error) {
 	inPath := map[string]bool{}
-	segments := strings.Split(a.path, "/")
+	segments := strings.Split(a.Path, "/")
 	for i, seg := range segments {
 		name, ok := strings.CutPrefix(seg, ":")
 		if !ok {
@@ -368,20 +451,20 @@ func (a action) request(ctx context.Context, args map[string]json.RawMessage, au
 	}
 	target := apiPrefix + strings.Join(segments, "/")
 
-	hasBody := a.method == http.MethodPost || a.method == http.MethodPut || a.method == http.MethodPatch
+	hasBody := a.Method == http.MethodPost || a.Method == http.MethodPut || a.Method == http.MethodPatch
 	var body io.Reader
 	query := url.Values{}
 	fields := map[string]json.RawMessage{}
 	var whole json.RawMessage
-	for _, ar := range a.args {
-		value, ok := args[ar.name]
+	for _, ar := range a.Args {
+		value, ok := args[ar.Name]
 		switch {
-		case !ok || inPath[ar.name]:
-		case hasBody && ar.body:
+		case !ok || inPath[ar.Name]:
+		case hasBody && ar.Body:
 			whole = value
 		case hasBody:
-			fields[ar.name] = value
-		case a.method == http.MethodGet:
+			fields[ar.Name] = value
+		case a.Method == http.MethodGet:
 			if err := ar.addTo(query, value); err != nil {
 				return nil, err
 			}
@@ -393,7 +476,7 @@ func (a action) request(ctx context.Context, args map[string]json.RawMessage, au
 	if hasBody {
 		raw, err := json.Marshal(fields)
 		if err != nil {
-			return nil, fmt.Errorf("encoding the body of %s: %w", a.name, err)
+			return nil, fmt.Errorf("encoding the body of %s: %w", a.Name, err)
 		}
 		if whole != nil {
 			raw = whole
@@ -401,9 +484,9 @@ func (a action) request(ctx context.Context, args map[string]json.RawMessage, au
 		body = bytes.NewReader(raw)
 	}
 
-	r, err := http.NewRequestWithContext(ctx, a.method, target, body)
+	r, err := http.NewRequestWithContext(ctx, a.Method, target, body)
 	if err != nil {
-		return nil, fmt.Errorf("making the request of %s: %w", a.name, err)
+		return nil, fmt.Errorf("making the request of %s: %w", a.Name, err)
 	}
 	if body != nil {
 		r.Header.Set("Content-Type", "application/json")
@@ -417,26 +500,26 @@ func (a action) request(ctx context.Context, args map[string]json.RawMessage, au
 // addTo adds the argument's value to a query: a string or an integer as one
 // parameter of the argument's name, a list of strings as one parameter for
 // each string.
-func (ar arg) addTo(query url.Values, value json.RawMessage) error {
-	switch ar.kind {
-	case kindInteger:
+func (ar Arg) addTo(query url.Values, value json.RawMessage) error {
+	switch ar.Kind {
+	case KindInteger:
 		var n json.Number
 		if err := json.Unmarshal(value, &n); err != nil {
-			return fmt.Errorf("argument %q: %w", ar.name, err)
+			return fmt.Errorf("argument %q: %w", ar.Name, err)
 		}
-		query.Set(ar.name, n.String())
-	case kindStringList:
+		query.Set(ar.Name, n.String())
+	case KindStringList:
 		var list []string
 		if err := json.Unmarshal(value, &list); err != nil {
-			return fmt.Errorf("argument %q: %w", ar.name, err)
+			return fmt.Errorf("argument %q: %w", ar.Name, err)
 		}
-		query[ar.name] = list
+		query[ar.Name] = list
 	default:
 		var s string
 		if err := json.Unmarshal(value, &s); err != nil {
-			return fmt.Errorf("argument %q: %w", ar.name, err)
+			return fmt.Errorf("argument %q: %w", ar.Name, err)
 		}
-		query.Set(ar.name, s)
+		query.Set(ar.Name, s)
 	}
 	return nil
 }

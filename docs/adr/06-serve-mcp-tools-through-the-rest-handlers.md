@@ -45,12 +45,32 @@ that comes through the proxy.
 - A call's arguments are checked against the tool's input schema before any
   REST request is made; a mismatch is a tool error `invalid-request` whose
   message names the argument.
+- An action is described once, as an `mcpserver.Action`: its tool's name and
+  description, the REST method and path, and its typed arguments
+  (`mcpserver.Arg`), with `Confirms` set for an action that deletes an object.
+  The package's own actions are built in; another part of the fleet service
+  passes its actions in `mcpserver.Config.Actions` before the server is
+  built, and its tools follow every rule above. `fleetd.Options.Extensions`
+  adds a part's permissions, routes under `/api/v1` and actions to the fleet
+  service; the fleet service's own parts are wired in `newServer`.
+- Building the MCP server checks every tool's name: a name registered twice,
+  or one with no `fleetctl` command of that name, is an error that names the
+  tool, and `fleetd.New` returns it, so `fleetd serve` exits non-zero. The
+  command names are those of `cli.NewRoot()`'s tree below apikit's own
+  commands (`mcpserver.FleetctlCommands`), words joined by `_` and `-` read
+  as `_`; they are an input of the check (`Config.Commands`,
+  `fleetd.Options.Commands`), so that a test can register an action without
+  adding a command to `fleetctl`.
 
 ## Consequences
 
 - A tool cannot drift from its endpoint: data, permissions, refusals and
   audit entries come from the same handler. A later package that adds an
-  endpoint adds its tool by describing the action, not by writing a handler.
+  endpoint adds its tool by describing the action, not by writing a handler,
+  and the fleet service does not start until the action has a `fleetctl`
+  command of the same name.
+- `fleetd` links `fleetctl`'s command tree, to read the command names at
+  start.
 - The request to `/mcp` itself is outside `/api/v1` and is never audited; the
   in-process REST request of a changing tool is, with the caller's user and
   credential.

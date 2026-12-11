@@ -457,3 +457,83 @@ func TestAChangingToolDoesItsActionAndReturnsWhatItsEndpointReturns(t *testing.T
 		t.Errorf("enrollment_token_revoke: result %v, want {}", got)
 	}
 }
+
+func TestAToolCallIsInTheAuditLogAsTheSameRESTRequestIs(t *testing.T) {
+	svc := fleetdtest.Start(t)
+	userID := svc.CreateLocalUser(t, "agent")
+	token := svc.CreateToken(t, userID, "device_types:write")
+
+	if status, raw := svc.Do(t, http.MethodPost, "/api/v1/device-types", token, map[string]any{
+		"name": "a", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+	}); status != http.StatusCreated {
+		t.Fatalf("create device type a: status %d: %s", status, raw)
+	}
+	session := connect(t, svc, token)
+	for _, name := range []string{"b", "c"} {
+		resultJSON(t, callTool(t, session, "device_type_create", map[string]any{
+			"name": name, "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+		}))
+	}
+
+	rest := entriesOn(t, svc, "device-types/a")
+	if len(rest) != 1 {
+		t.Fatalf("%d audit entries on device-types/a, want 1", len(rest))
+	}
+	r := rest[0]
+	requestIDs := map[string]bool{r.RequestID: true}
+	for _, name := range []string{"b", "c"} {
+		tool := entriesOn(t, svc, "device-types/"+name)
+		if len(tool) != 1 {
+			t.Fatalf("%d audit entries on device-types/%s, want 1", len(tool), name)
+		}
+		c := tool[0]
+		if c.Action != r.Action || c.User != r.User || c.Credential != r.Credential {
+			t.Errorf("%s: tool call's entry %+v, want the action, user and credential of the REST request's %+v", name, c, r)
+		}
+		if c.User != userID || c.Credential.Kind != "pat" || c.Credential.ID == "" {
+			t.Errorf("%s: tool call's entry names user %q and credential %+v, want %s with a pat", name, c.User, c.Credential, userID)
+		}
+		if c.RequestID == "" || requestIDs[c.RequestID] {
+			t.Errorf("%s: tool call's request id %q, want one of its own, not one of %v", name, c.RequestID, requestIDs)
+		}
+		requestIDs[c.RequestID] = true
+	}
+}
+
+func TestNothingIsRecordedForReadsRefusalsToolListOrInitialize(t *testing.T) {
+	svc := fleetdtest.Start(t)
+	createDeviceType(t, svc, "demo-a")
+	reader := svc.CreateToken(t, svc.CreateLocalUser(t, "reader"), everyPermissionBut("device_types:write")...)
+	before := len(auditEntries(t, svc))
+
+	session := connect(t, svc, svc.AdminToken)
+	listTools(t, session)
+	resultJSON(t, callTool(t, session, "device_type_list", map[string]any{}))
+	refusals := []struct {
+		name      string
+		session   *mcp.ClientSession
+		tool      string
+		arguments map[string]any
+		wantType  string
+	}{
+		{"a forbidden call", connect(t, svc, reader), "device_type_create", map[string]any{
+			"name": "demo-b", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+		}, "forbidden"},
+		{"a call missing an argument", session, "device_type_create", map[string]any{
+			"name": "demo-b", "os_image_repository": "quay.io/ns/os",
+		}, "invalid-request"},
+		{"a delete without confirm", session, "device_type_delete", map[string]any{"name": "demo-a"}, "confirm-required"},
+		{"a call the action refuses", session, "device_type_create", map[string]any{
+			"name": "demo-a", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+		}, "already-exists"},
+	}
+	for _, r := range refusals {
+		if e := toolError(t, callTool(t, r.session, r.tool, r.arguments)); e.Error.ErrorType != r.wantType {
+			t.Errorf("%s: error_type %q, want %s", r.name, e.Error.ErrorType, r.wantType)
+		}
+	}
+
+	if after := len(auditEntries(t, svc)); after != before {
+		t.Errorf("audit entries: %d, were %d before; want no new entry", after, before)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,16 +29,36 @@ type Config struct {
 	DB *apikit.DB
 	// Version is the version initialize answers.
 	Version string
+	// Actions are the actions of the other parts of the fleet service, each
+	// offered as a tool beside the package's own, under the same rules:
+	// authentication, the argument check, the confirm rule, the refusals and
+	// the audit log of its REST request.
+	Actions []Action
+	// Commands are the names of fleetctl's commands, as FleetctlCommands
+	// gives them; every tool needs a command of its name. Nil stands for
+	// FleetctlCommands().
+	Commands []string
 }
 
 // NewHandler returns the handler of /mcp: the Model Context Protocol over
 // streamable HTTP, stateless and with JSON responses, offering a tool for
-// each action. Every request needs a valid bearer credential, checked
-// before the protocol is: none or an unknown one is answered 401
-// unauthenticated, a blocked user's 403 forbidden, with the error envelope.
-func NewHandler(cfg Config) http.Handler {
+// each action, the package's own and cfg.Actions. Every request needs a
+// valid bearer credential, checked before the protocol is: none or an
+// unknown one is answered 401 unauthenticated, a blocked user's 403
+// forbidden, with the error envelope. A tool whose name is registered twice,
+// or that has no fleetctl command of its name, is an error naming it, and
+// there is no handler.
+func NewHandler(cfg Config) (http.Handler, error) {
+	all := append(actions(), cfg.Actions...)
+	commands := cfg.Commands
+	if commands == nil {
+		commands = FleetctlCommands()
+	}
+	if err := checkActions(all, commands); err != nil {
+		return nil, fmt.Errorf("registering MCP tools: %w", err)
+	}
 	server := mcp.NewServer(&mcp.Implementation{Name: serverName, Version: cfg.Version}, nil)
-	for _, a := range actions() {
+	for _, a := range all {
 		server.AddTool(a.tool(), a.handle(cfg.API))
 	}
 	streamable := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
@@ -49,7 +70,7 @@ func NewHandler(cfg Config) http.Handler {
 		// credential, checked below, which a rebinding page does not hold.
 		DisableLocalhostProtection: true,
 	})
-	return &authenticated{db: cfg.DB, next: streamable}
+	return &authenticated{db: cfg.DB, next: streamable}, nil
 }
 
 // authenticated passes a request on to next only when its Authorization
@@ -100,7 +121,7 @@ const confirmRequired = "confirm-required"
 // and, for an action that deletes an object, that confirm is true, then
 // sends the action's REST request to api with the caller's Authorization
 // header, and returns the answer as the tool's result.
-func (a action) handle(api http.Handler) mcp.ToolHandler {
+func (a Action) handle(api http.Handler) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args, err := a.checkArguments(req.Params.Arguments)
 		if err != nil {

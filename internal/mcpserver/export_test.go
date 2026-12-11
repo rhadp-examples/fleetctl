@@ -12,7 +12,7 @@ type Route struct {
 func Routes() map[string]Route {
 	routes := map[string]Route{}
 	for _, a := range actions() {
-		routes[a.name] = Route{Method: a.method, Path: a.path}
+		routes[a.Name] = Route{Method: a.Method, Path: a.Path}
 	}
 	return routes
 }
