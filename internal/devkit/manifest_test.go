@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -173,8 +174,6 @@ func withoutComments(text string) string {
 	return strings.Join(out, "\n")
 }
 
-// qmDropIn returns the drop-in the manifest adds for the QM container, the
-// one file under /etc/qmc.conf.d.
 // qmMount is one mount of the QM container, as QM's launcher reads it from
 // a JSON file under /etc/qmc.conf.d.
 type qmMount struct {
@@ -238,8 +237,10 @@ func TestManifestRunsDeviceStateAndTheHostAgentAsEnabledHostServices(t *testing.
 	if len(start) != 1 || !strings.HasPrefix(start[0], "/usr/bin/device-state serve") {
 		t.Errorf("device-state.service does not start `/usr/bin/device-state serve`: %q", start)
 	}
-	if args := words(start); slices.Contains(args, "--socket") && !slices.Contains(args, stateSocket) {
-		t.Errorf("device-state.service serves on another socket than %s: %q", stateSocket, start)
+	// The unit names the socket itself and does not leave it to the
+	// program's default: the host agent's unit names the same path below.
+	if args := words(start); !hasWords(strings.Join(args, " "), "--socket", stateSocket) {
+		t.Errorf("device-state.service does not pass --socket %s: %q", stateSocket, start)
 	}
 
 	agent := read(t, m.Content, hostUnitDir+"host-agent.service")
@@ -508,6 +509,13 @@ func TestManifestCopiesTheSeedOnceAndShowsItReadOnlyInQM(t *testing.T) {
 		t.Fatalf("%s has %d ExecStart lines, want one: %q", name, len(start), start)
 	}
 	script := read(t, m.Content, strings.Fields(start[0])[0])
+	// A script the shell cannot read copies no seed at any boot. The device
+	// runs it with the shell its first line names, the system's.
+	check := exec.Command("/bin/sh", "-n")
+	check.Stdin = strings.NewReader(script)
+	if out, err := check.CombinedOutput(); err != nil {
+		t.Errorf("the seed script is no shell script (%v): %s", err, out)
+	}
 	for _, want := range []string{
 		seedDir, "endpoint", "ca.crt", "token",
 		"virtiofs", "/dev/disk/by-label/FLEETSEED",

@@ -75,7 +75,10 @@ image: ## Build the device image images/DEVICE_TYPE-<arch>.qcow2 (DEVICE_TYPE=..
 # REGISTRY/NAMESPACE as <type>-os:<version> and ticker:<version> with the
 # login Podman holds, and prints their repositories and digests as one JSON
 # object, the only thing on stdout. VERSION has a value of its own above, for
-# the programs' builds, so it counts here only when the caller gave it.
+# the programs' builds, so it counts here only when the caller gave it, on
+# the command line or in the environment, with `make -e` too: its origin is
+# then `command line`, `environment` or `environment override`, and the
+# check takes the first word of each.
 .PHONY: device-images
 device-images: ## Build and push the OS image of DEVICE_TYPE and ticker's (DEVICE_TYPE=... VERSION=... NAMESPACE=... required)
 	$(if $(and $(filter command environment,$(origin VERSION)),$(strip $(VERSION))),,$(error VERSION is not set: make device-images DEVICE_TYPE=<device type> VERSION=<version> NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/<device type>-os:<version>))
@@ -96,7 +99,7 @@ device-images: ## Build and push the OS image of DEVICE_TYPE and ticker's (DEVIC
 vm-up: ## Start N devices of DEVICE_TYPE in QEMU against the local fleet service (N=... DEVICE_TYPE=... required)
 	@go build -o bin/devkit ./cmd/devkit >&2
 	@go build -ldflags "$(FLEETCTL_LDFLAGS)" -o bin/fleetctl ./cmd/fleetctl >&2
-	@PATH="$(CURDIR)/bin:$$PATH" bin/devkit vm up --count "$(N)" --device-type "$(DEVICE_TYPE)" --state-dir $(STATE_DIR)
+	@PATH="$(CURDIR)/bin:$$PATH" bin/devkit vm up --count "$(N)" --device-type "$(DEVICE_TYPE)" --state-dir "$(STATE_DIR)"
 
 # `make vm-list` prints the devices under .vms/ as one JSON array, the only
 # thing on stdout: each one's index, its DID once its serial log names it,
@@ -109,19 +112,22 @@ vm-list: ## Print the devices `make vm-up` started as JSON: index, DID, state, S
 
 # `make vm-down` stops every device, with SIGKILL for one that has not ended
 # 10 s after SIGTERM, and deletes .vms/ with every disk, serial log and seed.
-# The images and the enrollment tokens stay. Without devices it does nothing.
+# The images and the enrollment tokens stay. A .vms/ that holds no device it
+# leaves as it is, unless it holds nothing, or nothing but its lock file.
 .PHONY: vm-down
 vm-down: ## Stop the devices `make vm-up` started and delete their disks, logs and seeds
 	@go build -o bin/devkit ./cmd/devkit >&2
 	@bin/devkit vm down
 
 # The checks that build a device image and boot devices from it in QEMU: they
-# need rootful Podman, QEMU and tens of minutes. `make check` skips them.
+# need rootful Podman, QEMU and tens of minutes, up to the 90 the check gives
+# a first build of the image, which the timeout leaves room for. `make check`
+# skips them.
 .PHONY: e2e-device
 e2e-device: ## Build the image of DEVICE_TYPE and check devices booted from it (DEVICE_TYPE=... required)
 	$(if $(strip $(DEVICE_TYPE)),,$(error DEVICE_TYPE is not set: make e2e-device DEVICE_TYPE=<device type> builds its image and boots devices from it))
 	$(MAKE) --no-print-directory build
-	FLEETD_E2E_DEVICE_TYPE=$(DEVICE_TYPE) go test ./test/e2e/ -count=1 -v -timeout 60m
+	FLEETD_E2E_DEVICE_TYPE="$(DEVICE_TYPE)" go test ./test/e2e/ -count=1 -v -timeout 120m
 
 .PHONY: check
 check: fmt-check vet test rust-fmt-check rust-clippy rust-test ## Check formatting, lint and run every test, Go then Rust

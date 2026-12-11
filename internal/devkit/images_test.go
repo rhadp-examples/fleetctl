@@ -241,10 +241,11 @@ func flagValue(line, flag string) (string, bool) {
 
 func TestMakeDeviceImagesRunsDevkitWithTheVariables(t *testing.T) {
 	tests := []struct {
-		name         string
-		args         []string
-		env          []string
-		wantRegistry string
+		name string
+		// args are the variables on make's command line, after flags, the
+		// options of make itself, and env the ones in its environment.
+		flags, args, env []string
+		wantRegistry     string
 	}{
 		{
 			name:         "quay.io unless REGISTRY is set",
@@ -261,11 +262,17 @@ func TestMakeDeviceImagesRunsDevkitWithTheVariables(t *testing.T) {
 			env:          []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "REGISTRY=ghcr.io"},
 			wantRegistry: "ghcr.io",
 		},
+		{
+			name:         "the variables from the environment, which make -e puts before the Makefile's",
+			flags:        []string{"-e"},
+			env:          []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "REGISTRY=ghcr.io"},
+			wantRegistry: "ghcr.io",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			env := testutil.MakeEnv(makeSettings, append([]string{"PATH=" + os.Getenv("PATH")}, tt.env...)...)
-			args := append([]string{"-n", "device-images"}, tt.args...)
+			args := append(append(tt.flags, "-n", "device-images"), tt.args...)
 			stdout, stderr, exit := testutil.RunMake(t, env, devkitTimeout, args...)
 			if exit != 0 {
 				t.Fatalf("make %v exit = %d, want 0; stderr: %s", args, exit, stderr)

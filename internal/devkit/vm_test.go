@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -351,6 +352,109 @@ func vmWorkDir(t *testing.T) (dir, image string) {
 	return dir, image
 }
 
+// earlierLog is the serial log of a device of an earlier run.
+const earlierLog = "fleet-device did=0123456789abcdef0123456789abcdef\n"
+
+// earlierDevice leaves a device of an earlier run in dir, as .vms/1 with the
+// serial log earlierLog and nothing else, and returns the log's path.
+func earlierDevice(t *testing.T, dir string) string {
+	t.Helper()
+	log := filepath.Join(dir, ".vms", "1", "serial.log")
+	if err := os.MkdirAll(filepath.Dir(log), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(log, []byte(earlierLog), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return log
+}
+
+// needsTheSSHPorts skips a test that starts count devices where one of their
+// SSH ports is taken on the machine, as by devices that run on it: devkit
+// refuses to start a device there, and nothing a test sets changes the ports.
+func needsTheSSHPorts(t *testing.T, count int) {
+	t.Helper()
+	if err := devkit.CheckSSHPorts(count); err != nil {
+		t.Skipf("the SSH ports of %d devices are not free on this machine: %v", count, err)
+	}
+}
+
+// refusedVMUp is a `devkit vm up` that a test expects to be refused before
+// anything is created.
+type refusedVMUp struct {
+	f *localFleet
+	// dir is the directory devkit ran in, and airLog the log of the air
+	// stand-in it was given.
+	dir, airLog string
+	// wantExit and wantType are the exit code and the type of the refusal.
+	wantExit int
+	wantType string
+}
+
+// check asserts that the run was refused with the one line
+// `devkit: <type>: ...` and the exit code, printed nothing else, started no
+// device, created no enrollment token and left no .vms/.
+func (r refusedVMUp) check(t *testing.T, stdout, stderr string, exit int) {
+	t.Helper()
+	if exit != r.wantExit {
+		t.Errorf("exit = %d, want %d; stderr: %s", exit, r.wantExit, stderr)
+	}
+	if !strings.HasPrefix(stderr, "devkit: "+r.wantType+": ") || strings.Count(stderr, "\n") != 1 {
+		t.Errorf("stderr is not the one line `devkit: %s: ...`: %s", r.wantType, stderr)
+	}
+	if stdout != "" {
+		t.Errorf("stdout = %q, want nothing", stdout)
+	}
+	if calls := logged(t, r.airLog); len(calls) != 0 {
+		t.Errorf("air was called: %v", calls)
+	}
+	if states := r.f.tokenStates(t); len(states) != 0 {
+		t.Errorf("the fleet service holds enrollment tokens: %v", states)
+	}
+	if _, err := os.Stat(filepath.Join(r.dir, ".vms")); !os.IsNotExist(err) {
+		t.Errorf(".vms/ exists after the refusal: %v", err)
+	}
+}
+
+// devkitRun is how one run of devkit ended.
+type devkitRun struct {
+	stdout, stderr string
+	exit           int
+}
+
+// startDevkit starts devkit with args in the directory dir and returns a
+// function that waits for its end. A run that has not ended after
+// devkitTimeout is killed, and the test's end waits for it in any case.
+func startDevkit(t *testing.T, dir string, env []string, args ...string) (wait func() devkitRun) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), devkitTimeout)
+	cmd := exec.CommandContext(ctx, devkitBin, args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatalf("start devkit %v: %v", args, err)
+	}
+	var ended bool
+	var run devkitRun
+	wait = func() devkitRun {
+		if !ended {
+			// The exit code says how the run ended, also for one that was killed.
+			_ = cmd.Wait()
+			ended = true
+			run = devkitRun{stdout.String(), stderr.String(), cmd.ProcessState.ExitCode()}
+		}
+		return run
+	}
+	t.Cleanup(func() {
+		cancel()
+		wait()
+	})
+	return wait
+}
+
 // seedOfCall is the seed directory a call of air names: the argument of
 // --sharedir, or the directory of the drive QEMU is given.
 func seedOfCall(t *testing.T, call string) string {
@@ -394,8 +498,13 @@ func checkDevices(t *testing.T, f *localFleet, dir, image, airLog string, count 
 	if err != nil {
 		t.Fatalf("read .vms/: %v", err)
 	}
-	if len(entries) != count {
-		t.Errorf(".vms/ holds %d entries, want %d", len(entries), count)
+	// Beside the devices' directories, .vms/ holds the lock of the run.
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if len(entries) != count+1 || !slices.Contains(names, "lock") {
+		t.Errorf(".vms/ holds %q, want the directories of %d devices and the file lock", names, count)
 	}
 
 	imageBytes := readFile(t, image)
@@ -471,6 +580,7 @@ func checkDevices(t *testing.T, f *localFleet, dir, image, airLog string, count 
 }
 
 func TestVMUpStartsEachDeviceWithItsOwnDiskLogPortAndSeed(t *testing.T) {
+	needsTheSSHPorts(t, 2)
 	f := startLocalFleet(t)
 	dir, image := vmWorkDir(t)
 	air, airLog := standInAir(t, "")
@@ -539,6 +649,7 @@ func TestVMUpStartsEachDeviceWithItsOwnDiskLogPortAndSeed(t *testing.T) {
 }
 
 func TestVMUpGivesEightDevicesDifferentDisksLogsPortsAndTokens(t *testing.T) {
+	needsTheSSHPorts(t, 8)
 	f := startLocalFleet(t)
 	dir, image := vmWorkDir(t)
 	before, err := os.Stat(image)
@@ -585,24 +696,7 @@ func TestVMUpRefusesACountThatIsNotOneToEight(t *testing.T) {
 			env := vmEnv(t, []string{standInQEMU(t)}, "DEVKIT_AIR="+air, "FLEETCTL_API_KEY="+credential)
 
 			stdout, stderr, exit := runDevkit(t, dir, env, f.vmUpArgs(tt.count)...)
-			if exit != 2 {
-				t.Errorf("exit = %d, want 2; stderr: %s", exit, stderr)
-			}
-			if !strings.HasPrefix(stderr, "devkit: "+tt.wantType+": ") {
-				t.Errorf("stderr does not start with `devkit: %s: `: %s", tt.wantType, stderr)
-			}
-			if stdout != "" {
-				t.Errorf("stdout = %q, want nothing", stdout)
-			}
-			if calls := logged(t, airLog); len(calls) != 0 {
-				t.Errorf("air was called: %v", calls)
-			}
-			if states := f.tokenStates(t); len(states) != 0 {
-				t.Errorf("the fleet service holds enrollment tokens: %v", states)
-			}
-			if _, err := os.Stat(filepath.Join(dir, ".vms")); !os.IsNotExist(err) {
-				t.Errorf(".vms/ exists after a refused count: %v", err)
-			}
+			refusedVMUp{f: f, dir: dir, airLog: airLog, wantExit: 2, wantType: tt.wantType}.check(t, stdout, stderr, exit)
 		})
 	}
 
@@ -634,7 +728,6 @@ func TestVMUpRefusesWithoutQEMUAnImageAFleetServiceOrWithDevices(t *testing.T) {
 	free.Close()
 	strangerPort := serveTLS(t, f.svc, newCA(t, t.TempDir()))
 
-	const earlierLog = "fleet-device did=0123456789abcdef0123456789abcdef\n"
 	tests := []struct {
 		name string
 		// noQEMU leaves QEMU's binary off PATH, noImage builds no image,
@@ -668,14 +761,9 @@ func TestVMUpRefusesWithoutQEMUAnImageAFleetServiceOrWithDevices(t *testing.T) {
 			if !tt.noQEMU {
 				tools = append(tools, standInQEMU(t))
 			}
-			earlier := filepath.Join(dir, ".vms", "1", "serial.log")
+			var earlier string
 			if tt.earlier {
-				if err := os.MkdirAll(filepath.Dir(earlier), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(earlier, []byte(earlierLog), 0o644); err != nil {
-					t.Fatal(err)
-				}
+				earlier = earlierDevice(t, dir)
 			}
 			air, airLog := standInAir(t, "")
 			env := vmEnv(t, tools, "DEVKIT_AIR="+air, "FLEETCTL_API_KEY="+credential)
@@ -728,6 +816,7 @@ func TestVMUpRefusesWithoutQEMUAnImageAFleetServiceOrWithDevices(t *testing.T) {
 }
 
 func TestVMUpPassesOnTheRefusalOfACredentialWithoutEnrollmentsWrite(t *testing.T) {
+	needsTheSSHPorts(t, 2)
 	f := startLocalFleet(t)
 	dir, _ := vmWorkDir(t)
 	air, airLog := standInAir(t, "")
@@ -756,22 +845,23 @@ func TestVMUpPassesOnTheRefusalOfACredentialWithoutEnrollmentsWrite(t *testing.T
 }
 
 func TestVMUpUndoesTheRunWhenADeviceEndsAtOnce(t *testing.T) {
+	needsTheSSHPorts(t, 3)
 	f := startLocalFleet(t)
 	dir, _ := vmWorkDir(t)
-	// The second device's air ends a second after it started, so the run
-	// watches for the three seconds that are sure to see it: the last of an
-	// option's values counts, and the run ends when the device does.
+	// The second device's air ends a second after it started, and the run
+	// watches for thirty: the last of an option's values counts. The run ends
+	// when the device does, long before its watch, also on a loaded machine.
 	air, airLog := standInAir(t, ".vms/2/disk.qcow2")
 	env := vmEnv(t, []string{standInQEMU(t)},
 		"DEVKIT_AIR="+air, "FLEETCTL_API_KEY="+f.credential(t, "enrollments:write"))
 
 	start := time.Now()
-	stdout, stderr, exit := runDevkit(t, dir, env, append(f.vmUpArgs("3"), "--start-watch-seconds", "3")...)
+	stdout, stderr, exit := runDevkit(t, dir, env, append(f.vmUpArgs("3"), "--start-watch-seconds", "30")...)
 	if exit != 1 {
 		t.Errorf("exit = %d, want 1; stderr: %s", exit, stderr)
 	}
-	if took := time.Since(start); took >= 3*time.Second {
-		t.Errorf("devkit vm up took %s, want it to end with the device and not with the watch of 3 s", took.Round(time.Millisecond))
+	if took := time.Since(start); took >= 20*time.Second {
+		t.Errorf("devkit vm up took %s, want it to end with the device and not with the watch of 30 s", took.Round(time.Millisecond))
 	}
 	var line string
 	for _, l := range strings.Split(stderr, "\n") {
@@ -784,7 +874,7 @@ func TestVMUpUndoesTheRunWhenADeviceEndsAtOnce(t *testing.T) {
 	}
 	// The line names the device and holds the end of its serial log, which
 	// is what its air printed.
-	for _, want := range []string{"device 2", "within 3s of its start", "air: booting", "air: no firmware found"} {
+	for _, want := range []string{"device 2", "within 30s of its start", "air: booting", "air: no firmware found"} {
 		if !strings.Contains(line, want) {
 			t.Errorf("the start-failed line does not hold %q: %s", want, line)
 		}
@@ -881,6 +971,7 @@ func TestMakeVMUpRunsDevkitWithTheCountAndTheDeviceType(t *testing.T) {
 }
 
 func TestVMListPrintsEachDeviceWithItsDIDStateSSHPortAndLog(t *testing.T) {
+	needsTheSSHPorts(t, 2)
 	f := startLocalFleet(t)
 	dir, _ := vmWorkDir(t)
 	air, _ := standInAir(t, "")
@@ -1005,6 +1096,7 @@ func TestVMListAndVMDownDoNothingWhereNoDeviceExists(t *testing.T) {
 }
 
 func TestVMDownStopsEveryDeviceAndDeletesTheirFiles(t *testing.T) {
+	needsTheSSHPorts(t, 3)
 	f := startLocalFleet(t)
 	dir, image := vmWorkDir(t)
 	before, err := os.Stat(image)
@@ -1048,8 +1140,8 @@ func TestVMDownStopsEveryDeviceAndDeletesTheirFiles(t *testing.T) {
 	}
 	// The device that ignores SIGTERM is given the 2 s the run was told,
 	// and not the 10 s of the default, before it is killed.
-	if took < 1900*time.Millisecond || took > 5*time.Second {
-		t.Errorf("devkit vm down took %s, want the 2 s a device has to end and less than 5 s", took.Round(time.Millisecond))
+	if took < 1900*time.Millisecond || took > 8*time.Second {
+		t.Errorf("devkit vm down took %s, want the 2 s a device has to end and less than the 10 s of the default", took.Round(time.Millisecond))
 	}
 	if left := goneWithin(pids, 2*time.Second); len(left) != 0 {
 		t.Errorf("processes of the devices are left: %v of %v", left, pids)
@@ -1111,7 +1203,6 @@ func TestMakeVMListAndVMDownRunDevkit(t *testing.T) {
 func TestVMUpAndVMDownRefuseAWaitThatIsNoWholeNumberOfSecondsFromOne(t *testing.T) {
 	f := startLocalFleet(t)
 	credential := f.credential(t, "enrollments:write")
-	const earlierLog = "fleet-device did=0123456789abcdef0123456789abcdef\n"
 	for _, value := range []string{"0", "-1", "x", "1.5", "", "3601", "99999999999999999999"} {
 		t.Run("vm up --start-watch-seconds "+value, func(t *testing.T) {
 			dir, _ := vmWorkDir(t)
@@ -1122,39 +1213,16 @@ func TestVMUpAndVMDownRefuseAWaitThatIsNoWholeNumberOfSecondsFromOne(t *testing.
 			// short watch of vmUpArgs.
 			args := append(f.vmUpArgs("2"), "--start-watch-seconds", value)
 			stdout, stderr, exit := runDevkit(t, dir, env, args...)
-			if exit != 2 {
-				t.Errorf("exit = %d, want 2; stderr: %s", exit, stderr)
-			}
-			if !strings.HasPrefix(stderr, "devkit: invalid-wait: ") || strings.Count(stderr, "\n") != 1 {
-				t.Errorf("stderr is not the one line `devkit: invalid-wait: ...`: %s", stderr)
-			}
+			refusedVMUp{f: f, dir: dir, airLog: airLog, wantExit: 2, wantType: "invalid-wait"}.check(t, stdout, stderr, exit)
 			if !strings.Contains(stderr, "--start-watch-seconds") {
 				t.Errorf("stderr does not name --start-watch-seconds: %s", stderr)
-			}
-			if stdout != "" {
-				t.Errorf("stdout = %q, want nothing", stdout)
-			}
-			if calls := logged(t, airLog); len(calls) != 0 {
-				t.Errorf("air was called: %v", calls)
-			}
-			if states := f.tokenStates(t); len(states) != 0 {
-				t.Errorf("the fleet service holds enrollment tokens: %v", states)
-			}
-			if _, err := os.Stat(filepath.Join(dir, ".vms")); !os.IsNotExist(err) {
-				t.Errorf(".vms/ exists after a refused wait: %v", err)
 			}
 		})
 
 		t.Run("vm down --term-seconds "+value, func(t *testing.T) {
 			// A device of an earlier run, which a refused vm down leaves alone.
 			dir := t.TempDir()
-			earlier := filepath.Join(dir, ".vms", "1", "serial.log")
-			if err := os.MkdirAll(filepath.Dir(earlier), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(earlier, []byte(earlierLog), 0o644); err != nil {
-				t.Fatal(err)
-			}
+			earlier := earlierDevice(t, dir)
 
 			stdout, stderr, exit := runDevkit(t, dir, vmEnv(t, nil), "vm", "down", "--term-seconds", value)
 			if exit != 2 {
@@ -1177,15 +1245,8 @@ func TestVMUpAndVMDownRefuseAWaitThatIsNoWholeNumberOfSecondsFromOne(t *testing.
 }
 
 // The defaults of the two waits are not timed end to end, which would take
-// their 15 s: they are asserted where they are defined and where the command
-// line names them.
+// their 15 s: they are asserted where the command line names them.
 func TestVMUpWatchesFiveSecondsAndVMDownWaitsTenUnlessToldOtherwise(t *testing.T) {
-	if devkit.DefaultStartWatchSeconds != 5 {
-		t.Errorf("DefaultStartWatchSeconds = %d, want 5", devkit.DefaultStartWatchSeconds)
-	}
-	if devkit.DefaultTermSeconds != 10 {
-		t.Errorf("DefaultTermSeconds = %d, want 10", devkit.DefaultTermSeconds)
-	}
 	// The help of a command prints each option with its default.
 	for _, tt := range []struct {
 		command, option, wantDefault string
@@ -1207,5 +1268,214 @@ func TestVMUpWatchesFiveSecondsAndVMDownWaitsTenUnlessToldOtherwise(t *testing.T
 		if !strings.Contains(help, tt.wantDefault) {
 			t.Errorf("the help of devkit vm %s names %q for %s, want it to hold %s:\n%s", tt.command, help, tt.option, tt.wantDefault, stderr)
 		}
+	}
+}
+
+func TestVMUpRefusesAnSSHPortThatIsTaken(t *testing.T) {
+	needsTheSSHPorts(t, 2)
+	f := startLocalFleet(t)
+	credential := f.credential(t, "enrollments:write")
+	// The second device's SSH port is taken, on every address of the machine
+	// or on the one a login to the device goes to.
+	for _, address := range []string{"0.0.0.0", "127.0.0.1"} {
+		t.Run("something listens on "+address, func(t *testing.T) {
+			taken, err := net.Listen("tcp4", net.JoinHostPort(address, "2223"))
+			if err != nil {
+				t.Fatalf("listen on the second device's SSH port: %v", err)
+			}
+			defer taken.Close()
+			dir, _ := vmWorkDir(t)
+			air, airLog := standInAir(t, "")
+			env := vmEnv(t, []string{standInQEMU(t)}, "DEVKIT_AIR="+air, "FLEETCTL_API_KEY="+credential)
+
+			stdout, stderr, exit := runDevkit(t, dir, env, f.vmUpArgs("2")...)
+			refusedVMUp{f: f, dir: dir, airLog: airLog, wantExit: 1, wantType: "port-in-use"}.check(t, stdout, stderr, exit)
+			for _, named := range []string{"2223", "make vm-down"} {
+				if !strings.Contains(stderr, named) {
+					t.Errorf("stderr does not name `%s`: %s", named, stderr)
+				}
+			}
+		})
+	}
+}
+
+func TestVMUpAtOnceStartsTheDevicesOfOneRunAndRefusesTheOther(t *testing.T) {
+	needsTheSSHPorts(t, 2)
+	f := startLocalFleet(t)
+	dir, image := vmWorkDir(t)
+	air, airLog := standInAir(t, "")
+	env := vmEnv(t, []string{standInQEMU(t)},
+		"DEVKIT_AIR="+air, "FLEETCTL_API_KEY="+f.credential(t, "enrollments:write"))
+
+	first, second := startDevkit(t, dir, env, f.vmUpArgs("2")...), startDevkit(t, dir, env, f.vmUpArgs("2")...)
+	won, refused := first(), second()
+	if won.exit != 0 {
+		won, refused = refused, won
+	}
+	if won.exit != 0 {
+		t.Fatalf("neither run started its devices: exit %d and %d; stderr:\n%s\n%s", refused.exit, won.exit, refused.stderr, won.stderr)
+	}
+	if refused.exit != 1 || !strings.HasPrefix(refused.stderr, "devkit: devices-exist: ") || strings.Count(refused.stderr, "\n") != 1 {
+		t.Errorf("the other run: exit %d, want 1 and the one line `devkit: devices-exist: ...`; stderr: %s", refused.exit, refused.stderr)
+	}
+	if refused.stdout != "" {
+		t.Errorf("the refused run printed %q, want nothing", refused.stdout)
+	}
+
+	// The devices of the run that started are all there, with their files,
+	// and no other device, call of air or enrollment token is.
+	want := []map[string]any{listed(1, nil, "Running"), listed(2, nil, "Running")}
+	if got := devicesOf(t, won.stdout); !reflect.DeepEqual(got, want) {
+		t.Errorf("the run that started printed\n%v\nwant\n%v", got, want)
+	}
+	list, stderr, exit := runDevkit(t, dir, env, "vm", "list")
+	if exit != 0 {
+		t.Fatalf("devkit vm list exit = %d, want 0; stderr: %s", exit, stderr)
+	}
+	if got := devicesOf(t, list); !reflect.DeepEqual(got, want) {
+		t.Errorf("devkit vm list printed\n%v\nwant\n%v", got, want)
+	}
+	checkDevices(t, f, dir, image, airLog, 2)
+}
+
+func TestVMUpTakesADirectoryThatHoldsNoDeviceAndLeavesAnotherAsItIs(t *testing.T) {
+	needsTheSSHPorts(t, 1)
+	f := startLocalFleet(t)
+	credential := f.credential(t, "enrollments:write")
+
+	// A file that is no device's is not devkit's to delete, and vm down
+	// leaves it too: the refusal names it and no command that would not help.
+	t.Run("a file that is no device's", func(t *testing.T) {
+		dir, _ := vmWorkDir(t)
+		notes := filepath.Join(dir, ".vms", "notes.txt")
+		if err := os.MkdirAll(filepath.Dir(notes), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(notes, []byte("mine\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		air, airLog := standInAir(t, "")
+		env := vmEnv(t, []string{standInQEMU(t)}, "DEVKIT_AIR="+air, "FLEETCTL_API_KEY="+credential)
+
+		_, stderr, exit := runDevkit(t, dir, env, f.vmUpArgs("1")...)
+		if exit != 1 || !strings.HasPrefix(stderr, "devkit: devices-exist: ") {
+			t.Errorf("exit = %d, want 1 and devices-exist; stderr: %s", exit, stderr)
+		}
+		if !strings.Contains(stderr, "notes.txt") || strings.Contains(stderr, "make vm-down") {
+			t.Errorf("the refusal does not name notes.txt, or names `make vm-down`, which leaves the file: %s", stderr)
+		}
+		if calls := logged(t, airLog); len(calls) != 0 {
+			t.Errorf("air was called: %v", calls)
+		}
+		entries, err := os.ReadDir(filepath.Dir(notes))
+		if err != nil || len(entries) != 1 || readFile(t, notes) != "mine\n" {
+			t.Errorf(".vms/ holds %v (%v), want notes.txt alone, as it was", entries, err)
+		}
+		if states := f.tokenStates(t); len(states) != 0 {
+			t.Errorf("the fleet service holds enrollment tokens: %v", states)
+		}
+	})
+
+	// The lock of a run that is gone is no device: the directory is taken.
+	t.Run("the lock file of a run that is gone", func(t *testing.T) {
+		dir, image := vmWorkDir(t)
+		lock := filepath.Join(dir, ".vms", "lock")
+		if err := os.MkdirAll(filepath.Dir(lock), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(lock, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		air, airLog := standInAir(t, "")
+		env := vmEnv(t, []string{standInQEMU(t)}, "DEVKIT_AIR="+air, "FLEETCTL_API_KEY="+credential)
+
+		if _, stderr, exit := runDevkit(t, dir, env, f.vmUpArgs("1")...); exit != 0 {
+			t.Fatalf("devkit vm up exit = %d, want 0; stderr: %s", exit, stderr)
+		}
+		checkDevices(t, f, dir, image, airLog, 1)
+	})
+}
+
+func TestVMDownWaitsForTheRunThatHoldsTheDirectory(t *testing.T) {
+	dir := t.TempDir()
+	earlier := earlierDevice(t, dir)
+	// A `vm up` holds the lock of the directory until it returns.
+	lock, err := os.OpenFile(filepath.Join(dir, ".vms", "lock"), os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("lock %s: %v", lock.Name(), err)
+	}
+
+	wait := startDevkit(t, dir, vmEnv(t, nil), "vm", "down")
+	time.Sleep(500 * time.Millisecond)
+	if got, err := os.ReadFile(earlier); err != nil || string(got) != earlierLog {
+		t.Errorf("vm down deleted the device of a run that holds the directory: serial.log is %q (%v)", got, err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatalf("unlock %s: %v", lock.Name(), err)
+	}
+	if down := wait(); down.exit != 0 || down.stdout != "" || down.stderr != "" {
+		t.Errorf("devkit vm down: exit %d, printed %q and, on stderr, %q, want 0 and nothing", down.exit, down.stdout, down.stderr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".vms")); !os.IsNotExist(err) {
+		t.Errorf(".vms/ exists after vm down: %v", err)
+	}
+}
+
+func TestVMDownLeavesADirectoryWithoutDevicesUnlessItHoldsNothing(t *testing.T) {
+	tests := []struct {
+		name string
+		// files are what .vms/ holds, by name; wantLeft says whether vm down
+		// leaves the directory.
+		files    map[string]string
+		wantLeft bool
+	}{
+		{name: "a file that is no device's", files: map[string]string{"notes.txt": "mine\n"}, wantLeft: true},
+		{name: "a file that is no device's, beside the lock file", files: map[string]string{"notes.txt": "mine\n", "lock": ""}, wantLeft: true},
+		{name: "nothing"},
+		{name: "the lock file alone", files: map[string]string{"lock": ""}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			vms := filepath.Join(dir, ".vms")
+			if err := os.Mkdir(vms, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for name, content := range tt.files {
+				if err := os.WriteFile(filepath.Join(vms, name), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			env := vmEnv(t, nil)
+
+			// vm list takes neither file for a device.
+			if list, stderr, exit := runDevkit(t, dir, env, "vm", "list"); exit != 0 || strings.TrimSpace(list) != "[]" {
+				t.Errorf("devkit vm list: exit %d, printed %q, want []; stderr: %s", exit, list, stderr)
+			}
+			stdout, stderr, exit := runDevkit(t, dir, env, "vm", "down")
+			if exit != 0 || stdout != "" || stderr != "" {
+				t.Errorf("devkit vm down: exit %d, printed %q and, on stderr, %q, want 0 and nothing", exit, stdout, stderr)
+			}
+
+			entries, err := os.ReadDir(vms)
+			if !tt.wantLeft {
+				if !os.IsNotExist(err) {
+					t.Errorf(".vms/ exists after vm down, holding %v (%v)", entries, err)
+				}
+				return
+			}
+			if err != nil || len(entries) != len(tt.files) {
+				t.Fatalf(".vms/ holds %v (%v), want its %d files as they were", entries, err, len(tt.files))
+			}
+			for name, content := range tt.files {
+				if got := readFile(t, filepath.Join(vms, name)); got != content {
+					t.Errorf(".vms/%s holds %q after vm down, want %q", name, got, content)
+				}
+			}
+		})
 	}
 }

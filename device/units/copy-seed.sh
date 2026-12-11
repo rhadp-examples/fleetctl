@@ -9,14 +9,19 @@
 #
 # The files are copied once: a device that has its three files keeps them,
 # whatever it is started with later.
+#
+# The token admits one enrollment, so root alone reads it. That is enough for
+# QM, which mounts the directory read-only: root in QM is root.
 
 set -eu
 
 seed=/var/lib/fleet/seed
 mnt=/run/fleet-seed
+drive=/dev/disk/by-label/FLEETSEED
 
 # QM's container mounts the directory, seed or no seed.
 mkdir -p "$seed"
+chmod 0755 "$seed"
 
 if [ -e "$seed/endpoint" ] && [ -e "$seed/ca.crt" ] && [ -e "$seed/token" ]; then
     echo "copy-seed: $seed holds a seed already"
@@ -26,11 +31,21 @@ fi
 mkdir -p "$mnt"
 if mount -t virtiofs -o ro host "$mnt" 2>/dev/null; then
     from="the shared directory"
-elif [ -e /dev/disk/by-label/FLEETSEED ] && mount -o ro /dev/disk/by-label/FLEETSEED "$mnt"; then
-    from="the drive FLEETSEED"
 else
-    echo "copy-seed: the device was given no seed"
-    exit 0
+    # The drive has its name by label only once udev has read it, which can
+    # be after this unit starts: a device without a shared directory waits up
+    # to 10 s for it before it counts as one that was given no seed.
+    tries=0
+    while [ ! -e "$drive" ] && [ "$tries" -lt 20 ]; do
+        sleep 0.5
+        tries=$((tries + 1))
+    done
+    if [ -e "$drive" ] && mount -o ro "$drive" "$mnt"; then
+        from="the drive FLEETSEED"
+    else
+        echo "copy-seed: the device was given no seed"
+        exit 0
+    fi
 fi
 trap 'umount "$mnt"' EXIT
 
@@ -42,9 +57,12 @@ for name in endpoint ca.crt token; do
 done
 # Each file appears under its name only when it is whole, and the three are
 # there together or the next boot copies again.
+# No copy is readable by anyone but root before it has its mode.
 for name in endpoint ca.crt token; do
-    cp "$mnt/$name" "$seed/.$name.new"
+    (umask 077 && cp "$mnt/$name" "$seed/.$name.new")
 done
+chmod 0644 "$seed/.endpoint.new" "$seed/.ca.crt.new"
+chmod 0600 "$seed/.token.new"
 for name in endpoint ca.crt token; do
     mv "$seed/.$name.new" "$seed/$name"
 done

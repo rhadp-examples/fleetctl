@@ -256,7 +256,18 @@ built for Linux in a container (`device/Containerfile`), and the image by
 privileged container; on macOS a rootful Podman machine has to be running
 (`podman machine set --rootful`, `podman machine start`). A first build
 takes about 20 minutes; `device/build/` holds what the manifest takes from
-the programs' build.
+the programs' build, and the file `lock`, which a build holds locked from
+its first step to its last: a `make image` or `make device-images` started
+while another runs waits for it, so that no image is built with the device
+type of another build. When the builder fails with `Unknown pipeline`, as it
+does at the first build after a file of the image changed, `devkit` runs its
+`build` once more and says so; any other failure of the builder is
+`devkit: build-failed: ...`.
+
+The exit codes in the tables of this page are those of `bin/devkit`. `make`
+itself exits 2 for any target that failed, whichever code `devkit` exited
+with, and adds a line of its own, `make: *** [...] Error <devkit's exit
+code>`, after `devkit`'s.
 
 | Refusal | Exit | stderr |
 |---|---|---|
@@ -322,8 +333,10 @@ make vm-down
 against the local fleet service of `STATE_DIR` (`.fleetd`) on port 8443. It
 needs `qemu-system-<arch>` on `PATH`. In this order, and before anything is
 created, it checks the count, QEMU, the image, `/readyz` of
-`https://localhost:8443` under the state directory's CA, and that no device
-exists. It then creates one enrollment token per device with the built
+`https://localhost:8443` under the state directory's CA, that `.vms/` holds
+nothing of an earlier run, and that the devices' SSH ports are free. It then
+makes `.vms/` its own (see below), creates one enrollment token per device
+with the built
 `fleetctl enrollment token create`, with the caller's credential, which
 needs `enrollments:write`, and starts each device through `device/bin/air`.
 A device's files are under `.vms/<index>/`, the index counting from 1:
@@ -335,12 +348,25 @@ A device's files are under `.vms/<index>/`, the index counting from 1:
 | `seed/endpoint`, `seed/ca.crt`, `seed/token` | the seed: `https://10.0.2.2:8443` (QEMU's address for the machine that runs it, which the local server certificate names), the local CA certificate, and the device's one-time enrollment token |
 | `pid` | the process id of the device's `air` |
 
+`.vms/` itself holds the file `lock` beside the devices' directories. A
+`make vm-up` makes the directory, or takes one that holds nothing but that
+file, and holds the file locked until it returns; of two started at once,
+one starts its devices and the other is refused. `make vm-down` waits for
+the lock before it looks for devices, so it stops every device of a
+`make vm-up` that was still running. The file stays, unlocked, and is no
+device.
+
 Device `<index>` has its SSH port forwarded to `2221 + <index>` of this
-machine. The device is given its seed directory at its first boot: on Linux
+machine. `make vm-up` refuses to start when one of these ports is taken:
+`air` would forward the next free port instead, and `ssh_port` below would
+be wrong. The device is given its seed directory at its first boot: on Linux
 shared through `air --sharedir`, elsewhere as a read-only drive with the
 label `FLEETSEED`. `fleet-seed.service` copies the three files to
-`/var/lib/fleet/seed`, where they stay, and QM reads them at
-`/etc/fleet/seed`. In this version the QM agent does not read them yet.
+`/var/lib/fleet/seed`, where they stay, the token readable by root alone
+(mode 0600), and QM reads them at `/etc/fleet/seed`, read-only. The drive
+can appear after the unit started, so a device without a shared directory
+waits up to 10 s for it before it boots on as one without a seed. In this
+version the QM agent does not read them yet.
 
 `make vm-up` ends by printing what `make vm-list` prints, one JSON array in
 index order, `[]` without devices:
@@ -356,7 +382,9 @@ index order, `[]` without devices:
 log, `null` while there is none; `state` is `Running` while the device's
 `air` lives. `make vm-down` stops every device, with SIGKILL for one that
 has not ended 10 s after SIGTERM, and deletes `.vms/`; the images and the
-enrollment tokens stay. Without devices it does nothing.
+enrollment tokens stay. A `.vms/` that holds no device's directory it leaves
+as it is and exits 0, except one that holds nothing, or nothing but the file
+`lock`, which it deletes.
 
 | Refusal of `make vm-up` | Exit | stderr |
 |---|---|---|
@@ -365,9 +393,11 @@ enrollment tokens stay. Without devices it does nothing.
 | no `qemu-system-<arch>` on `PATH` | 1 | `devkit: missing-tool: ...` |
 | no image for the device type | 1 | `devkit: no-image: ...`, naming the path and `make image` |
 | the local fleet service does not answer `/readyz` | 1 | `devkit: no-fleet-service: ...`, naming `make cloud-up` |
-| devices of an earlier `make vm-up` exist | 1 | `devkit: devices-exist: ...`, naming `make vm-down` |
+| devices of an earlier `make vm-up` exist, or another `make vm-up` or `make vm-down` holds `.vms/lock` | 1 | `devkit: devices-exist: ...`, naming `make vm-down` |
+| `.vms/` holds something that is no device's and not the file `lock` | 1 | `devkit: devices-exist: ...`, naming what it holds; `.vms/` is left as it is |
+| one of the ports `2222` to `2221 + N` is taken | 1 | `devkit: port-in-use: ...`, naming the port and `make vm-down` |
 | `fleetctl` created no tokens, as with a credential without `enrollments:write` | 1 | the fleet service's error envelope (`"error_type":"forbidden"`), then `devkit: no-tokens: ...`; `.vms/` is not created |
-| a device's `air` ends within 5 s | 1 | `devkit: start-failed: ...` with the device's index and the end of its serial log; every device of the run is stopped and `.vms/` deleted |
+| a device's `air` ends within 5 s of the run's last start | 1 | `devkit: start-failed: ...` with the device's index and the end of its serial log; every device of the run is stopped and `.vms/` deleted |
 
 The two waits are options of `devkit`, which the make targets do not pass:
 `devkit vm up --start-watch-seconds <n>` (default 5) is how long the started
@@ -380,10 +410,17 @@ refused with exit 2 and `devkit: invalid-wait: ...`. The tests of
 A state directory made before 10.0.2.2 was in the server certificate gets a
 new certificate, under the same CA, at the next `make cloud-up`.
 
-`make e2e-device DEVICE_TYPE=<type>` runs the one check that builds the
-image and boots two devices (`test/e2e/device_test.go`); `make check` skips
-it. It needs rootful Podman, QEMU, the ports 8080, 8443, 2222 and 2223, and
-network access for the build and for the devices' clocks.
+`make e2e-device DEVICE_TYPE=<type>` runs `make build` and then the tests of
+`./test/e2e/` with `FLEETD_E2E_DEVICE_TYPE="<type>"`, `go test ./test/e2e/
+-count=1 -v -timeout 120m`. Of these, the check that builds the image and
+boots two devices (`test/e2e/device_test.go`) runs with that variable. The
+OpenShift checks of the same directory that need a cluster read
+`FLEETD_E2E_NAMESPACE` and are skipped without it
+([docs/openshift.md](openshift.md)); the tests there that need neither run
+as well. `make check` sets neither variable, so it skips both. The device
+check needs rootful Podman, QEMU, the ports 8080, 8443,
+2222 and 2223, an empty or missing `.vms/`, and network access for the build
+and for the devices' clocks.
 
 ## Logging in
 

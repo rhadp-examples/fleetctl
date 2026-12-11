@@ -86,9 +86,12 @@ type VMDownOptions struct {
 // VMDown stops every device of opts.VMDir and deletes the directory with
 // every disk, serial log and seed. The process group of a device's air, which
 // holds the QEMU air started, gets SIGTERM, and SIGKILL when air has not
-// ended opts.TermSeconds later. Where the directory does not exist, it does
-// nothing. It refuses, before any device is signalled, a wait that is not 1
-// to MaxWaitSeconds.
+// ended opts.TermSeconds later. It waits for a run that holds the directory's
+// lock, as a VMUp does until it returns, so that it sees every device of
+// that run. A directory that holds no device is not the devices': it deletes
+// one that holds nothing, or the lock file alone, and leaves any other as it
+// is. It refuses, before any device is signalled, a wait that is not 1 to
+// MaxWaitSeconds.
 func VMDown(opts VMDownOptions) error {
 	vmDir := opts.VMDir
 	if vmDir == "" {
@@ -98,9 +101,20 @@ func VMDown(opts VMDownOptions) error {
 	if err != nil {
 		return err
 	}
+	lock, err := lockToStop(vmDir)
+	if err != nil {
+		return err
+	}
+	if lock != nil {
+		// Closing the lock file gives the lock up; nothing was written to it.
+		defer lock.Close()
+	}
 	indexes, err := deviceIndexes(vmDir)
 	if err != nil {
 		return err
+	}
+	if len(indexes) == 0 {
+		return removeEmpty(vmDir, lock != nil)
 	}
 
 	var running, killed []*recorded
@@ -115,10 +129,13 @@ func VMDown(opts VMDownOptions) error {
 		case p.pid == 0:
 			// The file records no process: there is none to signal.
 		case p.running():
-			// The lock says that the recorded id is still air's.
+			// The lock says that the recorded id is still air's. A signal
+			// that reaches no process is no failure: the wait below sees
+			// whether the group is gone, which is what counts.
 			_ = syscall.Kill(-p.pid, syscall.SIGTERM)
 			running = append(running, p)
 		case p.orphaned():
+			// A group that ended since it was asked for needs no signal.
 			_ = syscall.Kill(-p.pid, syscall.SIGKILL)
 			killed = append(killed, p)
 		}
@@ -130,7 +147,9 @@ func VMDown(opts VMDownOptions) error {
 		waitUntil(deadline, func() bool { return !p.running() })
 		// Whatever of the group outlived air, or ignored SIGTERM, goes too.
 		// The group is signalled the moment air is seen gone, or while air
-		// holds the lock, so the id is still that of the device's group.
+		// holds the lock, so the id is still that of the device's group. A
+		// group that is gone already needs no signal, and one that is not
+		// gone after it is reported below.
 		_ = syscall.Kill(-p.pid, syscall.SIGKILL)
 		killed = append(killed, p)
 	}
@@ -149,9 +168,89 @@ func VMDown(opts VMDownOptions) error {
 	return nil
 }
 
+// lockToStop takes the lock of vmDir for a run that stops its devices, and
+// waits for the run that holds it. It returns no lock where there is nothing
+// to hold: where the directory does not exist, or holds neither a lock file,
+// which every VMUp makes before its first device, nor a device.
+func lockToStop(vmDir string) (*os.File, error) {
+	path := filepath.Join(vmDir, LockFile)
+	for {
+		flags := os.O_RDWR
+		indexes, err := deviceIndexes(vmDir)
+		if err != nil {
+			return nil, err
+		}
+		if len(indexes) > 0 {
+			// Devices without a lock file are not a VMUp's of this devkit.
+			// They are deleted all the same, and the lock keeps a run that
+			// starts devices out of the directory meanwhile.
+			flags |= os.O_CREATE
+		}
+		lock, err := os.OpenFile(path, flags, 0o644)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, failure("unreadable", "the lock %s cannot be opened: %v", path, err)
+		}
+		if err := flock(lock, syscall.LOCK_EX); err != nil {
+			_ = lock.Close() // Nothing was written to it.
+			return nil, failure("unreadable", "the lock %s cannot be taken: %v", path, err)
+		}
+		if isLockOf(lock, vmDir) {
+			return lock, nil
+		}
+		// The run that held the lock deleted the file, as a failed VMUp
+		// and another VMDown do: what is there now is asked for anew.
+		_ = lock.Close() // Nothing was written to it.
+	}
+}
+
+// removeEmpty deletes a vmDir that holds nothing, or nothing but the lock
+// file when this run holds its lock, and leaves any other as it is.
+func removeEmpty(vmDir string, locked bool) error {
+	entries, err := os.ReadDir(vmDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return failure("unreadable", "the devices in %s cannot be read: %v", vmDir, err)
+	}
+	for _, e := range entries {
+		// A lock file this run does not hold was made since it asked for
+		// one, by a run that starts devices here.
+		if e.Name() != LockFile || !locked {
+			return nil
+		}
+	}
+	if len(entries) > 0 {
+		if err := os.Remove(filepath.Join(vmDir, LockFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return failure("delete-failed", "%s holds no device, but its lock cannot be deleted: %v", vmDir, err)
+		}
+	}
+	// Not a deletion of what the directory holds: a run that starts devices
+	// may have made its lock file in it by now, and the directory is then its.
+	err = os.Remove(vmDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, os.ErrExist) {
+		return failure("delete-failed", "%s holds no device, but cannot be deleted: %v", vmDir, err)
+	}
+	return nil
+}
+
+// deviceIndex is the index of the device whose directory the entry e of a vm
+// directory is, and false for an entry that is no device's: a device's
+// directory is named by a number from 1, as VMUp names it.
+func deviceIndex(e os.DirEntry) (int, bool) {
+	index, err := strconv.Atoi(e.Name())
+	if err != nil || index < 1 || strconv.Itoa(index) != e.Name() || !e.IsDir() {
+		return 0, false
+	}
+	return index, true
+}
+
 // deviceIndexes are the indexes of the devices of vmDir, in ascending order:
-// the directories in it that are named by a number from 1, as VMUp names
-// them. A vm directory that does not exist has none.
+// the directories in it that deviceIndex takes for a device's, which leaves
+// out the lock file. A vm directory that does not exist has none.
 func deviceIndexes(vmDir string) ([]int, error) {
 	entries, err := os.ReadDir(vmDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -162,8 +261,7 @@ func deviceIndexes(vmDir string) ([]int, error) {
 	}
 	var indexes []int
 	for _, e := range entries {
-		index, err := strconv.Atoi(e.Name())
-		if err == nil && index >= 1 && strconv.Itoa(index) == e.Name() && e.IsDir() {
+		if index, ok := deviceIndex(e); ok {
 			indexes = append(indexes, index)
 		}
 	}
@@ -211,7 +309,8 @@ func openRecorded(dir string) *recorded {
 		return nil
 	}
 	p := &recorded{file: file}
-	// A process id is short: what follows 32 bytes is none.
+	// A process id is short: what follows 32 bytes is none. A file that
+	// cannot be read records none, as an empty one: n is 0 then.
 	buf := make([]byte, 32)
 	n, _ := file.Read(buf)
 	// The ids up to 1 are never a device's, and signalling their groups
@@ -222,6 +321,7 @@ func openRecorded(dir string) *recorded {
 	return p
 }
 
+// close closes the file, which was only read: its close loses nothing.
 func (p *recorded) close() { _ = p.file.Close() }
 
 // running says whether the recorded air lives: it holds the file locked, so

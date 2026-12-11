@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -208,7 +209,8 @@ func runDevkit(t *testing.T, dir string, env []string, args ...string) (stdout, 
 }
 
 // needsABuildThatCanRun skips a test whose build has to get past devkit's
-// refusals where it cannot: inside a container.
+// refusal of a container where it cannot: inside one. The variable that
+// marks a container is not in devkitEnv; the files that mark one stay.
 func needsABuildThatCanRun(t *testing.T) {
 	t.Helper()
 	for _, marker := range []string{"/run/.containerenv", "/.dockerenv"} {
@@ -389,8 +391,12 @@ func TestImageRefusesWhereTheBuildCannotRun(t *testing.T) {
 	tests := []struct {
 		name string
 		// podman is the stand-in on PATH; none when nil.
-		podman   *podman
-		env      []string
+		podman *podman
+		env    []string
+		// outside marks a refusal devkit reaches only outside a container:
+		// inside one it refuses the container first, whose marker is a file
+		// of the system that no test can take away.
+		outside  bool
 		wantType string
 		wantName string
 	}{
@@ -401,16 +407,19 @@ func TestImageRefusesWhereTheBuildCannotRun(t *testing.T) {
 		},
 		{
 			name:     "the Podman machine is not rootful",
+			outside:  true,
 			podman:   &podman{machine: "echo 'running false'"},
 			wantType: "no-rootful-podman",
 		},
 		{
 			name:     "the Podman machine is stopped",
+			outside:  true,
 			podman:   &podman{machine: "echo 'stopped true'"},
 			wantType: "no-rootful-podman",
 		},
 		{
 			name:     "there is no Podman machine",
+			outside:  true,
 			podman:   &podman{machine: "echo 'Error: no machine' >&2; exit 125"},
 			wantType: "no-rootful-podman",
 		},
@@ -423,6 +432,9 @@ func TestImageRefusesWhereTheBuildCannotRun(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.outside {
+				needsABuildThatCanRun(t)
+			}
 			dir := workDir(t)
 			builder, builderLog := standInBuilder(t, false)
 			path := t.TempDir()
@@ -510,6 +522,80 @@ func TestImageDeletesTheImageWhenTheBuildFails(t *testing.T) {
 	}
 }
 
+// The builder's osbuild fails the first build after a file of the image
+// changed with `Unknown pipeline`, and builds the image when it is asked
+// again: devkit asks again, once, and only for that failure.
+func TestImageBuildsOnceMoreWhenTheBuilderLostAPipeline(t *testing.T) {
+	needsABuildThatCanRun(t)
+	tests := []struct {
+		name string
+		// failures is how many `build` calls end with the lost pipeline
+		// before one writes the image.
+		failures   int
+		wantExit   int
+		wantBuilds int
+	}{
+		{name: "lost once", failures: 1, wantExit: 0, wantBuilds: 2},
+		{name: "lost twice", failures: 2, wantExit: 1, wantBuilds: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := workDir(t)
+			podmanDir, _ := standInPodman(t, podman{})
+			standIn := t.TempDir()
+			log := filepath.Join(standIn, "calls.log")
+			builder := filepath.Join(standIn, "builder")
+			script := "#!/bin/sh\n" +
+				"printf '%s\\n' \"$1\" >> '" + log + "'\n" +
+				"for last; do :; done\n" +
+				"[ \"$1\" = build ] || exit 0\n" +
+				"if [ \"$(grep -c '^build$' '" + log + "')\" -le " + strconv.Itoa(tt.failures) + " ]; then\n" +
+				"  echo half > \"$last\"\n" +
+				"  echo \"osbuild.host.RemoteError: ValueError: Unknown pipeline '587b'\" >&2\n" +
+				"  exit 1\n" +
+				"fi\n" +
+				"echo image > \"$last\"\n"
+			if err := os.WriteFile(builder, []byte(script), 0o755); err != nil {
+				t.Fatalf("write builder stand-in: %v", err)
+			}
+
+			stdout, stderr, exit := runDevkit(t, dir, devkitEnv(toolPath(podmanDir), "DEVKIT_BUILDER="+builder),
+				"image", "--device-type", "demo-a")
+			if exit != tt.wantExit {
+				t.Errorf("exit = %d, want %d; stderr: %s", exit, tt.wantExit, stderr)
+			}
+			builds := 0
+			for _, call := range logged(t, log) {
+				if call == "build" {
+					builds++
+				}
+			}
+			if builds != tt.wantBuilds {
+				t.Errorf("the builder was asked to build %d times, want %d", builds, tt.wantBuilds)
+			}
+			if !strings.Contains(stderr, "Unknown pipeline") {
+				t.Errorf("stderr does not hold the builder's own failure:\n%s", stderr)
+			}
+			if tt.wantExit == 0 {
+				if got, want := lastLine(stdout), imagePath("demo-a"); got != want {
+					t.Errorf("the last line of stdout = %q, want %q", got, want)
+				}
+				image, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(imagePath("demo-a"))))
+				if err != nil || string(image) != "image\n" {
+					t.Errorf("the image is %q (%v), want the one the second build wrote", image, err)
+				}
+				return
+			}
+			if !strings.HasPrefix(lastLine(stderr), "devkit: build-failed: ") {
+				t.Errorf("stderr does not end with a line `devkit: build-failed: ...`:\n%s", stderr)
+			}
+			if files := imagesOf(t, dir, "demo-a"); len(files) != 0 {
+				t.Errorf("images/ still holds %q of the device type whose build failed", files)
+			}
+		})
+	}
+}
+
 func TestImageRefusesADeviceTypeThatIsNotAName(t *testing.T) {
 	long := strings.Repeat("a", 63)
 	tests := []struct {
@@ -562,6 +648,71 @@ func TestImageRefusesADeviceTypeThatIsNotAName(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(dir, "device", "build")); err == nil {
 				t.Error("device/build was written")
+			}
+		})
+	}
+}
+
+func TestImagesOfTwoDeviceTypesBuiltAtOnceEachHoldTheirOwnType(t *testing.T) {
+	needsABuildThatCanRun(t)
+	dir := workDir(t)
+	podmanDir, _ := standInPodman(t, podman{})
+	builder, _ := standInBuilder(t, false)
+
+	// The builder stand-in takes its time before a build, as the real one
+	// does, and notes for each image what the device-type file holds when its
+	// build runs: the manifest takes the file from there.
+	seen := t.TempDir()
+	wrapper := filepath.Join(t.TempDir(), "builder")
+	script := "#!/bin/sh\n" +
+		"for last; do :; done\n" +
+		"if [ \"$1\" = build-builder ]; then sleep 0.2; fi\n" +
+		"if [ \"$1\" = build ]; then cp device/build/device-type '" + seen + "'/\"$(basename \"$last\")\"; fi\n" +
+		"exec '" + builder + "' \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatalf("write builder wrapper: %v", err)
+	}
+	env := devkitEnv(toolPath(podmanDir), "DEVKIT_BUILDER="+wrapper)
+
+	types := []string{"demo-a", "demo-b"}
+	var builds []func() devkitRun
+	for _, deviceType := range types {
+		builds = append(builds, startDevkit(t, dir, env, "image", "--device-type", deviceType))
+	}
+	for i, deviceType := range types {
+		if build := builds[i](); build.exit != 0 {
+			t.Fatalf("devkit image --device-type %s exit = %d, want 0; stderr: %s", deviceType, build.exit, build.stderr)
+		}
+		b, err := os.ReadFile(filepath.Join(seen, filepath.Base(imagePath(deviceType))))
+		if err != nil {
+			t.Fatalf("the build of %s saw no device/build/device-type: %v", deviceType, err)
+		}
+		if string(b) != deviceType+"\n" {
+			t.Errorf("the build of %s ran with device/build/device-type = %q, want the one line %q", deviceType, b, deviceType+"\n")
+		}
+	}
+}
+
+func TestDevkitRefusesACommandItDoesNotHave(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		args      []string
+		wantNamed string
+	}{
+		{name: "an unknown command", args: []string{"imge", "--device-type", "demo-a"}, wantNamed: `"imge"`},
+		{name: "an unknown command of vm", args: []string{"vm", "start"}, wantNamed: `"vm start"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			stdout, stderr, exit := runDevkit(t, workDir(t), devkitEnv(toolPath(t.TempDir())), tt.args...)
+			if exit != 2 {
+				t.Errorf("exit = %d, want 2; stderr: %s", exit, stderr)
+			}
+			first, _, _ := strings.Cut(stderr, "\n")
+			if !strings.HasPrefix(first, "devkit: unknown-command: ") || !strings.Contains(first, tt.wantNamed) {
+				t.Errorf("stderr does not start with a line `devkit: unknown-command: ...` that names %s:\n%s", tt.wantNamed, stderr)
+			}
+			if stdout != "" {
+				t.Errorf("stdout = %q, want nothing", stdout)
 			}
 		})
 	}

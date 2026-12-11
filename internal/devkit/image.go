@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 )
 
 // What a build reads and writes, relative to the directory devkit runs in,
@@ -26,6 +27,9 @@ const (
 	// buildDir is where the manifest finds what it takes from the build:
 	// the host's two programs and the device type.
 	buildDir = "device/build"
+	// buildLock is the file under buildDir that a build holds locked from
+	// its first step to its last: buildDir is one for every device type.
+	buildLock = "lock"
 	// imagesDir is where the device images are written.
 	imagesDir = "images"
 )
@@ -78,7 +82,8 @@ func ImagePath(deviceType, arch string) string {
 // and returns its path, images/<type>-<arch>.qcow2. It refuses, before
 // anything runs, a device type that is not a name and a place the build
 // cannot run in; a build that fails leaves no image of that device type
-// behind, an earlier build's included.
+// behind, an earlier build's included. It waits for a build that runs in the
+// same directory: see lockBuild.
 func Image(opts ImageOptions) (string, error) {
 	if err := CheckDeviceType(opts.DeviceType); err != nil {
 		return "", err
@@ -95,6 +100,12 @@ func Image(opts ImageOptions) (string, error) {
 		return "", failure("unsupported-architecture", "no device image is built on %s, only on arm64 and amd64", runtime.GOARCH)
 	}
 
+	unlock, err := lockBuild()
+	if err != nil {
+		return "", failure("build-failed", "%v", err)
+	}
+	defer unlock()
+
 	b := build{deviceType: opts.DeviceType, podman: podman, out: opts.Stderr}
 	image := ImagePath(opts.DeviceType, arch)
 	err = b.run(ContainerImage(opts.DeviceType), image, "device.type="+opts.DeviceType)
@@ -105,6 +116,28 @@ func Image(opts ImageOptions) (string, error) {
 		return "", failure("build-failed", "%v", err)
 	}
 	return image, nil
+}
+
+// lockBuild takes the lock of buildDir, waiting for the build that holds it,
+// and returns what gives it up. One build at a time uses buildDir: it holds
+// the device type and the host's programs of the build that wrote them last,
+// and the builder reads them long after, so that of two builds at once one
+// would make its image with the other's.
+func lockBuild() (unlock func(), err error) {
+	if err := os.MkdirAll(buildDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create %s: %v", buildDir, err)
+	}
+	path := filepath.Join(buildDir, buildLock)
+	lock, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open the build's lock: %v", err)
+	}
+	if err := flock(lock, syscall.LOCK_EX); err != nil {
+		_ = lock.Close() // Nothing was written to it.
+		return nil, fmt.Errorf("lock %s: %v", path, err)
+	}
+	// Closing the file gives the lock up; nothing was written to it.
+	return func() { _ = lock.Close() }, nil
 }
 
 // buildablePodman returns the path of Podman, and refuses a place the image
@@ -226,6 +259,44 @@ func (b *build) exec(env []string, name string, args ...string) error {
 	return nil
 }
 
+// lostPipeline is what the builder's osbuild prints when a build needs a
+// pipeline its cache no longer holds. It happens at the first build after a
+// file of the image changed, and the build that follows it passes.
+const lostPipeline = "Unknown pipeline"
+
+// execOnceMore runs the tool as exec does, and once more when it failed and
+// the end of what it printed holds sign. Any other failure, and a second one,
+// is the tool's failure.
+func (b *build) execOnceMore(sign string, env []string, name string, args ...string) error {
+	out := b.out
+	seen := &tail{keep: 8192}
+	b.out = io.MultiWriter(out, seen)
+	defer func() { b.out = out }()
+
+	err := b.exec(env, name, args...)
+	if err == nil || !strings.Contains(seen.String(), sign) {
+		return err
+	}
+	fmt.Fprintf(out, "devkit: %s failed with %q, which a second run gets past: running it once more\n", filepath.Base(name), sign)
+	return b.exec(env, name, args...)
+}
+
+// tail keeps the last keep bytes written to it.
+type tail struct {
+	keep int
+	buf  []byte
+}
+
+func (t *tail) Write(p []byte) (int, error) {
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > t.keep {
+		t.buf = t.buf[len(t.buf)-t.keep:]
+	}
+	return len(p), nil
+}
+
+func (t *tail) String() string { return string(t.buf) }
+
 // buildPrograms builds the four device programs for Linux on the build's
 // architecture, leaves ticker and the QM agent as images in Podman's storage
 // and the host's two programs under buildDir.
@@ -247,7 +318,12 @@ func (b *build) buildPrograms() error {
 		return fmt.Errorf("podman create %s: %s", hostProgramsImage, firstLine(stderr, fmt.Sprint(err)))
 	}
 	defer func() {
-		_, _, _ = output(b.podman, "rm", "--force", id)
+		// The container was never started and holds nothing of the build:
+		// one that stays costs storage, so it is named and the build goes on.
+		if _, stderr, err := output(b.podman, "rm", "--force", id); err != nil {
+			fmt.Fprintf(b.out, "devkit: the container %s, made of %s, was not removed (%s): remove it with `podman rm %s`\n",
+				id, hostProgramsImage, firstLine(stderr, err.Error()), id)
+		}
 	}()
 	for _, program := range hostPrograms {
 		dest := filepath.Join(buildDir, program)
@@ -280,7 +356,7 @@ func (b *build) buildImage(container, disk string) error {
 		env = append(env, storageEnv+"="+root)
 	}
 	if disk == "" {
-		return b.exec(env, builder, "build", "--target", "qemu", manifestPath, container)
+		return b.execOnceMore(lostPipeline, env, builder, "build", "--target", "qemu", manifestPath, container)
 	}
 	if err := os.MkdirAll(filepath.Dir(disk), 0o755); err != nil {
 		return fmt.Errorf("create %s: %v", filepath.Dir(disk), err)
@@ -288,7 +364,8 @@ func (b *build) buildImage(container, disk string) error {
 	if err := b.exec(env, builder, "build-builder", "--if-needed"); err != nil {
 		return err
 	}
-	if err := b.exec(env, builder, "build", "--target", "qemu", manifestPath, container, disk); err != nil {
+	args := []string{"build", "--target", "qemu", manifestPath, container, disk}
+	if err := b.execOnceMore(lostPipeline, env, builder, args...); err != nil {
 		return err
 	}
 	if _, err := os.Stat(disk); err != nil {

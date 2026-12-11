@@ -173,8 +173,9 @@ func TestBuildBuildsTheGoProgramsAndTheRustWorkspace(t *testing.T) {
 }
 
 // deviceChecks is the command of `make e2e-device` that builds a device image
-// and boots devices from it.
-const deviceChecks = "go test ./test/e2e/ -count=1 -v -timeout 60m"
+// and boots devices from it. Its timeout is longer than the 90 minutes the
+// check gives a first build of the image.
+const deviceChecks = "go test ./test/e2e/ -count=1 -v -timeout 120m"
 
 func TestDeviceChecksRunOnlyWhenAskedForWithADeviceType(t *testing.T) {
 	env := testutil.MakeEnv(append(deviceSettings, makeSettings...))
@@ -186,12 +187,12 @@ func TestDeviceChecksRunOnlyWhenAskedForWithADeviceType(t *testing.T) {
 		}
 		run := -1
 		for _, line := range strings.Split(out, "\n") {
-			if strings.Contains(line, deviceChecks) && strings.Contains(line, "FLEETD_E2E_DEVICE_TYPE=demo-a") {
+			if strings.Contains(line, deviceChecks) && strings.Contains(line, `FLEETD_E2E_DEVICE_TYPE="demo-a"`) {
 				run = strings.Index(out, line)
 			}
 		}
 		if run < 0 {
-			t.Fatalf("make -n e2e-device does not run `FLEETD_E2E_DEVICE_TYPE=demo-a %s`:\n%s", deviceChecks, out)
+			t.Fatalf("make -n e2e-device does not run `FLEETD_E2E_DEVICE_TYPE=\"demo-a\" %s`:\n%s", deviceChecks, out)
 		}
 		for _, built := range []string{"-o bin/fleetd ./cmd/fleetd", "-o bin/fleetctl ./cmd/fleetctl", "-o bin/devkit ./cmd/devkit"} {
 			if at := strings.Index(out, built); at < 0 || at > run {
@@ -218,7 +219,7 @@ func TestDeviceChecksRunOnlyWhenAskedForWithADeviceType(t *testing.T) {
 		if exit != 0 {
 			t.Fatalf("make -n check: exit %d: %s", exit, stderr)
 		}
-		for _, name := range []string{"FLEETD_E2E_DEVICE_TYPE", "e2e-device", "-timeout 60m", "devkit"} {
+		for _, name := range []string{"FLEETD_E2E_DEVICE_TYPE", "e2e-device", "-timeout 120m", "devkit"} {
 			if strings.Contains(out, name) {
 				t.Errorf("make -n check names `%s`:\n%s", name, out)
 			}

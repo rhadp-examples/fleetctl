@@ -57,7 +57,9 @@ var digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 // already holds and returns them with the digests the registry reported. It
 // refuses, before anything runs, a device type that is not a name, a missing
 // version or namespace, and a place the build cannot run in. It builds both
-// images before it pushes either, and returns no image when a push fails.
+// images before it pushes either, and returns no image when a push fails. It
+// waits for a build that runs in the same directory, as Image does, and holds
+// the build's lock until both images are pushed.
 func DeviceImages(opts DeviceImagesOptions) (*ReleaseImages, error) {
 	if err := CheckDeviceType(opts.DeviceType); err != nil {
 		return nil, err
@@ -86,6 +88,12 @@ func DeviceImages(opts DeviceImagesOptions) (*ReleaseImages, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	unlock, err := lockBuild()
+	if err != nil {
+		return nil, failure("build-failed", "%v", err)
+	}
+	defer unlock()
 
 	base := opts.Registry + "/" + opts.Namespace + "/"
 	osRepository, tickerRepository := base+opts.DeviceType+"-os", base+"ticker"
@@ -126,8 +134,12 @@ func (b *build) push(image string) (string, error) {
 	if err != nil {
 		return "", failure("push-failed", "create the digest file of %s: %v", image, err)
 	}
-	file.Close()
+	// Podman writes the file by its name; a file left behind holds a digest
+	// and nothing else, so its removal is not worth a failure.
 	defer os.Remove(file.Name())
+	if err := file.Close(); err != nil {
+		return "", failure("push-failed", "create the digest file of %s: %v", image, err)
+	}
 
 	if err := b.exec(nil, b.podman, "push", "--digestfile", file.Name(), image); err != nil {
 		return "", failure("push-refused",

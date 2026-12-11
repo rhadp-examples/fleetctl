@@ -36,7 +36,8 @@ commands:
   vm list [--vm-dir <dir>]     print the devices as a JSON array: index, did, state, ssh_port and log of each
   vm down [--vm-dir <dir>] [--term-seconds <n>]
                                stop every device, with SIGKILL for one that has not ended n seconds (default 10) after
-                               SIGTERM, and delete the devices' files
+                               SIGTERM, and delete the devices' files; a directory without devices is left as it is,
+                               unless it holds nothing
 `
 
 func main() {
@@ -60,9 +61,20 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, usage)
 		return 0
 	default:
-		fmt.Fprintf(stderr, "devkit: unknown command %q\n\n%s", args[0], usage)
-		return devkit.ExitUsage
+		return unknown(args[0], stderr)
 	}
+}
+
+// unknown names a command devkit does not have in devkit's one line, lists
+// the commands it has after it, and returns the exit code of the mistake.
+func unknown(command string, stderr io.Writer) int {
+	code := fail(stderr, &devkit.Error{
+		Type:    "unknown-command",
+		Message: fmt.Sprintf("%q is no command of devkit", command),
+		Code:    devkit.ExitUsage,
+	})
+	fmt.Fprintf(stderr, "\n%s", usage)
+	return code
 }
 
 // image builds the device image of a device type and prints its path as the
@@ -80,7 +92,15 @@ func image(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, err)
 	}
-	fmt.Fprintln(stdout, path)
+	// The path is what the caller takes from the build: an image whose path
+	// could not be printed is a failure, though the image is there.
+	if _, err := fmt.Fprintln(stdout, path); err != nil {
+		return fail(stderr, &devkit.Error{
+			Type:    "print-failed",
+			Message: fmt.Sprintf("the image %s is built, but its path could not be printed: %v", path, err),
+			Code:    devkit.ExitFailure,
+		})
+	}
 	return 0
 }
 
@@ -125,8 +145,7 @@ func vm(args []string, stdout, stderr io.Writer) int {
 	case "down":
 		return vmDown(args[1:], stderr)
 	default:
-		fmt.Fprintf(stderr, "devkit: unknown command %q\n\n%s", "vm "+args[0], usage)
-		return devkit.ExitUsage
+		return unknown("vm "+args[0], stderr)
 	}
 }
 
@@ -179,8 +198,9 @@ func vmList(args []string, stdout, stderr io.Writer) int {
 	return printDevices(devices, stdout, stderr)
 }
 
-// vmDown stops every device of the vm directory and deletes the directory.
-// It prints nothing.
+// vmDown stops every device of the vm directory and deletes the directory;
+// one that holds no device it leaves, unless it holds nothing. It prints
+// nothing.
 func vmDown(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("vm down", flag.ContinueOnError)
 	fs.SetOutput(stderr)

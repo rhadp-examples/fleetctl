@@ -35,6 +35,9 @@ const (
 	// deviceBootTimeout is how long two devices have, after `make vm-up`
 	// returned, to boot and to show what the checks look for.
 	deviceBootTimeout = 180 * time.Second
+	// hostStatusTimeout is how long the QM agent of a booted device has to
+	// log the host agent's answer.
+	hostStatusTimeout = 60 * time.Second
 	// deviceMakeTimeout bounds one run of a vm- target or of fleetd local.
 	deviceMakeTimeout = 5 * time.Minute
 	// deviceCommandTimeout bounds one command run on a device over SSH.
@@ -141,74 +144,10 @@ func TestOperatorBuildsTheImageAndStartsTwoDevicesThatBootWithTheirSeed(t *testi
 	}
 	env := testutil.MakeEnv(deviceMakeSettings)
 
-	// The image.
-	stdout, stderr, exit := testutil.RunMake(t, env, imageBuildTimeout, "image", "DEVICE_TYPE="+deviceType)
-	if exit != 0 {
-		t.Fatalf("make image: exit %d; the end of stderr:\n%s", exit, lastLines(stderr, 40))
-	}
-	out := strings.Split(strings.TrimSpace(stdout), "\n")
-	image := out[len(out)-1]
-	if !strings.HasPrefix(image, "images/"+deviceType+"-") || !strings.HasSuffix(image, ".qcow2") {
-		t.Fatalf("make image's last line is %q, want images/%s-<arch>.qcow2", image, deviceType)
-	}
-	if _, err := os.Stat(filepath.Join(root, image)); err != nil {
-		t.Fatalf("make image left no %s: %v", image, err)
-	}
-
-	// The local fleet service, in a state directory of its own and on its
-	// default ports, which is where a device looks for it.
-	stateDir := t.TempDir()
-	t.Cleanup(func() {
-		_, stderr, exit := testutil.Run(t, fleetd, env, nil, deviceMakeTimeout, "local", "down", "--state-dir", stateDir)
-		if exit != 0 {
-			t.Errorf("fleetd local down: exit %d: %s", exit, stderr)
-		}
-	})
-	_, stderr, exit = testutil.Run(t, fleetd, append(env, "ADMIN_EMAIL=admin@example.com"), nil, deviceMakeTimeout,
-		"local", "up", "--state-dir", stateDir)
-	if exit != 0 {
-		t.Fatalf("fleetd local up: exit %d: %s", exit, stderr)
-	}
-	token, err := os.ReadFile(filepath.Join(stateDir, "admin-token"))
-	if err != nil {
-		t.Fatalf("read the admin token: %v", err)
-	}
-
-	// Two devices.
-	var groups []int
-	t.Cleanup(func() {
-		_, stderr, exit := testutil.RunMake(t, env, deviceMakeTimeout, "vm-down")
-		if exit != 0 {
-			t.Errorf("make vm-down: exit %d: %s", exit, stderr)
-		}
-		if _, err := os.Stat(vmDir); err == nil {
-			t.Errorf("%s exists after make vm-down", vmDir)
-		}
-		for _, pgid := range groups {
-			if groupAlive(pgid) {
-				t.Errorf("a process of the device started as process group %d is left after make vm-down", pgid)
-			}
-		}
-	})
+	buildDeviceImage(t, env, root, deviceType)
+	stateDir, token := startFleetService(t, env, fleetd)
 	// The credential is the admin's; devkit names the endpoint and the CA.
-	upEnv := append(env, "FLEETCTL_API_KEY="+strings.TrimSpace(string(token)))
-	stdout, stderr, exit = testutil.RunMake(t, upEnv, deviceMakeTimeout,
-		"vm-up", "N=2", "DEVICE_TYPE="+deviceType, "STATE_DIR="+stateDir)
-	if exit != 0 {
-		t.Fatalf("make vm-up: exit %d: %s", exit, stderr)
-	}
-	started := time.Now()
-	for i := 1; i <= 2; i++ {
-		raw, err := os.ReadFile(filepath.Join(vmDir, strconv.Itoa(i), "pid"))
-		if err != nil {
-			t.Fatalf("device %d has no recorded process: %v", i, err)
-		}
-		pgid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-		if err != nil {
-			t.Fatalf("device %d's recorded process id %q: %v", i, raw, err)
-		}
-		groups = append(groups, pgid)
-	}
+	started := startTwoDevices(t, append(env, "FLEETCTL_API_KEY="+token), vmDir, deviceType, stateDir)
 
 	// Within the boot time: both run, each names a machine id of its own on
 	// its console, and each holds its seed where the host and QM read it.
@@ -231,12 +170,153 @@ func TestOperatorBuildsTheImageAndStartsTwoDevicesThatBootWithTheirSeed(t *testi
 	t.Logf("two devices booted with their seed %s after make vm-up returned", time.Since(started).Round(time.Second))
 
 	for _, d := range devices {
-		// The QM agent reached the host agent over the shared socket and
-		// logged the device's id.
-		journal, ok, err := onDevice(d.SSHPort, "qmc exec -- journalctl -b --no-pager -o cat | grep host-status | tail -n 3")
-		if err != nil || !ok || !strings.Contains(journal, *d.DID) {
-			t.Errorf("device %d: QM's journal holds no host-status line with the DID %s (error %v):\n%s", d.Index, *d.DID, err, journal)
+		checkSeedToken(t, vmDir, d)
+		checkHostStatus(t, d)
+	}
+}
+
+// buildDeviceImage runs `make image` for deviceType and asserts that it
+// names, as its last line, the image it left under root.
+func buildDeviceImage(t *testing.T, env []string, root, deviceType string) {
+	t.Helper()
+	stdout, stderr, exit := testutil.RunMake(t, env, imageBuildTimeout, "image", "DEVICE_TYPE="+deviceType)
+	if exit != 0 {
+		t.Fatalf("make image: exit %d; the end of stderr:\n%s", exit, lastLines(stderr, 40))
+	}
+	out := strings.Split(strings.TrimSpace(stdout), "\n")
+	image := out[len(out)-1]
+	if !strings.HasPrefix(image, "images/"+deviceType+"-") || !strings.HasSuffix(image, ".qcow2") {
+		t.Fatalf("make image's last line is %q, want images/%s-<arch>.qcow2", image, deviceType)
+	}
+	if _, err := os.Stat(filepath.Join(root, image)); err != nil {
+		t.Fatalf("make image left no %s: %v", image, err)
+	}
+}
+
+// startFleetService starts the local fleet service in a state directory of
+// its own and on its default ports, which is where a device looks for it,
+// and returns the directory and the admin's token. The service stops when
+// the test ends.
+func startFleetService(t *testing.T, env []string, fleetd string) (stateDir, token string) {
+	t.Helper()
+	stateDir = t.TempDir()
+	t.Cleanup(func() {
+		_, stderr, exit := testutil.Run(t, fleetd, env, nil, deviceMakeTimeout, "local", "down", "--state-dir", stateDir)
+		if exit != 0 {
+			t.Errorf("fleetd local down: exit %d: %s", exit, stderr)
 		}
+	})
+	_, stderr, exit := testutil.Run(t, fleetd, append(env, "ADMIN_EMAIL=admin@example.com"), nil, deviceMakeTimeout,
+		"local", "up", "--state-dir", stateDir)
+	if exit != 0 {
+		t.Fatalf("fleetd local up: exit %d: %s", exit, stderr)
+	}
+	raw, err := os.ReadFile(filepath.Join(stateDir, "admin-token"))
+	if err != nil {
+		t.Fatalf("read the admin token: %v", err)
+	}
+	return stateDir, strings.TrimSpace(string(raw))
+}
+
+// startTwoDevices runs `make vm-up` for two devices of deviceType against
+// the fleet service of stateDir, in env, which holds the credential, and
+// returns when it returned. When the test ends, `make vm-down` stops the
+// devices, and must leave neither vmDir nor a process of a device's group.
+func startTwoDevices(t *testing.T, env []string, vmDir, deviceType, stateDir string) (started time.Time) {
+	t.Helper()
+	var groups []int
+	t.Cleanup(func() {
+		_, stderr, exit := testutil.RunMake(t, env, deviceMakeTimeout, "vm-down")
+		if exit != 0 {
+			t.Errorf("make vm-down: exit %d: %s", exit, stderr)
+		}
+		if _, err := os.Stat(vmDir); err == nil {
+			t.Errorf("%s exists after make vm-down", vmDir)
+		}
+		for _, pgid := range groups {
+			if groupAlive(pgid) {
+				t.Errorf("a process of the device started as process group %d is left after make vm-down", pgid)
+			}
+		}
+	})
+	_, stderr, exit := testutil.RunMake(t, env, deviceMakeTimeout,
+		"vm-up", "N=2", "DEVICE_TYPE="+deviceType, "STATE_DIR="+stateDir)
+	if exit != 0 {
+		t.Fatalf("make vm-up: exit %d: %s", exit, stderr)
+	}
+	started = time.Now()
+	for i := 1; i <= 2; i++ {
+		raw, err := os.ReadFile(filepath.Join(vmDir, strconv.Itoa(i), "pid"))
+		if err != nil {
+			t.Fatalf("device %d has no recorded process: %v", i, err)
+		}
+		pgid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if err != nil {
+			t.Fatalf("device %d's recorded process id %q: %v", i, raw, err)
+		}
+		groups = append(groups, pgid)
+	}
+	return started
+}
+
+// checkSeedToken asserts that the device d holds the enrollment token it was
+// started with, the one under vmDir, readable by root alone, and that QM
+// reads the seed's three files and cannot write to the seed.
+func checkSeedToken(t *testing.T, vmDir string, d listedDevice) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(vmDir, strconv.Itoa(d.Index), "seed", "token"))
+	if err != nil {
+		t.Errorf("device %d: the token it was started with: %v", d.Index, err)
+		return
+	}
+	want := strings.TrimSpace(string(raw))
+
+	// The token itself is in no message: it admits an enrollment.
+	got, ok, err := onDevice(d.SSHPort, "cat /var/lib/fleet/seed/token")
+	if err != nil || !ok || strings.TrimSpace(got) != want {
+		t.Errorf("device %d: /var/lib/fleet/seed/token is not the token of %s/%d/seed/token (read %d bytes, exit 0: %t, error %v)",
+			d.Index, vmDir, d.Index, len(got), ok, err)
+	}
+	mode, ok, err := onDevice(d.SSHPort, "stat -c %a /var/lib/fleet/seed/token")
+	if err != nil || !ok || strings.TrimSpace(mode) != "600" {
+		t.Errorf("device %d: /var/lib/fleet/seed/token has the mode %q (error %v), want 600", d.Index, strings.TrimSpace(mode), err)
+	}
+
+	seen, ok, err := onDevice(d.SSHPort, "qmc exec -- cat /etc/fleet/seed/endpoint /etc/fleet/seed/ca.crt /etc/fleet/seed/token")
+	if err != nil || !ok || !strings.HasSuffix(strings.TrimSpace(seen), want) {
+		t.Errorf("device %d: QM does not read endpoint, ca.crt and the token under /etc/fleet/seed (read %d bytes, exit 0: %t, error %v)",
+			d.Index, len(seen), ok, err)
+	}
+	out, ok, err := onDevice(d.SSHPort, "qmc exec -- touch /etc/fleet/seed/x")
+	if err != nil {
+		t.Errorf("device %d: touch /etc/fleet/seed/x in QM could not be run: %v", d.Index, err)
+	} else if ok {
+		t.Errorf("device %d: QM can write to /etc/fleet/seed: touch /etc/fleet/seed/x exited 0: %s", d.Index, out)
+	}
+	if files, ok, err := onDevice(d.SSHPort, "ls -A /var/lib/fleet/seed"); err != nil || !ok || contains(strings.Fields(files), "x") {
+		t.Errorf("device %d: /var/lib/fleet/seed holds %q after QM's touch (error %v), want it without x", d.Index, strings.Fields(files), err)
+	}
+}
+
+// checkHostStatus asserts that the QM agent of the device d reached the host
+// agent over the shared socket and logged the device's id. The agent asks
+// when it starts and again every 10 s, so the line may come after the device
+// shows its seed: the journal is read until it holds the line, at most for
+// hostStatusTimeout.
+func checkHostStatus(t *testing.T, d listedDevice) {
+	t.Helper()
+	deadline := time.Now().Add(hostStatusTimeout)
+	for {
+		journal, ok, err := onDevice(d.SSHPort, "qmc exec -- journalctl -b --no-pager -o cat | grep host-status | tail -n 3")
+		if err == nil && ok && strings.Contains(journal, *d.DID) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("device %d: %s after it showed its seed, QM's journal holds no host-status line with the DID %s (error %v):\n%s",
+				d.Index, hostStatusTimeout, *d.DID, err, journal)
+			return
+		}
+		time.Sleep(5 * time.Second)
 	}
 }
 
