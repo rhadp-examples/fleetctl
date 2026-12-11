@@ -39,12 +39,28 @@ func failure(typ, format string, args ...any) *Error {
 // service's packages.
 var deviceTypePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 
-// CheckDeviceType refuses a device type that is not a name of the catalog.
+// imageNamePattern is the rule of one part of a container image's name:
+// letters and digits, separated by one ".", one or two "_", or any number
+// of "-". A device type is part of the names of its container images
+// (ContainerImage, and <type>-os in a release), so devkit builds only a
+// device type that is such a part.
+var imageNamePattern = regexp.MustCompile(`^[a-z0-9]+(?:(?:\.|__?|-+)[a-z0-9]+)*$`)
+
+// CheckDeviceType refuses a device type that is not a name of the catalog,
+// and one that the name of a container image cannot hold.
 func CheckDeviceType(deviceType string) error {
 	if !deviceTypePattern.MatchString(deviceType) {
 		return &Error{
 			Type: "invalid-device-type",
 			Message: fmt.Sprintf(`%q is not 1 to 63 characters of a-z, 0-9, ".", "_" and "-", starting with a letter or a digit`,
+				deviceType),
+			Code: ExitUsage,
+		}
+	}
+	if !imageNamePattern.MatchString(deviceType) {
+		return &Error{
+			Type: "invalid-device-type",
+			Message: fmt.Sprintf(`%q cannot be part of the name of a container image: it must end with a letter or a digit, and separate letters and digits by one ".", one or two "_", or "-"`,
 				deviceType),
 			Code: ExitUsage,
 		}
