@@ -151,28 +151,66 @@ func (s *Store) CreateDeviceType(ctx context.Context, dt DeviceType) (DeviceType
 	return dt, nil
 }
 
-// DeviceType returns the device type name, or ErrUnknownDeviceType.
-func (s *Store) DeviceType(ctx context.Context, name string) (DeviceType, error) {
+// rowScanner is a row of a query, one of *sql.Row and *sql.Rows.
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+// deviceTypeColumns are the columns scanDeviceType reads, in its order.
+const deviceTypeColumns = `name, os_image_repository, architecture, default_release, created_ns`
+
+// scanDeviceType reads a device type from row, whose columns are
+// deviceTypeColumns.
+func scanDeviceType(row rowScanner) (DeviceType, error) {
 	var (
 		dt         DeviceType
 		defaultRel sql.NullString
 		createdNS  int64
 	)
-	err := s.db.SqlDB.QueryRowContext(ctx,
-		`SELECT name, os_image_repository, architecture, default_release, created_ns
-		 FROM device_types WHERE name = ?`, name).
-		Scan(&dt.Name, &dt.OSImageRepository, &dt.Architecture, &defaultRel, &createdNS)
-	if errors.Is(err, sql.ErrNoRows) {
-		return DeviceType{}, ErrUnknownDeviceType
-	}
-	if err != nil {
-		return DeviceType{}, fmt.Errorf("reading device type %q: %w", name, err)
+	if err := row.Scan(&dt.Name, &dt.OSImageRepository, &dt.Architecture, &defaultRel, &createdNS); err != nil {
+		return DeviceType{}, err
 	}
 	if defaultRel.Valid {
 		dt.DefaultRelease = &defaultRel.String
 	}
 	dt.CreatedAt = time.Unix(0, createdNS).UTC()
 	return dt, nil
+}
+
+// DeviceType returns the device type name, or ErrUnknownDeviceType.
+func (s *Store) DeviceType(ctx context.Context, name string) (DeviceType, error) {
+	dt, err := scanDeviceType(s.db.SqlDB.QueryRowContext(ctx,
+		`SELECT `+deviceTypeColumns+` FROM device_types WHERE name = ?`, name))
+	if errors.Is(err, sql.ErrNoRows) {
+		return DeviceType{}, ErrUnknownDeviceType
+	}
+	if err != nil {
+		return DeviceType{}, fmt.Errorf("reading device type %q: %w", name, err)
+	}
+	return dt, nil
+}
+
+// ListDeviceTypes returns at most limit device types whose names come after
+// after, in the order of their names; an empty after starts at the first.
+func (s *Store) ListDeviceTypes(ctx context.Context, after string, limit int) ([]DeviceType, error) {
+	rows, err := s.db.SqlDB.QueryContext(ctx,
+		`SELECT `+deviceTypeColumns+` FROM device_types WHERE name > ? ORDER BY name LIMIT ?`, after, limit)
+	if err != nil {
+		return nil, fmt.Errorf("listing device types: %w", err)
+	}
+	defer rows.Close()
+	dts := []DeviceType{}
+	for rows.Next() {
+		dt, err := scanDeviceType(rows)
+		if err != nil {
+			return nil, fmt.Errorf("reading device type: %w", err)
+		}
+		dts = append(dts, dt)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("listing device types: %w", err)
+	}
+	return dts, nil
 }
 
 // SetDefaultRelease makes release the default release of the device type
@@ -291,27 +329,67 @@ func (s *Store) CreateRelease(ctx context.Context, r Release) (Release, error) {
 	return r, nil
 }
 
-// Release returns the release name, or ErrUnknownRelease.
-func (s *Store) Release(ctx context.Context, name string) (Release, error) {
+// releaseColumns are the columns scanRelease reads, in its order.
+const releaseColumns = `name, device_type, os_image_digest, apps, created_ns`
+
+// scanRelease reads a release from row, whose columns are releaseColumns.
+func scanRelease(row rowScanner) (Release, error) {
 	var (
 		r         Release
 		apps      string
 		createdNS int64
 	)
-	err := s.db.SqlDB.QueryRowContext(ctx,
-		`SELECT name, device_type, os_image_digest, apps, created_ns FROM releases WHERE name = ?`, name).
-		Scan(&r.Name, &r.DeviceType, &r.OSImageDigest, &apps, &createdNS)
+	if err := row.Scan(&r.Name, &r.DeviceType, &r.OSImageDigest, &apps, &createdNS); err != nil {
+		return Release{}, err
+	}
+	if err := json.Unmarshal([]byte(apps), &r.Apps); err != nil {
+		return Release{}, fmt.Errorf("decoding the apps of release %q: %w", r.Name, err)
+	}
+	r.CreatedAt = time.Unix(0, createdNS).UTC()
+	return r, nil
+}
+
+// Release returns the release name, or ErrUnknownRelease.
+func (s *Store) Release(ctx context.Context, name string) (Release, error) {
+	r, err := scanRelease(s.db.SqlDB.QueryRowContext(ctx,
+		`SELECT `+releaseColumns+` FROM releases WHERE name = ?`, name))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Release{}, ErrUnknownRelease
 	}
 	if err != nil {
 		return Release{}, fmt.Errorf("reading release %q: %w", name, err)
 	}
-	if err := json.Unmarshal([]byte(apps), &r.Apps); err != nil {
-		return Release{}, fmt.Errorf("decoding the apps of release %q: %w", name, err)
-	}
-	r.CreatedAt = time.Unix(0, createdNS).UTC()
 	return r, nil
+}
+
+// ListReleases returns at most limit releases whose names come after after,
+// in the order of their names; an empty after starts at the first. A
+// deviceType that is not empty keeps the releases of that device type alone,
+// and one that does not exist has none.
+func (s *Store) ListReleases(ctx context.Context, deviceType, after string, limit int) ([]Release, error) {
+	query := `SELECT ` + releaseColumns + ` FROM releases WHERE name > ? ORDER BY name LIMIT ?`
+	args := []any{after, limit}
+	if deviceType != "" {
+		query = `SELECT ` + releaseColumns + ` FROM releases WHERE device_type = ? AND name > ? ORDER BY name LIMIT ?`
+		args = []any{deviceType, after, limit}
+	}
+	rows, err := s.db.SqlDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("listing releases: %w", err)
+	}
+	defer rows.Close()
+	releases := []Release{}
+	for rows.Next() {
+		r, err := scanRelease(rows)
+		if err != nil {
+			return nil, fmt.Errorf("reading release: %w", err)
+		}
+		releases = append(releases, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("listing releases: %w", err)
+	}
+	return releases, nil
 }
 
 // DeleteRelease removes the release name. A release that does not exist is

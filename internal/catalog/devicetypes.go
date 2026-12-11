@@ -45,11 +45,13 @@ var namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 func Register(api *echo.Group, store *Store) {
 	h := &handlers{store: store}
 	api.POST("/device-types", h.createDeviceType)
+	api.GET("/device-types", h.listDeviceTypes)
 	api.GET("/device-types/:name", h.showDeviceType)
 	api.PATCH("/device-types/:name", h.setDeviceType)
 	api.DELETE("/device-types/:name", h.deleteDeviceType)
 	// A release is never changed, so it has no PUT or PATCH.
 	api.POST("/releases", h.createRelease)
+	api.GET("/releases", h.listReleases)
 	api.GET("/releases/:name", h.showRelease)
 	api.DELETE("/releases/:name", h.deleteRelease)
 }
@@ -100,6 +102,24 @@ func (h *handlers) createDeviceType(c echo.Context) error {
 	}
 	audit.Name(c, "device-type.create", deviceTypeResource(created.Name))
 	return c.JSON(http.StatusCreated, created)
+}
+
+// listDeviceTypes serves GET /device-types for credentials with
+// device_types:read: a page of the device types in the order of their names,
+// as limit and cursor ask.
+func (h *handlers) listDeviceTypes(c echo.Context) error {
+	if err := apikit.RequirePermission(c, "device_types", "read"); err != nil {
+		return err
+	}
+	q, err := ParseListQuery(c.QueryParams(), deviceTypeList)
+	if err != nil {
+		return invalidRequest(c, err)
+	}
+	dts, err := h.store.ListDeviceTypes(c.Request().Context(), q.After, q.Limit+1)
+	if err != nil {
+		return readFailed(c, err)
+	}
+	return c.JSON(http.StatusOK, NewPage(deviceTypeList, q, dts, func(dt DeviceType) string { return dt.Name }))
 }
 
 // showDeviceType serves GET /device-types/:name for credentials with

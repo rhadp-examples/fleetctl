@@ -115,6 +115,25 @@ func (h *handlers) createRelease(c echo.Context) error {
 	return c.JSON(http.StatusCreated, created)
 }
 
+// listReleases serves GET /releases for credentials with releases:read: a
+// page of the releases in the order of their names, as limit and cursor ask,
+// of the device type type names alone when it is given. A device type that
+// does not exist has no releases.
+func (h *handlers) listReleases(c echo.Context) error {
+	if err := apikit.RequirePermission(c, "releases", "read"); err != nil {
+		return err
+	}
+	q, err := ParseListQuery(c.QueryParams(), releaseList)
+	if err != nil {
+		return invalidRequest(c, err)
+	}
+	releases, err := h.store.ListReleases(c.Request().Context(), c.QueryParam("type"), q.After, q.Limit+1)
+	if err != nil {
+		return readFailed(c, err)
+	}
+	return c.JSON(http.StatusOK, NewPage(releaseList, q, releases, func(r Release) string { return r.Name }))
+}
+
 // showRelease serves GET /releases/:name for credentials with
 // releases:read.
 func (h *handlers) showRelease(c echo.Context) error {
