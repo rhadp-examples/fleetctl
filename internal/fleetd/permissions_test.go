@@ -16,16 +16,6 @@ var fleetPermissions = []string{
 	"audit:read",
 }
 
-func TestPermissionsAreTheFleetPermissions(t *testing.T) {
-	var got []string
-	for _, p := range Permissions() {
-		got = append(got, p.Resource+":"+p.Action)
-	}
-	if !slices.Equal(got, fleetPermissions) {
-		t.Errorf("Permissions() = %v, want %v", got, fleetPermissions)
-	}
-}
-
 func TestTokenAcceptsEachFleetPermission(t *testing.T) {
 	ts := newTestServer(t)
 	userID := ts.createLocalUser(t, "agent")

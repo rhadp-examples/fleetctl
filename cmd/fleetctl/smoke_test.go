@@ -12,13 +12,18 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"github.com/txsvc/apikit"
 	"github.com/txsvc/fleetctl/internal/audit"
 	"github.com/txsvc/fleetctl/internal/fleetd"
+	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
 // startFleetService runs the fleet service in this process on a fresh database
 // after its first start, with no identity provider configured, and returns its
-// URL and the admin token. It is stopped when the test ends.
+// URL and the admin token. It is stopped when the test ends. It sets
+// XDG_CONFIG_HOME, so the tests that use it do not run in parallel.
+// internal/fleetd's own tests start the service with helpers of their own:
+// they are in package fleetd, which cannot import a helper that imports it.
 func startFleetService(t *testing.T) (endpointURL, adminToken string, srv *fleetd.Server) {
 	t.Helper()
 	logrus.SetOutput(io.Discard)
@@ -76,7 +81,7 @@ func TestAdminGivesAnAgentATokenAndTheAuditLogShowsWhoDidWhat(t *testing.T) {
 		ID       string `json:"id"`
 		Provider string `json:"provider"`
 	}
-	decodeOneJSON(t, stdout, &user)
+	testutil.DecodeOneJSON(t, stdout, &user)
 	if user.ID == "" || user.Provider != "local" {
 		t.Fatalf("admin users create printed %s, want a user with provider local", stdout)
 	}
@@ -90,9 +95,18 @@ func TestAdminGivesAnAgentATokenAndTheAuditLogShowsWhoDidWhat(t *testing.T) {
 		Token   string `json:"token"`
 		TokenID string `json:"token_id"`
 	}
-	decodeOneJSON(t, stdout, &created)
+	testutil.DecodeOneJSON(t, stdout, &created)
 	if created.Token == "" {
 		t.Fatalf("admin tokens create printed no token: %s", stdout)
+	}
+	// The token is the agent's, and no later answer shows it again.
+	info, err := apikit.ValidateCredential(context.Background(), srv.DB(), created.Token)
+	if err != nil || info.CredentialType != "pat" || info.UserID != user.ID {
+		t.Errorf("the agent's token authenticates as %+v (%v), want a pat of user %s", info, err, user.ID)
+	}
+	status, answer := send(t, http.MethodGet, endpoint+"/api/v1/users/"+user.ID+"/tokens", adminToken, "")
+	if status != http.StatusOK || strings.Contains(string(answer), created.Token) {
+		t.Errorf("the token list answered %d and shows the plaintext token: %s", status, answer)
 	}
 
 	stdout, stderr, exit = runFleetctl(t, nil, append([]string{"audit", "list", "--resource", "users"}, as(created.Token)...)...)
@@ -109,7 +123,7 @@ func TestAdminGivesAnAgentATokenAndTheAuditLogShowsWhoDidWhat(t *testing.T) {
 			Resource string `json:"resource"`
 		} `json:"items"`
 	}
-	decodeOneJSON(t, stdout, &listed)
+	testutil.DecodeOneJSON(t, stdout, &listed)
 	if len(listed.Items) != 2 {
 		t.Fatalf("audit list printed %d entries, want 2: %s", len(listed.Items), stdout)
 	}
@@ -132,12 +146,12 @@ func TestAdminGivesAnAgentATokenAndTheAuditLogShowsWhoDidWhat(t *testing.T) {
 	// admin users create is apikit's command, unchanged: it prints apikit's
 	// envelope, code and message, and drops the error_type of the answer.
 	var refused errorEnvelope
-	decodeOneJSON(t, stdout, &refused)
+	testutil.DecodeOneJSON(t, stdout, &refused)
 	if refused.Error == nil || refused.Error.Code != http.StatusForbidden || refused.Error.Message != "forbidden" {
 		t.Errorf("admin users create with the agent's token printed %s, want code 403 and message forbidden", stdout)
 	}
 	// The fleet service's answer to the same request carries the error_type.
-	status, answer := postJSON(t, endpoint+"/api/v1/users", created.Token,
+	status, answer = send(t, http.MethodPost, endpoint+"/api/v1/users", created.Token,
 		`{"username":"agent-3","email":"agent-3@example.invalid"}`)
 	var served errorEnvelope
 	if err := json.Unmarshal(answer, &served); err != nil || status != http.StatusForbidden ||
@@ -154,19 +168,21 @@ func TestAdminGivesAnAgentATokenAndTheAuditLogShowsWhoDidWhat(t *testing.T) {
 	}
 }
 
-// postJSON sends body to url with a bearer token and returns the status and
-// the answer.
-func postJSON(t *testing.T, url, token, body string) (int, []byte) {
+// send sends a request with a bearer token and a JSON body (none when empty),
+// and returns the status and the answer.
+func send(t *testing.T, method, url, token, body string) (int, []byte) {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	req, err := http.NewRequest(method, url, strings.NewReader(body))
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("POST %s: %v", url, err)
+		t.Fatalf("%s %s: %v", method, url, err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)

@@ -2,34 +2,30 @@ package local
 
 import (
 	"bytes"
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
 // fleetdBin and fleetctlBin are the binaries TestMain builds once for every
 // test.
+//
+// The tests of this package run one at a time: they start processes on ports
+// freePort found free a moment before, which tests running side by side could
+// take from each other.
 var fleetdBin, fleetctlBin string
-
-// fleetctlLDFlags mirror the Makefile's FLEETCTL_LDFLAGS: FLEETCTL_* and
-// ~/.fleetctl hold only in a binary linked with the token prefix fleetctl.
-const fleetctlLDFlags = "-X github.com/txsvc/apikit/internal/cli.TokenPrefix=fleetctl" +
-	" -X github.com/txsvc/apikit/internal/cli.Version=test" +
-	" -X github.com/txsvc/apikit/internal/cli.Build=test"
 
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "fleetd-test-")
@@ -37,34 +33,18 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "create build directory:", err)
 		os.Exit(1)
 	}
-	fleetdBin = filepath.Join(dir, "fleetd")
-	fleetctlBin = filepath.Join(dir, "fleetctl")
-	builds := [][]string{
-		{"build", "-o", fleetdBin, "github.com/txsvc/fleetctl/cmd/fleetd"},
-		{"build", "-ldflags", fleetctlLDFlags, "-o", fleetctlBin, "github.com/txsvc/fleetctl/cmd/fleetctl"},
+	fleetdBin, err = testutil.Build(dir, "fleetd", testutil.FleetdPackage, "")
+	if err == nil {
+		fleetctlBin, err = testutil.Build(dir, "fleetctl", testutil.FleetctlPackage, testutil.FleetctlLDFlags)
 	}
-	for _, args := range builds {
-		build := exec.Command(goTool(), args...)
-		build.Stdout = os.Stderr
-		build.Stderr = os.Stderr
-		if err := build.Run(); err != nil {
-			fmt.Fprintf(os.Stderr, "go %s: %v\n", strings.Join(args, " "), err)
-			os.RemoveAll(dir)
-			os.Exit(1)
-		}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.RemoveAll(dir)
+		os.Exit(1)
 	}
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)
-}
-
-// goTool returns the go command of the toolchain running the tests.
-func goTool() string {
-	p := filepath.Join(runtime.GOROOT(), "bin", "go")
-	if _, err := os.Stat(p); err == nil {
-		return p
-	}
-	return "go"
 }
 
 // testAdminEmail is the admin's email the tests' first starts use.
@@ -102,28 +82,7 @@ func fleetdEnv(extra ...string) []string {
 // its stdout, stderr and exit code.
 func runFleetd(t *testing.T, env []string, args ...string) (stdout, stderr string, exit int) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), fleetdRunTimeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, fleetdBin, args...)
-	cmd.Env = env
-	cmd.Stdin = nil
-	var out, errOut bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errOut
-
-	err := cmd.Run()
-	if ctx.Err() != nil {
-		t.Fatalf("fleetd %v did not return within %s; stderr: %s", args, fleetdRunTimeout, errOut.String())
-	}
-	if err != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) {
-			t.Fatalf("run fleetd %v: %v", args, err)
-		}
-		return out.String(), errOut.String(), exitErr.ExitCode()
-	}
-	return out.String(), errOut.String(), 0
+	return testutil.Run(t, fleetdBin, env, nil, fleetdRunTimeout, args...)
 }
 
 // localUp runs `fleetd local up` on stateDir and the two ports, and stops

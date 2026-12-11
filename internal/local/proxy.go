@@ -11,6 +11,8 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"time"
+
+	"github.com/txsvc/fleetctl/internal/apierr"
 )
 
 // ProxyOptions says where the TLS proxy listens and where it passes requests.
@@ -59,6 +61,14 @@ func ListenProxy(opts ProxyOptions) (*Proxy, error) {
 		// Pass streamed answers on as they come.
 		FlushInterval: -1,
 		ErrorLog:      opts.ErrorLog,
+		// When the fleet service does not answer, say so in its own error
+		// envelope, so that every answer under the endpoint carries one.
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			if opts.ErrorLog != nil {
+				opts.ErrorLog.Printf("fleetd proxy: upstream %s: %v", opts.Upstream, err)
+			}
+			apierr.Write(w, http.StatusBadGateway, "the fleet service does not answer", apierr.TypeFor(http.StatusServiceUnavailable))
+		},
 	}
 
 	ln, err := net.Listen("tcp", opts.Listen)

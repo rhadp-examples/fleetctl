@@ -39,7 +39,10 @@ prints the command's arguments, flags and subcommands as one JSON object;
 
 The error envelope is `{"error": {"code": N, "message": "…", "error_type":
 "…"}}`. For `ca show` and `audit list` it carries the fleet service's
-`error_type` (see [api.md](api.md#errors)) or one of the client side's:
+`error_type` (see [api.md](api.md#errors)); an error answer without one gets
+the one its status maps to there, and a success answer that is not JSON is
+`internal` with the answer's status as `code` (exit 1). A failure on the
+client side carries one of these:
 
 | `error_type` | When | `code` |
 |---|---|---|
@@ -76,7 +79,9 @@ fleetd local down [--state-dir dir]
   `GET /api/v1/ca` serves.
 - `proxy` ends TLS with the given certificate and passes every request to the
   upstream's plain address; a request that does not arrive over TLS is
-  answered 400 by the TLS listener and never passed on.
+  answered 400 by the TLS listener and never passed on. When the upstream
+  does not answer, the proxy answers 502 with the error envelope and
+  `error_type` `unavailable`.
 - `local up` runs the fleet service on this machine (`make cloud-up`, state
   directory `.fleetd`, ports 8080 and 8443). On the first run, which
   `ADMIN_EMAIL` must be set for, it does the first start and moves the admin
@@ -85,11 +90,16 @@ fleetd local down [--state-dir dir]
   `127.0.0.1`, `::1` and the machine's addresses; keys are mode 0600. It
   checks both ports are free before starting anything, starts `serve` on
   `127.0.0.1:<port>` and `proxy` on `:<tls-port>` in the background (process
-  ids in `fleetd.pid` and `proxy.pid`, logs in `fleetd.log` and `proxy.log`),
+  ids in `fleetd.pid` and `proxy.pid`, each locked by its process while it
+  runs, logs in `fleetd.log` and `proxy.log`),
   waits up to 30 s for `/readyz` through the proxy, and prints
   `{"endpoint_url","admin_token_file","ca_file"}`. Later runs reuse the CA,
   the admin token and the database; the server certificate is reused unless
-  it expires within 30 days ([ADR 04](adr/04-renew-the-local-server-certificate-under-the-same-ca.md)).
+  it expires within 30 days or misses a name or address the machine now has
+  ([ADR 04](adr/04-renew-the-local-server-certificate-under-the-same-ca.md)).
+  The state directory is kept at mode 0700.
   When a step fails it stops what it started and exits non-zero.
 - `local down` (`make cloud-down`) stops both processes and keeps the state
-  directory; it exits 0 when nothing runs.
+  directory; it exits 0 when nothing runs. It signals a recorded process id
+  only while its file is locked, so never a later process that reused the
+  id.

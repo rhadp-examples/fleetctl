@@ -11,34 +11,8 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/apierr"
 )
-
-// errorTypeFor is the error_type an error answer without one gets from its
-// status.
-func errorTypeFor(status int) string {
-	switch status {
-	case http.StatusBadRequest:
-		return "invalid-request"
-	case http.StatusUnauthorized:
-		return "unauthenticated"
-	case http.StatusForbidden:
-		return "forbidden"
-	case http.StatusNotFound:
-		return "not-found"
-	case http.StatusConflict:
-		return "conflict"
-	case http.StatusRequestEntityTooLarge:
-		return "too-large"
-	case http.StatusTooManyRequests:
-		return "rate-limited"
-	case http.StatusServiceUnavailable:
-		return "unavailable"
-	}
-	if status >= 500 {
-		return "internal"
-	}
-	return "invalid-request"
-}
 
 // errorTypeMiddleware gives every error answer whose error envelope has no
 // error_type one from its status, keeping code, message and an error_type a
@@ -149,7 +123,7 @@ func withErrorType(body []byte, status int) []byte {
 		return body
 	}
 
-	errorType, err := json.Marshal(errorTypeFor(status))
+	errorType, err := json.Marshal(apierr.TypeFor(status))
 	if err != nil {
 		return body
 	}

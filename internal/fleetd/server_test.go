@@ -2,6 +2,7 @@ package fleetd
 
 import (
 	"errors"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -76,10 +77,25 @@ func TestListenAddressIsLoopbackUnlessConfigured(t *testing.T) {
 			}
 			defer srv.Shutdown(t.Context())
 
-			if got := srv.ListenAddr(); got != tt.want {
-				t.Errorf("ListenAddr() = %q, want %q", got, tt.want)
+			if got := srv.listenAddress(); got != tt.want {
+				t.Errorf("listen address = %q, want %q", got, tt.want)
 			}
 		})
+	}
+
+	// Where it really binds, with apikit's configuration naming all
+	// interfaces: the address option's loopback.
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("FLEETD_ADDR", "")
+	cfg := "[server]\nbind = \"0.0.0.0\"\nport = 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ts := startServer(t, filepath.Join(dir, "fleetd.db"))
+	host, _, err := net.SplitHostPort(ts.srv.Addr())
+	if err != nil || host != "127.0.0.1" {
+		t.Errorf("the server bound %q, want an address on 127.0.0.1", ts.srv.Addr())
 	}
 }
 

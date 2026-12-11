@@ -16,6 +16,9 @@ import (
 	"github.com/txsvc/apikit"
 )
 
+// The tests of this package run one at a time: apikit reads its
+// configuration directory, where its first start writes the admin token, from
+// XDG_CONFIG_HOME, which each test sets with t.Setenv.
 func TestMain(m *testing.M) {
 	// apikit logs every request as JSON on stderr; the tests read answers, not logs.
 	logrus.SetOutput(io.Discard)

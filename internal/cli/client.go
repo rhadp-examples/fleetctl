@@ -19,6 +19,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/spf13/cobra"
 	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/apierr"
 )
 
 // tokenPrefix is the token prefix fleetctl is linked with (the Makefile's
@@ -108,14 +109,17 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 	var result any
 	if len(data) > 0 {
 		if err := json.Unmarshal(data, &result); err != nil {
-			return nil, newClientError(ErrorTypeUsage, fmt.Sprintf("the answer of %s is not JSON: %v", c.endpointURL, err), err)
+			// The fleet service answered, and what it answered is its fault.
+			return nil, &APIError{Code: resp.StatusCode, ErrorType: apierr.TypeFor(http.StatusInternalServerError),
+				Message: fmt.Sprintf("the answer of %s is not JSON: %v", c.endpointURL, err)}
 		}
 	}
 	return result, nil
 }
 
 // decodeAPIError turns an error answer into an *APIError: the envelope's code,
-// message and error_type when the body is one, else the status and its text.
+// message and error_type when the body is one, else the status and its text;
+// an answer without an error_type gets the one its status maps to.
 func decodeAPIError(status int, body []byte) *APIError {
 	var env struct {
 		Error struct {
@@ -125,9 +129,13 @@ func decodeAPIError(status int, body []byte) *APIError {
 		} `json:"error"`
 	}
 	if json.Unmarshal(body, &env) == nil && env.Error.Code != 0 {
-		return &APIError{Code: env.Error.Code, Message: env.Error.Message, ErrorType: env.Error.ErrorType}
+		errorType := env.Error.ErrorType
+		if errorType == "" {
+			errorType = apierr.TypeFor(env.Error.Code)
+		}
+		return &APIError{Code: env.Error.Code, Message: env.Error.Message, ErrorType: errorType}
 	}
-	return &APIError{Code: status, Message: http.StatusText(status)}
+	return &APIError{Code: status, Message: http.StatusText(status), ErrorType: apierr.TypeFor(status)}
 }
 
 // transportError is the error of a request that got no answer: untrusted-

@@ -12,8 +12,9 @@ TLS server certificate valid for more than 825 days.
 ## Decision
 
 The server certificate is issued for 825 days. `fleetd local up` reuses it
-unless it is not signed by the state directory's CA or expires within 30
-days; then it issues a new one under the same CA
+unless it is not signed by the state directory's CA, expires within 30
+days, or misses a name or an address the machine now has; then it issues a
+new one under the same CA
 (`internal/local/local.go`, `ensureCerts`). The CA and the admin token are
 always reused.
 

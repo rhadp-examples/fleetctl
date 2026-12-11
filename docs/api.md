@@ -43,7 +43,8 @@ Every error answer is apikit's envelope with an `error_type`:
 {"error": {"code": 403, "message": "insufficient permissions", "error_type": "forbidden"}}
 ```
 
-`code` is the HTTP status. apikit's own handlers answer without an
+`code` is the HTTP status. Locally, when `fleetd serve` does not answer, the
+TLS proxy answers 502 with the envelope and `error_type` `unavailable`. apikit's own handlers answer without an
 `error_type`; the fleet service adds one from the status, keeping `code` and
 `message`, and keeps an `error_type` a handler set:
 

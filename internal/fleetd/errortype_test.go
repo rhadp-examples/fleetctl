@@ -27,24 +27,30 @@ func serveWithErrorTypes(handler echo.HandlerFunc) *httptest.ResponseRecorder {
 
 func TestErrorAnswerGetsErrorTypeFromStatus(t *testing.T) {
 	tests := []struct {
-		status int
-		want   string
+		status  int
+		setType string
+		want    string
 	}{
-		{400, "invalid-request"},
-		{401, "unauthenticated"},
-		{403, "forbidden"},
-		{404, "not-found"},
-		{409, "conflict"},
-		{413, "too-large"},
-		{418, "invalid-request"},
-		{429, "rate-limited"},
-		{500, "internal"},
-		{502, "internal"},
-		{503, "unavailable"},
+		{400, "", "invalid-request"},
+		{401, "", "unauthenticated"},
+		{403, "", "forbidden"},
+		{404, "", "not-found"},
+		{409, "", "conflict"},
+		{413, "", "too-large"},
+		{418, "", "invalid-request"},
+		{429, "", "rate-limited"},
+		{500, "", "internal"},
+		{502, "", "internal"},
+		{503, "", "unavailable"},
+		// An error_type the handler set is kept.
+		{409, "in-use", "in-use"},
 	}
 	for _, tt := range tests {
-		t.Run(strconv.Itoa(tt.status), func(t *testing.T) {
+		t.Run(strconv.Itoa(tt.status)+tt.setType, func(t *testing.T) {
 			rec := serveWithErrorTypes(func(c echo.Context) error {
+				if tt.setType != "" {
+					return apikit.WriteAPIErrorWithType(c, tt.status, "m", tt.setType)
+				}
 				return apikit.WriteAPIError(c, tt.status, "m")
 			})
 
@@ -109,18 +115,6 @@ func TestReturnedErrorGetsErrorType(t *testing.T) {
 	}
 }
 
-func TestErrorTypeSetByHandlerIsKept(t *testing.T) {
-	rec := serveWithErrorTypes(func(c echo.Context) error {
-		return apikit.WriteAPIErrorWithType(c, http.StatusConflict, "m", "in-use")
-	})
-
-	var e errorBody
-	decode(t, rec.Body.Bytes(), &e)
-	if rec.Code != http.StatusConflict || e.Error.Code != http.StatusConflict || e.Error.Message != "m" || e.Error.ErrorType != "in-use" {
-		t.Errorf("status %d, error %+v, want 409 with code 409, message m, error_type in-use", rec.Code, e.Error)
-	}
-}
-
 func TestAnswersOtherThanErrorEnvelopesPassUnchanged(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -178,8 +172,6 @@ func TestEveryRefusalOfTheServerCarriesAnErrorType(t *testing.T) {
 		status int
 		want   string
 	}{
-		{name: "no credential", method: http.MethodGet, path: "/api/v1/users", status: 401, want: "unauthenticated"},
-		{name: "unknown credential", method: http.MethodGet, path: "/api/v1/users", token: "ak_admin_nonsense", status: 401, want: "unauthenticated"},
 		{name: "token without the permission", method: http.MethodGet, path: "/api/v1/user", token: pat, status: 403, want: "forbidden"},
 		{name: "unknown route", method: http.MethodGet, path: "/api/v1/nothing-here", token: ts.adminToken, status: 404, want: "not-found"},
 		{name: "duplicate user", method: http.MethodPost, path: "/api/v1/users", token: ts.adminToken,

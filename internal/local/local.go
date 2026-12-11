@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -103,6 +104,11 @@ func Up(ctx context.Context, opts Options) (*Endpoint, error) {
 	}
 	if err := os.MkdirAll(o.StateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("creating state directory: %w", err)
+	}
+	// The directory holds the database and the logs: keep it the owner's,
+	// also when it existed before.
+	if err := os.Chmod(o.StateDir, 0o700); err != nil {
+		return nil, fmt.Errorf("setting the mode of the state directory: %w", err)
 	}
 
 	firstRun := !exists(o.path(DBFile))
@@ -283,7 +289,8 @@ func (o Options) removeDatabase() {
 
 // ensureCerts loads the CA and the server certificate from the state
 // directory, creating the CA when there is none and issuing the server
-// certificate when there is none or it is about to expire.
+// certificate when there is none, it is about to expire, or it misses a name
+// or an address the machine now has.
 func (o Options) ensureCerts(now time.Time) (*pki.KeyPair, error) {
 	caCert, caKey := o.path(CACertFile), o.path(CAKeyFile)
 	var ca *pki.KeyPair
@@ -308,13 +315,13 @@ func (o Options) ensureCerts(now time.Time) (*pki.KeyPair, error) {
 		return nil, fmt.Errorf("%s needs both %s and %s, or neither", o.StateDir, CACertFile, CAKeyFile)
 	}
 
+	names, ips := machineAddresses()
 	srvCert, srvKey := o.path(ServerCertFile), o.path(ServerKeyFile)
 	if exists(srvCert) && exists(srvKey) {
-		if cur, err := pki.Load(srvCert, srvKey); err == nil && issuedBy(cur, ca, now) {
+		if cur, err := pki.Load(srvCert, srvKey); err == nil && issuedBy(cur, ca, now) && covers(cur, names, ips) {
 			return ca, nil
 		}
 	}
-	names, ips := pki.MachineAddresses()
 	cert, err := pki.NewServerCert(ca, now, names, ips)
 	if err != nil {
 		return nil, err
@@ -329,6 +336,21 @@ func (o Options) ensureCerts(now time.Time) (*pki.KeyPair, error) {
 // issuedBy says whether cert is signed by ca and valid for a while yet.
 func issuedBy(cert, ca *pki.KeyPair, now time.Time) bool {
 	return cert.Cert.CheckSignatureFrom(ca.Cert) == nil && now.Add(renewBefore).Before(cert.Cert.NotAfter)
+}
+
+// covers says whether cert is valid for every name and address.
+func covers(cert *pki.KeyPair, names []string, ips []net.IP) bool {
+	for _, name := range names {
+		if !slices.Contains(cert.Cert.DNSNames, name) {
+			return false
+		}
+	}
+	for _, ip := range ips {
+		if !slices.ContainsFunc(cert.Cert.IPAddresses, ip.Equal) {
+			return false
+		}
+	}
+	return true
 }
 
 // child is a process Up started.
@@ -348,13 +370,27 @@ func (o Options) start(name, logName, pidName string, env []string, args ...stri
 	}
 	defer logFile.Close()
 
+	// The process id file is locked and handed to the child, which holds the
+	// lock as long as it runs: Down signals a recorded id only while the
+	// file is locked, so never a later process that reused the id.
+	pidFile, err := os.OpenFile(o.path(pidName), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("recording the process id of %s: %w", name, err)
+	}
+	defer pidFile.Close()
+	if err := syscall.Flock(int(pidFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return nil, fmt.Errorf("locking %s: %w", pidFile.Name(), err)
+	}
+
 	cmd := exec.Command(o.FleetdPath, args...)
 	cmd.Env = o.childEnv(env)
 	cmd.Dir = o.StateDir
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
+	cmd.ExtraFiles = []*os.File{pidFile}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
+		_ = os.Remove(pidFile.Name())
 		return nil, fmt.Errorf("starting %s: %w", name, err)
 	}
 	c := &child{name: name, pid: cmd.Process.Pid, pidFile: o.path(pidName), exited: make(chan struct{})}
@@ -362,7 +398,7 @@ func (o Options) start(name, logName, pidName string, env []string, args ...stri
 		_ = cmd.Wait()
 		close(c.exited)
 	}()
-	if err := os.WriteFile(c.pidFile, []byte(strconv.Itoa(c.pid)+"\n"), 0o600); err != nil {
+	if _, err := pidFile.WriteString(strconv.Itoa(c.pid) + "\n"); err != nil {
 		o.stop(c)
 		return nil, fmt.Errorf("recording the process id of %s: %w", name, err)
 	}
@@ -387,10 +423,15 @@ func (o Options) stop(c *child) {
 // runs, and removes the file.
 func (o Options) stopRecorded(name, pidName string) error {
 	pidFile := o.path(pidName)
-	data, err := os.ReadFile(pidFile)
+	f, err := os.Open(pidFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", pidFile, err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", pidFile, err)
 	}
@@ -399,7 +440,7 @@ func (o Options) stopRecorded(name, pidName string) error {
 		_ = os.Remove(pidFile)
 		return nil
 	}
-	if ours(pid) {
+	if running(f) {
 		_ = syscall.Kill(pid, syscall.SIGTERM)
 		if !waitGone(pid, stopTimeout) {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
@@ -415,15 +456,15 @@ func (o Options) stopRecorded(name, pidName string) error {
 	return nil
 }
 
-// ours says whether pid runs and leads its own session, as the processes Up
-// starts do; a recorded id that a later, unrelated process reuses is
-// unlikely to.
-func ours(pid int) bool {
-	if syscall.Kill(pid, 0) != nil {
+// running says whether the process that recorded pidFile still runs: it
+// holds the file's lock as long as it does.
+func running(pidFile *os.File) bool {
+	err := syscall.Flock(int(pidFile.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+	if err == nil {
+		_ = syscall.Flock(int(pidFile.Fd()), syscall.LOCK_UN)
 		return false
 	}
-	pgid, err := syscall.Getpgid(pid)
-	return err == nil && pgid == pid
+	return errors.Is(err, syscall.EWOULDBLOCK)
 }
 
 // waitGone waits until pid no longer runs, at most for d.
@@ -541,3 +582,7 @@ func exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
 }
+
+// machineAddresses is where the server certificate's names and addresses
+// come from.
+var machineAddresses = pki.MachineAddresses

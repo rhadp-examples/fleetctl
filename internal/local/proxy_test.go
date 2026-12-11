@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -157,5 +158,39 @@ func TestListenProxyRefusesMissingCertificate(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatalf("ListenProxy started without a certificate")
+	}
+}
+
+func TestProxyAnswersTheErrorEnvelopeWhenTheFleetServiceDoesNotAnswer(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	closed := ln.Addr().String()
+	ln.Close()
+
+	addr, pool := startTestProxy(t, closed)
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "localhost"}},
+	}
+	resp, err := client.Get("https://" + addr + "/api/v1/ca")
+	if err != nil {
+		t.Fatalf("GET over TLS: %v", err)
+	}
+	defer resp.Body.Close()
+	var env struct {
+		Error struct {
+			Code      int    `json:"code"`
+			Message   string `json:"message"`
+			ErrorType string `json:"error_type"`
+		} `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+		t.Fatalf("answer %d is not an error envelope: %v", resp.StatusCode, err)
+	}
+	if resp.StatusCode != http.StatusBadGateway || env.Error.Code != http.StatusBadGateway ||
+		env.Error.ErrorType != "unavailable" || env.Error.Message == "" {
+		t.Errorf("answer = %d %+v, want 502 with error_type unavailable and a message", resp.StatusCode, env.Error)
 	}
 }

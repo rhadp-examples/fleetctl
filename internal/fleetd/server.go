@@ -167,8 +167,8 @@ func (s *Server) Start() error {
 // empty before and after.
 func (s *Server) Addr() string { return s.api.Addr() }
 
-// ListenAddr is the address Start binds.
-func (s *Server) ListenAddr() string {
+// listenAddress is the address Start binds.
+func (s *Server) listenAddress() string {
 	return net.JoinHostPort(s.cfg.Server.Bind, strconv.Itoa(s.cfg.Server.Port))
 }
 
@@ -191,9 +191,6 @@ func (s *Server) AuditWriteFailures() int64 { return s.audit.failures.Load() }
 
 // DB is the fleet service's database.
 func (s *Server) DB() *apikit.DB { return s.db }
-
-// API is the apikit server underneath, for its hooks.
-func (s *Server) API() *apikit.Server { return s.api }
 
 // APIGroup is the route group under /api/v1. Routes added to it are
 // authenticated: apikit's auth middleware runs before them.

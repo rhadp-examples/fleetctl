@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -11,7 +10,6 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -20,20 +18,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-)
 
-// fleetctlLDFlags mirror the Makefile's FLEETCTL_LDFLAGS: FLEETCTL_* and
-// ~/.fleetctl hold only in a binary linked with the token prefix fleetctl.
-const fleetctlLDFlags = "-X github.com/txsvc/apikit/internal/cli.TokenPrefix=fleetctl" +
-	" -X github.com/txsvc/apikit/internal/cli.Version=test" +
-	" -X github.com/txsvc/apikit/internal/cli.Build=test"
+	"github.com/txsvc/fleetctl/internal/testutil"
+)
 
 // fleetctlBin is the fleetctl binary TestMain builds once for every test.
 var fleetctlBin string
@@ -44,27 +36,15 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "create build directory:", err)
 		os.Exit(1)
 	}
-	fleetctlBin = filepath.Join(dir, "fleetctl")
-	build := exec.Command(goTool(), "build", "-ldflags", fleetctlLDFlags, "-o", fleetctlBin, ".")
-	build.Stdout = os.Stderr
-	build.Stderr = os.Stderr
-	if err := build.Run(); err != nil {
-		fmt.Fprintln(os.Stderr, "build fleetctl:", err)
+	fleetctlBin, err = testutil.Build(dir, "fleetctl", testutil.FleetctlPackage, testutil.FleetctlLDFlags)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.RemoveAll(dir)
 		os.Exit(1)
 	}
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)
-}
-
-// goTool returns the go command of the toolchain running the tests.
-func goTool() string {
-	p := filepath.Join(runtime.GOROOT(), "bin", "go")
-	if _, err := os.Stat(p); err == nil {
-		return p
-	}
-	return "go"
 }
 
 // runTimeout bounds one run of fleetctl; a run that waits for input or hangs
@@ -78,59 +58,7 @@ const runTimeout = 60 * time.Second
 // of env (HOME included) wins.
 func runFleetctl(t *testing.T, env []string, args ...string) (stdout, stderr string, exit int) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, fleetctlBin, args...)
-	cmd.Env = append(baseEnv(t.TempDir()), env...)
-	cmd.Stdin = nil
-	var out, errOut bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errOut
-
-	err := cmd.Run()
-	if ctx.Err() != nil {
-		t.Fatalf("fleetctl %v did not return within %s; stderr: %s", args, runTimeout, errOut.String())
-	}
-	exit = 0
-	if err != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) {
-			t.Fatalf("run fleetctl %v: %v", args, err)
-		}
-		exit = exitErr.ExitCode()
-	}
-	return out.String(), errOut.String(), exit
-}
-
-// baseEnv is the test process's environment without the settings fleetctl
-// reads, with HOME set to home.
-func baseEnv(home string) []string {
-	var env []string
-	for _, kv := range os.Environ() {
-		name, _, _ := strings.Cut(kv, "=")
-		switch {
-		case strings.HasPrefix(name, "FLEETCTL_"),
-			name == "HOME", name == "ENDPOINT_URL", name == "API_KEY", name == "USER_ID":
-			continue
-		}
-		env = append(env, kv)
-	}
-	return append(env, "HOME="+home)
-}
-
-// decodeOneJSON parses stdout as exactly one JSON value into v, and fails the
-// test when stdout holds anything else.
-func decodeOneJSON(t *testing.T, stdout string, v any) {
-	t.Helper()
-	dec := json.NewDecoder(strings.NewReader(stdout))
-	if err := dec.Decode(v); err != nil {
-		t.Fatalf("stdout is not JSON: %v\nstdout: %q", err, stdout)
-	}
-	var extra json.RawMessage
-	if err := dec.Decode(&extra); err != io.EOF {
-		t.Fatalf("stdout holds more than one JSON value: %q", stdout)
-	}
+	return testutil.Run(t, fleetctlBin, append(testutil.FleetctlEnv(t.TempDir()), env...), nil, runTimeout, args...)
 }
 
 // errorEnvelope is fleetctl's and the fleet service's error answer.
@@ -298,6 +226,14 @@ func writeError(w http.ResponseWriter, status int, message, errorType string) {
 	}})
 }
 
+// refuse makes the fake service refuse every request with status and
+// errorType; it may be called while the service serves.
+func (f *fakeService) refuse(status int, errorType string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refuseStatus, f.refuseType = status, errorType
+}
+
 // startFakeService starts a fake fleet service over HTTPS under a fresh test CA.
 func startFakeService(t *testing.T) (*fakeService, *httptest.Server, *testCA) {
 	t.Helper()
@@ -312,6 +248,7 @@ func connFlags(srv *httptest.Server, ca *testCA) []string {
 }
 
 func TestRootHelpJSONListsApikitCommandsAndOwnWithoutOrgs(t *testing.T) {
+	t.Parallel()
 	stdout, stderr, exit := runFleetctl(t, nil, "--help", "--json")
 	if exit != 0 {
 		t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
@@ -322,7 +259,7 @@ func TestRootHelpJSONListsApikitCommandsAndOwnWithoutOrgs(t *testing.T) {
 			Name string `json:"name"`
 		} `json:"commands"`
 	}
-	decodeOneJSON(t, stdout, &tree)
+	testutil.DecodeOneJSON(t, stdout, &tree)
 	if tree.Name != "fleetctl" {
 		t.Errorf("name = %q, want fleetctl", tree.Name)
 	}
@@ -360,6 +297,7 @@ func keys(m map[string]bool) []string {
 }
 
 func TestHelpJSONDescribesOneCommandWithItsFlags(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		args      []string
 		name      string
@@ -383,7 +321,7 @@ func TestHelpJSONDescribesOneCommandWithItsFlags(t *testing.T) {
 					Name string `json:"name"`
 				} `json:"flags"`
 			}
-			decodeOneJSON(t, stdout, &entry)
+			testutil.DecodeOneJSON(t, stdout, &entry)
 			if entry.Name != tt.name {
 				t.Errorf("name = %q, want %q", entry.Name, tt.name)
 			}
@@ -404,6 +342,7 @@ func TestHelpJSONDescribesOneCommandWithItsFlags(t *testing.T) {
 }
 
 func TestSettingsComeFromFlagsEnvironmentOrConfigFile(t *testing.T) {
+	t.Parallel()
 	svc, srv, ca := startFakeService(t)
 
 	configHome := func(t *testing.T, endpoint, apiKey, caFile string) string {
@@ -482,7 +421,7 @@ func TestSettingsComeFromFlagsEnvironmentOrConfigFile(t *testing.T) {
 					PEM string `json:"pem"`
 				} `json:"certificates"`
 			}
-			decodeOneJSON(t, stdout, &got)
+			testutil.DecodeOneJSON(t, stdout, &got)
 			if len(got.Certificates) != 1 || got.Certificates[0].PEM != testCAPEM {
 				t.Errorf("stdout = %s, want the fleet service's CA certificate", stdout)
 			}
@@ -498,6 +437,7 @@ func TestSettingsComeFromFlagsEnvironmentOrConfigFile(t *testing.T) {
 }
 
 func TestStdoutIsOneJSONValueAndStdinIsNeverRead(t *testing.T) {
+	t.Parallel()
 	_, srv, ca := startFakeService(t)
 	wrongKey := []string{"--endpoint-url", srv.URL, "--api-key", "wrong", "--ca-file", ca.pemFile}
 
@@ -514,17 +454,32 @@ func TestStdoutIsOneJSONValueAndStdinIsNeverRead(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stdout, stderr, exit := runFleetctl(t, nil, tt.args...)
+			// stdin is a terminal-like input that never ends: a command that
+			// read from it would block until the run is killed.
+			stdin, keepOpen, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("pipe: %v", err)
+			}
+			defer stdin.Close()
+			defer keepOpen.Close()
+
+			env := testutil.FleetctlEnv(t.TempDir())
+			stdout, stderr, exit := testutil.Run(t, fleetctlBin, env, stdin, promptTimeout, tt.args...)
 			if exit != tt.wantExit {
 				t.Errorf("exit = %d, want %d; stdout: %s stderr: %s", exit, tt.wantExit, stdout, stderr)
 			}
 			var v any
-			decodeOneJSON(t, stdout, &v)
+			testutil.DecodeOneJSON(t, stdout, &v)
 		})
 	}
 }
 
+// promptTimeout bounds a run whose stdin stays open: long enough for any
+// command against a local test server, short of a test that hangs.
+const promptTimeout = 20 * time.Second
+
 func TestServerRefusalIsPrintedAndExitsOne(t *testing.T) {
+	t.Parallel()
 	refusals := []struct {
 		status    int
 		errorType string
@@ -539,14 +494,14 @@ func TestServerRefusalIsPrintedAndExitsOne(t *testing.T) {
 		for _, command := range commands {
 			t.Run(fmt.Sprintf("%s %d", strings.Join(command, " "), r.status), func(t *testing.T) {
 				svc, srv, ca := startFakeService(t)
-				svc.refuseStatus, svc.refuseType = r.status, r.errorType
+				svc.refuse(r.status, r.errorType)
 
 				stdout, stderr, exit := runFleetctl(t, nil, append(command, connFlags(srv, ca)...)...)
 				if exit != 1 {
 					t.Errorf("exit = %d, want 1; stderr: %s", exit, stderr)
 				}
 				var env errorEnvelope
-				decodeOneJSON(t, stdout, &env)
+				testutil.DecodeOneJSON(t, stdout, &env)
 				if env.Error == nil {
 					t.Fatalf("stdout is not an error envelope: %s", stdout)
 				}
@@ -563,6 +518,7 @@ func TestServerRefusalIsPrintedAndExitsOne(t *testing.T) {
 }
 
 func TestAuditListSendsOnlyTheFiltersGiven(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		args []string
@@ -598,6 +554,7 @@ func TestAuditListSendsOnlyTheFiltersGiven(t *testing.T) {
 }
 
 func TestClientMistakeIsAUsageErrorAndCallsNoService(t *testing.T) {
+	t.Parallel()
 	svc, srv, ca := startFakeService(t)
 
 	tests := []struct {
@@ -617,7 +574,7 @@ func TestClientMistakeIsAUsageErrorAndCallsNoService(t *testing.T) {
 				t.Errorf("exit = %d, want 2; stdout: %s stderr: %s", exit, stdout, stderr)
 			}
 			var env errorEnvelope
-			decodeOneJSON(t, stdout, &env)
+			testutil.DecodeOneJSON(t, stdout, &env)
 			if env.Error == nil {
 				t.Fatalf("stdout is not an error envelope: %s", stdout)
 			}
@@ -636,6 +593,7 @@ func TestClientMistakeIsAUsageErrorAndCallsNoService(t *testing.T) {
 }
 
 func TestClosedPortIsUnreachableAndExitsTwo(t *testing.T) {
+	t.Parallel()
 	ca := newTestCA(t)
 	for _, command := range [][]string{{"ca", "show"}, {"audit", "list"}} {
 		t.Run(strings.Join(command, " "), func(t *testing.T) {
@@ -651,7 +609,7 @@ func TestClosedPortIsUnreachableAndExitsTwo(t *testing.T) {
 				t.Errorf("exit = %d, want 2; stdout: %s stderr: %s", exit, stdout, stderr)
 			}
 			var env errorEnvelope
-			decodeOneJSON(t, stdout, &env)
+			testutil.DecodeOneJSON(t, stdout, &env)
 			if env.Error == nil {
 				t.Fatalf("stdout is not an error envelope: %s", stdout)
 			}
@@ -666,6 +624,7 @@ func TestClosedPortIsUnreachableAndExitsTwo(t *testing.T) {
 }
 
 func TestServerUnderAnotherCAGetsNoRequestAndNoCredential(t *testing.T) {
+	t.Parallel()
 	for _, command := range [][]string{{"ca", "show"}, {"audit", "list"}} {
 		t.Run(strings.Join(command, " "), func(t *testing.T) {
 			svc, srv, _ := startFakeService(t)
@@ -677,7 +636,7 @@ func TestServerUnderAnotherCAGetsNoRequestAndNoCredential(t *testing.T) {
 				t.Errorf("exit = %d, want 2; stdout: %s stderr: %s", exit, stdout, stderr)
 			}
 			var env errorEnvelope
-			decodeOneJSON(t, stdout, &env)
+			testutil.DecodeOneJSON(t, stdout, &env)
 			if env.Error == nil {
 				t.Fatalf("stdout is not an error envelope: %s", stdout)
 			}
@@ -688,6 +647,38 @@ func TestServerUnderAnotherCAGetsNoRequestAndNoCredential(t *testing.T) {
 				if auth := r.Header.Get("Authorization"); auth != "" {
 					t.Errorf("server got a request carrying Authorization %q", auth)
 				}
+			}
+		})
+	}
+}
+
+func TestAnswerThatIsNotAnEnvelopeOrNotJSONIsTheServicesFault(t *testing.T) {
+	t.Parallel()
+	answers := []struct {
+		name     string
+		status   int
+		body     string
+		wantCode int
+	}{
+		{"error without an envelope", http.StatusBadGateway, "", http.StatusBadGateway},
+		{"error with a body that is not JSON", http.StatusInternalServerError, "<html>oops</html>", http.StatusInternalServerError},
+		{"success that is not JSON", http.StatusOK, "<html>hello</html>", http.StatusOK},
+	}
+	for _, a := range answers {
+		t.Run(a.name, func(t *testing.T) {
+			ca := newTestCA(t)
+			srv := startTLSServer(t, ca, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(a.status)
+				_, _ = io.WriteString(w, a.body)
+			}))
+			stdout, stderr, exit := runFleetctl(t, nil, append([]string{"ca", "show"}, connFlags(srv, ca)...)...)
+			if exit != 1 {
+				t.Errorf("exit = %d, want 1; stderr: %s", exit, stderr)
+			}
+			var env errorEnvelope
+			testutil.DecodeOneJSON(t, stdout, &env)
+			if env.Error == nil || env.Error.Code != a.wantCode || env.Error.ErrorType != "internal" {
+				t.Errorf("stdout = %s, want an envelope with code %d and error_type internal", stdout, a.wantCode)
 			}
 		})
 	}
