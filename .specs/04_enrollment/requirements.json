@@ -1,0 +1,633 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "04",
+  "spec_name": "enrollment",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Enrollment tokens",
+      "rationale": "A token keeps strangers from filling the list of pending requests, and one-time use keeps a leaked token from enrolling a second device.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "event_driven",
+          "condition": "POST /api/v1/enrollment-tokens arrives with an optional `count` and an optional `ttl`",
+          "action": "create that many enrollment tokens and answer each with its plaintext",
+          "contract": "HTTP 201 with {items: [{id, token, expires_at, created_at}]}; `count` is 1 when left out and at most 100; `ttl` is a duration such as `24h` or `7d`, 24 h when left out and 7 days at most; every token is different",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a test server on a temporary database"
+            ],
+            "pseudocode": "in internal/enrollment/tokens_test.go (new): post {} and assert one token expiring 24 h from now (within a minute); post {count:100, ttl:'7d'} and assert 100 distinct tokens expiring 7 days from now"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "unwanted",
+          "condition": "`count` is not an integer between 1 and 100, or `ttl` is not a duration between 1 minute and 7 days",
+          "action": "refuse the request and create no token",
+          "contract": "HTTP 400 with the error envelope, error_type `invalid-request`, and a message naming the field",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/enrollment/tokens_test.go, a table over {count 0, count 101, count 'x', ttl '0s', ttl '8d', ttl 'soon'}: assert 400, the field's name in error.message and an unchanged token count"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "event_driven",
+          "condition": "GET /api/v1/enrollment-tokens arrives",
+          "action": "answer the enrollment tokens newest first, each with its id, its state of `unused`, `used`, `revoked` or `expired`, its expiry and, when used, the DID that used it, and never with its plaintext",
+          "contract": "HTTP 200 with {items: [{id, state, expires_at, created_at, used_by: DID or null}], next_cursor}, paged as every list is; no item has a `token` field",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/enrollment/tokens_test.go: create four tokens; use one, revoke one, let one expire by moving the test clock; assert the four states and used_by; assert no item has a token field and the response body does not contain any of the plaintexts"
+          }
+        },
+        {
+          "id": "REQ-1.4",
+          "pattern": "event_driven",
+          "condition": "DELETE /api/v1/enrollment-tokens/<id> arrives for a token that is `unused`",
+          "action": "revoke the token, so that it admits no enrollment request",
+          "contract": "HTTP 204; the token is listed as `revoked`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/enrollment/tokens_test.go: revoke an unused token; assert 204 and state == 'revoked'; assert an enrollment request with it is refused"
+          }
+        },
+        {
+          "id": "REQ-1.5",
+          "pattern": "unwanted",
+          "condition": "a token is revoked under an id no token has, or the token is `used`, `revoked` or `expired`",
+          "action": "refuse the request and change nothing",
+          "contract": "HTTP 404 `unknown-enrollment-token` for an unknown id; HTTP 409 `wrong-state` with a message naming the state otherwise; each as the error envelope",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/enrollment/tokens_test.go, a table over {unknown id -> 404, used -> 409, revoked -> 409, expired -> 409}: assert status, error_type, and for 409 the state's name in error.message"
+          }
+        },
+        {
+          "id": "REQ-1.6",
+          "pattern": "ubiquitous",
+          "action": "for any enrollment token, keep only a one-way hash of it, so that neither a later request nor the database file gives the plaintext back",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/enrollment/tokens_test.go: create a token, close the server, read the database file's bytes; assert the plaintext does not occur in them; assert a restarted server still accepts the token"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "A device asks to enroll",
+      "rationale": "The request is the one thing a stranger on the network can send; what it may cause has to be small and bounded.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "POST /enroll/requests arrives, with no operator credential, carrying an unused token, a DID of 32 lower-case hexadecimal characters, a device type, an architecture of `aarch64` or `x86_64`, and a PEM certificate signing request for an ECDSA P-256 key whose common name is the DID and whose signature verifies",
+          "action": "use the token up, store the request as `Pending`, and answer that it is pending",
+          "contract": "HTTP 202 with {did, state: 'Pending'}; the token is listed as `used` by that DID; GET /api/v1/enrollments lists the request as `Pending` with its DID, device type, architecture and time, within 10 s",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "an unused enrollment token",
+              "a P-256 key pair made by the test"
+            ],
+            "pseudocode": "in internal/enrollment/requests_test.go (new): make a P-256 key and a signing request with CN == DID; post it with a fresh token and no Authorization header; assert 202 and state Pending; assert the enrollment list (admin token) holds it and the token is used"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "unwanted",
+          "condition": "an enrollment request carries no token, or one that is unknown, expired, revoked or already used by another request",
+          "action": "refuse the request and store nothing about it",
+          "contract": "HTTP 401 with the error envelope, error_type `invalid-enrollment-token`; the enrollment list, the device list and the audit log are unchanged, and a valid token is not used up",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/enrollment/requests_test.go, a table over {no token, 'nonsense', expired, revoked, used by another DID}: assert 401, error.error_type == 'invalid-enrollment-token', and unchanged lists"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "unwanted",
+          "condition": "an enrollment request with a valid token names a DID that has a `Pending` or `Rejected` request, or that a device has, and is not a repeat of that request",
+          "action": "refuse the request, store nothing and leave the token unused",
+          "contract": "HTTP 409 with the error envelope, error_type `did-in-use`; the token stays `unused`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/enrollment/requests_test.go, a table over {DID pending under another key, DID rejected, DID of an existing device}: post with a second fresh token and another key; assert 409 did-in-use and the second token still unused"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "event_driven",
+          "condition": "an enrollment request arrives with the same token, DID and signing request as a request it accepted before",
+          "action": "answer as it answered the first time and store nothing new",
+          "contract": "HTTP 202 with {did, state} giving the request's current state; one request exists for the DID",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/enrollment/requests_test.go: post the same request twice; assert 202 twice and one entry in the enrollment list; change one byte of the key and post with the same token; assert 401 invalid-enrollment-token"
+          }
+        },
+        {
+          "id": "REQ-2.5",
+          "pattern": "unwanted",
+          "condition": "an enrollment request is not valid JSON, lacks a field, has a DID that is not 32 lower-case hexadecimal characters, an architecture outside its two values, or a signing request that does not parse, is for another kind of key, has a common name other than the DID, or whose signature does not verify",
+          "action": "refuse the request, store nothing and leave the token unused",
+          "contract": "HTTP 400 with the error envelope, error_type `invalid-request`, and a message naming the field",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/enrollment/requests_test.go, a table with one row per case, among them a DID of 31 characters, a DID with upper-case letters, an RSA signing request, a signing request with CN 'other', and one with a corrupted signature: assert 400, the field's name in error.message and the token still unused"
+          }
+        },
+        {
+          "id": "REQ-2.6",
+          "pattern": "unwanted",
+          "condition": "an enrollment request with a valid token arrives while 1000 requests are `Pending`",
+          "action": "refuse the request, store nothing and leave the token unused",
+          "contract": "HTTP 429 with the error envelope, error_type `too-many-pending`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/enrollment/requests_test.go: put 1000 pending requests in the store; post one more valid request; assert 429 too-many-pending and the token unused; reject one pending request and assert the next post is 202"
+          }
+        },
+        {
+          "id": "REQ-2.7",
+          "pattern": "unwanted",
+          "condition": "the body of an enrollment request is larger than 16 KiB",
+          "action": "refuse the request without reading the rest of it",
+          "contract": "HTTP 413 with the error envelope, error_type `too-large`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/enrollment/requests_test.go: post a body of 17 KiB; assert 413 and error.error_type == 'too-large'"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "A device asks for the outcome",
+      "rationale": "The certificate must reach the device that asked and nobody else.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "event_driven",
+          "condition": "GET /enroll/requests/<did> arrives with `X-Fleet-Timestamp` within 300 s of the fleet service's clock and `X-Fleet-Signature` holding a signature, by the key of the stored signing request, over the SHA-256 of `GET /enroll/requests/<did>`, a line feed and the timestamp",
+          "action": "answer the request's state, with the reason when it is `Rejected`, and with the certificate and the CA certificates when it is `Approved`",
+          "contract": "HTTP 200 with {did, state: 'Pending'}, or {did, state: 'Rejected', reason}, or {did, state: 'Approved', certificate: PEM, ca_certificates: PEM}",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/enrollment/outcome_test.go (new): for a pending request, sign and GET; assert state Pending; reject it and assert Rejected with the reason; reopen and approve it and assert Approved with a certificate that parses and a CA bundle that verifies it"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "unwanted",
+          "condition": "a request for the outcome has no signature or timestamp, a timestamp more than 300 s from the fleet service's clock, a signature that does not verify with the stored key, or names a DID with no enrollment request",
+          "action": "refuse the request and say nothing about the DID",
+          "contract": "HTTP 401 with the error envelope, error_type `unauthenticated`; the body is the same for an unknown DID as for a wrong signature",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/enrollment/outcome_test.go, a table over {no headers, timestamp 301 s old, timestamp 301 s ahead, signature by another key, signature over another DID's path, unknown DID with a well-formed signature}: assert 401 unauthenticated and byte-identical bodies for the last two rows"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "An operator decides",
+      "rationale": "Approval is the moment a stranger becomes a device of the fleet; it has to leave either a complete device or nothing.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "event_driven",
+          "condition": "POST /api/v1/enrollments/<did>/approve arrives for a `Pending` request whose device type exists, optionally with labels",
+          "action": "have a client certificate issued under its CA for the key of the signing request, valid for 365 days, with the DID as its common name and the usage client authentication; add the device with the request's device type and the labels the approval gave; and set the request to `Approved`",
+          "contract": "HTTP 200 with {did, state: 'Approved'}; GET /api/v1/devices/<did> answers the device with state `Enrolled`, the type and the labels, and a worked-out desired state within 5 s; the certificate verifies against the CA of GET /api/v1/ca",
+          "check": {
+            "same_as": "PATH-1"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "unwanted",
+          "condition": "an approval names a request whose device type the fleet service does not know",
+          "action": "refuse the approval and leave the request `Pending`, with no device and no certificate",
+          "contract": "HTTP 404 with the error envelope, error_type `unknown-device-type`; the request is still `Pending` and can be approved once the type exists",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/enrollment/decide_test.go (new): a pending request for type 'ghost'; approve; assert 404 unknown-device-type, state Pending and no device; create the type; approve; assert 200"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "unwanted",
+          "condition": "an approval arrives while the signer cannot issue: the CA key or certificate is not configured or cannot be read, or the signer did not answer within 30 s",
+          "action": "refuse the approval and leave the request `Pending`, with no device",
+          "contract": "HTTP 503 with the error envelope, error_type `unavailable`; the request is still `Pending`, no device exists, and a later approval succeeds once the signer works",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/enrollment/decide_test.go, a table over {FLEETD_CA_KEY_FILE unset, key file missing, a test signer that fails, a test signer that blocks past the timeout (the test shortens it)}: approve; assert 503 unavailable, state Pending and no device; restore the signer and assert the approval answers 200"
+          }
+        },
+        {
+          "id": "REQ-4.4",
+          "pattern": "event_driven",
+          "condition": "POST /api/v1/enrollments/<did>/deny arrives for a `Pending` request with a reason of 1 to 500 characters",
+          "action": "set the request to `Rejected` with that reason and keep it so",
+          "contract": "HTTP 200 with {did, state: 'Rejected', reason}; no device is added; the token stays used",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/enrollment/decide_test.go: deny with a reason; assert Rejected and the reason in the enrollment list; assert no device"
+          }
+        },
+        {
+          "id": "REQ-4.5",
+          "pattern": "event_driven",
+          "condition": "POST /api/v1/enrollments/<did>/reopen arrives for a `Rejected` request",
+          "action": "set the request back to `Pending`, with no new token",
+          "contract": "HTTP 200 with {did, state: 'Pending'}; the request can then be approved or denied",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/enrollment/decide_test.go: deny, reopen, approve; assert the three states in turn and a device at the end"
+          }
+        },
+        {
+          "id": "REQ-4.6",
+          "pattern": "unwanted",
+          "condition": "an approval or a denial names a request that is not `Pending`, a reopening names one that is not `Rejected`, any of the three names a DID with no enrollment request, an approval carries a label whose key or value is empty or longer than 63 characters, or a denial carries no reason or one longer than 500 characters",
+          "action": "refuse the request and change nothing",
+          "contract": "HTTP 409 `wrong-state` with a message naming the state the request is in; HTTP 404 `unknown-enrollment` for a DID with no request; HTTP 400 `invalid-request` naming the field for a label or a reason; each as the error envelope",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/enrollment/decide_test.go, a table over {approve Approved, approve Rejected, deny Approved, deny Rejected, reopen Pending, reopen Approved -> 409 wrong-state with the state's name; each action on an unknown DID -> 404 unknown-enrollment; approve with label {'': 'x'} -> 400; deny with no reason -> 400}: assert status, error_type and unchanged state"
+          }
+        },
+        {
+          "id": "REQ-4.7",
+          "pattern": "event_driven",
+          "condition": "GET /api/v1/enrollments arrives",
+          "action": "answer the enrollment requests newest first, paged as every list is, only those in the state `state` when it is given",
+          "contract": "HTTP 200 with {items: [{did, state, device_type, architecture, reason, requested_at, decided_at}], next_cursor}; a `state` other than `Pending`, `Approved` or `Rejected` is 400 `invalid-request`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/enrollment/decide_test.go: requests in the three states; assert the list order, the filter for each state, and 400 for state=Maybe"
+          }
+        },
+        {
+          "id": "REQ-4.8",
+          "pattern": "event_driven",
+          "condition": "a device that was added by an approval has been deleted",
+          "action": "accept a new enrollment request for that DID with a new token",
+          "contract": "HTTP 202 for the new request; it is listed as `Pending` and the earlier, approved request of the DID is no longer listed",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/enrollment/decide_test.go: enroll and approve a device, delete it with DELETE /api/v1/devices/<did>, post a new request with a new token and a new key; assert 202 and one Pending entry for the DID"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "Permissions and the audit log for enrollment",
+      "rationale": "Issuing a token and approving a device are the two acts that let hardware into the fleet; both must be attributable.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-5.1",
+          "pattern": "unwanted",
+          "condition": "a personal access token without `enrollments:read` lists tokens or requests, or without `enrollments:write` creates or revokes a token or approves, denies or reopens a request",
+          "action": "refuse the request and change nothing",
+          "contract": "HTTP 403 with the error envelope, error_type `forbidden`; nothing changes and no audit entry is made",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/enrollment/permissions_test.go (new), a table over the eight operator endpoints of this package, each called with a PAT holding every registered permission except the one it needs: assert 403 forbidden and unchanged state; with only the needed permission the answer is not 403"
+          }
+        },
+        {
+          "id": "REQ-5.2",
+          "pattern": "event_driven",
+          "condition": "an operator creates or revokes an enrollment token, or approves, denies or reopens a request",
+          "action": "record an audit entry whose action is `enrollment-token.create`, `enrollment-token.revoke`, `enrollment.approve`, `enrollment.deny` or `enrollment.reopen` and whose resource is `enrollment-tokens/<id>` (for a creation of several, `enrollment-tokens`) or `enrollments/<did>`",
+          "contract": "the entry is listed by GET /api/v1/audit; no audit entry holds a token's plaintext",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/enrollment/permissions_test.go: do one of each of the five actions; assert five entries with those actions and resources; assert the audit list's body does not contain the token's plaintext"
+          }
+        },
+        {
+          "id": "REQ-5.3",
+          "pattern": "ubiquitous",
+          "action": "record no audit entry for an enrollment request or a request for the outcome, whatever its answer",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/enrollment/permissions_test.go: send an accepted enrollment request, a refused one and three outcome requests; assert the audit entry count is unchanged"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-6",
+      "title": "fleetctl commands for enrollment",
+      "rationale": "An AI agent must be able to admit a device with two commands and no prompt.",
+      "system": "fleetctl",
+      "criteria": [
+        {
+          "id": "REQ-6.1",
+          "pattern": "event_driven",
+          "condition": "one of `fleetctl enrollment token create [--count <n>] [--ttl <duration>]`, `enrollment token list`, `enrollment token revoke <id>`, `enrollment list [--state <s>]`, `enrollment approve <did> [--label k=v ...]`, `enrollment deny <did> --reason <text>` or `enrollment reopen <did>` runs; the lists take `--limit` and `--cursor`",
+          "action": "send the one request of that action and print the answer as JSON",
+          "contract": "exit code 0; stdout is the endpoint's JSON, or {} for a revoke; `token create` prints the plaintext tokens, which no later command prints",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a TLS test server that records requests"
+            ],
+            "pseudocode": "in cmd/fleetctl/enrollment_test.go (new), a table over the seven commands against a test server that records method, path, query and body: assert one request each; rows for `token create --count 3 --ttl 48h`, `approve <did> --label a=b --label c=d` and `list --state Pending`"
+          }
+        },
+        {
+          "id": "REQ-6.2",
+          "pattern": "unwanted",
+          "condition": "`enrollment deny` runs without `--reason`, `enrollment approve` gets a `--label` that is not `k=v`, or `--count` is not an integer",
+          "action": "send no request",
+          "contract": "exit code 2; stdout is the error envelope with error_type `usage` naming the flag; the fleet service receives no request",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/enrollment_test.go, a table over the three cases: assert exit code 2, error.error_type == 'usage' and 0 requests"
+          }
+        },
+        {
+          "id": "REQ-6.3",
+          "pattern": "unwanted",
+          "condition": "the fleet service refuses a command of this package",
+          "action": "print the fleet service's error envelope unchanged",
+          "contract": "exit code 1; stdout's error.code and error.error_type are the fleet service's, among them `wrong-state`, `unknown-enrollment`, `unknown-device-type` and `unavailable`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/enrollment_test.go, a table over test-server answers {409 wrong-state, 404 unknown-enrollment, 503 unavailable} for `enrollment approve`: assert exit code 1 and the same code and error_type on stdout"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "A device enrolls with a token, an operator approves it, and the device receives its certificate",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl enrollment token create` and gives the token to the device"
+        },
+        {
+          "actor": "fleet service",
+          "action": "stores the token's hash and records the creation in the audit log"
+        },
+        {
+          "actor": "device",
+          "action": "sends POST /enroll/requests with the token, its DID, its device type `demo-a`, its architecture and a signing request for its key"
+        },
+        {
+          "actor": "fleet service",
+          "action": "uses the token up and stores the request as `Pending`"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl enrollment list --state Pending`, then `fleetctl enrollment approve <did> --label region=eu`"
+        },
+        {
+          "actor": "fleetctl",
+          "action": "sends POST /api/v1/enrollments/<did>/approve with the label"
+        },
+        {
+          "actor": "fleet service",
+          "action": "signs the certificate with the CA key, adds the device with its type and label, works out its desired state, and records the approval"
+        },
+        {
+          "actor": "device",
+          "action": "sends a signed GET /enroll/requests/<did> and receives `Approved` with its certificate and the CA certificates"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl device show <did>`"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the fleetctl command tree",
+          "the fleet service with the handlers of packages 01 to 04",
+          "the SQLite database",
+          "the local signer with a CA key and certificate on disk",
+          "the device store and the working-out of desired state"
+        ],
+        "setup": [
+          "the fleet service of packages 01 to 03 on a temporary database",
+          "a CA key and certificate in files the fleet service is given"
+        ],
+        "end_state": [
+          "the certificate's common name is the DID, it is valid for 365 days (within a minute), carries the client authentication usage and the key of the signing request, and verifies against the CA that `fleetctl ca show` prints",
+          "`device show` printed state `Enrolled`, type `demo-a`, the label `region=eu`, membership of the fleet whose selector is `region=eu`, and that fleet's release as desired",
+          "the token is listed as `used` by the DID",
+          "the audit log holds `enrollment-token.create` and `enrollment.approve` and nothing for the device's two requests"
+        ],
+        "pseudocode": "extends cmd/fleetctl/smoke_test.go: on the in-process fleet service with a CA made by the test and FLEETD_CA_KEY_FILE and FLEETD_CA_CERT_FILE set, create type 'demo-a', a release and a fleet with selector region=eu; run the commands of the steps, the device's two requests being made by the test with a P-256 key; assert the end state"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "github.com/txsvc/apikit",
+      "version": "v0.5.0",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "LoadConfig",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func LoadConfig() (*Config, error)"
+        },
+        {
+          "name": "OpenDatabase",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func OpenDatabase(path string) (*DB, error)"
+        },
+        {
+          "name": "DB.WithTx",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (d *DB) WithTx(ctx context.Context, fn func(*sql.Tx) error) error"
+        },
+        {
+          "name": "DB.Ping",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (d *DB) Ping(ctx context.Context) error"
+        },
+        {
+          "name": "NewServer",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func NewServer(cfg *Config, checker HealthChecker) *Server"
+        },
+        {
+          "name": "HealthChecker",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type HealthChecker func() error"
+        },
+        {
+          "name": "Server.MountHandlers",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) MountHandlers(database *DB, permissions ...Permission) error"
+        },
+        {
+          "name": "Permission",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type Permission struct { Resource string; Action string }"
+        },
+        {
+          "name": "Server.APIGroup",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) APIGroup() *echo.Group"
+        },
+        {
+          "name": "Server.Echo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Echo() *echo.Echo"
+        },
+        {
+          "name": "Server.Start",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Start() error"
+        },
+        {
+          "name": "Server.Shutdown",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Shutdown(ctx context.Context) error"
+        },
+        {
+          "name": "Bootstrap",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func Bootstrap(ctx context.Context, database *DB, opts BootstrapOptions) error"
+        },
+        {
+          "name": "BootstrapOptions",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type BootstrapOptions struct { AdminEmail string; ResetToken bool }"
+        },
+        {
+          "name": "ErrBootstrapComplete",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "var ErrBootstrapComplete error"
+        },
+        {
+          "name": "GetAuthInfo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func GetAuthInfo(c echo.Context) *AuthInfo"
+        },
+        {
+          "name": "AuthInfo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type AuthInfo struct { CredentialType string; UserID string; Role string; KeyID string; TokenID string; Permissions []string }"
+        },
+        {
+          "name": "ValidateCredential",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func ValidateCredential(ctx context.Context, database *DB, rawToken string) (*AuthInfo, error)"
+        },
+        {
+          "name": "RequirePermission",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RequirePermission(c echo.Context, resourceType, action string) error"
+        },
+        {
+          "name": "RequireAdmin",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RequireAdmin(c echo.Context) error"
+        },
+        {
+          "name": "WriteAPIErrorWithType",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func WriteAPIErrorWithType(c echo.Context, code int, message, errorType string) error"
+        },
+        {
+          "name": "RootCommand",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RootCommand() *cobra.Command"
+        },
+        {
+          "name": "LoginCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func LoginCmd() *cobra.Command"
+        },
+        {
+          "name": "UserCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func UserCmd() *cobra.Command"
+        },
+        {
+          "name": "KeysCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func KeysCmd() *cobra.Command"
+        },
+        {
+          "name": "TokensCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func TokensCmd() *cobra.Command"
+        },
+        {
+          "name": "AdminCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func AdminCmd() *cobra.Command"
+        },
+        {
+          "name": "CLIExecute",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIExecute() error"
+        },
+        {
+          "name": "CLIPrintError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIPrintError(err error)"
+        },
+        {
+          "name": "CLIExitCode",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIExitCode(err error) int"
+        },
+        {
+          "name": "CLIClientFromCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIClientFromCmd(cmd *cobra.Command) (*CLIClient, error)"
+        },
+        {
+          "name": "CLIClient.DoRequest",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (c *CLIClient) DoRequest(ctx context.Context, method, path string, body any) (any, error)"
+        },
+        {
+          "name": "CLIClient.DoRequestRaw",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (c *CLIClient) DoRequestRaw(ctx context.Context, method, path string, body any) ([]byte, int, error)"
+        },
+        {
+          "name": "CLIPrintResult",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIPrintResult(cmd *cobra.Command, v any) error"
+        },
+        {
+          "name": "CLIHandleError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIHandleError(cmd *cobra.Command, err error) error"
+        },
+        {
+          "name": "NewCLIError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func NewCLIError(code int, message string) *CLIError"
+        }
+      ]
+    }
+  ]
+}

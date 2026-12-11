@@ -1,0 +1,697 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "03",
+  "spec_name": "fleets_and_devices",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Fleets",
+      "rationale": "Operators think in groups of devices, not in single devices; a fleet is the one place a release is assigned to many.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "event_driven",
+          "condition": "POST /api/v1/fleets arrives with a name, a device type that exists, and optionally a selector, a release of that device type, an update mode and config values",
+          "action": "create the fleet and answer it",
+          "contract": "HTTP 201 with {name, device_type, selector: {k: v}, release: string or null, update_mode: 'automatic' or 'safe', config_values: {k: v}, created_at}; update_mode is `automatic`, selector and config_values are empty when left out",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a test server on a temporary database",
+              "device type 'demo-a' and release 'r1' of it"
+            ],
+            "pseudocode": "in internal/fleets/fleets_test.go (new): with type 'demo-a' and release 'r1', post {name:'f1', device_type:'demo-a', selector:{region:'eu'}, release:'r1'}; assert 201, update_mode == 'automatic', config_values == {}; assert GET /api/v1/fleets/f1 returns the same object"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "unwanted",
+          "condition": "the body of a fleet is not valid JSON, lacks the name or the device type, has a name that breaks the naming rule of device types, an update mode other than `automatic` or `safe`, or a selector or config value whose key or value is empty or longer than 63 characters",
+          "action": "refuse the request and create or change nothing",
+          "contract": "HTTP 400 with the error envelope, error_type `invalid-request`, and a message naming the field",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/fleets_test.go, a table with one row per case of the condition, for POST and for PATCH where the field can be patched: assert 400, error.error_type == 'invalid-request', the field's name in error.message, and no fleet created or changed"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "unwanted",
+          "condition": "a fleet is created with a name that exists, or names a device type or a release that does not exist, or names a release of another device type",
+          "action": "refuse the request and create or change nothing",
+          "contract": "HTTP 409 `already-exists` for the name; HTTP 404 `unknown-device-type` or `unknown-release`; HTTP 409 `type-mismatch` for a release of another device type; each as the error envelope",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/fleets_test.go, a table over {duplicate name -> 409 already-exists, device_type 'nope' -> 404 unknown-device-type, release 'nope' -> 404 unknown-release, a release of 'demo-b' -> 409 type-mismatch}, the last two also for PATCH: assert status and error_type"
+          }
+        },
+        {
+          "id": "REQ-1.4",
+          "pattern": "unwanted",
+          "condition": "a fleet is shown, changed or deleted under a name no fleet has",
+          "action": "refuse the request",
+          "contract": "HTTP 404 with the error envelope, error_type `unknown-fleet`, and the name in the message",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/fleets_test.go, a table over {GET, PATCH, DELETE} of /api/v1/fleets/nope: assert 404 and error.error_type == 'unknown-fleet'"
+          }
+        },
+        {
+          "id": "REQ-1.5",
+          "pattern": "event_driven",
+          "condition": "PATCH /api/v1/fleets/<name> arrives with one or more of `release` (a name or null), `selector`, `update_mode` and `config_values`",
+          "action": "change exactly the parts the body carries and answer the fleet with the number of the change",
+          "contract": "HTTP 200 with the fleet object and `change: integer`; a part the body does not carry is as it was; a `selector` or `config_values` in the body replaces the whole map; `device_type` and `name` cannot be changed and are refused with 400 `invalid-request`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleets/fleets_test.go: patch {release:'r2'}; assert selector, update_mode and config_values unchanged and a change number greater than the creation's; patch {selector:{}}; assert an empty selector and the release still 'r2'; patch {device_type:'demo-b'}; assert 400"
+          }
+        },
+        {
+          "id": "REQ-1.6",
+          "pattern": "event_driven",
+          "condition": "DELETE /api/v1/fleets/<name> arrives for a fleet that exists",
+          "action": "delete the fleet and leave its members without a fleet",
+          "contract": "HTTP 204; the devices that were members still exist, show `fleet: null`, and take their release from their override or their type's default",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleets/fleets_test.go: a fleet with two members; delete it; assert 204; assert both devices exist with fleet == null and a desired release equal to the type's default within 5 s"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "Devices, their labels and overrides",
+      "rationale": "Some decisions are about one device: where it is, what it is for, and the release it must stay on while the rest of its fleet moves.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "GET /api/v1/devices/<did> arrives for a device that exists",
+          "action": "answer the device",
+          "contract": "HTTP 200 with {did, device_type, labels: {k: v}, state: 'Enrolled', fleet: string or null, override: {release, update_mode} or null, conditions: [{type, message}], desired: {release, update_mode, apps, change}, created_at}",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a device added through the device store"
+            ],
+            "pseudocode": "in internal/fleets/devices_test.go (new): add a device of type 'demo-a' with labels {region:'eu'} through the device store; GET it; assert every field of the contract is present, state == 'Enrolled', override == null and conditions == []"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "unwanted",
+          "condition": "a device is shown, labelled, overridden or deleted under a DID no device has, or under a value that is not 32 hexadecimal characters",
+          "action": "refuse the request",
+          "contract": "HTTP 404 with the error envelope, error_type `unknown-device`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/devices_test.go, a table over {GET, PATCH labels, PUT override, DELETE override, DELETE} with a well-formed unknown DID and with 'xyz': assert 404 and error.error_type == 'unknown-device'"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "event_driven",
+          "condition": "PATCH /api/v1/devices/<did>/labels arrives with a JSON object of label keys",
+          "action": "set each label the body gives a value and remove each label the body gives null, leave the other labels as they are, and answer the device with the number of the change",
+          "contract": "HTTP 200 with the device object and `change: integer`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleets/devices_test.go: a device with {region:'eu', role:'a'}; patch {role:null, site:'x'}; assert labels == {region:'eu', site:'x'}"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "unwanted",
+          "condition": "a label key is empty or longer than 63 characters, or a label value is empty, longer than 63 characters or not a string or null",
+          "action": "refuse the request and leave every label as it is",
+          "contract": "HTTP 400 with the error envelope, error_type `invalid-request`, and a message naming the key",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/devices_test.go, a table over {key '', key of 64 characters, value '', value of 64 characters, value 7}, each beside one valid label in the same body: assert 400, error.error_type == 'invalid-request', and that the valid label was not set either"
+          }
+        },
+        {
+          "id": "REQ-2.5",
+          "pattern": "event_driven",
+          "condition": "PUT /api/v1/devices/<did>/override arrives with a release of the device's type, an update mode, or both",
+          "action": "store the override for that device alone and answer the device with the number of the change",
+          "contract": "HTTP 200 with the device object and `change: integer`; `override` holds what the body gave, the other part null",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleets/devices_test.go: put {release:'r2'}; assert override == {release:'r2', update_mode:null}; put {update_mode:'safe'}; assert override == {release:null, update_mode:'safe'} (the override is replaced, not merged)"
+          }
+        },
+        {
+          "id": "REQ-2.6",
+          "pattern": "unwanted",
+          "condition": "an override names a release of another device type, a release that does not exist, an update mode other than `automatic` or `safe`, or neither a release nor an update mode",
+          "action": "refuse the request and leave the override as it is",
+          "contract": "HTTP 409 `type-mismatch`; HTTP 404 `unknown-release`; HTTP 400 `invalid-request` naming the field for the last two; each as the error envelope",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/devices_test.go, a table over the four cases: assert status and error_type, and an unchanged override"
+          }
+        },
+        {
+          "id": "REQ-2.7",
+          "pattern": "event_driven",
+          "condition": "DELETE /api/v1/devices/<did>/override arrives",
+          "action": "remove the device's override and answer the device with the number of the change",
+          "contract": "HTTP 200 with the device object, `override: null`, also when the device had none",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/devices_test.go: set an override, delete it; assert override == null; delete again; assert 200"
+          }
+        },
+        {
+          "id": "REQ-2.8",
+          "pattern": "event_driven",
+          "condition": "DELETE /api/v1/devices/<did> arrives for a device that exists",
+          "action": "delete the device",
+          "contract": "HTTP 204; a later show answers 404 `unknown-device`, and the device is in no list",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/devices_test.go: delete a device; assert 204, a 404 on show, and that the device list does not hold it"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "Fleet membership",
+      "rationale": "A device that two fleets claim would be told two things; the rules must give every device at most one fleet and say so when they cannot.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "ubiquitous",
+          "action": "for any device, make it a member of the fleet of its device type whose selector it matches, where a device matches a selector when it has every pair of it and an empty selector matches every device of the type, and of no fleet when none matches",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/membership_test.go (new), a table over the pure membership function with fleets {f-eu: demo-a region=eu, f-all-b: demo-b empty selector}: device demo-a {region:eu, x:1} -> f-eu; demo-a {region:us} -> none; demo-a {} -> none; demo-b {} -> f-all-b; demo-b {region:eu} -> f-all-b"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "state_driven",
+          "condition": "a device matches the selectors of two or more fleets of its type",
+          "action": "make the device a member of neither, show it with a condition `fleet-conflict` whose message names both fleets, and keep its last desired state unchanged",
+          "contract": "the device object has `fleet: null`, a condition {type: 'fleet-conflict'} naming the fleets, and the `desired` it had before the conflict",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleets/membership_test.go: a device in fleet f1 (release r1); create fleet f2 of the same type with a selector the device also matches and release r2; assert within 5 s fleet == null, a fleet-conflict condition naming f1 and f2, and desired.release == 'r1'; delete f2; assert the condition is gone and fleet == 'f1'"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "state_driven",
+          "condition": "a device's labels match the selector of a fleet of another device type, and that selector has at least one pair",
+          "action": "leave the device out of that fleet and show it with a condition `type-mismatch` whose message names the fleet",
+          "contract": "the device object has a condition {type: 'type-mismatch'} naming the fleet; its `fleet` and `desired` are what its own type's fleets give it",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleets/membership_test.go: a demo-b device {region:eu}; a demo-a fleet with selector region=eu and a demo-a fleet with an empty selector; assert the device has one type-mismatch condition naming the first fleet only, and is a member of neither"
+          }
+        },
+        {
+          "id": "REQ-3.4",
+          "pattern": "event_driven",
+          "condition": "a fleet is created, deleted or given another selector, or a device's labels change, or a device is added",
+          "action": "work out the membership and the conditions of every device the change can affect again, within 5 s",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleets/membership_test.go, a table over {label added so the device matches, label removed so it no longer matches, selector changed, fleet deleted, device added with matching labels}: assert the device's `fleet` is the expected one within 5 s of the change's answer"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Desired state",
+      "rationale": "The device acts on one answer; it must be the same answer whoever asks, and it must not silently change to something half-rendered.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "ubiquitous",
+          "action": "for any device, take the desired release from the device's override where it names one, else from its fleet where the fleet names one, else from its device type's default release, else none",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/desired_test.go (new), a table over the pure function: {override r3, fleet r2, default r1} -> r3; {override with only update_mode, fleet r2, default r1} -> r2; {no override, fleet without release, default r1} -> r1; {no fleet, default r1} -> r1; {no fleet, no default} -> none; a device in fleet-conflict is not in this table (it keeps its last)"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "ubiquitous",
+          "action": "for any device, take the desired update mode from the device's override where it names one, else from its fleet, else `automatic`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/desired_test.go, a table: {override safe, fleet automatic} -> safe; {override with only a release, fleet safe} -> safe; {no fleet} -> automatic"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "ubiquitous",
+          "action": "for any device with a desired release, give each app of the release its config files with every reference to `.labels.<key>` replaced by the device's label and every reference to `.values.<key>` replaced by the fleet's config value, and the other fields of the app as the release has them",
+          "contract": "`desired` is {release: string or null, update_mode, apps: [{name, class, image, activation, min_os_version, config_files: [{path, content}]}], change: integer}; with no release, apps is empty",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/desired_test.go: a release whose app has a config file 'region={{ .labels.region }} interval={{ .values.interval }}'; device labels {region:'eu'}, fleet values {interval:'5'}; assert the rendered content == 'region=eu interval=5'; assert a file with no reference is unchanged; assert class, image and activation equal the release's"
+          }
+        },
+        {
+          "id": "REQ-4.4",
+          "pattern": "unwanted",
+          "condition": "a config file of the desired release refers to a label the device does not have or a config value its fleet does not have, or is not a valid template",
+          "action": "leave the device's previous desired state in force and show the device with a condition `render-error` whose message names the app, the file and the reference",
+          "contract": "the device object's `desired` is unchanged (release, update mode, apps and change number), and `conditions` holds {type: 'render-error'} naming the reference, such as `.labels.region`; the condition goes when a later working-out succeeds",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleets/desired_test.go: a device on release r1 (renders); assign release r2 whose file needs .labels.zone; assert within 5 s desired.release == 'r1' and a render-error naming '.labels.zone'; add the label zone; assert within 5 s desired.release == 'r2' and no render-error. A table row for a fleetless device needing .values.x, and one for a file '{{ .labels.' that does not parse"
+          }
+        },
+        {
+          "id": "REQ-4.5",
+          "pattern": "event_driven",
+          "condition": "a device type's default release, a fleet's release, update mode, selector or config values, a device's labels or a device's override changes, or a fleet is created or deleted",
+          "action": "work out the desired state of every device that rests on what changed again, within 5 s, and set its `change` to the number of that change",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleets/desired_test.go, a table with one row per kind of change in the condition: make the change, read the change number from its answer, and assert every affected device shows the expected desired state with change >= that number within 5 s, while a device the change does not touch keeps its desired release"
+          }
+        },
+        {
+          "id": "REQ-4.6",
+          "pattern": "ubiquitous",
+          "action": "for any device and any moment, answer the same `desired` to every read until something it rests on changes",
+          "check": {
+            "kind": "property",
+            "pseudocode": "in internal/fleets/desired_test.go: for generated sets of types, releases, fleets, labels and overrides, compute desired twice from the same inputs and in a different order of the inputs; assert the two results are equal"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "Lists, references, permissions and the audit log for fleets and devices",
+      "rationale": "The rules every resource follows must hold here too: paging, narrow tokens, a record of every change, and no dangling references.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-5.1",
+          "pattern": "event_driven",
+          "condition": "GET /api/v1/fleets or GET /api/v1/devices arrives",
+          "action": "answer the fleets in the order of their names, or the devices in the order of their DIDs, paged as the lists of device types and releases are",
+          "contract": "HTTP 200 with {items: [object], next_cursor: string or absent}; 100 items by default, `limit` between 1 and 1000; a refused `limit` or `cursor` is 400 `invalid-request` naming the parameter",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleets/list_test.go (new): 250 devices; page through with the default limit and assert 250 distinct DIDs in ascending order; assert limit=1001 is 400 naming limit"
+          }
+        },
+        {
+          "id": "REQ-5.2",
+          "pattern": "optional",
+          "condition": "GET /api/v1/devices carries `fleet`, `type`, one or more `label` or `state`",
+          "action": "return only the devices that match all given filters: members of the fleet `fleet`, of the device type `type`, having every `label` pair given, and in the state `state`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/list_test.go, a table over a fixed set of devices: {fleet=f1, type=demo-a, label=region=eu, label=region=eu&label=role=a, state=Enrolled, fleet=f1&label=role=a, fleet=nope -> empty}"
+          }
+        },
+        {
+          "id": "REQ-5.3",
+          "pattern": "unwanted",
+          "condition": "a device list carries a `label` that is not `key=value` or a `state` that is not a device state",
+          "action": "refuse the request",
+          "contract": "HTTP 400 with the error envelope, error_type `invalid-request`, and a message naming the parameter",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/list_test.go, a table over {label=region, label==eu, state=Sleeping}: assert 400 and the parameter's name in error.message"
+          }
+        },
+        {
+          "id": "REQ-5.4",
+          "pattern": "unwanted",
+          "condition": "a device type that a fleet or a device belongs to is deleted, or a release that a fleet or a device's override names is deleted",
+          "action": "refuse the delete and delete nothing",
+          "contract": "HTTP 409 with the error envelope, error_type `in-use`, and a message naming the fleets as `fleets/<name>` and the devices as `devices/<did>`, at most 10 with their number",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleets/references_test.go (new), a table over {type with a fleet, type with a device, release named by a fleet, release named by a device override}: assert 409, error.error_type == 'in-use' and the referrer in error.message; remove the reference and assert the delete answers 204"
+          }
+        },
+        {
+          "id": "REQ-5.5",
+          "pattern": "unwanted",
+          "condition": "a personal access token without `fleets:read` lists or shows a fleet, without `fleets:write` creates, changes or deletes one, without `devices:read` lists or shows a device, or without `devices:write` labels, overrides or deletes one",
+          "action": "refuse the request and change nothing",
+          "contract": "HTTP 403 with the error envelope, error_type `forbidden`; nothing changes and no audit entry is made",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleets/permissions_test.go (new), a table over the eleven endpoints of this package, each called with a PAT holding every registered permission except the one it needs: assert 403 forbidden and unchanged state; with only the needed permission the answer is not 403"
+          }
+        },
+        {
+          "id": "REQ-5.6",
+          "pattern": "event_driven",
+          "condition": "a fleet is created, changed or deleted, or a device is labelled, overridden, cleared of its override or deleted",
+          "action": "record an audit entry whose action is `fleet.create`, `fleet.set`, `fleet.delete`, `device.label`, `device.override-set`, `device.override-clear` or `device.delete` and whose resource is `fleets/<name>` or `devices/<did>`",
+          "contract": "the entry is listed by GET /api/v1/audit with that action and resource; working out desired state records nothing",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleets/permissions_test.go: do one of each of the seven changes; assert seven entries with those actions and resources and no others"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-6",
+      "title": "fleetctl commands for fleets and devices, and waiting",
+      "rationale": "An AI agent should not have to write a polling loop to know that a change has reached every device.",
+      "system": "fleetctl",
+      "criteria": [
+        {
+          "id": "REQ-6.1",
+          "pattern": "event_driven",
+          "condition": "one of `fleetctl fleet create <file>|list|show <name>|set <name>|delete <name> --confirm` or `fleetctl device list|show <did>|label <did> k=v|k- ...|override set <did> [--release <r>] [--update-mode <m>]|override clear <did>|delete <did> --confirm` runs; `fleet set` takes `--release <r>|none`, `--update-mode`, `--selector k=v` or `--no-selector`, and `--value k=v` or `--no-values`; `device list` takes `--fleet`, `--type`, `--label k=v`, `--state`, `--limit` and `--cursor`",
+          "action": "send the one request of that action and print the answer as JSON",
+          "contract": "exit code 0; stdout is the endpoint's JSON, or {} for a delete; `fleet set` sends only the parts its flags name; `k-` sends null for the label k; `--release none` sends null",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a TLS test server that records requests"
+            ],
+            "pseudocode": "in cmd/fleetctl/fleets_test.go (new), a table over the eleven commands against a test server that records method, path, query and body: assert one request each with the expected method, path and body; rows for `fleet set f1 --release none`, `fleet set f1 --selector a=b --selector c=d`, `fleet set f1 --no-values`, `device label <did> a=b c-` and `device list --label a=b --label c=d --state Enrolled`"
+          }
+        },
+        {
+          "id": "REQ-6.2",
+          "pattern": "unwanted",
+          "condition": "a `fleet create` file cannot be read or is not one JSON object, a delete runs without `--confirm`, `fleet set` runs with no flag that changes anything or with `--selector` and `--no-selector` together or `--value` and `--no-values` together, `device label` gets an argument that is neither `k=v` nor `k-`, or `override set` runs with neither flag",
+          "action": "send no request",
+          "contract": "exit code 2; stdout is the error envelope with error_type `unreadable-file`, `confirm-required` or `usage`; the fleet service receives no request",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/fleets_test.go, a table with one row per case: assert exit code 2, the error_type, and 0 requests at the test server"
+          }
+        },
+        {
+          "id": "REQ-6.3",
+          "pattern": "event_driven",
+          "condition": "`fleetctl fleet set <name> --release <r> --wait <seconds>` runs and the fleet service accepts the change",
+          "action": "return when every member of the fleet shows a desired state whose change number has reached the number the fleet service answered, and print each device's DID, state and desired release",
+          "contract": "exit code 0; stdout is {fleet: object, devices: [{did, state, desired_release, done: true}]}; with no member, devices is empty and the command returns at once",
+          "check": {
+            "same_as": "PATH-1"
+          }
+        },
+        {
+          "id": "REQ-6.4",
+          "pattern": "unwanted",
+          "condition": "the seconds of `--wait` pass before every member has reached the change",
+          "action": "stop waiting and print the states reached so far",
+          "contract": "exit code 1; stdout is the error envelope with error_type `timeout`, code 1, and `devices: [{did, state, desired_release, done: bool}]` beside `error`; the change itself stays accepted",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/fleets_test.go: a test server whose device list never reaches the change number; run `fleet set f1 --release r2 --wait 2`; assert exit code 1 after 2 to 4 s, error.error_type == 'timeout', and a devices list with done == false"
+          }
+        },
+        {
+          "id": "REQ-6.5",
+          "pattern": "unwanted",
+          "condition": "`--wait` is not an integer between 1 and 3600",
+          "action": "send no request",
+          "contract": "exit code 2; stdout is the error envelope with error_type `usage` naming `--wait`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in cmd/fleetctl/fleets_test.go, a table over {--wait 0, --wait 3601, --wait soon}: assert exit code 2, error.error_type == 'usage' and 0 requests"
+          }
+        },
+        {
+          "id": "REQ-6.6",
+          "pattern": "event_driven",
+          "condition": "`fleetctl fleet set` runs without `--wait`, or with `--wait` and flags that do not change the release",
+          "action": "return as soon as the fleet service has answered, without asking for any device",
+          "contract": "exit code 0; stdout is the fleet object the endpoint returned; exactly one request was sent",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/fleets_test.go: `fleet set f1 --release r2` and `fleet set f1 --update-mode safe --wait 60`; assert one request each and a return in under 5 s"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "An operator gives a fleet a release and waits until every member is told",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl fleet create f1.json`: a fleet of type `demo-a` with the selector `region=eu` and no release"
+        },
+        {
+          "actor": "fleet service",
+          "action": "stores the fleet and makes the two devices of type `demo-a` labelled `region=eu` its members"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl fleet set f1 --release r1 --wait 30`"
+        },
+        {
+          "actor": "fleetctl",
+          "action": "sends the change, reads its number from the answer, and asks for the fleet's devices until each has reached it"
+        },
+        {
+          "actor": "fleet service",
+          "action": "works out each member's desired state from the release, the fleet's values and the device's labels"
+        },
+        {
+          "actor": "fleetctl",
+          "action": "prints both devices with `done: true` and exits 0"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl device override set <did> --release r2`, then `fleetctl device show <did>`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "answers that device with desired release `r2` while the other member stays on `r1`"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the fleetctl command tree",
+          "the fleet service with the handlers of packages 01 to 03",
+          "the SQLite database",
+          "the working-out of membership and desired state"
+        ],
+        "setup": [
+          "the fleet service of packages 01 and 02 on a temporary database",
+          "three devices added through the device store, since enrollment arrives with package 04"
+        ],
+        "end_state": [
+          "`fleet set --wait` exited 0 within 30 s and listed two devices, both done",
+          "the overridden device shows desired.release `r2` and its rendered config file holds its own label's value",
+          "the other member shows desired.release `r1`",
+          "a third device of type `demo-a` labelled `region=us` is a member of no fleet and has the type's default release"
+        ],
+        "pseudocode": "extends cmd/fleetctl/smoke_test.go: on the in-process fleet service create type 'demo-a' with releases r1 and r2 (an app with a config file that uses .labels.region and .values.interval), add three devices through the device store, then run the commands of the steps and assert the end state"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "github.com/txsvc/apikit",
+      "version": "v0.5.0",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "LoadConfig",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func LoadConfig() (*Config, error)"
+        },
+        {
+          "name": "OpenDatabase",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func OpenDatabase(path string) (*DB, error)"
+        },
+        {
+          "name": "DB.WithTx",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (d *DB) WithTx(ctx context.Context, fn func(*sql.Tx) error) error"
+        },
+        {
+          "name": "DB.Ping",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (d *DB) Ping(ctx context.Context) error"
+        },
+        {
+          "name": "NewServer",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func NewServer(cfg *Config, checker HealthChecker) *Server"
+        },
+        {
+          "name": "HealthChecker",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type HealthChecker func() error"
+        },
+        {
+          "name": "Server.MountHandlers",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) MountHandlers(database *DB, permissions ...Permission) error"
+        },
+        {
+          "name": "Permission",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type Permission struct { Resource string; Action string }"
+        },
+        {
+          "name": "Server.APIGroup",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) APIGroup() *echo.Group"
+        },
+        {
+          "name": "Server.Echo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Echo() *echo.Echo"
+        },
+        {
+          "name": "Server.Start",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Start() error"
+        },
+        {
+          "name": "Server.Shutdown",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Shutdown(ctx context.Context) error"
+        },
+        {
+          "name": "Bootstrap",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func Bootstrap(ctx context.Context, database *DB, opts BootstrapOptions) error"
+        },
+        {
+          "name": "BootstrapOptions",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type BootstrapOptions struct { AdminEmail string; ResetToken bool }"
+        },
+        {
+          "name": "ErrBootstrapComplete",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "var ErrBootstrapComplete error"
+        },
+        {
+          "name": "GetAuthInfo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func GetAuthInfo(c echo.Context) *AuthInfo"
+        },
+        {
+          "name": "AuthInfo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type AuthInfo struct { CredentialType string; UserID string; Role string; KeyID string; TokenID string; Permissions []string }"
+        },
+        {
+          "name": "ValidateCredential",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func ValidateCredential(ctx context.Context, database *DB, rawToken string) (*AuthInfo, error)"
+        },
+        {
+          "name": "RequirePermission",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RequirePermission(c echo.Context, resourceType, action string) error"
+        },
+        {
+          "name": "RequireAdmin",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RequireAdmin(c echo.Context) error"
+        },
+        {
+          "name": "WriteAPIErrorWithType",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func WriteAPIErrorWithType(c echo.Context, code int, message, errorType string) error"
+        },
+        {
+          "name": "RootCommand",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RootCommand() *cobra.Command"
+        },
+        {
+          "name": "LoginCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func LoginCmd() *cobra.Command"
+        },
+        {
+          "name": "UserCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func UserCmd() *cobra.Command"
+        },
+        {
+          "name": "KeysCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func KeysCmd() *cobra.Command"
+        },
+        {
+          "name": "TokensCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func TokensCmd() *cobra.Command"
+        },
+        {
+          "name": "AdminCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func AdminCmd() *cobra.Command"
+        },
+        {
+          "name": "CLIExecute",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIExecute() error"
+        },
+        {
+          "name": "CLIPrintError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIPrintError(err error)"
+        },
+        {
+          "name": "CLIExitCode",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIExitCode(err error) int"
+        },
+        {
+          "name": "CLIClientFromCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIClientFromCmd(cmd *cobra.Command) (*CLIClient, error)"
+        },
+        {
+          "name": "CLIClient.DoRequest",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (c *CLIClient) DoRequest(ctx context.Context, method, path string, body any) (any, error)"
+        },
+        {
+          "name": "CLIClient.DoRequestRaw",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (c *CLIClient) DoRequestRaw(ctx context.Context, method, path string, body any) ([]byte, int, error)"
+        },
+        {
+          "name": "CLIPrintResult",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIPrintResult(cmd *cobra.Command, v any) error"
+        },
+        {
+          "name": "CLIHandleError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIHandleError(cmd *cobra.Command, err error) error"
+        },
+        {
+          "name": "NewCLIError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func NewCLIError(code int, message string) *CLIError"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,787 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "01",
+  "spec_name": "fleet_service_core",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "The fleet service process",
+      "rationale": "Everything else talks to one process with one database file; it has to answer, say when it cannot, and speak one error format.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "event_driven",
+          "condition": "`fleetd serve` is started with a database path and an address",
+          "action": "serve apikit's REST API under /api/v1 and the probes /healthz, /readyz and /version over plain HTTP on the configured address, which is a loopback address unless configured otherwise",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a temporary directory holding a database that went through apikit's first start"
+            ],
+            "pseudocode": "in internal/fleetd/server_test.go: start the server on 127.0.0.1:0 with a temporary database; assert GET /healthz == 200; assert GET /version == 200; assert GET /api/v1/user with the admin token == 200 or 404 with the error envelope (the admin token has no user), and never a connection error"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "event_driven",
+          "condition": "GET /readyz arrives while the database can be read and written",
+          "action": "answer 200",
+          "contract": "HTTP 200 with apikit's health body {status: string}",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/server_test.go: assert GET /readyz status == 200 and body.status != ''"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "unwanted",
+          "condition": "GET /readyz arrives while the database cannot be written",
+          "action": "answer that it is not ready",
+          "contract": "HTTP 503; the body is the error envelope or apikit's health body, and never a 200",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/server_test.go: start the server, then make the database unwritable (close the handle or make the file read-only so the health check's write fails); assert GET /readyz status == 503"
+          }
+        },
+        {
+          "id": "REQ-1.4",
+          "pattern": "ubiquitous",
+          "action": "accept each of these permissions in a personal access token: device_types:read, device_types:write, fleets:read, fleets:write, releases:read, releases:write, devices:read, devices:write, enrollments:read, enrollments:write, audit:read",
+          "check": {
+            "kind": "unit",
+            "setup": [
+              "a running test server",
+              "a local user"
+            ],
+            "pseudocode": "in internal/fleetd/permissions_test.go, a table over the eleven permissions: POST /api/v1/users/:id/tokens for a local user with the admin token and permissions [p]; assert status == 201 and the token object lists p"
+          }
+        },
+        {
+          "id": "REQ-1.5",
+          "pattern": "unwanted",
+          "condition": "a personal access token is requested with a permission that is not registered",
+          "action": "refuse the request and create no token",
+          "contract": "HTTP 400 with the error envelope: code 400, error_type `invalid-request`, and a message that contains the unregistered permission; the user's token list is unchanged",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleetd/permissions_test.go beside the table above: request a token with permissions ['bogus:read']; assert status == 400; assert error.error_type == 'invalid-request'; assert 'bogus:read' in error.message; assert the user's token count is unchanged"
+          }
+        },
+        {
+          "id": "REQ-1.6",
+          "pattern": "ubiquitous",
+          "action": "for any answer with a status of 400 or above whose error envelope has no error_type, add one from the status and leave code and message as they are: 400 `invalid-request`, 401 `unauthenticated`, 403 `forbidden`, 404 `not-found`, 409 `conflict`, 413 `too-large`, 429 `rate-limited`, 503 `unavailable`, any other 5xx `internal`, any other 4xx `invalid-request`; an error_type a handler set is kept",
+          "contract": "every error answer of the fleet service is {error: {code: int, message: string, error_type: string}} with a non-empty error_type",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleetd/errortype_test.go, a table over statuses {400, 401, 403, 404, 409, 413, 418, 429, 500, 502, 503}: a test handler answers apikit.WriteAPIError(status, 'm'); assert the body's error.code == status, error.message == 'm' and error.error_type == the mapped value. One more row: a handler that answers WriteAPIErrorWithType(409, 'm', 'in-use') keeps 'in-use'. One more: a 200 JSON answer passes through byte for byte"
+          }
+        },
+        {
+          "id": "REQ-1.7",
+          "pattern": "ubiquitous",
+          "action": "keep every user, credential and audit entry across a stop and a start on the same database file",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/server_test.go: create a local user and a token, make one audited change, stop the server, start a new one on the same database path; assert the user is listed, the token authenticates, and the audit entry is listed"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "Running the fleet service on a developer machine",
+      "rationale": "A fleet service an operator cannot start with one command, or that devices on the same machine cannot reach over TLS, is not a development target.",
+      "system": "fleetd local",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "`make cloud-up` (which builds `fleetd` and runs `fleetd local up`) runs for the first time with ADMIN_EMAIL set",
+          "action": "do apikit's first start with that email, move the admin token to .fleetd/admin-token with mode 0600, create a certificate authority valid for 10 years and a server certificate for `localhost` and the machine's addresses under .fleetd/, start `fleetd serve` on 127.0.0.1:8080 and the TLS proxy on port 8443, and print one JSON object with the endpoint URL and the absolute paths of the admin token and the CA certificate once the fleet service answers through the proxy",
+          "contract": "exit code 0 within 30 s; stdout is exactly {endpoint_url: 'https://localhost:8443', admin_token_file: string, ca_file: string}; both files exist and the admin token file has mode 0600",
+          "check": {
+            "same_as": "PATH-1"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "event_driven",
+          "condition": "`fleetd local up` runs when .fleetd/ already holds a first start",
+          "action": "reuse the certificate authority, the server certificate, the admin token and the database, start serving, and print the same JSON object",
+          "contract": "exit code 0; the CA certificate file and the admin token file are byte for byte what they were; no second admin token exists",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a temporary state directory",
+              "free ports passed by the test instead of 8080 and 8443"
+            ],
+            "pseudocode": "in internal/local/local_test.go: run up in a temporary directory with ports chosen by the test, record the bytes of ca.crt and admin-token, run down, run up again; assert both files are unchanged, the printed JSON equals the first run's, and the admin token still authenticates GET /api/v1/users"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "unwanted",
+          "condition": "`fleetd local up` runs for the first time and ADMIN_EMAIL is not set",
+          "action": "start nothing and create no admin token",
+          "contract": "a non-zero exit code; stderr names `ADMIN_EMAIL`; no process is left running and .fleetd/admin-token does not exist",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/local/local_test.go: run up in an empty temporary directory with ADMIN_EMAIL unset; assert exit != 0; assert 'ADMIN_EMAIL' in stderr; assert admin-token does not exist; assert nothing listens on either port"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "unwanted",
+          "condition": "`fleetd local up` runs while the port of the TLS proxy is already in use",
+          "action": "start nothing",
+          "contract": "a non-zero exit code; stderr names the port number; `fleetd serve` is not left running",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/local/local_test.go: the test listens on the proxy port, then runs up; assert exit != 0; assert the port number in stderr; assert nothing listens on the plain port afterwards"
+          }
+        },
+        {
+          "id": "REQ-2.5",
+          "pattern": "event_driven",
+          "condition": "`make cloud-down` (which runs `fleetd local down`) runs",
+          "action": "stop the fleet service and the TLS proxy and keep .fleetd/ with everything in it",
+          "contract": "exit code 0, also when nothing was running; nothing listens on ports 8080 and 8443 afterwards; the database, the CA and the admin token are still in .fleetd/",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/local/local_test.go: up, then down; assert both ports are free and the three files exist; run down again and assert exit == 0"
+          }
+        },
+        {
+          "id": "REQ-2.6",
+          "pattern": "unwanted",
+          "system": "TLS proxy",
+          "condition": "a request reaches the TLS proxy's port without TLS",
+          "action": "refuse it without passing it to the fleet service",
+          "contract": "the client gets no answer from the fleet service: the connection is answered with HTTP 400 by the TLS listener or closed, and the fleet service receives no request",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/local/proxy_test.go: start the proxy in front of a counting test upstream; send 'GET /healthz' over plain TCP to the proxy port; assert the answer is not 200 and the upstream counted 0 requests; then send the same over TLS trusting the CA and assert 200 and a count of 1"
+          }
+        },
+        {
+          "id": "REQ-2.7",
+          "pattern": "ubiquitous",
+          "action": "accept plain HTTP connections on a loopback address only when started by `fleetd local up`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/local/local_test.go: after up, for each non-loopback address of the machine (skip when it has none): assert a TCP dial to that address on the plain port fails; assert a dial to 127.0.0.1 on that port succeeds"
+          }
+        },
+        {
+          "id": "REQ-2.8",
+          "pattern": "ubiquitous",
+          "action": "issue the server certificate under the certificate authority it created, valid for `localhost`, 127.0.0.1, ::1 and every address of the machine's interfaces",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/pki/pki_test.go: create a CA and a server certificate; assert the server certificate verifies against a pool holding only the CA for the names localhost and 127.0.0.1; assert the CA's NotAfter is at least 3649 days after now and it is marked as a CA; assert a certificate from a second CA does not verify against the first"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "Reading the trusted CA certificates",
+      "rationale": "An operator, and every client of fleetctl and the MCP server, needs the CA certificate to trust the fleet service, and later the new one when the CA is replaced.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "event_driven",
+          "condition": "GET /api/v1/ca arrives with any valid credential: the admin token, an API key, or a personal access token whatever its permissions",
+          "action": "answer the CA certificates it trusts, each in PEM form with its expiry",
+          "contract": "HTTP 200 with {certificates: [{pem: string, not_after: RFC 3339 time}], replacing: false}; one certificate when one CA is configured",
+          "check": {
+            "kind": "unit",
+            "setup": [
+              "FLEETD_CA_CERT_FILE names a CA certificate made by the test"
+            ],
+            "pseudocode": "in internal/fleetd/ca_test.go, a table over {admin token, API key of a user, PAT with only audit:read}: GET /api/v1/ca; assert 200; assert len(certificates) == 1; assert certificates[0].pem parses as the configured CA certificate and not_after equals its NotAfter; assert replacing == false"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "unwanted",
+          "condition": "GET /api/v1/ca arrives with no credential or an unknown one",
+          "action": "refuse the request",
+          "contract": "HTTP 401 with the error envelope, error_type `unauthenticated`; no certificate in the body",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleetd/ca_test.go, a table over {no Authorization header, 'Bearer nonsense'}: assert 401 and error.error_type == 'unauthenticated'"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "unwanted",
+          "condition": "GET /api/v1/ca arrives and no CA certificate is configured or the configured file cannot be read",
+          "action": "answer that it has none",
+          "contract": "HTTP 503 with the error envelope, error_type `unavailable`, and a message naming FLEETD_CA_CERT_FILE",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleetd/ca_test.go, a table over {variable unset, file missing, file not PEM}: assert 503, error.error_type == 'unavailable' and 'FLEETD_CA_CERT_FILE' in error.message"
+          }
+        },
+        {
+          "id": "REQ-3.4",
+          "pattern": "event_driven",
+          "system": "fleetctl",
+          "condition": "`fleetctl ca show` runs",
+          "action": "call GET /api/v1/ca once and print its answer",
+          "contract": "exit code 0; stdout is the JSON the endpoint returned",
+          "check": {
+            "same_as": "PATH-1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "fleetctl and its conventions",
+      "rationale": "An AI agent can only drive a CLI whose output it can parse and whose failures it can tell apart without reading prose.",
+      "system": "fleetctl",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "ubiquitous",
+          "action": "offer apikit's commands `login`, `user`, `keys`, `tokens`, `admin` and `version` unchanged, and the commands `ca show` and `audit list` of this package, and no `orgs` command",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in cmd/fleetctl/main_test.go: run the root command with ['--help', '--json']; assert the subcommand names in the JSON are a superset of {login, user, keys, tokens, admin, version, ca, audit} and do not include orgs; assert `ca` has `show` and `audit` has `list`"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "event_driven",
+          "condition": "a command is run with `--help --json`",
+          "action": "print the command's arguments, flags and subcommands as one JSON object on stdout",
+          "contract": "exit code 0; stdout parses as one JSON object that names every flag of the command",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in cmd/fleetctl/main_test.go, a table over {['audit','list'], ['ca','show'], ['admin','tokens','create']}: run with --help --json; assert exit 0, stdout parses as JSON; for audit list assert the flags since, user, resource and limit are named"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "ubiquitous",
+          "action": "take the endpoint, the credential and the CA file from the flags `--endpoint-url`, `--api-key` and `--ca-file`, else from FLEETCTL_ENDPOINT_URL, FLEETCTL_API_KEY and FLEETCTL_CA_FILE, else from $HOME/.fleetctl/config.toml",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a TLS test server that answers GET /api/v1/ca and checks the bearer token",
+              "the binary or root command built with the token prefix `fleetctl`"
+            ],
+            "pseudocode": "in cmd/fleetctl/main_test.go, a table over {flags, environment, config file under a temporary HOME}: run the built binary's root command with `ca show` against a TLS test server under a test CA; assert exit 0 each time; one more row: flags naming the test server win over an environment naming a closed port"
+          }
+        },
+        {
+          "id": "REQ-4.4",
+          "pattern": "ubiquitous",
+          "action": "for any command, write nothing but JSON to stdout and every human-readable message to stderr, and never read from the terminal",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/main_test.go, a table over {ca show ok, audit list ok, ca show refused with 401, audit list with an unparsable --since, admin users create ok}: run with stdin closed; assert stdout parses as exactly one JSON value and the command returns without waiting for input"
+          }
+        },
+        {
+          "id": "REQ-4.5",
+          "pattern": "unwanted",
+          "condition": "the fleet service refuses or fails a request of a command",
+          "action": "print the error envelope the fleet service returned and exit 1",
+          "contract": "exit code 1; stdout is {error: {code: the HTTP status, message: string, error_type: string}} as the fleet service sent it",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/main_test.go, a table over test-server answers {401 unauthenticated, 403 forbidden, 503 unavailable} for `audit list` and `ca show`: assert exit code 1 and stdout's error.code and error.error_type equal the server's"
+          }
+        },
+        {
+          "id": "REQ-4.6",
+          "pattern": "unwanted",
+          "condition": "a command is run with a mistake on the client side: a missing argument, an unknown flag, or no credential from any source",
+          "action": "print an error envelope and exit 2 without calling the fleet service",
+          "contract": "exit code 2; stdout is {error: {code: int, message: string, error_type: 'usage'}}; the fleet service receives no request",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/main_test.go, a table over {`audit list --limit abc`, `ca show` with no credential anywhere, `audit list --nosuchflag`}: assert exit code 2, stdout parses as an error envelope with error.error_type == 'usage', and the test server counted 0 requests"
+          }
+        },
+        {
+          "id": "REQ-4.7",
+          "pattern": "unwanted",
+          "condition": "a command of this repository (`ca show`, `audit list`) cannot connect to the fleet service",
+          "action": "give up and say so",
+          "contract": "exit code 2 within 30 s; stdout is the error envelope with error_type `unreachable` and a message naming the endpoint URL",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/main_test.go: run `ca show` against a closed local port; assert exit code 2, error.error_type == 'unreachable', the endpoint URL in error.message, and a return in under 30 s"
+          }
+        },
+        {
+          "id": "REQ-4.8",
+          "pattern": "unwanted",
+          "condition": "a command of this repository reaches a server whose certificate is not signed by the given CA or a CA the system trusts",
+          "action": "send neither the request nor the credential",
+          "contract": "exit code 2; stdout is the error envelope with error_type `untrusted-certificate`; the server receives no Authorization header",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/main_test.go: run `ca show` against a TLS test server under CA A with --ca-file naming CA B; assert exit code 2 and error.error_type == 'untrusted-certificate'; assert the test server saw no request carrying a bearer token"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "Callers and permissions",
+      "rationale": "People and AI agents must be told apart from strangers, and an agent must be able to hold less than its owner.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-5.1",
+          "pattern": "event_driven",
+          "condition": "an admin runs `fleetctl admin users create --username <name> --email <email>` against a fleet service with no identity provider configured",
+          "action": "create a local user: a user with no identity provider and no API key",
+          "contract": "exit code 0; stdout is the user object with provider `local`",
+          "check": {
+            "same_as": "PATH-2"
+          }
+        },
+        {
+          "id": "REQ-5.2",
+          "pattern": "event_driven",
+          "condition": "an admin runs `fleetctl admin tokens create <user> --name <n> --permissions <list> [--expires 0|30|60|90]` for a local user",
+          "action": "create a personal access token owned by that user and show it once, and authenticate a later request that carries it as that user",
+          "contract": "exit code 0; stdout is the token object with the plaintext `token`; no later call returns the plaintext",
+          "check": {
+            "same_as": "PATH-2"
+          }
+        },
+        {
+          "id": "REQ-5.3",
+          "pattern": "unwanted",
+          "condition": "a request carries a personal access token that lacks the permission the action needs",
+          "action": "refuse the request and change nothing",
+          "contract": "HTTP 403 with the error envelope, error_type `forbidden`; no audit entry is made and no state changes",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/audit_test.go: a PAT with only devices:read calls GET /api/v1/audit; assert 403 and error.error_type == 'forbidden'; a PAT with audit:read gets 200"
+          }
+        },
+        {
+          "id": "REQ-5.4",
+          "pattern": "unwanted",
+          "condition": "a credential that is not admin (a personal access token, or the API key of a user who is not an admin) asks to create a user or a token for another user",
+          "action": "refuse the request and create nothing",
+          "contract": "HTTP 403 with the error envelope, error_type `forbidden`; the user list and the token lists are unchanged",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/callers_test.go, a table over {POST /api/v1/users, POST /api/v1/users/:id/tokens} with a PAT that carries every registered permission: assert 403, error.error_type == 'forbidden', and unchanged counts"
+          }
+        },
+        {
+          "id": "REQ-5.5",
+          "pattern": "unwanted",
+          "condition": "an admin asks for a token for a user who logged in through an identity provider",
+          "action": "refuse the request and create no token",
+          "contract": "HTTP 409 with the error envelope: message `tokens can be created only for local users`, error_type `conflict`; the user's token list is unchanged",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/callers_test.go: create a user with a provider and a provider id as admin, then POST /api/v1/users/:id/tokens; assert 409, the message, error.error_type == 'conflict' and an empty token list"
+          }
+        },
+        {
+          "id": "REQ-5.6",
+          "pattern": "unwanted",
+          "condition": "a request carries no credential, an unknown one, or a personal access token past its expiry",
+          "action": "refuse the request",
+          "contract": "HTTP 401 with the error envelope, error_type `unauthenticated`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/callers_test.go, a table over {no header, 'Bearer nonsense', a PAT whose expiry the test moved into the past through the database handle}: GET /api/v1/ca; assert 401 and error.error_type == 'unauthenticated'"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-6",
+      "title": "The audit log",
+      "rationale": "With AI agents able to change the fleet, who did what must be answerable afterwards.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-6.1",
+          "pattern": "event_driven",
+          "condition": "a request under /api/v1 with a method other than GET, HEAD or OPTIONS arrives with a valid operator credential and is answered with a 2xx status",
+          "action": "record one audit entry with the time, the user's id (or `admin-token`), the credential's kind (`admin_token`, `api_key` or `pat`) and id, the action, the resource and the request id; the action and the resource are the ones the handler named, else the request's method with its route and the request's path below /api/v1",
+          "contract": "the entry is returned by GET /api/v1/audit as {id, time, user, credential: {kind, id}, action, resource, request_id}; request_id equals the answer's X-Request-ID header",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/audit_test.go: with the admin token create a local user, then with the API key of an admin user create a second user; assert two new entries; assert the first has user == 'admin-token' and credential.kind == 'admin_token', the second has the admin's user id and credential.kind == 'api_key' with the key's id; assert each request_id equals the X-Request-ID of its answer, action == 'POST /api/v1/users' and resource == 'users'. One more: a test handler that names action 'thing.create' and resource 'things/a' is recorded with those"
+          }
+        },
+        {
+          "id": "REQ-6.2",
+          "pattern": "ubiquitous",
+          "action": "record no audit entry for a request with the method GET, HEAD or OPTIONS, for a request answered with a status of 400 or above, and for a request that carries no operator credential",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/audit_test.go, a table over {GET /api/v1/users as admin, POST /api/v1/users with an invalid body as admin (400), POST /api/v1/users with a PAT (403), POST to an unauthenticated test route}: assert the entry count is unchanged after each"
+          }
+        },
+        {
+          "id": "REQ-6.3",
+          "pattern": "event_driven",
+          "condition": "GET /api/v1/audit arrives with a credential that has `audit:read`",
+          "action": "answer the audit entries newest first, 100 at most unless `limit` says otherwise, with a cursor for the next page when more exist",
+          "contract": "HTTP 200 with {items: [entry], next_cursor: string or absent}; `limit` between 1 and 1000; a call with `cursor` continues where the last page ended, with no entry twice and none skipped",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/audit_test.go: insert 250 entries; assert the first page has 100 items in descending time; follow next_cursor until absent and assert 250 distinct ids in total; assert limit=1000 returns all 250 and no next_cursor"
+          }
+        },
+        {
+          "id": "REQ-6.4",
+          "pattern": "optional",
+          "condition": "GET /api/v1/audit carries `since`, `user` or `resource`",
+          "action": "return only the entries that match all given filters: made at or after `since`, by the user `user`, and whose resource equals `resource` or begins with `resource` followed by `/`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/audit/store_test.go, a table over filters on a fixed set of entries: {since alone, user alone ('admin-token' among them), resource 'users' matching 'users' and 'users/42' but not 'users-x', all three together, a filter that matches nothing giving an empty list}"
+          }
+        },
+        {
+          "id": "REQ-6.5",
+          "pattern": "unwanted",
+          "condition": "GET /api/v1/audit carries a `since` that is not an RFC 3339 time, a `limit` that is not an integer between 1 and 1000, or a `cursor` it did not issue",
+          "action": "refuse the request",
+          "contract": "HTTP 400 with the error envelope, error_type `invalid-request`, and a message naming the parameter",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleetd/audit_test.go, a table over {since=yesterday, limit=0, limit=1001, limit=abc, cursor=garbage}: assert 400, error.error_type == 'invalid-request' and the parameter's name in error.message"
+          }
+        },
+        {
+          "id": "REQ-6.6",
+          "pattern": "ubiquitous",
+          "action": "for any audit entry, delete it once it is 90 days old: removal runs when the fleet service starts and every 24 hours after, and an entry older than 90 days is never returned",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/audit/store_test.go with a clock the test sets: insert entries aged 89 days, 90 days plus one second, and 200 days; assert a list returns only the first even before removal ran; run the removal; assert the store holds one row"
+          }
+        },
+        {
+          "id": "REQ-6.7",
+          "pattern": "event_driven",
+          "system": "fleetctl",
+          "condition": "`fleetctl audit list [--since <time>] [--user <id>] [--resource <kind>/<name>] [--limit <n>] [--cursor <c>]` runs",
+          "action": "call GET /api/v1/audit with those filters and print its answer",
+          "contract": "exit code 0; stdout is the JSON the endpoint returned",
+          "check": {
+            "same_as": "PATH-2"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "An operator starts the fleet service on a developer machine and reaches it over HTTPS",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "runs `make cloud-up` with ADMIN_EMAIL set in a fresh checkout"
+        },
+        {
+          "actor": "fleetd local",
+          "action": "does the first start, creates the CA and the server certificate, starts the fleet service on the loopback address and the TLS proxy on port 8443, and prints the endpoint URL and the two file paths"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl version` and `fleetctl ca show` with the endpoint URL, the admin token and the CA file that were printed"
+        },
+        {
+          "actor": "fleetctl",
+          "action": "verifies the server certificate against the CA file and sends the requests"
+        },
+        {
+          "actor": "TLS proxy",
+          "action": "ends TLS and passes the requests to the fleet service"
+        },
+        {
+          "actor": "fleet service",
+          "action": "answers its version and the CA certificate"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `make cloud-down`"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the fleetd binary",
+          "the fleetctl binary",
+          "the TLS proxy",
+          "the fleet service",
+          "the SQLite database file",
+          "the CA and server certificate on disk"
+        ],
+        "setup": [
+          "Go installed; no other tool",
+          "an empty state directory"
+        ],
+        "end_state": [
+          "`fleetctl version` printed a JSON object with the server's version and exited 0 within 30 s of `make cloud-up` starting",
+          "`fleetctl ca show` printed one certificate whose PEM equals the file at the printed ca_file",
+          "the admin token file has mode 0600",
+          "after `make cloud-down` nothing listens on the two ports and the state directory still holds the database, the CA and the admin token"
+        ],
+        "pseudocode": "in internal/local/smoke_test.go (new): build both binaries into a temporary directory; run `fleetd local up` there with ADMIN_EMAIL set and free ports; parse its JSON; run fleetctl version and fleetctl ca show with --endpoint-url, --api-key from the admin token file and --ca-file; assert both exit 0, version's JSON has a server version, ca show's pem equals the CA file; run `fleetd local down`; assert the ports are free"
+      }
+    },
+    {
+      "id": "PATH-2",
+      "title": "An admin gives an AI agent a token, and the audit log shows who did what",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl admin users create --username agent-1 --email agent-1@example.invalid` with the admin token; no identity provider is configured"
+        },
+        {
+          "actor": "fleet service",
+          "action": "creates the local user and records the change in the audit log"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl admin tokens create agent-1 --name ci --permissions audit:read`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "creates the token, shows it once, and records the change"
+        },
+        {
+          "actor": "AI agent",
+          "action": "runs `fleetctl audit list --resource users` with the token"
+        },
+        {
+          "actor": "fleetctl",
+          "action": "calls GET /api/v1/audit and prints the entries as JSON"
+        },
+        {
+          "actor": "fleet service",
+          "action": "authenticates the token as agent-1, checks `audit:read`, and answers the two entries, newest first"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the fleetctl command tree",
+          "the fleet service with apikit's handlers",
+          "the audit log in the SQLite database"
+        ],
+        "setup": [
+          "a fleet service started with no [[oauth.providers]] entry"
+        ],
+        "end_state": [
+          "the AI agent's `audit list` exited 0 and printed two entries, the token creation first, both with user `admin-token` and credential kind `admin_token`",
+          "the same token is refused with 403 `forbidden` by `fleetctl admin users create`",
+          "no entry was recorded for the `audit list` call itself"
+        ],
+        "pseudocode": "in cmd/fleetctl/smoke_test.go (new): start the fleet service in-process on a temporary database after a first start; drive the fleetctl root command with --endpoint-url and --api-key: admin users create, admin tokens create (take .token from stdout), then audit list --resource users with the token; assert the entries as in end_state; then admin users create with the token and assert exit 1 with error_type forbidden"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "github.com/txsvc/apikit",
+      "version": "v0.5.0",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "LoadConfig",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func LoadConfig() (*Config, error)"
+        },
+        {
+          "name": "OpenDatabase",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func OpenDatabase(path string) (*DB, error)"
+        },
+        {
+          "name": "DB.WithTx",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (d *DB) WithTx(ctx context.Context, fn func(*sql.Tx) error) error"
+        },
+        {
+          "name": "DB.Ping",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (d *DB) Ping(ctx context.Context) error"
+        },
+        {
+          "name": "NewServer",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func NewServer(cfg *Config, checker HealthChecker) *Server"
+        },
+        {
+          "name": "HealthChecker",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type HealthChecker func() error"
+        },
+        {
+          "name": "Server.MountHandlers",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) MountHandlers(database *DB, permissions ...Permission) error"
+        },
+        {
+          "name": "Permission",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type Permission struct { Resource string; Action string }"
+        },
+        {
+          "name": "Server.APIGroup",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) APIGroup() *echo.Group"
+        },
+        {
+          "name": "Server.Echo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Echo() *echo.Echo"
+        },
+        {
+          "name": "Server.Start",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Start() error"
+        },
+        {
+          "name": "Server.Shutdown",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Shutdown(ctx context.Context) error"
+        },
+        {
+          "name": "Bootstrap",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func Bootstrap(ctx context.Context, database *DB, opts BootstrapOptions) error"
+        },
+        {
+          "name": "BootstrapOptions",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type BootstrapOptions struct { AdminEmail string; ResetToken bool }"
+        },
+        {
+          "name": "ErrBootstrapComplete",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "var ErrBootstrapComplete error"
+        },
+        {
+          "name": "GetAuthInfo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func GetAuthInfo(c echo.Context) *AuthInfo"
+        },
+        {
+          "name": "AuthInfo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type AuthInfo struct { CredentialType string; UserID string; Role string; KeyID string; TokenID string; Permissions []string }"
+        },
+        {
+          "name": "ValidateCredential",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func ValidateCredential(ctx context.Context, database *DB, rawToken string) (*AuthInfo, error)"
+        },
+        {
+          "name": "RequirePermission",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RequirePermission(c echo.Context, resourceType, action string) error"
+        },
+        {
+          "name": "RequireAdmin",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RequireAdmin(c echo.Context) error"
+        },
+        {
+          "name": "WriteAPIErrorWithType",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func WriteAPIErrorWithType(c echo.Context, code int, message, errorType string) error"
+        },
+        {
+          "name": "RootCommand",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RootCommand() *cobra.Command"
+        },
+        {
+          "name": "LoginCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func LoginCmd() *cobra.Command"
+        },
+        {
+          "name": "UserCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func UserCmd() *cobra.Command"
+        },
+        {
+          "name": "KeysCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func KeysCmd() *cobra.Command"
+        },
+        {
+          "name": "TokensCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func TokensCmd() *cobra.Command"
+        },
+        {
+          "name": "AdminCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func AdminCmd() *cobra.Command"
+        },
+        {
+          "name": "CLIExecute",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIExecute() error"
+        },
+        {
+          "name": "CLIPrintError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIPrintError(err error)"
+        },
+        {
+          "name": "CLIExitCode",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIExitCode(err error) int"
+        },
+        {
+          "name": "CLIClientFromCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIClientFromCmd(cmd *cobra.Command) (*CLIClient, error)"
+        },
+        {
+          "name": "CLIClient.DoRequest",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (c *CLIClient) DoRequest(ctx context.Context, method, path string, body any) (any, error)"
+        },
+        {
+          "name": "CLIClient.DoRequestRaw",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (c *CLIClient) DoRequestRaw(ctx context.Context, method, path string, body any) ([]byte, int, error)"
+        },
+        {
+          "name": "CLIPrintResult",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIPrintResult(cmd *cobra.Command, v any) error"
+        },
+        {
+          "name": "CLIHandleError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIHandleError(cmd *cobra.Command, err error) error"
+        },
+        {
+          "name": "NewCLIError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func NewCLIError(code int, message string) *CLIError"
+        }
+      ]
+    }
+  ]
+}

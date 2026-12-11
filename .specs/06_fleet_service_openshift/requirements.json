@@ -1,0 +1,608 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "06",
+  "spec_name": "fleet_service_openshift",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Bringing the fleet service up in a namespace",
+      "rationale": "A deployment that needs steps by hand after the apply is one that is done differently every time.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "event_driven",
+          "condition": "an operator runs `oc apply -k` on an overlay of the repository's manifests for a namespace of a cluster with cert-manager",
+          "action": "start, with its database on a persistent volume, and report ready within 120 s of the apply",
+          "contract": "within 120 s the Deployment `fleetd` has one ready pod and GET /readyz at the route's host answers 200 over HTTPS",
+          "check": {
+            "same_as": "PATH-1"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "ubiquitous",
+          "action": "run under OpenShift's `restricted-v2` security context constraint: an arbitrary non-root user, no added capabilities, no host access",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "`FLEETD_E2E_NAMESPACE` names an empty namespace of a cluster with cert-manager that `oc` is logged in to; the test is skipped when it is unset",
+              "the fleet service's image was pushed with `make images` and the test's overlay names it"
+            ],
+            "pseudocode": "in test/e2e/openshift_test.go (new): after the apply, read the pods of the namespace with oc; assert the fleet service's pod and the Job's pod each carry the annotation openshift.io/scc == 'restricted-v2'"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "event_driven",
+          "condition": "the manifests are applied again, unchanged or with another image",
+          "action": "keep its state, change only what differs, and make no second admin token",
+          "contract": "every user, credential and audit entry made before is still there; the Secret `fleetd-admin-token` holds the same token; the Job did not run a second time",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "`FLEETD_E2E_NAMESPACE` names an empty namespace of a cluster with cert-manager that `oc` is logged in to; the test is skipped when it is unset",
+              "the fleet service's image was pushed with `make images` and the test's overlay names it"
+            ],
+            "pseudocode": "in test/e2e/openshift_test.go: create a local user and a token; record the Secret's token and the Job's completion time; apply the same overlay again and assert `oc apply` reports the Job and the Secret unchanged, the token equal, the user listed and the user's token still accepted"
+          }
+        },
+        {
+          "id": "REQ-1.4",
+          "pattern": "event_driven",
+          "condition": "the fleet service's pod is deleted",
+          "action": "come back with its state and its CA",
+          "contract": "a new pod is ready within 120 s; the users, credentials and audit entries are as before; the route presents a certificate under the same CA",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "`FLEETD_E2E_NAMESPACE` names an empty namespace of a cluster with cert-manager that `oc` is logged in to; the test is skipped when it is unset",
+              "the fleet service's image was pushed with `make images` and the test's overlay names it"
+            ],
+            "pseudocode": "in test/e2e/openshift_test.go: delete the pod; wait for readiness; assert the earlier user is listed with the admin token from the Secret and `fleetctl version` still succeeds with the CA file fetched before the delete"
+          }
+        },
+        {
+          "id": "REQ-1.5",
+          "pattern": "unwanted",
+          "condition": "the manifests are applied to a cluster that has no cert-manager",
+          "action": "not start",
+          "contract": "`oc apply -k` exits non-zero and names the kinds `Issuer` and `Certificate` as unknown; no pod of the fleet service becomes ready, since it mounts Secrets only cert-manager makes",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a second cluster without cert-manager, named by `FLEETD_E2E_NO_CERT_MANAGER_KUBECONFIG`; the test is skipped when it is unset"
+            ],
+            "pseudocode": "in test/e2e/openshift_test.go, skipped unless FLEETD_E2E_NO_CERT_MANAGER_KUBECONFIG names a cluster without cert-manager: apply the overlay there; assert a non-zero exit, 'Issuer' and 'Certificate' in stderr, and no ready pod after 60 s"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "The first start as a one-time Job",
+      "rationale": "The admin token is made once; it has to end up where the operator can fetch it and nowhere else.",
+      "system": "fleetd",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "`fleetd bootstrap` runs in a pod with ADMIN_EMAIL set, the database not yet started and no such Secret",
+          "action": "do apikit's first start with that email against the database on the volume, store the admin token in the Secret `fleetd-admin-token` of its namespace under the key `admin-token`, and remove the token's file so that the fleet service serves",
+          "contract": "exit code 0; the Secret exists with one key; the token in it authenticates as admin; no file on the volume holds the token",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a fake Kubernetes API that the test serves over TLS with a service account token and CA in files"
+            ],
+            "pseudocode": "in internal/bootstrap/bootstrap_test.go (new): a fake Kubernetes API (an HTTP test server that stores Secrets) and a temporary directory as the volume; run bootstrap; assert exit 0, one POST of the Secret with the key admin-token, the token accepted by a fleet service started on the same database, and no file under the directory containing the token"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "event_driven",
+          "condition": "`fleetd bootstrap` runs and the Secret `fleetd-admin-token` exists",
+          "action": "do nothing",
+          "contract": "exit code 0; the Secret and the database are unchanged; no token is generated",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/bootstrap/bootstrap_test.go: with the Secret present in the fake API, run bootstrap twice; assert exit 0, no POST or PUT at the API, and the database file's bytes unchanged"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "unwanted",
+          "condition": "`fleetd bootstrap` runs when the database already went through its first start and the Secret does not exist",
+          "action": "generate no token and write no Secret",
+          "contract": "a non-zero exit code; stderr says that the first start was done and the Secret `fleetd-admin-token` is missing; the database is unchanged",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/bootstrap/bootstrap_test.go: bootstrap once, delete the Secret in the fake API, run again; assert a non-zero exit, the Secret's name in stderr, and that the first token still authenticates"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "unwanted",
+          "condition": "`fleetd bootstrap` runs for a first start without ADMIN_EMAIL",
+          "action": "start nothing",
+          "contract": "a non-zero exit code; stderr names `ADMIN_EMAIL`; no Secret is written and the database is not started",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/bootstrap/bootstrap_test.go: run with ADMIN_EMAIL unset; assert a non-zero exit, 'ADMIN_EMAIL' in stderr and no request that writes at the fake API"
+          }
+        },
+        {
+          "id": "REQ-2.5",
+          "pattern": "unwanted",
+          "condition": "the Kubernetes API refuses or does not answer the request that stores the Secret within 30 s",
+          "action": "keep the token on the volume, readable only by itself, and fail, so that a later run stores the same token",
+          "contract": "a non-zero exit code naming the failure; a later run with the API working stores the token generated the first time and exits 0, and then removes the file",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/bootstrap/bootstrap_test.go, a table over {the fake API answers 403, the fake API does not answer}: run bootstrap; assert a non-zero exit; make the API work; run again; assert exit 0, a Secret whose token authenticates, and no token file left"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "Certificates and the route",
+      "rationale": "TLS everywhere under the fleet's own CA, without an operator ever handling a key.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "ubiquitous",
+          "action": "be reached over HTTPS at its route's host with a server certificate under the CA cert-manager made for it, the CA valid for 10 years and renewed by cert-manager 60 days before it expires",
+          "contract": "a TLS client that trusts only that CA's certificate completes the handshake with the route's host; the CA certificate's lifetime is 10 years; the `Certificate` of the CA is `Ready` with `renewBefore` of 60 days",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "`FLEETD_E2E_NAMESPACE` names an empty namespace of a cluster with cert-manager that `oc` is logged in to; the test is skipped when it is unset",
+              "the fleet service's image was pushed with `make images` and the test's overlay names it"
+            ],
+            "pseudocode": "in test/e2e/openshift_test.go: read the CA certificate from its Secret; connect to the route's host on port 443 trusting only it and assert the handshake succeeds and the presented certificate's names include the host; assert the CA's NotAfter is 10 years after its NotBefore within a day; read the Certificate resource and assert Ready and renewBefore"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "unwanted",
+          "condition": "a request reaches the route's host over plain HTTP",
+          "action": "give no answer of its own",
+          "contract": "the client gets no answer from the fleet service: the router refuses or closes, and the fleet service's log shows no request",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "`FLEETD_E2E_NAMESPACE` names an empty namespace of a cluster with cert-manager that `oc` is logged in to; the test is skipped when it is unset",
+              "the fleet service's image was pushed with `make images` and the test's overlay names it"
+            ],
+            "pseudocode": "in test/e2e/openshift_test.go: send GET http://<route host>/healthz; assert the answer is not the fleet service's 200 body; assert no /healthz request from the router in the pod's log for that moment"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "event_driven",
+          "condition": "GET /api/v1/ca arrives at the fleet service on OpenShift",
+          "action": "answer the CA certificate cert-manager made, read from the CA's Secret mounted into the pod",
+          "contract": "HTTP 200 with one certificate whose PEM equals the `ca.crt` of the server certificate's Secret",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "`FLEETD_E2E_NAMESPACE` names an empty namespace of a cluster with cert-manager that `oc` is logged in to; the test is skipped when it is unset",
+              "the fleet service's image was pushed with `make images` and the test's overlay names it"
+            ],
+            "pseudocode": "in test/e2e/openshift_test.go: run `fleetctl ca show` against the route with the admin token; assert its one PEM equals the CA certificate read with oc"
+          }
+        },
+        {
+          "id": "REQ-3.4",
+          "pattern": "ubiquitous",
+          "action": "accept connections only from inside the cluster on its plain HTTP port: the pod's port is reached through the Service and the route and is not published any other way",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "`FLEETD_E2E_NAMESPACE` names an empty namespace of a cluster with cert-manager that `oc` is logged in to; the test is skipped when it is unset",
+              "the fleet service's image was pushed with `make images` and the test's overlay names it"
+            ],
+            "pseudocode": "in test/e2e/openshift_test.go: list the Services and Routes of the namespace; assert one Service of type ClusterIP and one Route, with edge termination and no insecure policy, lead to the fleet service; assert no NodePort or LoadBalancer Service and no hostPort on the pod"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Signing device certificates through cert-manager",
+      "rationale": "The CA key is the one secret whose loss orphans the fleet; on a cluster it need never be in the fleet service.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "event_driven",
+          "condition": "an enrollment is approved while FLEETD_SIGNER is `cert-manager`",
+          "action": "ask cert-manager for the certificate with a `CertificateRequest` in its own namespace that carries the device's signing request, a duration of 8760 hours, the usages client authentication and digital signature, and the fleet's CA issuer; wait until it is issued; return the certificate; and delete the `CertificateRequest`",
+          "contract": "the approval answers as with the local signer; the device's outcome carries a certificate with the DID as common name, valid for 365 days, with the client authentication usage, that verifies against the CA of GET /api/v1/ca; no `CertificateRequest` is left",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a fake Kubernetes API served by the test over TLS, with a service account token, CA and namespace in files as a pod has them"
+            ],
+            "pseudocode": "in internal/enrollment/signer_certmanager_test.go (new): a fake Kubernetes API that stores a posted CertificateRequest and, on the next GET, returns it with status.certificate signed by a test CA and a Ready condition; approve a pending request; assert the posted object's spec (request, duration '8760h', usages, issuerRef) and namespace, that the returned certificate is the fake's, and that a DELETE followed"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "unwanted",
+          "condition": "cert-manager has not issued the certificate within 30 s, or marks the `CertificateRequest` as denied or failed",
+          "action": "refuse the approval, leave the request `Pending`, and delete the `CertificateRequest`",
+          "contract": "HTTP 503 with the error envelope, error_type `unavailable`, and a message that carries cert-manager's reason where it gave one; no device is added; a later approval succeeds once cert-manager issues",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/enrollment/signer_certmanager_test.go, a table over fake-API behaviours {never issues (the test shortens the timeout), condition Denied with a reason, condition Ready=False with reason Failed}: approve; assert 503 unavailable, the reason in error.message for the last two, state Pending, no device, and a DELETE of the object"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "unwanted",
+          "condition": "the Kubernetes API cannot be reached, refuses the fleet service's credential, or the pod's service account files cannot be read",
+          "action": "refuse the approval and leave the request `Pending`",
+          "contract": "HTTP 503 with the error envelope, error_type `unavailable`; no device is added",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/enrollment/signer_certmanager_test.go, a table over {API closed, API answers 403, token file missing}: approve; assert 503 unavailable and state Pending"
+          }
+        },
+        {
+          "id": "REQ-4.4",
+          "pattern": "unwanted",
+          "condition": "FLEETD_SIGNER is `cert-manager` and FLEETD_SIGNER_ISSUER, the name of the CA issuer, is not set",
+          "action": "not start",
+          "contract": "`fleetd serve` exits non-zero at start with a message naming FLEETD_SIGNER_ISSUER",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/enrollment/signer_test.go of package 04: build the signer from an environment with FLEETD_SIGNER=cert-manager and no issuer; assert an error naming FLEETD_SIGNER_ISSUER"
+          }
+        },
+        {
+          "id": "REQ-4.5",
+          "pattern": "ubiquitous",
+          "action": "hold no private key of the CA and no right on the cluster's API other than to create, read and delete `CertificateRequest` objects in its own namespace",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "`FLEETD_E2E_NAMESPACE` names an empty namespace of a cluster with cert-manager that `oc` is logged in to; the test is skipped when it is unset",
+              "the fleet service's image was pushed with `make images` and the test's overlay names it"
+            ],
+            "pseudocode": "in test/e2e/openshift_test.go: with `oc auth can-i --as` the fleet service's service account, a table: create, get and delete certificaterequests.cert-manager.io in its namespace -> yes; get secrets, list pods, create certificaterequests in another namespace, get issuers -> no; assert the pod mounts no Secret key named tls.key of the CA"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "The fleet service's image",
+      "rationale": "The cluster runs an image; building and publishing it must be one command with the registry the operator chose.",
+      "system": "make images",
+      "criteria": [
+        {
+          "id": "REQ-5.1",
+          "pattern": "event_driven",
+          "condition": "`make images NAMESPACE=<namespace>` runs",
+          "action": "build the fleet service's image and push it to `$(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)`, where REGISTRY is `quay.io` unless set and TAG is the short commit id unless set, and print that reference",
+          "contract": "exit code 0; the last line of stdout is the image reference; the image holds `fleetd` and `fleetctl` and starts `fleetd serve` as any non-root user id",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/images/images_test.go (new): run `make -n images NAMESPACE=acme` and assert the commands name quay.io/acme/fleetd with a tag; run it with REGISTRY=ghcr.io TAG=t1 and assert ghcr.io/acme/fleetd:t1; where FLEETD_E2E_NAMESPACE is set, also run the built image with a random user id and assert `fleetd serve --help` exits 0"
+          }
+        },
+        {
+          "id": "REQ-5.2",
+          "pattern": "unwanted",
+          "condition": "`make images` runs without NAMESPACE",
+          "action": "build and push nothing",
+          "contract": "a non-zero exit code; stderr names `NAMESPACE`; no build command runs",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in test/images/images_test.go: run `make images` with NAMESPACE unset and CONTAINER_TOOL=false; assert a non-zero exit and 'NAMESPACE' in stderr before any container command"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "An operator deploys the fleet service to a namespace and enrolls a device under cert-manager's CA",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "runs `make images NAMESPACE=<registry namespace>`, edits a copy of the example overlay and runs `oc apply -k` on it"
+        },
+        {
+          "actor": "cert-manager",
+          "action": "makes the CA and the server certificate and keeps them in Secrets"
+        },
+        {
+          "actor": "fleetd",
+          "action": "runs as the one-time Job, does the first start and stores the admin token in the Secret `fleetd-admin-token`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "starts once both Secrets exist and reports ready"
+        },
+        {
+          "actor": "operator",
+          "action": "reads the admin token and the CA certificate from their Secrets and runs `fleetctl version` and `fleetctl ca show` against the route's host"
+        },
+        {
+          "actor": "OpenShift router",
+          "action": "ends TLS with the server certificate and passes the requests to the fleet service"
+        },
+        {
+          "actor": "operator",
+          "action": "creates a device type, issues an enrollment token, and approves the request a device sent with it"
+        },
+        {
+          "actor": "fleet service",
+          "action": "creates a `CertificateRequest` and waits"
+        },
+        {
+          "actor": "cert-manager",
+          "action": "signs the device's certificate under the CA"
+        },
+        {
+          "actor": "fleet service",
+          "action": "returns the certificate in the device's outcome and deletes the `CertificateRequest`"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the pushed image of the fleet service",
+          "the Kustomize manifests applied to a real namespace",
+          "cert-manager on the cluster",
+          "the OpenShift router and the edge route",
+          "the persistent volume",
+          "fleetctl run from the test machine"
+        ],
+        "setup": [
+          "`FLEETD_E2E_NAMESPACE` names an empty namespace of a cluster with cert-manager that `oc` is logged in to; the test is skipped when it is unset",
+          "the fleet service's image was pushed with `make images` and the test's overlay names it"
+        ],
+        "end_state": [
+          "the fleet service was ready within 120 s of the apply",
+          "`fleetctl version` and `fleetctl ca show` exited 0 with the CA file from the Secret, and `ca show` printed that CA",
+          "the device's certificate has the DID as common name, 365 days of validity and verifies against that CA",
+          "no `CertificateRequest` is left in the namespace",
+          "the Secret `fleetd-admin-token` holds one token and the Job completed once"
+        ],
+        "pseudocode": "in test/e2e/openshift_test.go, run by `make e2e-openshift`: apply the test overlay to FLEETD_E2E_NAMESPACE with oc, wait for readiness with a 120 s limit, read the two Secrets, run the fleetctl binary against the route's host, send a device's enrollment request and outcome request from the test with a P-256 key, and assert the end state; delete what the test applied afterwards"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "github.com/txsvc/apikit",
+      "version": "v0.5.0",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "LoadConfig",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func LoadConfig() (*Config, error)"
+        },
+        {
+          "name": "OpenDatabase",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func OpenDatabase(path string) (*DB, error)"
+        },
+        {
+          "name": "DB.WithTx",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (d *DB) WithTx(ctx context.Context, fn func(*sql.Tx) error) error"
+        },
+        {
+          "name": "DB.Ping",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (d *DB) Ping(ctx context.Context) error"
+        },
+        {
+          "name": "NewServer",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func NewServer(cfg *Config, checker HealthChecker) *Server"
+        },
+        {
+          "name": "HealthChecker",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type HealthChecker func() error"
+        },
+        {
+          "name": "Server.MountHandlers",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) MountHandlers(database *DB, permissions ...Permission) error"
+        },
+        {
+          "name": "Permission",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type Permission struct { Resource string; Action string }"
+        },
+        {
+          "name": "Server.APIGroup",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) APIGroup() *echo.Group"
+        },
+        {
+          "name": "Server.Echo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Echo() *echo.Echo"
+        },
+        {
+          "name": "Server.Start",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Start() error"
+        },
+        {
+          "name": "Server.Shutdown",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Shutdown(ctx context.Context) error"
+        },
+        {
+          "name": "Bootstrap",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func Bootstrap(ctx context.Context, database *DB, opts BootstrapOptions) error"
+        },
+        {
+          "name": "BootstrapOptions",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type BootstrapOptions struct { AdminEmail string; ResetToken bool }"
+        },
+        {
+          "name": "ErrBootstrapComplete",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "var ErrBootstrapComplete error"
+        },
+        {
+          "name": "GetAuthInfo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func GetAuthInfo(c echo.Context) *AuthInfo"
+        },
+        {
+          "name": "AuthInfo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type AuthInfo struct { CredentialType string; UserID string; Role string; KeyID string; TokenID string; Permissions []string }"
+        },
+        {
+          "name": "ValidateCredential",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func ValidateCredential(ctx context.Context, database *DB, rawToken string) (*AuthInfo, error)"
+        },
+        {
+          "name": "RequirePermission",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RequirePermission(c echo.Context, resourceType, action string) error"
+        },
+        {
+          "name": "RequireAdmin",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RequireAdmin(c echo.Context) error"
+        },
+        {
+          "name": "WriteAPIErrorWithType",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func WriteAPIErrorWithType(c echo.Context, code int, message, errorType string) error"
+        },
+        {
+          "name": "RootCommand",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RootCommand() *cobra.Command"
+        },
+        {
+          "name": "LoginCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func LoginCmd() *cobra.Command"
+        },
+        {
+          "name": "UserCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func UserCmd() *cobra.Command"
+        },
+        {
+          "name": "KeysCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func KeysCmd() *cobra.Command"
+        },
+        {
+          "name": "TokensCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func TokensCmd() *cobra.Command"
+        },
+        {
+          "name": "AdminCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func AdminCmd() *cobra.Command"
+        },
+        {
+          "name": "CLIExecute",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIExecute() error"
+        },
+        {
+          "name": "CLIPrintError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIPrintError(err error)"
+        },
+        {
+          "name": "CLIExitCode",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIExitCode(err error) int"
+        },
+        {
+          "name": "CLIClientFromCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIClientFromCmd(cmd *cobra.Command) (*CLIClient, error)"
+        },
+        {
+          "name": "CLIClient.DoRequest",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (c *CLIClient) DoRequest(ctx context.Context, method, path string, body any) (any, error)"
+        },
+        {
+          "name": "CLIClient.DoRequestRaw",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (c *CLIClient) DoRequestRaw(ctx context.Context, method, path string, body any) ([]byte, int, error)"
+        },
+        {
+          "name": "CLIPrintResult",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIPrintResult(cmd *cobra.Command, v any) error"
+        },
+        {
+          "name": "CLIHandleError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIHandleError(cmd *cobra.Command, err error) error"
+        },
+        {
+          "name": "NewCLIError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func NewCLIError(code int, message string) *CLIError"
+        }
+      ]
+    },
+    {
+      "package": "Kubernetes and cert-manager REST API",
+      "version": "Kubernetes v1.35, cert-manager v1.21",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "create CertificateRequest",
+          "import_path": "cert-manager.io/v1",
+          "signature": "POST /apis/cert-manager.io/v1/namespaces/{ns}/certificaterequests with {spec: {request: base64 PEM CSR, duration: '8760h', usages: ['client auth', 'digital signature'], issuerRef: {name, kind: 'Issuer', group: 'cert-manager.io'}}}"
+        },
+        {
+          "name": "read CertificateRequest",
+          "import_path": "cert-manager.io/v1",
+          "signature": "GET /apis/cert-manager.io/v1/namespaces/{ns}/certificaterequests/{name} -> {status: {certificate: base64 PEM, ca: base64 PEM, conditions: [{type: 'Ready'|'Denied'|'Approved'|'InvalidRequest', status, reason, message}]}}"
+        },
+        {
+          "name": "delete CertificateRequest",
+          "import_path": "cert-manager.io/v1",
+          "signature": "DELETE /apis/cert-manager.io/v1/namespaces/{ns}/certificaterequests/{name}"
+        },
+        {
+          "name": "create Secret",
+          "import_path": "v1",
+          "signature": "POST /api/v1/namespaces/{ns}/secrets with {metadata: {name}, type: 'Opaque', data: {key: base64}}; GET /api/v1/namespaces/{ns}/secrets/{name} -> 200 or 404"
+        },
+        {
+          "name": "service account files",
+          "import_path": "pod filesystem",
+          "signature": "/var/run/secrets/kubernetes.io/serviceaccount/{token, ca.crt, namespace}; API at https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT"
+        },
+        {
+          "name": "Route.spec.tls.externalCertificate",
+          "import_path": "route.openshift.io/v1",
+          "signature": "externalCertificate: {name: <Secret of type kubernetes.io/tls in the route's namespace>}; forbidden when `certificate` is set; the router's service account needs get, list and watch on that Secret"
+        }
+      ]
+    }
+  ]
+}

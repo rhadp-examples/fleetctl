@@ -1,0 +1,586 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "05",
+  "spec_name": "mcp_server",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "The MCP endpoint and its tools",
+      "rationale": "An agent discovers what it can do from the tool list; the list has to be complete, typed and the same for everyone.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "event_driven",
+          "condition": "a POST to /mcp arrives, on the port of the REST API, with a valid bearer credential",
+          "action": "answer the Model Context Protocol over streamable HTTP: `initialize` with its name and version and the tools capability, and `tools/list` with every tool",
+          "contract": "HTTP 200 with a JSON-RPC result; `tools/list` returns exactly these 29 tools: ca_show, audit_list, device_type_create, device_type_list, device_type_show, device_type_set, device_type_delete, release_create, release_list, release_show, release_delete, fleet_create, fleet_list, fleet_show, fleet_set, fleet_delete, device_list, device_show, device_label, device_override_set, device_override_clear, device_delete, enrollment_token_create, enrollment_token_list, enrollment_token_revoke, enrollment_list, enrollment_approve, enrollment_deny, enrollment_reopen",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "the fleet service of packages 01 to 04 running in-process on a temporary database"
+            ],
+            "pseudocode": "in internal/mcpserver/server_test.go (new): connect the SDK's client over streamable HTTP to the test server's /mcp with the admin token; assert initialize succeeds; assert the sorted tool names equal the 29 of the contract"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "unwanted",
+          "condition": "a request to /mcp carries no credential or an unknown one, or the credential of a blocked user",
+          "action": "refuse the request before any tool runs",
+          "contract": "HTTP 401 with the error envelope, error_type `unauthenticated`, for no or an unknown credential; HTTP 403 `forbidden` for a blocked user; no tool handler is entered and nothing changes",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver/server_test.go, a table over {no Authorization header, 'Bearer nonsense', the API key of a blocked user}, each sending a tools/call of device_type_create: assert the HTTP status and error_type, and that no device type was created"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "ubiquitous",
+          "action": "return the same tools to `tools/list` whatever the caller's permissions",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver/server_test.go: list the tools with the admin token and with a PAT holding only audit:read; assert the two lists are equal, descriptions and schemas included"
+          }
+        },
+        {
+          "id": "REQ-1.4",
+          "pattern": "ubiquitous",
+          "action": "for any command of `fleetctl` that this repository adds, offer exactly one tool whose name is the command's words joined with underscores, a hyphen in a word becoming an underscore, and offer no other tool",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/mcpserver/parity_test.go (new): walk fleetctl's command tree, leave out apikit's own commands (login, user, keys, tokens, admin, version, help), and turn each leaf's path into a name; assert the set equals the set of tool names, so that a command added without a tool, or a tool without a command, fails"
+          }
+        },
+        {
+          "id": "REQ-1.5",
+          "pattern": "ubiquitous",
+          "action": "give every tool an input schema of type object that names each argument with its type and lists the required ones, and that allows no other argument",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/mcpserver/parity_test.go, a table over every tool: assert inputSchema.type == 'object', additionalProperties == false, every property has a type and a description; rows asserting the required lists of device_type_create (name, os_image_repository, architecture), device_show (did), enrollment_deny (did, reason), and that every *_delete tool requires `confirm`"
+          }
+        },
+        {
+          "id": "REQ-1.6",
+          "pattern": "ubiquitous",
+          "action": "say in the description and the annotations of every tool that changes something that it does, mark every tool that deletes as destructive, and mark every tool that only reads as read-only",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/mcpserver/parity_test.go, a table over every tool against the HTTP method of its action: GET -> readOnlyHint true; DELETE -> readOnlyHint false and destructiveHint true and the description says it deletes; POST, PUT, PATCH -> readOnlyHint false and the description says it changes"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "Calling a tool",
+      "rationale": "An agent must get from a tool exactly what a person gets from the command, or the two will disagree about the fleet.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "`tools/call` arrives for a tool with arguments that match its schema",
+          "action": "do the action of the tool as the caller and return the JSON the action's REST endpoint returns",
+          "contract": "a tool result with isError false whose structured content is the endpoint's JSON and whose text content is that JSON serialised; `{}` for a delete",
+          "check": {
+            "same_as": "PATH-1"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "ubiquitous",
+          "action": "for any tool and any arguments, return the same data, or the same `code` and `error_type`, as the REST endpoint returns to the same caller for the same request",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver/parity_test.go, a table with one row per tool on a seeded fleet service: call the tool and send the equivalent REST request with the same PAT; assert equal JSON (ignoring values that differ by call, such as a new token's plaintext, an id or a time); one more row per tool with arguments the endpoint refuses (an unknown name, a duplicate) asserting equal code and error_type"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "unwanted",
+          "condition": "a tool is called with a personal access token that lacks the permission of the tool's action",
+          "action": "refuse the call and change nothing",
+          "contract": "a tool result with isError true whose content is the error envelope with code 403 and error_type `forbidden`; no state changes and no audit entry is made",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver/calls_test.go (new), a table over {device_type_create without device_types:write, device_show without devices:read, enrollment_approve without enrollments:write, audit_list without audit:read}: assert isError, error.error_type == 'forbidden', and unchanged state"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "unwanted",
+          "condition": "the action of a called tool is refused by the fleet service for any other reason",
+          "action": "return the refusal as the REST API gives it",
+          "contract": "a tool result with isError true whose content is the error envelope with the REST API's `code`, `message` and `error_type`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver/calls_test.go, a table over {device_type_show of an unknown name -> 404 unknown-device-type, release_create with a tag -> 409 not-pinned, release_delete of a default release -> 409 in-use, enrollment_approve of an approved request -> 409 wrong-state}: assert isError and the code and error_type"
+          }
+        },
+        {
+          "id": "REQ-2.5",
+          "pattern": "unwanted",
+          "condition": "a tool is called with arguments that do not match its schema: a required argument missing, an argument of the wrong type, or an argument the schema does not name",
+          "action": "refuse the call without doing any part of the action",
+          "contract": "a tool result with isError true whose content is the error envelope with code 400, error_type `invalid-request` and a message naming the argument; no REST handler is entered",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver/calls_test.go, a table over {device_show without did, device_type_create with architecture 7, fleet_list with an argument 'nope'}: assert isError, error.error_type == 'invalid-request', the argument's name in error.message"
+          }
+        },
+        {
+          "id": "REQ-2.6",
+          "pattern": "unwanted",
+          "condition": "a tool that deletes is called without `confirm`, or with `confirm` false",
+          "action": "refuse the call and delete nothing",
+          "contract": "a tool result with isError true whose content is the error envelope with error_type `confirm-required`; the object still exists",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver/calls_test.go, a table over the four delete tools (device_type_delete, release_delete, fleet_delete, device_delete): call without confirm and with confirm false; assert isError, error.error_type == 'confirm-required' and the object still shown; with confirm true the object is gone"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "The audit log for tool calls",
+      "rationale": "An agent acting through MCP must leave the same trace as one acting through the CLI, or the trace says nothing about agents.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "event_driven",
+          "condition": "a tool that changes something is called and succeeds",
+          "action": "record the audit entry the same action through the REST API records: the same action, resource, user and credential",
+          "contract": "GET /api/v1/audit lists one entry for the call, equal in action, resource, user and credential to the entry of the REST request, with a request id of its own",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver/calls_test.go: with one PAT create device type 'a' through REST and 'b' through device_type_create; assert the two audit entries differ only in resource name, id, time and request id"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "ubiquitous",
+          "action": "record no audit entry for a call of a tool that only reads, for a refused call, for `tools/list` or for `initialize`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver/calls_test.go: initialize, tools/list, device_type_list, a forbidden call, a call missing an argument, and a delete without confirm; assert the audit entry count is unchanged"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Waiting in a tool",
+      "rationale": "An MCP call must not outlive the client's timeout, and an agent should not have to poll by hand.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "event_driven",
+          "condition": "`fleet_set` is called with `wait_seconds` and arguments that change the fleet's release",
+          "action": "return when every member of the fleet shows a desired state that has reached the change, with each device's DID, state and desired release",
+          "contract": "a tool result with isError false whose structured content is {fleet: object, devices: [{did, state, desired_release, done: true}]}; without `wait_seconds`, or when the release does not change, the result is the fleet object and the call does not wait",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver/wait_test.go (new): a fleet with two members; call fleet_set with release r2 and wait_seconds 30; assert both devices done with desired_release r2 and a return in under 30 s; call fleet_set with update_mode safe and wait_seconds 30; assert a return in under 5 s with the fleet object alone"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "unwanted",
+          "condition": "the seconds of `wait_seconds` pass before every member has reached the change",
+          "action": "stop waiting and return the states reached so far",
+          "contract": "a tool result with isError true whose content is the error envelope with error_type `timeout` and `devices: [{did, state, desired_release, done}]` beside `error`; the change stays accepted",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver/wait_test.go: hold the working-out of desired state back with a test hook; call fleet_set with wait_seconds 2; assert isError after 2 to 4 s, error.error_type == 'timeout' and done == false; release the hook and assert the fleet's release is the new one"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "unwanted",
+          "condition": "`wait_seconds` is not an integer between 1 and 300",
+          "action": "refuse the call and change nothing",
+          "contract": "a tool result with isError true whose content is the error envelope with error_type `invalid-request` naming `wait_seconds`; the fleet is unchanged",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/mcpserver/wait_test.go, a table over {0, 301, 'soon', 1.5}: assert isError, error.error_type == 'invalid-request' and an unchanged fleet"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "Tools from later parts of the fleet service",
+      "rationale": "The device PRDs add actions; their tools must obey these rules without each restating them.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-5.1",
+          "pattern": "ubiquitous",
+          "action": "for any tool another part of the fleet service registers with its action's method, path and arguments, apply the same authentication, schema check, `confirm` rule, refusal mapping and audit behaviour as for the tools of this package",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver/registry_test.go (new): register a test action POST /api/v1/things and DELETE /api/v1/things/:name with a test handler behind a test permission; assert the two tools appear in tools/list with schemas and annotations; assert a call without the permission is forbidden, a delete without confirm is confirm-required, and a successful call is in the audit log"
+          }
+        },
+        {
+          "id": "REQ-5.2",
+          "pattern": "unwanted",
+          "condition": "two tools are registered under one name, or a tool is registered for a `fleetctl` command that does not exist",
+          "action": "stop at start and name both",
+          "contract": "the fleet service does not serve; its start fails with an error naming the tool, and the process exits non-zero",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/mcpserver/registry_test.go, a table over {the same name twice, a name with no matching command}: assert building the server returns an error naming the tool"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "An AI agent sets up a fleet and admits a device through the MCP server alone",
+      "steps": [
+        {
+          "actor": "AI agent",
+          "action": "connects an MCP client to /mcp with its personal access token and lists the tools"
+        },
+        {
+          "actor": "fleet service",
+          "action": "authenticates the token and returns the 29 tools with their schemas"
+        },
+        {
+          "actor": "AI agent",
+          "action": "calls `device_type_create`, `release_create`, `device_type_set` and `fleet_create`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "does each action as the agent's user, with the permissions of the token, and records each in the audit log"
+        },
+        {
+          "actor": "AI agent",
+          "action": "calls `enrollment_token_create` and passes the token to a device"
+        },
+        {
+          "actor": "device",
+          "action": "sends its enrollment request with the token"
+        },
+        {
+          "actor": "AI agent",
+          "action": "calls `enrollment_list`, then `enrollment_approve` with the DID and a label"
+        },
+        {
+          "actor": "fleet service",
+          "action": "signs the certificate, adds the device and works out its desired state"
+        },
+        {
+          "actor": "AI agent",
+          "action": "calls `device_show` and reads the desired state"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the MCP SDK's server and client over streamable HTTP",
+          "the fleet service with the handlers of packages 01 to 05",
+          "the SQLite database",
+          "the local signer",
+          "the audit log"
+        ],
+        "setup": [
+          "the fleet service of packages 01 to 04 on a temporary database, with a CA key and certificate in files"
+        ],
+        "end_state": [
+          "`device_show` returned state `Enrolled`, membership of the created fleet and its release as desired",
+          "every result was JSON equal to what the REST endpoint returns for the same request",
+          "the audit log lists the six changes with the agent's user id and credential kind `pat`",
+          "no call needed a prompt, a second credential or anything but the tools"
+        ],
+        "pseudocode": "in internal/mcpserver/smoke_test.go (new): start the in-process fleet service with a test CA and signer; create a local user and a PAT with every registered permission through the REST API; connect the SDK's client to /mcp with the PAT and make the calls of the steps, the device's request being made by the test; assert the end state"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "github.com/txsvc/apikit",
+      "version": "v0.5.0",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "LoadConfig",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func LoadConfig() (*Config, error)"
+        },
+        {
+          "name": "OpenDatabase",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func OpenDatabase(path string) (*DB, error)"
+        },
+        {
+          "name": "DB.WithTx",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (d *DB) WithTx(ctx context.Context, fn func(*sql.Tx) error) error"
+        },
+        {
+          "name": "DB.Ping",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (d *DB) Ping(ctx context.Context) error"
+        },
+        {
+          "name": "NewServer",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func NewServer(cfg *Config, checker HealthChecker) *Server"
+        },
+        {
+          "name": "HealthChecker",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type HealthChecker func() error"
+        },
+        {
+          "name": "Server.MountHandlers",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) MountHandlers(database *DB, permissions ...Permission) error"
+        },
+        {
+          "name": "Permission",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type Permission struct { Resource string; Action string }"
+        },
+        {
+          "name": "Server.APIGroup",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) APIGroup() *echo.Group"
+        },
+        {
+          "name": "Server.Echo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Echo() *echo.Echo"
+        },
+        {
+          "name": "Server.Start",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Start() error"
+        },
+        {
+          "name": "Server.Shutdown",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Shutdown(ctx context.Context) error"
+        },
+        {
+          "name": "Bootstrap",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func Bootstrap(ctx context.Context, database *DB, opts BootstrapOptions) error"
+        },
+        {
+          "name": "BootstrapOptions",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type BootstrapOptions struct { AdminEmail string; ResetToken bool }"
+        },
+        {
+          "name": "ErrBootstrapComplete",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "var ErrBootstrapComplete error"
+        },
+        {
+          "name": "GetAuthInfo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func GetAuthInfo(c echo.Context) *AuthInfo"
+        },
+        {
+          "name": "AuthInfo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type AuthInfo struct { CredentialType string; UserID string; Role string; KeyID string; TokenID string; Permissions []string }"
+        },
+        {
+          "name": "ValidateCredential",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func ValidateCredential(ctx context.Context, database *DB, rawToken string) (*AuthInfo, error)"
+        },
+        {
+          "name": "RequirePermission",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RequirePermission(c echo.Context, resourceType, action string) error"
+        },
+        {
+          "name": "RequireAdmin",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RequireAdmin(c echo.Context) error"
+        },
+        {
+          "name": "WriteAPIErrorWithType",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func WriteAPIErrorWithType(c echo.Context, code int, message, errorType string) error"
+        },
+        {
+          "name": "RootCommand",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RootCommand() *cobra.Command"
+        },
+        {
+          "name": "LoginCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func LoginCmd() *cobra.Command"
+        },
+        {
+          "name": "UserCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func UserCmd() *cobra.Command"
+        },
+        {
+          "name": "KeysCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func KeysCmd() *cobra.Command"
+        },
+        {
+          "name": "TokensCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func TokensCmd() *cobra.Command"
+        },
+        {
+          "name": "AdminCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func AdminCmd() *cobra.Command"
+        },
+        {
+          "name": "CLIExecute",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIExecute() error"
+        },
+        {
+          "name": "CLIPrintError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIPrintError(err error)"
+        },
+        {
+          "name": "CLIExitCode",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIExitCode(err error) int"
+        },
+        {
+          "name": "CLIClientFromCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIClientFromCmd(cmd *cobra.Command) (*CLIClient, error)"
+        },
+        {
+          "name": "CLIClient.DoRequest",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (c *CLIClient) DoRequest(ctx context.Context, method, path string, body any) (any, error)"
+        },
+        {
+          "name": "CLIClient.DoRequestRaw",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (c *CLIClient) DoRequestRaw(ctx context.Context, method, path string, body any) ([]byte, int, error)"
+        },
+        {
+          "name": "CLIPrintResult",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIPrintResult(cmd *cobra.Command, v any) error"
+        },
+        {
+          "name": "CLIHandleError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIHandleError(cmd *cobra.Command, err error) error"
+        },
+        {
+          "name": "NewCLIError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func NewCLIError(code int, message string) *CLIError"
+        }
+      ]
+    },
+    {
+      "package": "github.com/modelcontextprotocol/go-sdk",
+      "version": "v1.9.1",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "NewServer",
+          "import_path": "github.com/modelcontextprotocol/go-sdk/mcp",
+          "signature": "func NewServer(impl *Implementation, options *ServerOptions) *Server"
+        },
+        {
+          "name": "AddTool",
+          "import_path": "github.com/modelcontextprotocol/go-sdk/mcp",
+          "signature": "func AddTool[In, Out any](s *Server, t *Tool, h ToolHandlerFor[In, Out])"
+        },
+        {
+          "name": "ToolHandlerFor",
+          "import_path": "github.com/modelcontextprotocol/go-sdk/mcp",
+          "signature": "type ToolHandlerFor[In, Out any] func(_ context.Context, request *CallToolRequest, input In) (result *CallToolResult, output Out, _ error)"
+        },
+        {
+          "name": "CallToolRequest",
+          "import_path": "github.com/modelcontextprotocol/go-sdk/mcp",
+          "signature": "type CallToolRequest = ServerRequest[*CallToolParamsRaw]"
+        },
+        {
+          "name": "ServerRequest",
+          "import_path": "github.com/modelcontextprotocol/go-sdk/mcp",
+          "signature": "type ServerRequest[P Params] struct { Session *ServerSession; Params P; Extra *RequestExtra; ID jsonrpc.ID }"
+        },
+        {
+          "name": "RequestExtra",
+          "import_path": "github.com/modelcontextprotocol/go-sdk/mcp",
+          "signature": "type RequestExtra struct { TokenInfo *auth.TokenInfo; Header http.Header; ... }"
+        },
+        {
+          "name": "NewStreamableHTTPHandler",
+          "import_path": "github.com/modelcontextprotocol/go-sdk/mcp",
+          "signature": "func NewStreamableHTTPHandler(getServer func(*http.Request) *Server, opts *StreamableHTTPOptions) *StreamableHTTPHandler"
+        },
+        {
+          "name": "StreamableHTTPHandler.ServeHTTP",
+          "import_path": "github.com/modelcontextprotocol/go-sdk/mcp",
+          "signature": "func (h *StreamableHTTPHandler) ServeHTTP(w http.ResponseWriter, req *http.Request)"
+        },
+        {
+          "name": "StreamableHTTPOptions",
+          "import_path": "github.com/modelcontextprotocol/go-sdk/mcp",
+          "signature": "type StreamableHTTPOptions struct { Stateless bool; JSONResponse bool; Logger *slog.Logger; ... }"
+        }
+      ]
+    },
+    {
+      "package": "github.com/modelcontextprotocol/go-sdk",
+      "version": "v1.9.1",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "Server.AddTool",
+          "import_path": "github.com/modelcontextprotocol/go-sdk/mcp",
+          "signature": "func (s *Server) AddTool(t *Tool, h ToolHandler)"
+        },
+        {
+          "name": "Tool",
+          "import_path": "github.com/modelcontextprotocol/go-sdk/mcp",
+          "signature": "type Tool struct { Name string; Description string; InputSchema any; Annotations *ToolAnnotations; ... }"
+        },
+        {
+          "name": "ToolAnnotations",
+          "import_path": "github.com/modelcontextprotocol/go-sdk/mcp",
+          "signature": "type ToolAnnotations struct { ReadOnlyHint bool; DestructiveHint *bool; ... }"
+        },
+        {
+          "name": "CallToolResult",
+          "import_path": "github.com/modelcontextprotocol/go-sdk/mcp",
+          "signature": "type CallToolResult struct { Content []Content; StructuredContent any; IsError bool; ... }"
+        },
+        {
+          "name": "NewClient",
+          "import_path": "github.com/modelcontextprotocol/go-sdk/mcp",
+          "signature": "func NewClient(impl *Implementation, opts *ClientOptions) *Client"
+        },
+        {
+          "name": "StreamableClientTransport",
+          "import_path": "github.com/modelcontextprotocol/go-sdk/mcp",
+          "signature": "type StreamableClientTransport struct { Endpoint string; HTTPClient *http.Client; ... }"
+        }
+      ]
+    }
+  ]
+}

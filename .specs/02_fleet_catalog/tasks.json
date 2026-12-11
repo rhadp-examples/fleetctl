@@ -1,0 +1,137 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "02",
+  "spec_name": "fleet_catalog",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "spec_tests": "go test ./... -count=1"
+  },
+  "dependencies": [
+    {
+      "spec": "01",
+      "reason": "builds on the fleet service process, its error envelope, permissions and audit log, and on fleetctl's command tree and client-side errors"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Store and serve device types",
+      "criteria": [
+        "REQ-1.1",
+        "REQ-1.2",
+        "REQ-1.3",
+        "REQ-1.4",
+        "REQ-1.5",
+        "REQ-1.8",
+        "REQ-5.3"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: create, the invalid bodies, the duplicate, show, the unknown name, delete, and a change while the database cannot be written",
+        "Add the catalog's store in the fleet service's database, with tables of its own created when the fleet service starts, and the device type with its name, OS image repository, architecture and creation time",
+        "Add POST, GET by name and DELETE under /api/v1/device-types, mounted on the fleet service's API group behind apikit's authentication, each checking `device_types:read` or `device_types:write` with apikit's exported permission check",
+        "Validate a body strictly: unknown fields are refused, and every refusal names the field",
+        "Answer the PRD's error types from the handlers: `invalid-request`, `already-exists`, `unknown-device-type`, and `unavailable` with 503 when a write to the database fails",
+        "Name each change's action and resource for the audit log through the way package 01 offers",
+        "Add the endpoints to `api/openapi.yaml` and `docs/api.md`"
+      ],
+      "touches": [
+        "internal/catalog/store.go",
+        "internal/catalog/devicetypes.go",
+        "internal/catalog/devicetypes_test.go",
+        "internal/catalog/permissions_test.go",
+        "internal/fleetd/server.go",
+        "api/openapi.yaml",
+        "docs/api.md"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Store and serve releases, default releases and the in-use rule",
+      "criteria": [
+        "REQ-2",
+        "REQ-1.6",
+        "REQ-1.7",
+        "REQ-3"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: create with apps of each class, the invalid bodies, the unpinned images, the unknown type, the duplicate, immutability, the unknown release, delete, the default release and its refusals, and the three in-use cases",
+        "Add the release with its device type, OS image digest and apps (name, class, image, config files, activation mode, minimum OS version), and POST, GET by name and DELETE under /api/v1/releases behind `releases:read` and `releases:write`; there is no request that changes a release",
+        "Tell `not-pinned` (409) from `invalid-request` (400): a well-formed reference without a digest is not pinned; anything that is not a reference or a digest at all is invalid",
+        "Add PATCH /api/v1/device-types/<name> that accepts only `default_release`, a release of that type or null",
+        "Refuse a delete with `in-use` while something refers to the object: releases refer to their device type, a device type's default refers to a release. Ask the references through one registration point, so that fleets and devices are added by the next package without changing the delete; the message names at most 10 referrers and their number",
+        "Name each change's action and resource for the audit log",
+        "Add the endpoints to `api/openapi.yaml` and `docs/api.md`"
+      ],
+      "touches": [
+        "internal/catalog/store.go",
+        "internal/catalog/releases.go",
+        "internal/catalog/releases_test.go",
+        "internal/catalog/devicetypes.go",
+        "internal/catalog/devicetypes_test.go",
+        "internal/catalog/inuse.go",
+        "internal/catalog/inuse_test.go",
+        "api/openapi.yaml",
+        "docs/api.md"
+      ]
+    },
+    {
+      "id": 3,
+      "title": "List device types and releases with paging, permissions and audit entries",
+      "criteria": [
+        "REQ-4",
+        "REQ-5.1",
+        "REQ-5.2"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: paging through 250 releases, the `type` filter, the refused parameters, the permission table over all nine endpoints, and the audit entries of a create, set and delete sequence",
+        "Add GET /api/v1/device-types and GET /api/v1/releases, ordered by name, with `limit` (default 100, at most 1000) and a cursor that continues after the last name returned, in one helper both lists and later packages use",
+        "Make a cursor opaque and bound to its list, so that one issued for another list is refused",
+        "Add the `type` filter to the release list",
+        "Complete the permission checks and audit names where the table shows a gap, and confirm that a refused request records nothing",
+        "Add the lists to `api/openapi.yaml` and `docs/api.md`, with the paging rule stated once"
+      ],
+      "touches": [
+        "internal/catalog/list.go",
+        "internal/catalog/list_test.go",
+        "internal/catalog/devicetypes.go",
+        "internal/catalog/releases.go",
+        "internal/catalog/permissions_test.go",
+        "api/openapi.yaml",
+        "docs/api.md"
+      ],
+      "depends_on": [
+        1,
+        2
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Add the device-type and release commands to fleetctl",
+      "criteria": [
+        "REQ-6"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first, against a TLS test server that records requests: the request each command sends, the unreadable files, the deletes without `--confirm`, and the server's refusals printed unchanged",
+        "Add the command groups `device-type` (create, list, show, set, delete) and `release` (create, list, show, delete) to `fleetctl`, each one request through apikit's client, printed with apikit's result printer",
+        "Read a `create` file as one JSON object, from stdin when the file is `-`; refuse a file that cannot be read or holds anything else with `unreadable-file`, before any request",
+        "Refuse a delete without `--confirm` with `confirm-required`, before any request; print {} after a successful delete",
+        "Use the client-side error type of package 01 for both refusals, so they exit 2 with their `error_type`, and its `unreachable` and `untrusted-certificate` handling for every new command",
+        "Add the commands to `docs/cli.md`, with one example file for a device type and one for a release that names nothing automotive"
+      ],
+      "touches": [
+        "internal/cli/devicetype.go",
+        "internal/cli/release.go",
+        "internal/cli/files.go",
+        "internal/cli/root.go",
+        "cmd/fleetctl/catalog_test.go",
+        "cmd/fleetctl/smoke_test.go",
+        "docs/cli.md"
+      ],
+      "depends_on": [
+        3
+      ]
+    }
+  ]
+}

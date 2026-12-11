@@ -1,0 +1,161 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "04",
+  "spec_name": "enrollment",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "spec_tests": "go test ./... -count=1"
+  },
+  "dependencies": [
+    {
+      "spec": "01",
+      "reason": "builds on the fleet service, permissions, the audit log, the local CA and fleetctl"
+    },
+    {
+      "spec": "02",
+      "reason": "an approval checks the request's device type, and the lists page with the catalog's helper"
+    },
+    {
+      "spec": "03",
+      "reason": "an approval adds the device through the device store, with labels, and its desired state is worked out"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Issue, list and revoke enrollment tokens",
+      "criteria": [
+        "REQ-1"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: creation with defaults and at the limits, the refused counts and durations, the list with its four states and no plaintext, revocation and its refusals, and that the database file does not hold a plaintext",
+        "Add the enrollment token with its id, the hash of its plaintext, its expiry, its state and the DID that used it, in tables of its own in the fleet service's database; make the plaintext from at least 32 random bytes and never store it",
+        "Add POST, GET and DELETE by id under /api/v1/enrollment-tokens behind `enrollments:read` and `enrollments:write`, the list paged with the catalog's helper",
+        "Work out `expired` from the expiry and the clock when a token is read or used, with a clock a test can set",
+        "Add the endpoints to `api/openapi.yaml` and `docs/api.md`"
+      ],
+      "touches": [
+        "internal/enrollment/store.go",
+        "internal/enrollment/tokens.go",
+        "internal/enrollment/tokens_test.go",
+        "internal/fleetd/server.go",
+        "api/openapi.yaml",
+        "docs/api.md"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Accept enrollment requests and answer signed requests for the outcome",
+      "criteria": [
+        "REQ-2",
+        "REQ-3.2"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: the accepted request, the token refusals, the DID in use, the repeat, the invalid bodies and signing requests, the cap of 1000 pending, the oversized body, and every refused request for the outcome",
+        "Mount POST /enroll/requests and GET /enroll/requests/<did> on the server outside the API group, so that no operator credential is asked for, and give them the 16 KiB body limit and the error envelope with `error_type` themselves, since the API group's middleware does not cover them",
+        "Check the signing request before the token is used: it parses, is for an ECDSA P-256 key, carries the DID as common name and verifies with its own key",
+        "Use the token and store the request in one transaction, so that a refused request never uses a token up and two requests racing for one token admit one",
+        "Recognise a repeat by the same token, DID and signing request and answer it with the request's current state",
+        "Verify a request for the outcome: the timestamp within 300 s, then the signature over the SHA-256 of the method, path, a line feed and the timestamp with the stored key; answer every failure, an unknown DID included, with the same 401 body, and take the same time for an unknown DID as for a wrong signature as far as one signature check goes",
+        "Answer `Pending` and `Rejected` with its reason here; `Approved` with the certificate arrives with the next task",
+        "Document both endpoints and the signing rule in `api/openapi.yaml`, `docs/api.md` and `docs/enrollment.md` (new)"
+      ],
+      "touches": [
+        "internal/enrollment/requests.go",
+        "internal/enrollment/requests_test.go",
+        "internal/enrollment/outcome.go",
+        "internal/enrollment/outcome_test.go",
+        "internal/enrollment/store.go",
+        "internal/fleetd/server.go",
+        "api/openapi.yaml",
+        "docs/api.md",
+        "docs/enrollment.md"
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Sign device certificates and let operators approve, deny and reopen",
+      "criteria": [
+        "REQ-3.1",
+        "REQ-4"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: the unknown device type, the signer that cannot issue, deny, reopen, the wrong states and invalid bodies, the list with its filter, the outcome in each state, and re-enrollment after a device was deleted",
+        "Add the signer as one interface with a timeout of 30 s, chosen by FLEETD_SIGNER with `local` as the only value and the default; `06_fleet_service_openshift` adds another. An unknown value stops the fleet service at start with a message naming the variable",
+        "Add the local signer: read the CA key from FLEETD_CA_KEY_FILE and the certificate from FLEETD_CA_CERT_FILE at each issue, and sign a certificate for the signing request's key with the DID as common name, a random serial, 365 days of validity and the client authentication usage",
+        "Make `fleetd local up` pass FLEETD_CA_KEY_FILE to `fleetd serve` beside the certificate file it already passes",
+        "Add GET /api/v1/enrollments and POST approve, deny and reopen under /api/v1/enrollments/<did> behind `enrollments:read` and `enrollments:write`",
+        "On approve, check the device type, have the certificate issued, then add the device through the device store of package 03 with the type and labels and set the request to `Approved` in one transaction; when the signer fails nothing is stored and the request stays `Pending`",
+        "Answer `Approved` with the certificate and the CA certificates the fleet service trusts to a signed request for the outcome",
+        "When a device is deleted, remove the enrollment request of its DID, so the DID can enroll again with a new token",
+        "Add the endpoints, the states and the signer setting to `api/openapi.yaml`, `docs/api.md` and `docs/enrollment.md`"
+      ],
+      "touches": [
+        "internal/enrollment/signer.go",
+        "internal/enrollment/signer_test.go",
+        "internal/enrollment/decide.go",
+        "internal/enrollment/decide_test.go",
+        "internal/enrollment/outcome.go",
+        "internal/enrollment/outcome_test.go",
+        "internal/enrollment/store.go",
+        "internal/local/local.go",
+        "internal/fleets/devices.go",
+        "internal/fleetd/server.go",
+        "api/openapi.yaml",
+        "docs/api.md",
+        "docs/enrollment.md"
+      ],
+      "depends_on": [
+        1,
+        2
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Check permissions and audit entries for enrollment",
+      "criteria": [
+        "REQ-5"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: the permission table over the eight operator endpoints, the five audit entries, and that a device's requests record nothing",
+        "Name each operator action's audit action and resource through the way package 01 offers, a creation of several tokens as one entry",
+        "Confirm that the device's endpoints, which carry no operator credential, record nothing, and that no audit entry, log line or error message holds a token's plaintext",
+        "Close any gap the permission table shows in the handlers of tasks 1 and 3"
+      ],
+      "touches": [
+        "internal/enrollment/permissions_test.go",
+        "internal/enrollment/tokens.go",
+        "internal/enrollment/decide.go",
+        "docs/api.md"
+      ],
+      "depends_on": [
+        3
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Add the enrollment commands to fleetctl",
+      "criteria": [
+        "REQ-6"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first, against a TLS test server that records requests: the request of each of the seven commands, the three client-side refusals, and the server's refusals printed unchanged",
+        "Add the command group `enrollment` with `token create`, `token list`, `token revoke`, `list`, `approve`, `deny` and `reopen`, each one request through apikit's client, with the client-side error handling the other commands of this repository use",
+        "Parse `--label k=v` with the helper the device commands use, and require `--reason` for `deny`, before any request",
+        "Add the commands to `docs/cli.md`, with the two-command sequence that admits a device"
+      ],
+      "touches": [
+        "internal/cli/enrollment.go",
+        "internal/cli/root.go",
+        "cmd/fleetctl/enrollment_test.go",
+        "cmd/fleetctl/smoke_test.go",
+        "docs/cli.md"
+      ],
+      "depends_on": [
+        4
+      ]
+    }
+  ]
+}

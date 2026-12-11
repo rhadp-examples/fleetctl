@@ -1,0 +1,641 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "02",
+  "spec_name": "fleet_catalog",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Device types",
+      "rationale": "A release, a fleet and a device each belong to one kind of device; the kind has to exist first.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "event_driven",
+          "condition": "POST /api/v1/device-types arrives with a name, an OS image repository and an architecture of `aarch64` or `x86_64`",
+          "action": "create the device type and answer it",
+          "contract": "HTTP 201 with {name, os_image_repository, architecture, default_release: null, created_at}",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a test server on a temporary database"
+            ],
+            "pseudocode": "in internal/catalog/devicetypes_test.go (new): post {name:'demo-a', os_image_repository:'quay.io/ns/os', architecture:'aarch64'} with the admin token; assert 201 and the body's fields; assert GET /api/v1/device-types/demo-a returns the same object"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "unwanted",
+          "condition": "the body of a device type is not valid JSON, lacks a field, has an architecture other than `aarch64` or `x86_64`, has an empty repository, or has a name that is not 1 to 63 characters of a-z, 0-9, `.`, `_` and `-`, starting with a letter or a digit",
+          "action": "refuse the request and create nothing",
+          "contract": "HTTP 400 with the error envelope, error_type `invalid-request`, and a message naming the field; the device type list is unchanged",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/devicetypes_test.go, a table over bodies {not JSON, no name, name 'Demo A', name of 64 characters, no architecture, architecture 'arm', empty os_image_repository, an unknown extra field}: assert 400, error.error_type == 'invalid-request', the field's name in error.message (for not-JSON: 'body'), and an unchanged count"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "unwanted",
+          "condition": "a device type is created with a name that exists already",
+          "action": "refuse the request and leave the existing one as it is",
+          "contract": "HTTP 409 with the error envelope, error_type `already-exists`; the existing device type is unchanged",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/devicetypes_test.go: create 'demo-a', create it again with another repository; assert 409 and error.error_type == 'already-exists'; assert show still has the first repository"
+          }
+        },
+        {
+          "id": "REQ-1.4",
+          "pattern": "event_driven",
+          "condition": "GET /api/v1/device-types/<name> arrives for a device type that exists",
+          "action": "answer the device type",
+          "contract": "HTTP 200 with the object the creation answered, with its current default_release",
+          "check": {
+            "same_as": "REQ-1.1"
+          }
+        },
+        {
+          "id": "REQ-1.5",
+          "pattern": "unwanted",
+          "condition": "a device type is shown, changed or deleted, or named by a release, under a name no device type has",
+          "action": "refuse the request",
+          "contract": "HTTP 404 with the error envelope, error_type `unknown-device-type`, and the name in the message",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/devicetypes_test.go, a table over {GET, PATCH with a default_release, DELETE} of /api/v1/device-types/nope: assert 404, error.error_type == 'unknown-device-type' and 'nope' in error.message"
+          }
+        },
+        {
+          "id": "REQ-1.6",
+          "pattern": "event_driven",
+          "condition": "PATCH /api/v1/device-types/<name> arrives with `default_release` naming a release of that device type, or null",
+          "action": "set the device type's default release to that release, or to none when the value is null, and answer the device type",
+          "contract": "HTTP 200 with the device type; default_release is the release's name or null",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a device type and a release of it"
+            ],
+            "pseudocode": "in internal/catalog/devicetypes_test.go: create type 'demo-a' and release 'r1' for it; patch default_release 'r1'; assert 200 and default_release == 'r1' on a later show; patch null; assert default_release == null"
+          }
+        },
+        {
+          "id": "REQ-1.7",
+          "pattern": "unwanted",
+          "condition": "the `default_release` of a PATCH names no release, or a release of another device type, or the body carries any other field",
+          "action": "refuse the request and leave the default release as it is",
+          "contract": "HTTP 404 `unknown-release` for a name no release has; HTTP 409 `type-mismatch` for a release of another device type; HTTP 400 `invalid-request` naming the field for any other field; the device type is unchanged",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/devicetypes_test.go, a table over {default_release 'nope' -> 404 unknown-release, a release of type 'demo-b' -> 409 type-mismatch, {architecture:'x86_64'} -> 400 invalid-request naming architecture}: assert the status and error_type, and an unchanged show"
+          }
+        },
+        {
+          "id": "REQ-1.8",
+          "pattern": "event_driven",
+          "condition": "DELETE /api/v1/device-types/<name> arrives for a device type that nothing refers to",
+          "action": "delete the device type",
+          "contract": "HTTP 204 with no body; a later show answers 404 `unknown-device-type`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/devicetypes_test.go: create 'demo-a', delete it; assert 204; assert show is 404; assert the name can be created again"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "Releases",
+      "rationale": "A device must be told exactly what to run, and the answer must not change under it: a release pins every image by digest and is never edited.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "POST /api/v1/releases arrives with a name, a device type that exists, an OS image digest and a list of apps, each with a name, a class of `platform-bound`, `independent` or `feature-on-demand`, an activation mode of `restart`, `reload` or `none`, and optionally config files and a minimum OS version",
+          "action": "create the release and answer it",
+          "contract": "HTTP 201 with {name, device_type, os_image_digest, apps: [{name, class, image, config_files: [{path, content}], activation, min_os_version}], created_at}; an app list may be empty",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a device type 'demo-a'"
+            ],
+            "pseudocode": "in internal/catalog/releases_test.go (new): create type 'demo-a'; post a release with os_image_digest 'sha256:'+64 hex and three apps, one of each class (the two with images pinned by '@sha256:'), one with two config files; assert 201; assert GET /api/v1/releases/<name> returns the same object field for field"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "unwanted",
+          "condition": "the body of a release is not valid JSON, lacks a required field, has a name that breaks the naming rule, an OS image digest that is not `sha256:` and 64 hexadecimal characters, an app class or activation mode outside its values, two apps with one name, an `independent` or `feature-on-demand` app without an image, a `platform-bound` app with an image, or a config file without a path",
+          "action": "refuse the request and create nothing",
+          "contract": "HTTP 400 with the error envelope, error_type `invalid-request`, and a message naming the field (for an app, with its index or name); the release list is unchanged",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/releases_test.go, a table with one row per case of the condition: assert 400, error.error_type == 'invalid-request', the field's name in error.message, and an unchanged count"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "unwanted",
+          "condition": "an app's image of a release is a reference with a tag or no tag and no digest, or the OS image is given as a tag",
+          "action": "refuse the request and create nothing",
+          "contract": "HTTP 409 with the error envelope, error_type `not-pinned`, and a message naming the app or the OS image; the release list is unchanged",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/releases_test.go, a table over {app image 'quay.io/ns/ticker:1.0', app image 'quay.io/ns/ticker', os_image_digest 'latest', os_image_digest '9.0'}: assert 409, error.error_type == 'not-pinned' and the app's name or 'os_image_digest' in error.message"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "unwanted",
+          "condition": "a release names a device type that does not exist",
+          "action": "refuse the request and create nothing",
+          "contract": "HTTP 404 with the error envelope, error_type `unknown-device-type`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/releases_test.go: post an otherwise valid release with device_type 'nope'; assert 404 and error.error_type == 'unknown-device-type'"
+          }
+        },
+        {
+          "id": "REQ-2.5",
+          "pattern": "unwanted",
+          "condition": "a release is created with a name that exists already, for any device type",
+          "action": "refuse the request and leave the existing one as it is",
+          "contract": "HTTP 409 with the error envelope, error_type `already-exists`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/releases_test.go: create 'r1' for 'demo-a', then 'r1' for 'demo-b'; assert 409 and error.error_type == 'already-exists'; assert show 'r1' still names 'demo-a'"
+          }
+        },
+        {
+          "id": "REQ-2.6",
+          "pattern": "ubiquitous",
+          "action": "for any release, answer every read with exactly the content it was created with, and offer no request that changes it",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/releases_test.go: create 'r1'; send PUT and PATCH to /api/v1/releases/r1 with a changed body; assert neither is a 2xx; assert show 'r1' equals the created object byte for byte in its JSON fields"
+          }
+        },
+        {
+          "id": "REQ-2.7",
+          "pattern": "unwanted",
+          "condition": "a release is shown or deleted, or named as a default release, under a name no release has",
+          "action": "refuse the request",
+          "contract": "HTTP 404 with the error envelope, error_type `unknown-release`, and the name in the message",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/releases_test.go, a table over {GET, DELETE} of /api/v1/releases/nope: assert 404, error.error_type == 'unknown-release' and 'nope' in error.message"
+          }
+        },
+        {
+          "id": "REQ-2.8",
+          "pattern": "event_driven",
+          "condition": "DELETE /api/v1/releases/<name> arrives for a release that nothing refers to",
+          "action": "delete the release",
+          "contract": "HTTP 204 with no body; a later show answers 404 `unknown-release`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/releases_test.go: create and delete 'r1'; assert 204 and a 404 on show"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "Refusing to delete what is referred to",
+      "rationale": "A release that vanishes while a device type still points at it leaves devices with a desired state nobody can deliver.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "unwanted",
+          "condition": "a device type that has at least one release is deleted",
+          "action": "refuse the request and delete nothing",
+          "contract": "HTTP 409 with the error envelope, error_type `in-use`, and a message that names up to 10 of the releases and says how many there are; the device type and its releases still exist",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/inuse_test.go (new): create type 'demo-a' with releases 'r1' and 'r2'; delete the type; assert 409, error.error_type == 'in-use', 'r1' and 'r2' in error.message; assert all three still exist. One more row with 12 releases: the message names 10 and the number 12"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "unwanted",
+          "condition": "a release that a device type names as its default release is deleted",
+          "action": "refuse the request and delete nothing",
+          "contract": "HTTP 409 with the error envelope, error_type `in-use`, and a message naming the device type; the release still exists",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/inuse_test.go: make 'r1' the default of 'demo-a'; delete 'r1'; assert 409, error.error_type == 'in-use' and 'demo-a' in error.message; clear the default; assert the delete now answers 204"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "ubiquitous",
+          "action": "for any delete of a device type or a release, ask every kind of reference that was registered with the catalog and refuse with `in-use` when one of them holds a reference, so that a later package adds the references of fleets and devices without changing the delete",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/inuse_test.go: register a test reference source that reports 'fleets/f1' for release 'r1'; delete 'r1'; assert 409 in-use with 'fleets/f1' in error.message; with the source reporting nothing the delete answers 204"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Lists and paging",
+      "rationale": "A fleet has more releases than fit one answer, and an AI agent must be able to walk them without guessing.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "event_driven",
+          "condition": "GET /api/v1/device-types or GET /api/v1/releases arrives",
+          "action": "answer the device types or the releases in the order of their names, 100 at most unless `limit` says otherwise, with a cursor for the next page when more exist",
+          "contract": "HTTP 200 with {items: [object], next_cursor: string or absent}; `limit` between 1 and 1000; following the cursors returns every item once, also when items are created between the calls with names before the cursor",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/catalog/list_test.go (new): create 250 releases; assert the first page has 100 items ascending by name and a next_cursor; follow the cursors and assert 250 distinct names; assert limit=1000 returns 250 and no next_cursor; assert an empty catalog answers {items: []} with no next_cursor"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "optional",
+          "condition": "GET /api/v1/releases carries `type`",
+          "action": "return only the releases of that device type",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/list_test.go: releases for 'demo-a' and 'demo-b'; assert type=demo-a returns only the first set; assert type=nope returns an empty list and 200"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "unwanted",
+          "condition": "a list request carries a `limit` that is not an integer between 1 and 1000, or a `cursor` the fleet service did not issue for that list",
+          "action": "refuse the request",
+          "contract": "HTTP 400 with the error envelope, error_type `invalid-request`, and a message naming the parameter",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/catalog/list_test.go, a table over {limit=0, limit=1001, limit=x, cursor=garbage, a cursor issued by the device type list used on the release list}: assert 400, error.error_type == 'invalid-request' and the parameter's name in error.message"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "Permissions, the audit log and availability for fleet resources",
+      "rationale": "The rules of the first package must hold for every resource added after it, or an agent with a narrow token is not narrow.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-5.1",
+          "pattern": "unwanted",
+          "condition": "a personal access token without `device_types:read` lists or shows a device type, without `device_types:write` creates, changes or deletes one, without `releases:read` lists or shows a release, or without `releases:write` creates or deletes one",
+          "action": "refuse the request and change nothing",
+          "contract": "HTTP 403 with the error envelope, error_type `forbidden`; nothing is created, changed or deleted and no audit entry is made",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/catalog/permissions_test.go (new), a table over the nine endpoints of this package, each called with a PAT that holds every registered permission except the one it needs: assert 403 and error.error_type == 'forbidden'; assert the object counts and the audit entry count are unchanged. Each endpoint called with a PAT holding only the needed permission is not a 403"
+          }
+        },
+        {
+          "id": "REQ-5.2",
+          "pattern": "event_driven",
+          "condition": "a device type or a release is created, changed or deleted",
+          "action": "record an audit entry whose action is `device-type.create`, `device-type.set`, `device-type.delete`, `release.create` or `release.delete` and whose resource is `device-types/<name>` or `releases/<name>`",
+          "contract": "the entry is listed by GET /api/v1/audit with that action and resource, and by the filter `resource=device-types/<name>`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/catalog/permissions_test.go: create type 'demo-a', create release 'r1', set the default, clear it, delete both; assert the audit log holds six entries with the actions in that order and the resources 'device-types/demo-a' and 'releases/r1'; assert resource=device-types/demo-a returns four"
+          }
+        },
+        {
+          "id": "REQ-5.3",
+          "pattern": "unwanted",
+          "condition": "a device type or a release is created, changed or deleted while the database cannot be written",
+          "action": "refuse the change",
+          "contract": "HTTP 503 with the error envelope, error_type `unavailable`; a read of what exists still answers 200 where the database can be read",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/catalog/permissions_test.go: create 'demo-a', make the database file read-only (or use a store whose writes fail); post a release; assert 503 and error.error_type == 'unavailable'"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-6",
+      "title": "fleetctl commands for device types and releases",
+      "rationale": "Every action exists as a command that an agent can run without a prompt.",
+      "system": "fleetctl",
+      "criteria": [
+        {
+          "id": "REQ-6.1",
+          "pattern": "event_driven",
+          "condition": "`fleetctl device-type create <file>` or `fleetctl release create <file>` runs",
+          "action": "read the JSON object from the file, or from stdin when the file is `-`, send it in one request and print the answer",
+          "contract": "exit code 0; stdout is the created object as the endpoint returned it",
+          "check": {
+            "same_as": "PATH-1"
+          }
+        },
+        {
+          "id": "REQ-6.2",
+          "pattern": "unwanted",
+          "condition": "the file of a `create` cannot be read, is empty, or does not hold one JSON object",
+          "action": "send no request",
+          "contract": "exit code 2; stdout is the error envelope with error_type `unreadable-file` and a message naming the file; the fleet service receives no request",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a TLS test server that counts requests"
+            ],
+            "pseudocode": "in cmd/fleetctl/catalog_test.go (new), a table over {a path that does not exist, an empty file, a file holding '[1,2]', a file holding text, '-' with stdin closed}: run `release create`; assert exit code 2, error.error_type == 'unreadable-file', the file name in error.message, and 0 requests at the test server"
+          }
+        },
+        {
+          "id": "REQ-6.3",
+          "pattern": "unwanted",
+          "condition": "`fleetctl device-type delete <name>` or `fleetctl release delete <name>` runs without `--confirm`",
+          "action": "send no request and delete nothing",
+          "contract": "exit code 2; stdout is the error envelope with error_type `confirm-required`; the fleet service receives no request",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/catalog_test.go, a table over the two delete commands without --confirm: assert exit code 2, error.error_type == 'confirm-required' and 0 requests; with --confirm the test server sees one DELETE and the command exits 0 printing {}"
+          }
+        },
+        {
+          "id": "REQ-6.4",
+          "pattern": "event_driven",
+          "condition": "one of `fleetctl device-type list|show <name>|set <name> --default-release <release|none>|delete <name> --confirm` or `fleetctl release list [--type <t>]|show <name>|delete <name> --confirm` runs, the lists with `--limit <n>` and `--cursor <c>`",
+          "action": "send the one request of that action and print the answer as JSON",
+          "contract": "exit code 0; stdout is the endpoint's JSON, or {} for a delete; `--default-release none` sends null",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/catalog_test.go, a table over the seven commands against a test server that records method, path, query and body: assert each sends exactly one request with the expected method and path (list flags as query parameters, set as PATCH with default_release, none as null) and prints the server's JSON"
+          }
+        },
+        {
+          "id": "REQ-6.5",
+          "pattern": "unwanted",
+          "condition": "the fleet service refuses a command of this package",
+          "action": "print the fleet service's error envelope unchanged",
+          "contract": "exit code 1; stdout's error.code and error.error_type are the fleet service's, among them `unknown-device-type`, `unknown-release`, `already-exists`, `not-pinned`, `type-mismatch` and `in-use`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/catalog_test.go, a table over test-server answers {404 unknown-release, 409 in-use, 409 not-pinned}: assert exit code 1 and the same code and error_type on stdout"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "An operator defines a device type and a release and makes the release the default",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl device-type create demo-a.json`"
+        },
+        {
+          "actor": "fleetctl",
+          "action": "reads the file and sends POST /api/v1/device-types"
+        },
+        {
+          "actor": "fleet service",
+          "action": "checks `device_types:write`, stores the device type and records the change in the audit log"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl release create r1.json`, the release naming `demo-a` and pinning every image by digest"
+        },
+        {
+          "actor": "fleet service",
+          "action": "checks the device type and the digests and stores the release"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl device-type set demo-a --default-release r1`, then `fleetctl device-type show demo-a`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "answers the device type with `default_release: r1`"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl release delete r1 --confirm`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "refuses with 409 `in-use` naming `demo-a`"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the fleetctl command tree",
+          "the fleet service with apikit's handlers and the catalog's handlers",
+          "the SQLite database",
+          "the audit log"
+        ],
+        "setup": [
+          "the fleet service of package 01 running on a temporary database"
+        ],
+        "end_state": [
+          "`device-type show demo-a` printed default_release `r1`",
+          "the delete exited 1 with error_type `in-use` and the release still exists",
+          "`fleetctl audit list --resource device-types/demo-a` lists `device-type.create` and `device-type.set`"
+        ],
+        "pseudocode": "extends cmd/fleetctl/smoke_test.go of package 01: with the in-process fleet service and the admin token, run the commands of the steps with files in a temporary directory; assert the end state"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "github.com/txsvc/apikit",
+      "version": "v0.5.0",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "LoadConfig",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func LoadConfig() (*Config, error)"
+        },
+        {
+          "name": "OpenDatabase",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func OpenDatabase(path string) (*DB, error)"
+        },
+        {
+          "name": "DB.WithTx",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (d *DB) WithTx(ctx context.Context, fn func(*sql.Tx) error) error"
+        },
+        {
+          "name": "DB.Ping",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (d *DB) Ping(ctx context.Context) error"
+        },
+        {
+          "name": "NewServer",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func NewServer(cfg *Config, checker HealthChecker) *Server"
+        },
+        {
+          "name": "HealthChecker",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type HealthChecker func() error"
+        },
+        {
+          "name": "Server.MountHandlers",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) MountHandlers(database *DB, permissions ...Permission) error"
+        },
+        {
+          "name": "Permission",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type Permission struct { Resource string; Action string }"
+        },
+        {
+          "name": "Server.APIGroup",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) APIGroup() *echo.Group"
+        },
+        {
+          "name": "Server.Echo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Echo() *echo.Echo"
+        },
+        {
+          "name": "Server.Start",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Start() error"
+        },
+        {
+          "name": "Server.Shutdown",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (s *Server) Shutdown(ctx context.Context) error"
+        },
+        {
+          "name": "Bootstrap",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func Bootstrap(ctx context.Context, database *DB, opts BootstrapOptions) error"
+        },
+        {
+          "name": "BootstrapOptions",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type BootstrapOptions struct { AdminEmail string; ResetToken bool }"
+        },
+        {
+          "name": "ErrBootstrapComplete",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "var ErrBootstrapComplete error"
+        },
+        {
+          "name": "GetAuthInfo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func GetAuthInfo(c echo.Context) *AuthInfo"
+        },
+        {
+          "name": "AuthInfo",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "type AuthInfo struct { CredentialType string; UserID string; Role string; KeyID string; TokenID string; Permissions []string }"
+        },
+        {
+          "name": "ValidateCredential",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func ValidateCredential(ctx context.Context, database *DB, rawToken string) (*AuthInfo, error)"
+        },
+        {
+          "name": "RequirePermission",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RequirePermission(c echo.Context, resourceType, action string) error"
+        },
+        {
+          "name": "RequireAdmin",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RequireAdmin(c echo.Context) error"
+        },
+        {
+          "name": "WriteAPIErrorWithType",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func WriteAPIErrorWithType(c echo.Context, code int, message, errorType string) error"
+        },
+        {
+          "name": "RootCommand",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func RootCommand() *cobra.Command"
+        },
+        {
+          "name": "LoginCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func LoginCmd() *cobra.Command"
+        },
+        {
+          "name": "UserCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func UserCmd() *cobra.Command"
+        },
+        {
+          "name": "KeysCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func KeysCmd() *cobra.Command"
+        },
+        {
+          "name": "TokensCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func TokensCmd() *cobra.Command"
+        },
+        {
+          "name": "AdminCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func AdminCmd() *cobra.Command"
+        },
+        {
+          "name": "CLIExecute",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIExecute() error"
+        },
+        {
+          "name": "CLIPrintError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIPrintError(err error)"
+        },
+        {
+          "name": "CLIExitCode",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIExitCode(err error) int"
+        },
+        {
+          "name": "CLIClientFromCmd",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIClientFromCmd(cmd *cobra.Command) (*CLIClient, error)"
+        },
+        {
+          "name": "CLIClient.DoRequest",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (c *CLIClient) DoRequest(ctx context.Context, method, path string, body any) (any, error)"
+        },
+        {
+          "name": "CLIClient.DoRequestRaw",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func (c *CLIClient) DoRequestRaw(ctx context.Context, method, path string, body any) ([]byte, int, error)"
+        },
+        {
+          "name": "CLIPrintResult",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIPrintResult(cmd *cobra.Command, v any) error"
+        },
+        {
+          "name": "CLIHandleError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func CLIHandleError(cmd *cobra.Command, err error) error"
+        },
+        {
+          "name": "NewCLIError",
+          "import_path": "github.com/txsvc/apikit",
+          "signature": "func NewCLIError(code int, message string) *CLIError"
+        }
+      ]
+    }
+  ]
+}

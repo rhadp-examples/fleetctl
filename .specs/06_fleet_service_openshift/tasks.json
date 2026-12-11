@@ -1,0 +1,136 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "06",
+  "spec_name": "fleet_service_openshift",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "spec_tests": "go test ./... -count=1"
+  },
+  "dependencies": [
+    {
+      "spec": "01",
+      "reason": "deploys the fleet service process, its first start, `ca show` and fleetctl"
+    },
+    {
+      "spec": "04",
+      "reason": "adds the cert-manager signer behind the signer interface and proves enrollment on the cluster"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Build and push the fleet service's image",
+      "criteria": [
+        "REQ-5"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: the image reference `make images` uses by default and with REGISTRY and TAG set, and the refusal without NAMESPACE",
+        "Add a Containerfile that builds `fleetd` and `fleetctl` in a Go builder stage and copies them into a small runtime image; the image runs `fleetd serve` and works as any non-root user id with no writable path of its own besides the volume it is given",
+        "Add `make images`: require NAMESPACE before anything else, build with `$(CONTAINER_TOOL)` (podman unless set), push to `$(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)` with REGISTRY `quay.io` and TAG the short commit id unless set, and print the reference last",
+        "Document `make images` and its four variables in README.md and `docs/openshift.md` (new)"
+      ],
+      "touches": [
+        "deploy/Containerfile",
+        "Makefile",
+        "test/images/images_test.go",
+        "README.md",
+        "docs/openshift.md"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Do the first start as `fleetd bootstrap` and publish the admin token as a Secret",
+      "criteria": [
+        "REQ-2"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first, against a fake Kubernetes API the test serves: the first start, the run with the Secret present, the started database with the Secret missing, the missing email, and the API that refuses or does not answer followed by a run that succeeds",
+        "Add a small client for the Kubernetes API that reads the service account's token, CA and namespace from the pod's files and the API's address from the environment, with a 30 s limit per request; both this task and the signer of the next use it, and a test points it at other files and another address",
+        "Add `fleetd bootstrap`: when the Secret `fleetd-admin-token` exists, exit 0; else when a token file from an earlier, unfinished run is on the volume, publish that token; else when the database already went through its first start, fail naming the missing Secret; else require ADMIN_EMAIL, run apikit's first start, keep the token in a file of mode 0600 on the volume, create the Secret with the key `admin-token`, and remove the file only after the Secret was created",
+        "Never print the token and never put it in an error message",
+        "Describe the Job's four outcomes in `docs/openshift.md`"
+      ],
+      "touches": [
+        "internal/kube/client.go",
+        "internal/kube/client_test.go",
+        "internal/bootstrap/bootstrap.go",
+        "internal/bootstrap/bootstrap_test.go",
+        "cmd/fleetd/main.go",
+        "docs/openshift.md"
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Sign device certificates through cert-manager",
+      "criteria": [
+        "REQ-4.1",
+        "REQ-4.2",
+        "REQ-4.3",
+        "REQ-4.4"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first, against the fake Kubernetes API: the issued certificate with the posted object's fields, the timeout, the denied and the failed request, the unreachable or refusing API, and the start without an issuer",
+        "Confirm against cert-manager's API reference how a `CertificateRequest` reports that it was issued, denied or failed (the `status.certificate` field and the conditions this package lists as unread) before relying on them",
+        "Add the signer `cert-manager` beside `local` behind the signer interface of package 04, chosen by FLEETD_SIGNER, with FLEETD_SIGNER_ISSUER naming the CA issuer; a missing issuer stops `fleetd serve` at start",
+        "On issue, create a `CertificateRequest` with a generated name in the pod's own namespace carrying the signing request, 8760 hours, the two usages and the issuer; read it once a second until it carries a certificate or a denied or failed condition, or 30 s passed; delete it in every case, also when the caller went away",
+        "Turn every failure into the signer's error with cert-manager's reason, which package 04's approval answers as 503 `unavailable` with the request left `Pending`",
+        "Describe the signer setting and the one right it needs in `docs/enrollment.md` and `docs/openshift.md`"
+      ],
+      "touches": [
+        "internal/enrollment/signer.go",
+        "internal/enrollment/signer_test.go",
+        "internal/enrollment/signer_certmanager.go",
+        "internal/enrollment/signer_certmanager_test.go",
+        "internal/kube/client.go",
+        "docs/enrollment.md",
+        "docs/openshift.md"
+      ],
+      "depends_on": [
+        2
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Write the manifests and prove them on a cluster",
+      "criteria": [
+        "REQ-1",
+        "REQ-3",
+        "REQ-4.5"
+      ],
+      "steps": [
+        "Write the cluster tests first, each skipped unless FLEETD_E2E_NAMESPACE is set: readiness within 120 s, the security context constraint, the second apply, the deleted pod, the route's certificate and its CA, plain HTTP at the route, `ca show`, what is published, and the service account's rights; add `make e2e-openshift`, which builds fleetctl, requires the variable and runs them",
+        "Add `deploy/openshift/base`: a self-signed issuer, the CA certificate (10 years, renewed 60 days before it expires, ECDSA P-256) and the CA issuer; the server certificate for the route's host; a persistent volume claim; the one-time Job running `fleetd bootstrap`; the Deployment of one pod running `fleetd serve` on plain HTTP with FLEETD_SIGNER `cert-manager`, the issuer's name and FLEETD_CA_CERT_FILE pointing at the mounted CA certificate; a ClusterIP Service; and an edge route with no insecure policy whose certificate is the server certificate's Secret",
+        "Make the fleet service's pod mount the Secret `fleetd-admin-token` and the CA certificate (not its key), so that it starts only after the Job and cert-manager are done; give the Job's pod affinity to the node of the fleet service's pod; make the Deployment stop its old pod before starting a new one",
+        "Give the fleet service a service account that may create, get and delete `certificaterequests.cert-manager.io` in its namespace and nothing else, the Job one that may create and get Secrets in its namespace, and the router's service account read access to the server certificate's Secret; confirm on the cluster what the route needs to read that Secret, which the PRD records as not tried",
+        "Set no user id, no capability and no host path in any pod, and give every container requests, limits and a read-only root filesystem with the volume as its only writable path, so `restricted-v2` admits them",
+        "Add `deploy/openshift/overlays/example` that sets the namespace, the image, the admin email and the route's host, and an overlay for the tests that takes them from the environment",
+        "Wire readiness to /readyz so the pod is ready only when the database can be written",
+        "Run `make e2e-openshift` against a cluster and keep its output for the handoff; say in the handoff when no cluster was reachable, since these criteria are then unproven",
+        "Write `docs/openshift.md`: prerequisites, the overlay's four values, the apply, fetching the admin token and the CA certificate with oc, and what the second apply and a lost Secret do"
+      ],
+      "touches": [
+        "deploy/openshift/base/kustomization.yaml",
+        "deploy/openshift/base/certificates.yaml",
+        "deploy/openshift/base/fleetd.yaml",
+        "deploy/openshift/base/bootstrap-job.yaml",
+        "deploy/openshift/base/rbac.yaml",
+        "deploy/openshift/base/route.yaml",
+        "deploy/openshift/overlays/example/kustomization.yaml",
+        "deploy/openshift/overlays/e2e/kustomization.yaml",
+        "test/e2e/openshift_test.go",
+        "Makefile",
+        "docs/openshift.md",
+        "README.md"
+      ],
+      "depends_on": [
+        1,
+        3
+      ],
+      "done_when": [
+        "`make e2e-openshift` passes against a namespace of a cluster with cert-manager, and `make check` passes with FLEETD_E2E_NAMESPACE unset"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,148 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "05",
+  "spec_name": "mcp_server",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "spec_tests": "go test ./... -count=1"
+  },
+  "dependencies": [
+    {
+      "spec": "01",
+      "reason": "serves /mcp on the fleet service, with its credentials, error envelope and audit log, and exposes `ca show` and `audit list`"
+    },
+    {
+      "spec": "02",
+      "reason": "exposes the device type and release actions as tools"
+    },
+    {
+      "spec": "03",
+      "reason": "exposes the fleet and device actions as tools and waits on the change numbers of desired state"
+    },
+    {
+      "spec": "04",
+      "reason": "exposes the enrollment actions as tools"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Serve the MCP endpoint with the tool registry and the reading tools",
+      "criteria": [
+        "REQ-1.1",
+        "REQ-1.2",
+        "REQ-1.3",
+        "REQ-1.5",
+        "REQ-1.6",
+        "REQ-2.5"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first, with the SDK's own client against the in-process fleet service: initialize and the tool list, the refusals at the HTTP level, the same list for every caller, the schema table, the annotation table, and the calls whose arguments do not match",
+        "Add github.com/modelcontextprotocol/go-sdk v1.9.1 and confirm the signatures this package lists as unread (the tool type, its annotations, the call result, the untyped tool registration and the client transport) against the module's source before use",
+        "Add a registry in which an action is described once: the tool's name, its description, the REST method and path with its path arguments, the query and body arguments with their types and which are required, and whether it waits; the registry builds each tool's input schema (an object that allows no other argument) and annotations from that description",
+        "Mount the SDK's streamable HTTP handler at /mcp on the fleet service's server, outside the API group, stateless and with JSON responses; check the bearer credential with apikit's credential check before the handler and answer 401 or 403 with the error envelope and its `error_type` when it fails",
+        "Have every tool do its action by sending the REST request to the fleet service's own handlers in process, with the caller's Authorization header taken from the MCP request, and turn the answer into a tool result: the JSON as structured content and text on success, the error envelope as a tool error otherwise",
+        "Check a call's arguments against the tool's schema before the REST request and refuse a mismatch with `invalid-request` naming the argument",
+        "Register the tools that only read: `ca_show`, `audit_list`, and the list and show tools of device types, releases, fleets, devices, enrollment tokens and enrollment requests",
+        "Add `docs/mcp.md` (new): the endpoint, authentication, the result and error forms, and how to connect a client with the CA file"
+      ],
+      "touches": [
+        "go.mod",
+        "go.sum",
+        "internal/mcpserver/server.go",
+        "internal/mcpserver/server_test.go",
+        "internal/mcpserver/registry.go",
+        "internal/mcpserver/tools_read.go",
+        "internal/mcpserver/parity_test.go",
+        "internal/mcpserver/calls_test.go",
+        "internal/fleetd/server.go",
+        "docs/mcp.md"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Add the changing tools, the confirm rule and the refusals",
+      "criteria": [
+        "REQ-2.1",
+        "REQ-2.3",
+        "REQ-2.4",
+        "REQ-2.6",
+        "REQ-1.4"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: the forbidden calls, the REST refusals passed through, the deletes without `confirm`, and the comparison of the tool names with fleetctl's command tree",
+        "Register the tools that change something: create, set and delete of device types, releases and fleets; label, override set, override clear and delete of devices; token create and revoke; approve, deny and reopen",
+        "Give every tool whose action is a DELETE of an object a required boolean `confirm` and refuse the call with `confirm-required` unless it is true, before the REST request; `enrollment_token_revoke` revokes and takes none",
+        "Take the body of the create tools as typed arguments that mirror the JSON the `create <file>` commands read, so an agent passes the object itself and no file",
+        "Compare the registered names with the commands this repository adds to fleetctl's tree in a test, so that the two cannot drift",
+        "List every tool with its arguments in `docs/mcp.md`"
+      ],
+      "touches": [
+        "internal/mcpserver/tools_write.go",
+        "internal/mcpserver/registry.go",
+        "internal/mcpserver/calls_test.go",
+        "internal/mcpserver/parity_test.go",
+        "internal/cli/root.go",
+        "docs/mcp.md"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Prove parity with the REST API and the audit log, and open the registry to later packages",
+      "criteria": [
+        "REQ-2.2",
+        "REQ-3",
+        "REQ-5"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: one parity row per tool for a success and for a refusal, the audit entry of a tool call beside that of the REST request, nothing recorded for reads and refusals, a test action registered from outside, and the two registrations that must stop the start",
+        "Seed a fleet service for the parity table once: a device type, two releases, a fleet, two devices, a token and one request in each state",
+        "Make the in-process REST request carry what the audit middleware reads, so that the entry of a tool call has the caller's user and credential and a request id of its own",
+        "Export the registration of an action from the package, with the checks at start: a name used twice, or a name with no matching fleetctl command, is an error that stops the fleet service",
+        "Describe in `docs/mcp.md` how a later part of the fleet service registers a tool"
+      ],
+      "touches": [
+        "internal/mcpserver/parity_test.go",
+        "internal/mcpserver/calls_test.go",
+        "internal/mcpserver/registry.go",
+        "internal/mcpserver/registry_test.go",
+        "internal/mcpserver/server.go",
+        "docs/mcp.md"
+      ],
+      "depends_on": [
+        2
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Wait in fleet_set",
+      "criteria": [
+        "REQ-4"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: the wait that completes, the call that does not wait, the timeout with the states so far, and the refused values of `wait_seconds`",
+        "Add the optional integer `wait_seconds`, 1 to 300, to `fleet_set`, described in its schema",
+        "When the call changes the release, read the change number from the action's answer and read the fleet's devices in process until each has reached it, at most once a second, then return the fleet and the devices",
+        "When the seconds pass first, return the `timeout` tool error with the devices reached so far; stop waiting at once when the client goes away",
+        "Offer a hook that holds the working-out of desired state back in tests, without a sleep in production code",
+        "Add `wait_seconds` and both results to `docs/mcp.md`"
+      ],
+      "touches": [
+        "internal/mcpserver/wait.go",
+        "internal/mcpserver/wait_test.go",
+        "internal/mcpserver/tools_write.go",
+        "internal/mcpserver/smoke_test.go",
+        "internal/fleets/reconcile.go",
+        "docs/mcp.md"
+      ],
+      "depends_on": [
+        3
+      ]
+    }
+  ]
+}

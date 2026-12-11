@@ -1,0 +1,165 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "03",
+  "spec_name": "fleets_and_devices",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "spec_tests": "go test ./... -count=1"
+  },
+  "dependencies": [
+    {
+      "spec": "01",
+      "reason": "builds on the fleet service, its error envelope, permissions and audit log, and on fleetctl's command tree and client-side errors"
+    },
+    {
+      "spec": "02",
+      "reason": "fleets and devices name device types and releases, page with the catalog's list helper and register their references with it"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Store and serve fleets",
+      "criteria": [
+        "REQ-1.1",
+        "REQ-1.2",
+        "REQ-1.3",
+        "REQ-1.4",
+        "REQ-1.5",
+        "REQ-1.6"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: create with defaults, the invalid bodies, the duplicate and the unknown or mismatched references, the unknown fleet, the partial change, and the delete",
+        "Add the fleet with its name, device type, selector, optional release, update mode and config values, in tables of its own in the fleet service's database",
+        "Add POST, GET by name, PATCH and DELETE under /api/v1/fleets behind `fleets:read` and `fleets:write`, with the catalog's validation style: unknown fields refused, every refusal naming its field",
+        "Give every change that can alter a desired state a number that only grows across the whole fleet service and survives a restart, and return it as `change` from PATCH; the same counter serves the device endpoints of the next task",
+        "Check a release against the fleet's device type on create and on PATCH",
+        "Add the endpoints to `api/openapi.yaml` and `docs/api.md`"
+      ],
+      "touches": [
+        "internal/fleets/store.go",
+        "internal/fleets/fleets.go",
+        "internal/fleets/fleets_test.go",
+        "internal/fleets/change.go",
+        "internal/fleetd/server.go",
+        "api/openapi.yaml",
+        "docs/api.md"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Store and serve devices, labels and overrides",
+      "criteria": [
+        "REQ-2"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: show, the unknown and malformed DID, label set and remove, the invalid labels, override set, its refusals, override clear, and delete",
+        "Add the device with its DID, device type, labels, state `Enrolled`, optional override and creation time, and an exported way to add one that `04_enrollment` calls when an enrollment is approved; there is no REST request that creates a device",
+        "Add GET by DID, PATCH labels, PUT and DELETE override, and DELETE under /api/v1/devices behind `devices:read` and `devices:write`",
+        "Apply a label change as a whole or not at all: one invalid key or value refuses the whole body",
+        "Replace the override on PUT, and check its release against the device's type",
+        "Add the endpoints to `api/openapi.yaml` and `docs/api.md`"
+      ],
+      "touches": [
+        "internal/fleets/store.go",
+        "internal/fleets/devices.go",
+        "internal/fleets/devices_test.go",
+        "internal/fleetd/server.go",
+        "api/openapi.yaml",
+        "docs/api.md"
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Work out fleet membership and desired state",
+      "criteria": [
+        "REQ-3",
+        "REQ-4"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: the membership table, the conflict and its end, the type mismatch, membership after each kind of change, the two precedence tables, rendering, the render error and its recovery, the table of changes that trigger a new working-out, and the determinism property",
+        "Write membership and desired state as functions of their inputs alone (types, releases, fleets, the device's labels and override), with no clock and no database, and call them from one place",
+        "Render each config file as a Go template over `.labels` and `.values`, failing on a missing key; report the app, the file and the reference that failed",
+        "After every change that carries a change number, work out membership, conditions and desired state for every device the change can affect and store the result with that number; do it before the answer or within 5 s after it, and catch up after a restart for a change that was answered but not yet worked in",
+        "Keep the stored desired state and its change number when a device is in `fleet-conflict` or a render fails, and replace only the conditions",
+        "Hook the default-release change of the catalog and the fleet and device changes of tasks 1 and 2 into the working-out",
+        "Show `fleet`, `conditions` and `desired` on the device object",
+        "Describe the desired state, the precedence and the three conditions in `docs/api.md`, and add `docs/desired-state.md` (new) with the rules in one place"
+      ],
+      "touches": [
+        "internal/fleets/membership.go",
+        "internal/fleets/membership_test.go",
+        "internal/fleets/desired.go",
+        "internal/fleets/desired_test.go",
+        "internal/fleets/reconcile.go",
+        "internal/fleets/devices.go",
+        "internal/fleets/fleets.go",
+        "internal/catalog/devicetypes.go",
+        "docs/api.md",
+        "docs/desired-state.md"
+      ],
+      "depends_on": [
+        1,
+        2
+      ]
+    },
+    {
+      "id": 4,
+      "title": "List fleets and devices, block deletes of what they refer to, and audit their changes",
+      "criteria": [
+        "REQ-5"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: paging through 250 devices, the filter table, the refused filters, the four in-use cases, the permission table over the eleven endpoints, and the seven audit entries",
+        "Add GET /api/v1/fleets and GET /api/v1/devices with the catalog's paging helper, and the device filters `fleet`, `type`, `label` (repeatable) and `state`, combined with and",
+        "Register the references of this package with the catalog's registration point: a fleet and a device refer to their device type, a fleet's release and a device override's release refer to that release",
+        "Name each change's action and resource for the audit log, and confirm that working out desired state records nothing",
+        "Add the lists and filters to `api/openapi.yaml` and `docs/api.md`"
+      ],
+      "touches": [
+        "internal/fleets/list.go",
+        "internal/fleets/list_test.go",
+        "internal/fleets/references.go",
+        "internal/fleets/references_test.go",
+        "internal/fleets/permissions_test.go",
+        "internal/fleets/fleets.go",
+        "internal/fleets/devices.go",
+        "api/openapi.yaml",
+        "docs/api.md"
+      ],
+      "depends_on": [
+        3
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Add the fleet and device commands to fleetctl, with --wait",
+      "criteria": [
+        "REQ-6"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first, against a TLS test server that records requests: the request of each command, the client-side refusals, the wait that completes, the wait that times out, the invalid `--wait`, and the return without waiting",
+        "Add the command groups `fleet` (create, list, show, set, delete) and `device` (list, show, label, override set, override clear, delete) to `fleetctl`, with the file reading, `--confirm` and client-side error handling the catalog's commands use",
+        "Build the body of `fleet set` from its flags so that it carries only the parts they name, and refuse contradicting or missing flags before any request",
+        "Add `--wait <seconds>` to `fleet set`: when the flags change the release, read `change` from the answer and ask for the fleet's devices, one page after another, every second until each shows a desired state with that change number or a later one, then print the fleet and the devices",
+        "When the time runs out, print the `timeout` envelope with the devices reached so far and exit 1; bound every request of the wait so the command never runs longer than the seconds given plus one request",
+        "Write the waiting as one helper that takes the change number and a device filter, since the commands of the later PRDs wait the same way",
+        "Add the commands, the `fleet set` flags and `--wait` to `docs/cli.md`"
+      ],
+      "touches": [
+        "internal/cli/fleet.go",
+        "internal/cli/device.go",
+        "internal/cli/wait.go",
+        "internal/cli/root.go",
+        "cmd/fleetctl/fleets_test.go",
+        "cmd/fleetctl/smoke_test.go",
+        "docs/cli.md"
+      ],
+      "depends_on": [
+        4
+      ]
+    }
+  ]
+}

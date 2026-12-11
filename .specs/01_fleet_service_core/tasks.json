@@ -1,0 +1,205 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "01",
+  "spec_name": "fleet_service_core",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "spec_tests": "go test ./... -count=1"
+  },
+  "dependencies": [],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Create the Go module, `make check` and the fleet service process",
+      "criteria": [
+        "REQ-1"
+      ],
+      "steps": [
+        "Create the Go module `github.com/txsvc/fleetctl` at the repository root with Go 1.27 and github.com/txsvc/apikit v0.5.0, laid out as AGENTS.md says: `cmd/fleetd`, `cmd/fleetctl` (a placeholder main is enough here) and packages under `internal/`",
+        "Add the `Makefile` with `check` (fail when `gofmt -l .` lists a file, then `go vet ./...`, then `go test ./... -count=1`) and `build` (both binaries into `bin/`, `fleetctl` linked with apikit's token prefix `fleetctl` and a version, as apikit's docs/custom-cli.md shows); add `bin/` and `.fleetd/` to `.gitignore`",
+        "Write the behaviours of this task as failing tests first: the probes, the not-ready answer, the permission table, the unregistered permission, the error_type table and the restart",
+        "Add `fleetd serve`: load apikit's configuration, open the database, run apikit's bootstrap and exit cleanly without serving when it reports that a token was generated, build the server with a health check that reads and writes the database, mount apikit's handlers with the eleven permissions, and serve until stopped",
+        "Make the listen address a loopback address unless the configuration says otherwise",
+        "Add the middleware that gives every error answer without an `error_type` one from its status, keeping `code`, `message` and any `error_type` a handler set, and apply it to everything under /api/v1 including apikit's own handlers",
+        "Keep library code free of process exits: `cmd/fleetd` alone turns an error into an exit code",
+        "Update README.md with what the repository now builds and how to run `make check`, and set AGENTS.md's Quality Commands to the command that now exists"
+      ],
+      "touches": [
+        "go.mod",
+        "go.sum",
+        "Makefile",
+        ".gitignore",
+        "cmd/fleetd/main.go",
+        "cmd/fleetctl/main.go",
+        "internal/fleetd/server.go",
+        "internal/fleetd/server_test.go",
+        "internal/fleetd/permissions.go",
+        "internal/fleetd/permissions_test.go",
+        "internal/fleetd/errortype.go",
+        "internal/fleetd/errortype_test.go",
+        "README.md",
+        "AGENTS.md"
+      ],
+      "done_when": [
+        "`make check` passes on a checkout with Go installed and nothing else"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Build fleetctl on apikit's command tree with its conventions",
+      "criteria": [
+        "REQ-4.1",
+        "REQ-4.2",
+        "REQ-4.3",
+        "REQ-4.4",
+        "REQ-4.5"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first, driving the root command against a TLS test server: the command list, `--help --json`, the three sources of settings, JSON-only stdout, and exit 1 with the server's envelope",
+        "Build `fleetctl`'s root from apikit's root command, named `fleetctl`, with apikit's `login`, `user`, `keys`, `tokens`, `admin` and `version` commands and without `orgs`",
+        "Add the command groups `ca` and `audit` with `ca show` and `audit list` and their flags; each is one request through the client apikit puts in the command's context, its result printed with apikit's result printer and its errors with apikit's error handler",
+        "Make `main` exit with apikit's exit code for the error, so that a refusal exits 1",
+        "Confirm in the tests that the settings come from flags, then `FLEETCTL_` variables, then `$HOME/.fleetctl/config.toml`, which holds only when the binary is linked with the token prefix `fleetctl`; link the test binary the same way"
+      ],
+      "touches": [
+        "cmd/fleetctl/main.go",
+        "cmd/fleetctl/main_test.go",
+        "internal/cli/root.go",
+        "internal/cli/ca.go",
+        "internal/cli/audit.go",
+        "Makefile"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Give fleetctl's client-side failures an exit code of 2 and an error type",
+      "criteria": [
+        "REQ-4.6",
+        "REQ-4.7",
+        "REQ-4.8"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the client mistakes (a flag value of the wrong kind, an unknown flag, no credential), a closed port, and a server under another CA than the one given",
+        "Validate flags before any request, and give every client mistake that reaches `main` without an `error_type` the type `usage` before it is printed: an error cobra or apikit returned for a bad flag, a missing argument or a missing credential",
+        "Add an error type of this repository's commands that carries a code, a message and an `error_type`, with the three methods apikit's error printer reads (`ErrorCode`, `ErrorMessage`, `ErrorErrorType`), so that apikit's printer includes the `error_type`",
+        "In the commands of this repository, turn a connection failure into `unreachable` naming the endpoint URL, and apikit's certificate failure (its message begins `server certificate is not trusted:`) into `untrusted-certificate`",
+        "Exit 2 for both: apikit's exit-code function answers 1 for any error with those methods, so `main` maps this repository's client-side error types to 2 itself before falling back to apikit's function",
+        "Bound each request of this repository's commands to 30 s",
+        "Leave apikit's own commands as they are: no wrapping of `login`, `user`, `keys`, `tokens`, `admin` or `version`"
+      ],
+      "touches": [
+        "internal/cli/errors.go",
+        "internal/cli/ca.go",
+        "internal/cli/audit.go",
+        "cmd/fleetctl/main.go",
+        "cmd/fleetctl/main_test.go"
+      ],
+      "depends_on": [
+        2
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Start and stop the fleet service locally behind a TLS proxy",
+      "criteria": [
+        "REQ-2"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first, with a temporary state directory and ports the test chooses: first run, second run, no ADMIN_EMAIL, proxy port taken, down, plain HTTP on the TLS port, loopback only, and the certificate chain",
+        "Add certificate creation: a CA valid for 10 years with an ECDSA P-256 key, and a server certificate under it for `localhost`, 127.0.0.1, ::1 and every address of the machine's interfaces; private keys are written with mode 0600",
+        "Add `fleetd proxy`: a TLS listener with the server certificate that passes every request to the fleet service's plain address and passes nothing that did not arrive over TLS",
+        "Add `fleetd local up`: on a first run require ADMIN_EMAIL, run apikit's first start against a database in the state directory, move the admin token apikit wrote to `admin-token` with mode 0600 so that apikit's later starts serve, and create the CA and the server certificate; on every run check that the proxy's port is free before starting anything, start `fleetd serve` on port 8080 of the loopback address with FLEETD_CA_CERT_FILE naming the CA certificate and `fleetd proxy` on port 8443 as background processes with their process ids and logs in the state directory, wait up to 30 s for /readyz through the proxy, and print the JSON object",
+        "When a step fails after a process was started, stop what was started before exiting non-zero",
+        "Add `fleetd local down`: stop both processes from their recorded ids, succeed when none is running, and keep the state directory",
+        "Add `make cloud-up` (build, then `fleetd local up` with the state directory `.fleetd`) and `make cloud-down`",
+        "Document `make cloud-up`, `make cloud-down`, the three printed values and how to pass them to `fleetctl` in README.md"
+      ],
+      "touches": [
+        "internal/pki/pki.go",
+        "internal/pki/pki_test.go",
+        "internal/local/local.go",
+        "internal/local/local_test.go",
+        "internal/local/proxy.go",
+        "internal/local/proxy_test.go",
+        "cmd/fleetd/main.go",
+        "Makefile",
+        "README.md"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Serve the CA certificates and check callers",
+      "criteria": [
+        "REQ-3",
+        "REQ-5.3",
+        "REQ-5.4",
+        "REQ-5.5",
+        "REQ-5.6"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: the CA answer for each kind of credential, the refusals of `ca`, and the four caller refusals",
+        "Add GET /api/v1/ca: any authenticated caller gets the certificates of the file FLEETD_CA_CERT_FILE names, each as PEM with its expiry, and `replacing: false`; read the file at each request so a changed file is served without a restart",
+        "Answer 503 `unavailable` naming FLEETD_CA_CERT_FILE when the variable is unset or the file is missing or holds no certificate",
+        "Confirm with tests against the real server, not stubs, that apikit's own refusals come out with the `error_type` of task 1's table: 401 without a credential or with an expired token, 403 for a non-admin creating users or tokens, 409 for a token for a user with an identity provider",
+        "Describe the endpoint in the OpenAPI 3.1 document `api/openapi.yaml` (new), and add the endpoint, `fleetctl ca show` and the error types to `docs/api.md` and `docs/cli.md` (new)"
+      ],
+      "touches": [
+        "internal/fleetd/ca.go",
+        "internal/fleetd/ca_test.go",
+        "internal/fleetd/callers_test.go",
+        "internal/fleetd/server.go",
+        "api/openapi.yaml",
+        "docs/api.md",
+        "docs/cli.md"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Record and list the audit log",
+      "criteria": [
+        "REQ-6",
+        "REQ-5.1",
+        "REQ-5.2"
+      ],
+      "steps": [
+        "Write the behaviours of this task as failing tests first: an entry per successful change with its fields, nothing recorded for reads, refusals and unauthenticated requests, paging, the three filters, the refused parameters, and the 90-day removal with a clock the test sets",
+        "Add the audit store in the fleet service's database, in a table of its own created when the fleet service starts; ids ascend with time so the newest-first order and the cursor are stable when two entries share a timestamp",
+        "Add the middleware that records an entry after a request under /api/v1 with a method other than GET, HEAD or OPTIONS was answered with a 2xx status and carries apikit's authentication info: the user id or `admin-token`, the credential kind and its key or token id, the request id of the answer, and the action and resource",
+        "Give handlers a way to name the action and the resource of their request; without it use the method with the route and the path below /api/v1. Later packages name theirs through it",
+        "Add GET /api/v1/audit behind the permission `audit:read` with `since`, `user`, `resource`, `limit` and `cursor`, refusing a parameter it cannot use with 400 naming it",
+        "Never return an entry older than 90 days, and remove such entries when the fleet service starts and every 24 hours while it runs; stop that work when the server shuts down",
+        "A failure to write an audit entry must not turn a successful change into an error answer: log it and count it",
+        "Add the endpoint to `api/openapi.yaml`, and the audit log, its fields and `fleetctl audit list` to `docs/api.md` and `docs/cli.md`"
+      ],
+      "touches": [
+        "internal/audit/store.go",
+        "internal/audit/store_test.go",
+        "internal/fleetd/audit.go",
+        "internal/fleetd/audit_test.go",
+        "internal/fleetd/server.go",
+        "internal/cli/audit.go",
+        "cmd/fleetctl/smoke_test.go",
+        "internal/local/smoke_test.go",
+        "api/openapi.yaml",
+        "docs/api.md",
+        "docs/cli.md"
+      ],
+      "depends_on": [
+        2,
+        4,
+        5
+      ]
+    }
+  ]
+}
