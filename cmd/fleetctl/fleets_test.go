@@ -24,21 +24,61 @@ const (
 
 const fleetFile = `{"name":"f1","device_type":"demo-a","selector":{"region":"eu"}}`
 
+// oneRequestCase is a command that sends one request to a test server
+// answering status and answer: the request it must send and what it must
+// print.
+type oneRequestCase struct {
+	name       string
+	args       func(t *testing.T) []string
+	status     int
+	answer     string
+	wantMethod string
+	wantPath   string
+	wantQuery  url.Values
+	wantBody   string // "" for a request without a body
+	wantOut    string
+}
+
+// check runs the command of tt against its test server and fails the test
+// unless it exits 0, prints wantOut and sends exactly the one request tt
+// names.
+func (tt oneRequestCase) check(t *testing.T) {
+	t.Helper()
+	s, flags := startCatalogServer(t, tt.status, tt.answer)
+	stdout, stderr, exit := runFleetctl(t, nil, append(tt.args(t), flags...)...)
+	if exit != 0 {
+		t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
+	}
+	var v any
+	testutil.DecodeOneJSON(t, stdout, &v)
+	if !sameJSON(t, []byte(stdout), []byte(tt.wantOut)) {
+		t.Errorf("stdout = %s, want %s", stdout, tt.wantOut)
+	}
+	reqs := s.received()
+	if len(reqs) != 1 {
+		t.Fatalf("test server got %d requests, want 1", len(reqs))
+	}
+	r := reqs[0]
+	if r.Method != tt.wantMethod || r.Path != tt.wantPath {
+		t.Errorf("request = %s %s, want %s %s", r.Method, r.Path, tt.wantMethod, tt.wantPath)
+	}
+	if r.Query.Encode() != tt.wantQuery.Encode() {
+		t.Errorf("query = %q, want %q", r.Query.Encode(), tt.wantQuery.Encode())
+	}
+	if tt.wantBody == "" {
+		if len(r.Body) != 0 {
+			t.Errorf("request body = %s, want none", r.Body)
+		}
+	} else if !sameJSON(t, r.Body, []byte(tt.wantBody)) {
+		t.Errorf("request body = %s, want %s", r.Body, tt.wantBody)
+	}
+}
+
 func TestFleetAndDeviceCommandsSendOneRequestAndPrintTheAnswer(t *testing.T) {
 	t.Parallel()
 	object := `{"name":"f1","answered":"by the test server"}`
 	list := `{"items":[{"name":"a"},{"name":"b"}],"next_cursor":"next"}`
-	tests := []struct {
-		name       string
-		args       func(t *testing.T) []string
-		status     int
-		answer     string
-		wantMethod string
-		wantPath   string
-		wantQuery  url.Values
-		wantBody   string // "" for a request without a body
-		wantOut    string
-	}{
+	tests := []oneRequestCase{
 		{"fleet create", func(t *testing.T) []string {
 			return []string{"fleet", "create", writeFile(t, "f1.json", fleetFile)}
 		}, http.StatusCreated, object, http.MethodPost, "/api/v1/fleets", url.Values{}, fleetFile, object},
@@ -97,34 +137,7 @@ func TestFleetAndDeviceCommandsSendOneRequestAndPrintTheAnswer(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			s, flags := startCatalogServer(t, tt.status, tt.answer)
-			stdout, stderr, exit := runFleetctl(t, nil, append(tt.args(t), flags...)...)
-			if exit != 0 {
-				t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
-			}
-			var v any
-			testutil.DecodeOneJSON(t, stdout, &v)
-			if !sameJSON(t, []byte(stdout), []byte(tt.wantOut)) {
-				t.Errorf("stdout = %s, want %s", stdout, tt.wantOut)
-			}
-			reqs := s.received()
-			if len(reqs) != 1 {
-				t.Fatalf("test server got %d requests, want 1", len(reqs))
-			}
-			r := reqs[0]
-			if r.Method != tt.wantMethod || r.Path != tt.wantPath {
-				t.Errorf("request = %s %s, want %s %s", r.Method, r.Path, tt.wantMethod, tt.wantPath)
-			}
-			if r.Query.Encode() != tt.wantQuery.Encode() {
-				t.Errorf("query = %q, want %q", r.Query.Encode(), tt.wantQuery.Encode())
-			}
-			if tt.wantBody == "" {
-				if len(r.Body) != 0 {
-					t.Errorf("request body = %s, want none", r.Body)
-				}
-			} else if !sameJSON(t, r.Body, []byte(tt.wantBody)) {
-				t.Errorf("request body = %s, want %s", r.Body, tt.wantBody)
-			}
+			tt.check(t)
 		})
 	}
 }
@@ -224,27 +237,22 @@ func TestFleetSetWithAWaitThatIsNotOneToThreeThousandSixHundredSecondsSendsNoReq
 // answers the fleet's change with the fleet object carrying change, and the
 // device list with what devices returns for each pass over the list.
 type waitServer struct {
-	mu       sync.Mutex
-	requests []recordedRequest
+	requestRecorder
 	// change is the change number the answer to the fleet's change carries.
 	change int
 	// devices answers the device list request with cursor (the first page for
 	// ""), in the pass-th pass over the list, counting from 1.
 	devices func(pass int, cursor string) string
 	// hang makes the device list never answer, until the request is given up.
-	hang   bool
-	passes int
+	hang bool
+	// passesMu guards passes, the passes over the device list so far.
+	passesMu sync.Mutex
+	passes   int
 }
 
 func (s *waitServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	body, _ := io.ReadAll(r.Body)
-	s.mu.Lock()
-	s.requests = append(s.requests, recordedRequest{
-		Method: r.Method, Path: r.URL.Path, Query: r.URL.Query(), Body: body,
-	})
-	s.mu.Unlock()
-	if r.Header.Get("Authorization") != "Bearer "+testAPIKey {
-		writeError(w, http.StatusUnauthorized, "invalid credential", "unauthenticated")
+	s.record(r)
+	if !authorized(w, r) {
 		return
 	}
 	switch {
@@ -261,25 +269,18 @@ func (s *waitServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cursor := r.URL.Query().Get("cursor")
-		s.mu.Lock()
+		s.passesMu.Lock()
 		if cursor == "" {
 			s.passes++
 		}
 		pass := s.passes
-		s.mu.Unlock()
+		s.passesMu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, s.devices(pass, cursor))
 	default:
 		writeError(w, http.StatusNotFound, "not served by the wait test server", "not-found")
 	}
-}
-
-// received returns the requests the wait test server got so far.
-func (s *waitServer) received() []recordedRequest {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]recordedRequest(nil), s.requests...)
 }
 
 // startWaitServer starts s over HTTPS and returns the flags that point

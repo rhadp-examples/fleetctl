@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -37,42 +36,12 @@ func newDeviceCmd() *cobra.Command {
 // --fleet, --type, --label (repeatable) and --state, and --limit and
 // --cursor, each sent only when given.
 func newDeviceListCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "list",
-		Short: "List devices in the order of their DIDs; the filters given must all match",
-		Args:  cobra.NoArgs,
-		Annotations: map[string]string{
-			"auth":   "api_key",
-			"method": http.MethodGet,
-			"path":   "/devices",
-		},
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			flags := cmd.Flags()
-			q := url.Values{}
-			for _, name := range []string{"fleet", "type", "state", "cursor"} {
-				if flags.Changed(name) {
-					v, _ := flags.GetString(name)
-					q.Set(name, v)
-				}
-			}
-			if flags.Changed("label") {
-				labels, _ := flags.GetStringArray("label")
-				q["label"] = labels
-			}
-			if flags.Changed("limit") {
-				limit, _ := flags.GetInt("limit")
-				q.Set("limit", strconv.Itoa(limit))
-			}
-			return runRequest(cmd, http.MethodGet, "/devices", q, nil)
-		},
-	}
-	cmd.Flags().String("fleet", "", "Only the members of this fleet")
-	cmd.Flags().String("type", "", "Only devices of this device type")
-	cmd.Flags().StringArray("label", nil, "Only devices with this label k=v (repeatable)")
-	cmd.Flags().String("state", "", "Only devices in this state")
-	cmd.Flags().Int("limit", 0, "Most items to return (1-1000; the fleet service's default when left out)")
-	cmd.Flags().String("cursor", "", "Continue after the page that returned this next_cursor")
-	return cmd
+	return newCatalogListCmd("/devices", "List devices in the order of their DIDs; the filters given must all match",
+		catalogFilter{name: "fleet", usage: "Only the members of this fleet"},
+		catalogFilter{name: "type", usage: "Only devices of this device type"},
+		catalogFilter{name: "label", usage: "Only devices with this label k=v (repeatable)", repeatable: true},
+		catalogFilter{name: "state", usage: "Only devices in this state"},
+	)
 }
 
 // newDeviceLabelCmd returns `device label <did> k=v|k- ...`: PATCH

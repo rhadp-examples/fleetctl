@@ -166,9 +166,11 @@ part alone:
 | `--no-values` | `config_values: {}` |
 
 No flag that changes something, `--selector` with `--no-selector`, `--value`
-with `--no-values`, or a pair that is not `k=v` is `usage` (exit 2), and
-nothing is sent. `device label` takes `k=v` to set a label and `k-` to remove
-it; any other argument is `usage`. `device override set` needs `--release`,
+with `--no-values`, or a pair without `=` or with an empty key is `usage`
+(exit 2), and nothing is sent. `device label` takes `k=v` to set a label and
+`k-` to remove it; any other argument is `usage`. A pair with an empty value
+(`k=`) is sent as it is, and the fleet service refuses it with 400
+`invalid-request` (exit 1). `device override set` needs `--release`,
 `--update-mode` or both, else `usage`. Each delete needs `--confirm`.
 
 **Waiting.** `fleet set` returns as soon as the fleet service has answered.

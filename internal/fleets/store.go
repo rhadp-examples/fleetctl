@@ -152,11 +152,11 @@ func (s *Store) CreateFleet(ctx context.Context, f Fleet) (Fleet, error) {
 		return Fleet{}, err
 	}
 	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := deviceTypeExists(ctx, tx, f.DeviceType); err != nil {
+		if err := catalog.DeviceTypeExists(ctx, tx, f.DeviceType); err != nil {
 			return err
 		}
 		if f.Release != nil {
-			if err := releaseOfType(ctx, tx, *f.Release, f.DeviceType); err != nil {
+			if err := catalog.ReleaseOfType(ctx, tx, *f.Release, f.DeviceType); err != nil {
 				return err
 			}
 		}
@@ -219,7 +219,7 @@ func (s *Store) SetFleet(ctx context.Context, name string, ch FleetChange) (Flee
 		before := f
 		if ch.SetRelease {
 			if ch.Release != nil {
-				if err := releaseOfType(ctx, tx, *ch.Release, f.DeviceType); err != nil {
+				if err := catalog.ReleaseOfType(ctx, tx, *ch.Release, f.DeviceType); err != nil {
 					return err
 				}
 			}
@@ -336,40 +336,6 @@ func nullString(s *string) sql.NullString {
 		return sql.NullString{}
 	}
 	return sql.NullString{String: *s, Valid: true}
-}
-
-// deviceTypeExists returns nil when the device type name exists, else
-// catalog.ErrUnknownDeviceType. It reads the catalog's table through tx, so
-// that the answer holds until tx ends.
-func deviceTypeExists(ctx context.Context, tx *sql.Tx, name string) error {
-	var one int
-	err := tx.QueryRowContext(ctx, `SELECT 1 FROM device_types WHERE name = ?`, name).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return catalog.ErrUnknownDeviceType
-	}
-	if err != nil {
-		return fmt.Errorf("reading device type %q: %w", name, err)
-	}
-	return nil
-}
-
-// releaseOfType returns nil when the release name exists and is of the device
-// type deviceType; else catalog.ErrUnknownRelease, or a
-// *catalog.TypeMismatchError naming the type it is of. It reads the catalog's
-// table through tx, so that the answer holds until tx ends.
-func releaseOfType(ctx context.Context, tx *sql.Tx, name, deviceType string) error {
-	var releaseType string
-	err := tx.QueryRowContext(ctx, `SELECT device_type FROM releases WHERE name = ?`, name).Scan(&releaseType)
-	if errors.Is(err, sql.ErrNoRows) {
-		return catalog.ErrUnknownRelease
-	}
-	if err != nil {
-		return fmt.Errorf("reading release %q: %w", name, err)
-	}
-	if releaseType != deviceType {
-		return &catalog.TypeMismatchError{Release: name, ReleaseType: releaseType, DeviceType: deviceType}
-	}
-	return nil
 }
 
 // ErrDeviceExists is the error of AddDevice for a DID a device has already.
@@ -495,7 +461,7 @@ func (s *Store) AddDevice(ctx context.Context, d Device) (Device, error) {
 		return Device{}, fmt.Errorf("encoding the desired state of device %s: %w", dev.DID, err)
 	}
 	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := deviceTypeExists(ctx, tx, dev.DeviceType); err != nil {
+		if err := catalog.DeviceTypeExists(ctx, tx, dev.DeviceType); err != nil {
 			return err
 		}
 		change, err := nextChange(ctx, tx)
@@ -595,7 +561,7 @@ func (s *Store) SetOverride(ctx context.Context, did string, o Override) (Device
 	}
 	return s.changeDevice(ctx, did, func(tx *sql.Tx, d *Device) error {
 		if o.Release != nil {
-			if err := releaseOfType(ctx, tx, *o.Release, d.DeviceType); err != nil {
+			if err := catalog.ReleaseOfType(ctx, tx, *o.Release, d.DeviceType); err != nil {
 				return err
 			}
 		}

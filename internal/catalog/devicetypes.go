@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -177,10 +178,11 @@ func (h *handlers) setDeviceType(c echo.Context) error {
 }
 
 // DefaultReleaseHook is told that the default release of the device type
-// deviceType was set or cleared. It is called after the change is written,
-// outside its transaction, before the change is answered, with the change's
-// context; it reports its own failures, since the change stands either way.
-type DefaultReleaseHook func(ctx context.Context, deviceType string)
+// deviceType was set or cleared. It is called inside the transaction of the
+// change, after the change is written and before it is committed, and reads
+// and writes through tx; an error it returns undoes the change, which
+// SetDefaultRelease then returns.
+type DefaultReleaseHook func(ctx context.Context, tx *sql.Tx, deviceType string) error
 
 // OnDefaultReleaseChange adds fn to what SetDefaultRelease tells of every
 // default release it sets or clears. The resources whose state rests on a
@@ -193,14 +195,18 @@ func (s *Store) OnDefaultReleaseChange(fn DefaultReleaseHook) {
 }
 
 // defaultReleaseChanged tells every hook registered with
-// OnDefaultReleaseChange that the default release of deviceType changed.
-func (s *Store) defaultReleaseChanged(ctx context.Context, deviceType string) {
+// OnDefaultReleaseChange, inside tx, that the default release of deviceType
+// changed, and returns the first error one returns.
+func (s *Store) defaultReleaseChanged(ctx context.Context, tx *sql.Tx, deviceType string) error {
 	s.mu.RLock()
 	hooks := slices.Clone(s.defaultHooks)
 	s.mu.RUnlock()
 	for _, fn := range hooks {
-		fn(ctx, deviceType)
+		if err := fn(ctx, tx, deviceType); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // defaultRelease returns the release b names, or nil when it clears the

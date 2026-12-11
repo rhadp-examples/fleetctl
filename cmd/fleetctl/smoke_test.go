@@ -227,6 +227,50 @@ func TestOperatorDefinesADeviceTypeAndAReleaseAndMakesItTheDefault(t *testing.T)
 	}
 }
 
+// createDemoCatalog creates, with run, the device type demo-a with the
+// releases r1 and r2, whose app has a config file filled in from the
+// device's labels region and site and the fleet's value interval, and r0,
+// without apps, as the type's default release.
+func createDemoCatalog(t *testing.T, run func(want int, args ...string) string) {
+	t.Helper()
+	digest := func(c string) string { return "sha256:" + strings.Repeat(c, 64) }
+	release := func(name, c, apps string) string {
+		return writeFile(t, name+".json", `{"name":"`+name+`","device_type":"demo-a","os_image_digest":"`+digest(c)+`","apps":`+apps+`}`)
+	}
+	ticker := `[{"name":"ticker","class":"independent","image":"quay.io/example/ticker@` + digest("b") + `",
+		"config_files":[{"path":"/etc/ticker.conf","content":"region={{ .labels.region }} site={{ .labels.site }} interval={{ .values.interval }}"}],
+		"activation":"restart"}]`
+
+	run(0, "device-type", "create", writeFile(t, "demo-a.json", `{"name":"demo-a","os_image_repository":"quay.io/example/demo-os","architecture":"aarch64"}`))
+	run(0, "release", "create", release("r0", "0", `[]`))
+	run(0, "release", "create", release("r1", "1", ticker))
+	run(0, "release", "create", release("r2", "2", ticker))
+	run(0, "device-type", "set", "demo-a", "--default-release", "r0")
+}
+
+// shownDevice is what device show prints of a device's fleet and desired
+// state.
+type shownDevice struct {
+	Fleet   *string `json:"fleet"`
+	Desired struct {
+		Release *string `json:"release"`
+		Apps    []struct {
+			ConfigFiles []struct {
+				Content string `json:"content"`
+			} `json:"config_files"`
+		} `json:"apps"`
+	} `json:"desired"`
+}
+
+// config returns the content of the one config file of the one app of d's
+// desired state, or "" when it has not exactly one.
+func (d shownDevice) config() string {
+	if len(d.Desired.Apps) != 1 || len(d.Desired.Apps[0].ConfigFiles) != 1 {
+		return ""
+	}
+	return d.Desired.Apps[0].ConfigFiles[0].Content
+}
+
 func TestOperatorGivesAFleetAReleaseAndWaitsUntilEveryMemberIsTold(t *testing.T) {
 	endpoint, adminToken, srv := startFleetService(t)
 	as := []string{"--endpoint-url", endpoint, "--api-key", adminToken}
@@ -238,21 +282,7 @@ func TestOperatorGivesAFleetAReleaseAndWaitsUntilEveryMemberIsTold(t *testing.T)
 		}
 		return stdout
 	}
-	digest := func(c string) string { return "sha256:" + strings.Repeat(c, 64) }
-	release := func(name, c, apps string) string {
-		return writeFile(t, name+".json", `{"name":"`+name+`","device_type":"demo-a","os_image_digest":"`+digest(c)+`","apps":`+apps+`}`)
-	}
-	// r1 and r2 carry an app whose config file is filled in from the device's
-	// labels and the fleet's values; r0, the type's default, has no app.
-	ticker := `[{"name":"ticker","class":"independent","image":"quay.io/example/ticker@` + digest("b") + `",
-		"config_files":[{"path":"/etc/ticker.conf","content":"region={{ .labels.region }} site={{ .labels.site }} interval={{ .values.interval }}"}],
-		"activation":"restart"}]`
-
-	run(0, "device-type", "create", writeFile(t, "demo-a.json", `{"name":"demo-a","os_image_repository":"quay.io/example/demo-os","architecture":"aarch64"}`))
-	run(0, "release", "create", release("r0", "0", `[]`))
-	run(0, "release", "create", release("r1", "1", ticker))
-	run(0, "release", "create", release("r2", "2", ticker))
-	run(0, "device-type", "set", "demo-a", "--default-release", "r0")
+	createDemoCatalog(t, run)
 
 	// Enrollment arrives with a later package: the devices are added through
 	// the device store, as an approved enrollment will add them.
@@ -307,42 +337,24 @@ func TestOperatorGivesAFleetAReleaseAndWaitsUntilEveryMemberIsTold(t *testing.T)
 
 	run(0, "device", "override", "set", overridden, "--release", "r2")
 
-	type shownDevice struct {
-		Fleet   *string `json:"fleet"`
-		Desired struct {
-			Release *string `json:"release"`
-			Apps    []struct {
-				ConfigFiles []struct {
-					Content string `json:"content"`
-				} `json:"config_files"`
-			} `json:"apps"`
-		} `json:"desired"`
-	}
 	show := func(did string) shownDevice {
 		t.Helper()
 		var d shownDevice
 		testutil.DecodeOneJSON(t, run(0, "device", "show", did), &d)
 		return d
 	}
-	config := func(d shownDevice) string {
-		if len(d.Desired.Apps) != 1 || len(d.Desired.Apps[0].ConfigFiles) != 1 {
-			return ""
-		}
-		return d.Desired.Apps[0].ConfigFiles[0].Content
-	}
-
 	d := show(overridden)
 	if d.Desired.Release == nil || *d.Desired.Release != "r2" {
 		t.Errorf("the overridden device's desired release is %v, want r2", d.Desired.Release)
 	}
-	if got, want := config(d), "region=eu site=north interval=5"; got != want {
+	if got, want := d.config(), "region=eu site=north interval=5"; got != want {
 		t.Errorf("the overridden device's config file is %q, want %q", got, want)
 	}
 	d = show(other)
 	if d.Desired.Release == nil || *d.Desired.Release != "r1" {
 		t.Errorf("the other member's desired release is %v, want r1", d.Desired.Release)
 	}
-	if got, want := config(d), "region=eu site=south interval=5"; got != want {
+	if got, want := d.config(), "region=eu site=south interval=5"; got != want {
 		t.Errorf("the other member's config file is %q, want %q", got, want)
 	}
 	d = show(outsider)

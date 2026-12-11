@@ -17,13 +17,15 @@ func deviceResource(did string) string { return "devices/" + did }
 
 // registerReferences registers with cat what refers to its objects from
 // here, so that it refuses to delete them: a fleet and a device refer to
-// their device type, a fleet to its release and a device to its override's
-// release.
+// their device type, a fleet to its release, and a device to its override's
+// release and to the release of its desired state, which it keeps while a
+// fleet conflict or a render error stops it from being worked out again.
 func registerReferences(cat *catalog.Store) {
 	cat.RegisterReferences(catalog.KindDeviceType, fleetsOfDeviceType)
 	cat.RegisterReferences(catalog.KindDeviceType, devicesOfDeviceType)
 	cat.RegisterReferences(catalog.KindRelease, fleetsOfRelease)
 	cat.RegisterReferences(catalog.KindRelease, devicesOverriddenToRelease)
+	cat.RegisterReferences(catalog.KindRelease, devicesDesiringRelease)
 }
 
 // fleetsOfDeviceType reports the fleets of the device type name.
@@ -45,6 +47,13 @@ func fleetsOfRelease(ctx context.Context, tx *sql.Tx, name string) ([]string, er
 // release name.
 func devicesOverriddenToRelease(ctx context.Context, tx *sql.Tx, name string) ([]string, error) {
 	return queryReferrers(ctx, tx, deviceResource, `SELECT did FROM devices WHERE override_release = ? ORDER BY did`, name)
+}
+
+// devicesDesiringRelease reports the devices whose stored desired state
+// names the release name.
+func devicesDesiringRelease(ctx context.Context, tx *sql.Tx, name string) ([]string, error) {
+	return queryReferrers(ctx, tx, deviceResource,
+		`SELECT did FROM devices WHERE json_extract(desired, '$.release') = ? ORDER BY did`, name)
 }
 
 // queryReferrers runs query, which selects names, with name through tx, and

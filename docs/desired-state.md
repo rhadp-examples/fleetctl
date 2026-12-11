@@ -105,20 +105,23 @@ same database transaction as the change:
 
 | Change | Devices worked out again |
 |---|---|
-| a fleet created, changed (release, update mode, selector, config values) or deleted | every device whose labels match its selector before or after the change, and every device that was its member |
+| a fleet created, changed (release, update mode, selector, config values) or deleted | every device that was its member, and every device whose labels match its selector before or after the change: of its own device type, and of any type when the selector has a pair (for `type-mismatch`) |
 | a device's labels changed | that device |
 | a device's override set or cleared | that device |
 | a device added | that device |
 | a device type's default release set or cleared | every device of that type |
 
-A device type's default release is changed by the catalog, which tells the
-fleets after its own transaction (`catalog.Store.OnDefaultReleaseChange`);
-the fleets then work out the type's devices under a new change number.
+A device type's default release is changed by the catalog, which calls the
+fleets inside its own transaction (`catalog.Store.OnDefaultReleaseChange`);
+the fleets work out the type's devices under a new change number in that
+transaction. When they cannot, the change is refused with 503 `unavailable`
+and the default release stays as it was.
 
 When the fleet service starts, it works out every device once more under the
-change number it shows. A device that comes out different, because a change
-was answered but not worked in before the service stopped, is worked out
-again under one new change number; when none does, no number is taken.
+change number it shows. A device that comes out different, because what it
+rests on changed without being worked in (a database changed by hand, or a
+fleet service of an earlier version), is worked out again under one new
+change number; when none does, no number is taken.
 
 Working out a desired state is not an operator's change and makes no audit
 entry.

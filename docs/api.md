@@ -214,7 +214,7 @@ Every change is in the audit log with its own action and resource:
 | `POST /api/v1/device-types` with `name`, `os_image_repository` (not empty) and `architecture` (`aarch64` or `x86_64`) | 201 with the device type, `default_release` null; 409 `already-exists` when the name is taken |
 | `GET /api/v1/device-types` | 200, a page of device types (see [Lists](#lists)) |
 | `GET /api/v1/device-types/<name>` | 200 with the device type |
-| `PATCH /api/v1/device-types/<name>` with exactly `{"default_release": "<release>"}` or `{"default_release": null}` | 200 with the device type, its default release set, or cleared by null; 404 `unknown-release` for a name no release has; 409 `type-mismatch` for a release of another device type; 400 `invalid-request` for any other field. The desired state of every device of the type is worked out again ([desired-state.md](desired-state.md)) |
+| `PATCH /api/v1/device-types/<name>` with exactly `{"default_release": "<release>"}` or `{"default_release": null}` | 200 with the device type, its default release set, or cleared by null; 404 `unknown-release` for a name no release has; 409 `type-mismatch` for a release of another device type; 400 `invalid-request` for any other field. The desired state of every device of the type is worked out again in the same transaction ([desired-state.md](desired-state.md)); when it cannot be, 503 `unavailable` and the default stays as it was |
 | `DELETE /api/v1/device-types/<name>` | 204 with no body; 409 `in-use` while a release, a fleet or a device is of it |
 
 A name no device type has is 404 `unknown-device-type` (`unknown device type
@@ -246,7 +246,7 @@ A name no device type has is 404 `unknown-device-type` (`unknown device type
 | `POST /api/v1/releases` | 201 with the release; 404 `unknown-device-type` when `device_type` names none; 409 `already-exists` when the name is taken, by a release of any device type |
 | `GET /api/v1/releases[?type=<device type>]` | 200, a page of releases (see [Lists](#lists)), only those of the device type when `type` is given (an empty page for one that does not exist) |
 | `GET /api/v1/releases/<name>` | 200 with the release, exactly as it was created |
-| `DELETE /api/v1/releases/<name>` | 204 with no body; 409 `in-use` while a device type names it as its default, a fleet as its release or a device in its override |
+| `DELETE /api/v1/releases/<name>` | 204 with no body; 409 `in-use` while a device type names it as its default, a fleet as its release, or a device in its override or its desired state |
 
 There is no request that changes a release: `PUT` and `PATCH` are not
 served. A name no release has is 404 `unknown-release` (`unknown release
@@ -284,7 +284,9 @@ references: releases/r01, …, releases/r10 and 2 more`. A device type is
 referred to by its releases; a release by the device types whose default it
 is, by the fleets of its device type (`fleets/<name>`) and the devices of it
 (`devices/<did>`); a release by the device types whose default it is, the
-fleets that name it and the devices whose override names it. Each resource
+fleets that name it, and the devices whose override or desired state names
+it (a device in `fleet-conflict` or with a `render-error` keeps a desired
+state that may name a release nothing else does). Each resource
 registers its references with the catalog
 (`catalog.Store.RegisterReferences`), and every delete asks all of them.
 

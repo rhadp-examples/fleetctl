@@ -9,7 +9,6 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/sirupsen/logrus"
 	"github.com/txsvc/fleetctl/internal/catalog"
 )
 
@@ -17,9 +16,9 @@ import (
 // fleet, the conditions and the desired state of every device it can affect,
 // with WorkOut, and stores them under its number. A change of a fleet or of a
 // device does so inside its own transaction, so its answer is already worked
-// in; a change of a device type's default release does so in a transaction
-// of its own right after it (defaultReleaseChanged); and NewStore works in
-// whatever a stop left out (catchUp).
+// in; a change of a device type's default release does so inside the
+// catalog's transaction of the change (defaultReleaseChanged); and NewStore
+// works in whatever a stop left out (catchUp).
 
 // workOutDevice works out the device did, inside tx, by the change numbered
 // change, and stores the result.
@@ -80,29 +79,21 @@ func selects(f *Fleet, d Device) bool {
 	return f != nil && matches(f.Selector, d.Labels) && (f.DeviceType == d.DeviceType || len(f.Selector) > 0)
 }
 
-// defaultReleaseChanged works out, under a new change number, every device of
-// the device type deviceType, whose default release was set or cleared. The
-// catalog calls it after the change is written; a failure is logged, and
-// NewStore works the change in at the next start.
-func (s *Store) defaultReleaseChanged(ctx context.Context, deviceType string) {
-	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
-		change, err := nextChange(ctx, tx)
-		if err != nil {
-			return err
-		}
-		return workOutDevices(ctx, tx, change, func(d Device) bool { return d.DeviceType == deviceType })
-	})
+// defaultReleaseChanged works out, inside tx, under a new change number,
+// every device of the device type deviceType, whose default release was set
+// or cleared. The catalog calls it in the transaction of the change, after
+// the change is written; its error undoes the change.
+func (s *Store) defaultReleaseChanged(ctx context.Context, tx *sql.Tx, deviceType string) error {
+	change, err := nextChange(ctx, tx)
 	if err != nil {
-		logrus.WithFields(logrus.Fields{
-			"device_type": deviceType,
-			"error":       err.Error(),
-		}).Error("devices not worked out after a default release changed")
+		return err
 	}
+	return workOutDevices(ctx, tx, change, func(d Device) bool { return d.DeviceType == deviceType })
 }
 
-// catchUp works in every change that was written and not worked in, as when
-// the fleet service stopped between a change of a default release and its
-// working-out. It works out every device again by the number of its stored
+// catchUp works in every change that was written and not worked in, as a
+// change of a default release is when the catalog takes it with no fleets
+// store registered to work it out. It works out every device again by the number of its stored
 // desired state; a device whose fleet, conditions or desired state come out
 // other than stored is behind, and every one behind is worked out under one
 // new change number. When none is behind it takes no number.
@@ -256,37 +247,11 @@ func readInputs(ctx context.Context, tx *sql.Tx, devices []Device) (Inputs, erro
 		types[d.DeviceType] = true
 	}
 	for _, t := range slices.Sorted(maps.Keys(types)) {
-		releases, err := readReleases(ctx, tx, t)
+		releases, err := catalog.ReleasesOfType(ctx, tx, t)
 		if err != nil {
 			return Inputs{}, err
 		}
 		in.Releases = append(in.Releases, releases...)
 	}
 	return in, nil
-}
-
-// readReleases reads the name and the apps of every release of the device
-// type deviceType, through tx.
-func readReleases(ctx context.Context, tx *sql.Tx, deviceType string) ([]catalog.Release, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT name, apps FROM releases WHERE device_type = ? ORDER BY name`, deviceType)
-	if err != nil {
-		return nil, fmt.Errorf("reading the releases of device type %q: %w", deviceType, err)
-	}
-	defer rows.Close()
-	var releases []catalog.Release
-	for rows.Next() {
-		r := catalog.Release{DeviceType: deviceType}
-		var apps string
-		if err := rows.Scan(&r.Name, &apps); err != nil {
-			return nil, fmt.Errorf("reading the releases of device type %q: %w", deviceType, err)
-		}
-		if err := json.Unmarshal([]byte(apps), &r.Apps); err != nil {
-			return nil, fmt.Errorf("decoding the apps of release %q: %w", r.Name, err)
-		}
-		releases = append(releases, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("reading the releases of device type %q: %w", deviceType, err)
-	}
-	return releases, nil
 }

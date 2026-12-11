@@ -15,7 +15,7 @@ import (
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
-// recordedRequest is one request the catalog test server received.
+// recordedRequest is one request a test server received.
 type recordedRequest struct {
 	Method string
 	Path   string
@@ -23,24 +23,51 @@ type recordedRequest struct {
 	Body   []byte
 }
 
+// requestRecorder records the requests a test server receives; the test
+// servers embed it.
+type requestRecorder struct {
+	mu       sync.Mutex
+	requests []recordedRequest
+}
+
+// record records r, with its body read in full.
+func (rec *requestRecorder) record(r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	rec.requests = append(rec.requests, recordedRequest{
+		Method: r.Method, Path: r.URL.Path, Query: r.URL.Query(), Body: body,
+	})
+}
+
+// received returns the requests recorded so far.
+func (rec *requestRecorder) received() []recordedRequest {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	return append([]recordedRequest(nil), rec.requests...)
+}
+
+// authorized reports whether r carries the test API key as its bearer
+// token, and answers 401 unauthenticated when it does not.
+func authorized(w http.ResponseWriter, r *http.Request) bool {
+	if r.Header.Get("Authorization") != "Bearer "+testAPIKey {
+		writeError(w, http.StatusUnauthorized, "invalid credential", "unauthenticated")
+		return false
+	}
+	return true
+}
+
 // catalogServer stands in for the fleet service's catalog over HTTPS: it
 // answers every request with one status and body and records each request.
 type catalogServer struct {
-	mu       sync.Mutex
-	requests []recordedRequest
-	status   int
-	answer   string
+	requestRecorder
+	status int
+	answer string
 }
 
 func (s *catalogServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	body, _ := io.ReadAll(r.Body)
-	s.mu.Lock()
-	s.requests = append(s.requests, recordedRequest{
-		Method: r.Method, Path: r.URL.Path, Query: r.URL.Query(), Body: body,
-	})
-	s.mu.Unlock()
-	if r.Header.Get("Authorization") != "Bearer "+testAPIKey {
-		writeError(w, http.StatusUnauthorized, "invalid credential", "unauthenticated")
+	s.record(r)
+	if !authorized(w, r) {
 		return
 	}
 	if s.answer == "" {
@@ -50,13 +77,6 @@ func (s *catalogServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(s.status)
 	_, _ = io.WriteString(w, s.answer)
-}
-
-// received returns the requests the catalog test server got so far.
-func (s *catalogServer) received() []recordedRequest {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]recordedRequest(nil), s.requests...)
 }
 
 // startCatalogServer starts a catalog test server that answers every request

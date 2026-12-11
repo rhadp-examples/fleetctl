@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/fleets"
 )
 
 // mustDelete deletes path with the admin token, and fails the test unless
@@ -24,6 +25,22 @@ func mustExist(t *testing.T, svc *fleetdtest.Service, path string) {
 	if status, raw := svc.Do(t, http.MethodGet, path, svc.AdminToken, nil); status != http.StatusOK {
 		t.Fatalf("show %s: status %d, want 200: %s", path, status, raw)
 	}
+}
+
+// referToReleaseByAKeptDesiredState leaves r1 named by nothing but the
+// desired state a device keeps in a fleet conflict: the device is on r1 in
+// f1, f2 matches it too, and f1 moves on to r2. It returns the device as the
+// refusal names it.
+func referToReleaseByAKeptDesiredState(t *testing.T, svc *fleetdtest.Service) string {
+	t.Helper()
+	mustCreateFleet(t, svc, map[string]any{"name": "f1", "device_type": "demo-a", "selector": map[string]string{"region": "eu"}, "release": "r1"})
+	mustAddDevice(t, svc, didOf(7), "demo-a", map[string]string{"region": "eu", "line": "a"})
+	mustCreateFleet(t, svc, map[string]any{"name": "f2", "device_type": "demo-a", "selector": map[string]string{"line": "a"}, "release": "r2"})
+	patchFleet(t, svc, "f1", map[string]any{"release": "r2"})
+	waitForDevice(t, svc, didOf(7), "in a fleet conflict, kept on r1", func(d fleets.Device) bool {
+		return len(conditionsOf(d, fleets.ConditionFleetConflict)) == 1 && releaseOf(d) == "r1"
+	})
+	return "devices/" + didOf(7)
 }
 
 func TestDeleteOfWhatAFleetOrADeviceRefersToIsRefusedUntilTheReferenceIsGone(t *testing.T) {
@@ -78,6 +95,17 @@ func TestDeleteOfWhatAFleetOrADeviceRefersToIsRefusedUntilTheReferenceIsGone(t *
 			deleted: "/api/v1/releases/r2",
 			unrefer: func(t *testing.T, svc *fleetdtest.Service) {
 				changeDevice(t, svc, http.MethodDelete, didOf(7), "/override", nil)
+			},
+		},
+		{
+			name:    "release kept in the desired state of a device in a fleet conflict",
+			refer:   referToReleaseByAKeptDesiredState,
+			deleted: "/api/v1/releases/r1",
+			unrefer: func(t *testing.T, svc *fleetdtest.Service) {
+				deleteFleet(t, svc, "f2")
+				waitForDevice(t, svc, didOf(7), "in f1 on r2", func(d fleets.Device) bool {
+					return fleetOf(d) == "f1" && releaseOf(d) == "r2"
+				})
 			},
 		},
 	}

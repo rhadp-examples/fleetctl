@@ -349,6 +349,46 @@ func TestEveryKindOfChangeWorksOutTheDesiredStateOfTheDevicesItAffects(t *testin
 	}
 }
 
+// refuseDeviceUpdates makes every update of a stored device fail while the
+// fleet service runs, as a database that cannot be written does.
+func refuseDeviceUpdates(t *testing.T, svc *fleetdtest.Service) {
+	t.Helper()
+	stmt := `CREATE TRIGGER refuse_device_updates BEFORE UPDATE ON devices
+		BEGIN SELECT RAISE(ABORT, 'the database cannot be written'); END`
+	if _, err := svc.Server.DB().SqlDB.Exec(stmt); err != nil {
+		t.Fatalf("make updates of devices fail: %v", err)
+	}
+}
+
+func TestDefaultReleaseChangeWhoseDevicesCannotBeWorkedOutIsRefusedAndChangesNothing(t *testing.T) {
+	svc := startWithCatalog(t)
+	setDefaultRelease(t, svc, "demo-a", "r1")
+	mustAddDevice(t, svc, didOf(1), "demo-a", nil)
+	before := waitForDevice(t, svc, didOf(1), "on r1", func(d fleets.Device) bool { return releaseOf(d) == "r1" })
+	refuseDeviceUpdates(t, svc)
+
+	status, raw := svc.Do(t, http.MethodPatch, "/api/v1/device-types/demo-a", svc.AdminToken, map[string]any{"default_release": "r2"})
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("set the default release: status %d, want 503: %s", status, raw)
+	}
+	if e := fleetdtest.DecodeError(t, raw); e.Error.ErrorType != "unavailable" {
+		t.Errorf("error_type %q, want unavailable", e.Error.ErrorType)
+	}
+
+	status, raw = svc.Do(t, http.MethodGet, "/api/v1/device-types/demo-a", svc.AdminToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("show the device type: status %d, want 200: %s", status, raw)
+	}
+	var dt catalog.DeviceType
+	fleetdtest.Decode(t, raw, &dt)
+	if deref(dt.DefaultRelease) != "r1" {
+		t.Errorf("default release after the refused change is %s, want r1 as before", deref(dt.DefaultRelease))
+	}
+	if d := showDeviceObject(t, svc, didOf(1)); !reflect.DeepEqual(d.Desired, before.Desired) {
+		t.Errorf("desired state after the refused change is %+v, want it as before: %+v", d.Desired, before.Desired)
+	}
+}
+
 func TestChangeAnsweredButNotWorkedInIsWorkedInAtTheNextStart(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "fleetd.db")
@@ -382,8 +422,8 @@ func TestChangeAnsweredButNotWorkedInIsWorkedInAtTheNextStart(t *testing.T) {
 	}
 	db.Close()
 
-	// The default release changes while no fleets store works changes in,
-	// as when the fleet service stops between the answer and the working-out.
+	// The default release changes while no fleets store is registered with
+	// the catalog to work the change out.
 	db, cat = open()
 	if _, err := cat.SetDefaultRelease(ctx, "demo-a", ptr("r1")); err != nil {
 		t.Fatalf("set the default release: %v", err)

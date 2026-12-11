@@ -176,6 +176,22 @@ func TestCreatedFleetTakesDefaultsAndIsShownTheSame(t *testing.T) {
 	}
 }
 
+// mustBeInvalidRequestNaming fails the test unless status and raw are a 400
+// invalid-request whose message names field.
+func mustBeInvalidRequestNaming(t *testing.T, status int, raw []byte, field string) {
+	t.Helper()
+	if status != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400: %s", status, raw)
+	}
+	e := fleetdtest.DecodeError(t, raw)
+	if e.Error.ErrorType != "invalid-request" {
+		t.Errorf("error_type %q, want invalid-request", e.Error.ErrorType)
+	}
+	if !strings.Contains(e.Error.Message, field) {
+		t.Errorf("message %q does not name %s", e.Error.Message, field)
+	}
+}
+
 func TestInvalidFleetIsRefusedNamingTheFieldAndChangesNothing(t *testing.T) {
 	svc := startWithCatalog(t)
 	mustCreateFleet(t, svc, map[string]any{
@@ -229,16 +245,7 @@ func TestInvalidFleetIsRefusedNamingTheFieldAndChangesNothing(t *testing.T) {
 	for _, tc := range creates {
 		t.Run("create/"+tc.name, func(t *testing.T) {
 			status, raw := svc.Do(t, http.MethodPost, "/api/v1/fleets", svc.AdminToken, tc.body)
-			if status != http.StatusBadRequest {
-				t.Fatalf("status %d, want 400: %s", status, raw)
-			}
-			e := fleetdtest.DecodeError(t, raw)
-			if e.Error.ErrorType != "invalid-request" {
-				t.Errorf("error_type %q, want invalid-request", e.Error.ErrorType)
-			}
-			if !strings.Contains(e.Error.Message, tc.field) {
-				t.Errorf("message %q does not name %s", e.Error.Message, tc.field)
-			}
+			mustBeInvalidRequestNaming(t, status, raw, tc.field)
 			if n := fleetCount(t, svc); n != 1 {
 				t.Errorf("%d fleets after the refusal, want 1", n)
 			}
@@ -266,16 +273,7 @@ func TestInvalidFleetIsRefusedNamingTheFieldAndChangesNothing(t *testing.T) {
 	for _, tc := range changes {
 		t.Run("change/"+tc.name, func(t *testing.T) {
 			status, raw := svc.Do(t, http.MethodPatch, "/api/v1/fleets/f1", svc.AdminToken, tc.body)
-			if status != http.StatusBadRequest {
-				t.Fatalf("status %d, want 400: %s", status, raw)
-			}
-			e := fleetdtest.DecodeError(t, raw)
-			if e.Error.ErrorType != "invalid-request" {
-				t.Errorf("error_type %q, want invalid-request", e.Error.ErrorType)
-			}
-			if !strings.Contains(e.Error.Message, tc.field) {
-				t.Errorf("message %q does not name %s", e.Error.Message, tc.field)
-			}
+			mustBeInvalidRequestNaming(t, status, raw, tc.field)
 			if after := showFleet(t, svc, "f1"); string(after) != string(f1) {
 				t.Errorf("fleet after the refusal is %s, want it as it was: %s", after, f1)
 			}
