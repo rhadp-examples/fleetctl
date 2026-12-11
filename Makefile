@@ -40,3 +40,17 @@ vet: ## go vet ./...
 .PHONY: test
 test: ## Run every test
 	go test ./... -count=1
+
+# The state directory of the local fleet service: database, admin token, CA,
+# server certificate, process ids and logs.
+STATE_DIR ?= .fleetd
+
+.PHONY: cloud-up
+cloud-up: ## Start the fleet service locally behind the TLS proxy (first run: ADMIN_EMAIL=...)
+	@$(MAKE) --no-print-directory build >&2
+	@bin/fleetd local up --state-dir $(STATE_DIR)
+
+.PHONY: cloud-down
+cloud-down: ## Stop the local fleet service and its TLS proxy, keeping the state directory
+	@test -x bin/fleetd || $(MAKE) --no-print-directory build >&2
+	@bin/fleetd local down --state-dir $(STATE_DIR)
