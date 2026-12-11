@@ -1,0 +1,263 @@
+// Package fleetd is the fleet service: apikit's server with the fleet's
+// permissions, a readiness check that writes to the database, and one error
+// format for every refusal.
+package fleetd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"github.com/labstack/echo/v4"
+	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/audit"
+)
+
+// DefaultAddr is where the fleet service listens when neither Options.Addr
+// nor FLEETD_ADDR names an address: the loopback interface only.
+const DefaultAddr = "127.0.0.1:8080"
+
+// healthCheckTimeout bounds the database round trip of one readiness check.
+const healthCheckTimeout = 2 * time.Second
+
+// Options says where the fleet service keeps its data and listens. An empty
+// field falls back to its environment variable, then to a default.
+type Options struct {
+	// DBPath is the SQLite database file; else FLEETD_DB, else apikit's
+	// database.path.
+	DBPath string
+	// Addr is the host:port to listen on; else FLEETD_ADDR, else
+	// DefaultAddr. It overrides apikit's server.bind and server.port.
+	Addr string
+	// AdminEmail is the admin's email for apikit's first start; else
+	// ADMIN_EMAIL. It is ignored once the database has an admin token.
+	AdminEmail string
+}
+
+// BootstrapCompleteError is what New returns when apikit's first start made
+// the admin token: the fleet service does not serve, and the operator saves
+// the token from TokenFile and removes the file before the next start. It
+// wraps apikit.ErrBootstrapComplete.
+type BootstrapCompleteError struct {
+	TokenFile string
+}
+
+func (e *BootstrapCompleteError) Error() string {
+	return fmt.Sprintf("admin token written to %s: save it and delete the file before the next start", e.TokenFile)
+}
+
+func (e *BootstrapCompleteError) Unwrap() error { return apikit.ErrBootstrapComplete }
+
+// Server is the fleet service on its open database.
+type Server struct {
+	api    *apikit.Server
+	db     *apikit.DB
+	cfg    *apikit.Config
+	audit  *auditRecorder
+	purger *purger
+}
+
+// New loads apikit's configuration, opens the database and runs apikit's
+// first start. When that start made the admin token, New returns a
+// *BootstrapCompleteError and no server. Otherwise it returns the fleet
+// service, ready to Start: apikit's REST API under /api/v1 with the fleet's
+// permissions, the probes, an error_type on every error answer, and the
+// audit log: every change an operator makes is recorded, and GET /api/v1/audit
+// lists the entries.
+func New(opts Options) (*Server, error) {
+	cfg, err := apikit.LoadConfig()
+	if err != nil {
+		return nil, fmt.Errorf("loading configuration: %w", err)
+	}
+
+	host, port, err := listenAddr(opts.Addr)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Server.Bind = host
+	cfg.Server.Port = port
+	cfg.Database.Path = firstOf(opts.DBPath, os.Getenv("FLEETD_DB"), cfg.Database.Path)
+
+	db, err := apikit.OpenDatabase(cfg.Database.Path)
+	if err != nil {
+		return nil, fmt.Errorf("opening database: %w", err)
+	}
+
+	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")))
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return srv, nil
+}
+
+func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string) (*Server, error) {
+	err := apikit.Bootstrap(context.Background(), db, apikit.BootstrapOptions{AdminEmail: adminEmail})
+	if errors.Is(err, apikit.ErrBootstrapComplete) {
+		return nil, &BootstrapCompleteError{TokenFile: tokenFile()}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("first start: %w", err)
+	}
+
+	check, err := newHealthCheck(db)
+	if err != nil {
+		return nil, err
+	}
+
+	store, err := audit.NewStore(db.SqlDB, time.Now)
+	if err != nil {
+		return nil, err
+	}
+	recorder := &auditRecorder{store: store}
+
+	api := apikit.NewServer(cfg, check)
+	// The audit middleware runs outside the error-type middleware, which
+	// answers returned errors, so that it sees the status that was sent.
+	api.Echo().Use(recorder.middleware())
+	api.Echo().Use(errorTypeMiddleware())
+	if err := api.MountHandlers(db, Permissions()...); err != nil {
+		return nil, fmt.Errorf("mounting handlers: %w", err)
+	}
+	// Routes added after MountHandlers run behind apikit's auth middleware.
+	registerCA(api.APIGroup())
+	registerAudit(api.APIGroup(), store)
+	return &Server{api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store)}, nil
+}
+
+// Bootstrap runs apikit's first start on the database opts names and returns
+// the admin token it made. It reads the token from the file apikit writes in
+// its configuration directory and removes the file, so that New can start the
+// fleet service on the same database next.
+func Bootstrap(opts Options) (string, error) {
+	srv, err := New(opts)
+	if err == nil {
+		_ = srv.Shutdown(context.Background())
+		return "", errors.New("first start made no admin token: the database has one already, or no admin email was given")
+	}
+	var done *BootstrapCompleteError
+	if !errors.As(err, &done) {
+		return "", err
+	}
+	token, err := os.ReadFile(done.TokenFile)
+	if err != nil {
+		return "", fmt.Errorf("reading admin token: %w", err)
+	}
+	if err := os.Remove(done.TokenFile); err != nil {
+		return "", fmt.Errorf("removing admin token file: %w", err)
+	}
+	return string(token), nil
+}
+
+// Start listens on ListenAddr and serves until Shutdown, SIGTERM or SIGINT.
+// While it serves, audit entries past the retention are removed at once and
+// every 24 hours. It returns nil after a clean shutdown.
+func (s *Server) Start() error {
+	s.purger.run()
+	defer s.purger.halt()
+	return s.api.Start()
+}
+
+// Addr is the address the server listens on once Start has bound it, and
+// empty before and after.
+func (s *Server) Addr() string { return s.api.Addr() }
+
+// listenAddress is the address Start binds.
+func (s *Server) listenAddress() string {
+	return net.JoinHostPort(s.cfg.Server.Bind, strconv.Itoa(s.cfg.Server.Port))
+}
+
+// Shutdown stops the removal of old audit entries and serving, waiting for
+// requests in flight, and closes the database.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.purger.halt()
+	if err := s.api.Shutdown(ctx); err != nil {
+		return err
+	}
+	return s.db.Close()
+}
+
+// AuditLog is the fleet service's audit log.
+func (s *Server) AuditLog() *audit.Store { return s.audit.store }
+
+// AuditWriteFailures is how many audit entries the fleet service could not
+// write since it was made; each is also logged.
+func (s *Server) AuditWriteFailures() int64 { return s.audit.failures.Load() }
+
+// DB is the fleet service's database.
+func (s *Server) DB() *apikit.DB { return s.db }
+
+// APIGroup is the route group under /api/v1. Routes added to it are
+// authenticated: apikit's auth middleware runs before them.
+func (s *Server) APIGroup() *echo.Group { return s.api.APIGroup() }
+
+// Echo is the HTTP server, for middleware and routes outside /api/v1.
+func (s *Server) Echo() *echo.Echo { return s.api.Echo() }
+
+// listenAddr resolves the address to listen on and splits it for apikit.
+func listenAddr(addr string) (string, int, error) {
+	addr = firstOf(addr, os.Getenv("FLEETD_ADDR"), DefaultAddr)
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", 0, fmt.Errorf("listen address %q: %w", addr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return "", 0, fmt.Errorf("listen address %q: port must be a number from 0 to 65535", addr)
+	}
+	if host == "" {
+		host = "0.0.0.0"
+	}
+	return host, port, nil
+}
+
+// tokenFile is where apikit's first start writes the admin token.
+func tokenFile() string {
+	path := filepath.Join(apikit.ConfigDir(), "admin_token")
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return path
+}
+
+// newHealthCheck makes the readiness check: it writes one row of its own
+// table and reads it back, so a database that can be read but not written is
+// not ready.
+func newHealthCheck(db *apikit.DB) (apikit.HealthChecker, error) {
+	if _, err := db.SqlDB.Exec(`CREATE TABLE IF NOT EXISTS fleetd_health (
+		id         INTEGER PRIMARY KEY CHECK (id = 1),
+		checked_at TEXT NOT NULL
+	)`); err != nil {
+		return nil, fmt.Errorf("creating health table: %w", err)
+	}
+	return func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), healthCheckTimeout)
+		defer cancel()
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := db.SqlDB.ExecContext(ctx,
+			`INSERT INTO fleetd_health (id, checked_at) VALUES (1, ?)
+			 ON CONFLICT (id) DO UPDATE SET checked_at = excluded.checked_at`, now); err != nil {
+			return fmt.Errorf("writing health row: %w", err)
+		}
+		var checkedAt string
+		if err := db.SqlDB.QueryRowContext(ctx, `SELECT checked_at FROM fleetd_health WHERE id = 1`).Scan(&checkedAt); err != nil {
+			return fmt.Errorf("reading health row: %w", err)
+		}
+		return nil
+	}, nil
+}
+
+// firstOf returns the first value that is not empty.
+func firstOf(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}

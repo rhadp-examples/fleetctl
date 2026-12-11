@@ -1,0 +1,201 @@
+openapi: 3.1.0
+info:
+  title: Fleet service
+  version: "0.1"
+  description: >-
+    The fleet service's own endpoints and apikit's probes. The fleet service
+    also serves apikit v0.5.0's REST API (users, keys, personal access
+    tokens, organizations, OAuth login) under /api/v1, which apikit
+    describes. Every error answer under /api/v1 is the error envelope with an
+    error_type (docs/api.md).
+servers:
+  - url: https://localhost:8443
+    description: The local fleet service behind its TLS proxy (make cloud-up)
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      summary: Liveness probe
+      security: []
+      responses:
+        "200":
+          description: The process answers.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+  /readyz:
+    get:
+      summary: Readiness probe
+      description: Ready while the database can be read and written; depends on nothing else.
+      security: []
+      responses:
+        "200":
+          description: Ready.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+        "503":
+          description: The database cannot be read or written.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+  /version:
+    get:
+      summary: The fleet service's version
+      security: []
+      responses:
+        "200":
+          description: Version information.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  go_version: {type: string, description: The build's version}
+                  build_time: {type: string}
+                  commit: {type: string}
+                  mount_point: {type: string, examples: ["/api/v1"]}
+  /api/v1/ca:
+    get:
+      summary: The CA certificates the fleet service trusts
+      description: >-
+        Any valid credential. Read on each request from the file
+        FLEETD_CA_CERT_FILE names. fleetctl ca show.
+      operationId: ca.show
+      responses:
+        "200":
+          description: The trusted CA certificates.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [certificates, replacing]
+                properties:
+                  certificates:
+                    type: array
+                    items:
+                      type: object
+                      required: [pem, not_after]
+                      properties:
+                        pem: {type: string, description: The certificate in PEM form}
+                        not_after: {type: string, format: date-time}
+                  replacing:
+                    type: boolean
+                    description: Whether a CA is being replaced; false in this version.
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "503":
+          description: >-
+            No CA certificate is configured: FLEETD_CA_CERT_FILE is unset, or
+            its file is missing, unreadable or holds no PEM certificate
+            (error_type unavailable).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/audit:
+    get:
+      summary: The audit log, newest first
+      description: Needs audit:read. fleetctl audit list.
+      operationId: audit.list
+      parameters:
+        - name: since
+          in: query
+          description: Only entries made at or after this time.
+          schema: {type: string, format: date-time}
+        - name: user
+          in: query
+          description: Only entries of this user id, or admin-token.
+          schema: {type: string}
+        - name: resource
+          in: query
+          description: Only entries whose resource equals this or begins with it followed by "/".
+          schema: {type: string}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 1000, default: 100}
+        - name: cursor
+          in: query
+          description: The next_cursor of the previous page.
+          schema: {type: string}
+      responses:
+        "200":
+          description: A page of entries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AuditEntry"
+                  next_cursor:
+                    type: string
+                    description: Present when more entries follow.
+        "400":
+          description: A parameter the fleet service cannot use, named in the message (error_type invalid-request).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          description: The credential lacks audit:read (error_type forbidden).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: The admin token, an API key, or a personal access token.
+  responses:
+    Unauthenticated:
+      description: No credential, an unknown one, or an expired one (error_type unauthenticated).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    Health:
+      type: object
+      properties:
+        status: {type: string, examples: [ok, ready, not ready]}
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, error_type]
+          properties:
+            code: {type: integer, description: The HTTP status}
+            message: {type: string}
+            error_type:
+              type: string
+              examples: [invalid-request, unauthenticated, forbidden, not-found, conflict, too-large, rate-limited, unavailable, internal]
+    AuditEntry:
+      type: object
+      required: [id, time, user, credential, action, resource, request_id]
+      properties:
+        id: {type: integer, format: int64}
+        time: {type: string, format: date-time}
+        user: {type: string, description: The user's id, or admin-token}
+        credential:
+          type: object
+          required: [kind, id]
+          properties:
+            kind: {type: string, enum: [admin_token, api_key, pat]}
+            id: {type: string, description: "The key's or token's id; empty for the admin token"}
+        action: {type: string, examples: ["POST /api/v1/users"]}
+        resource: {type: string, examples: [users]}
+        request_id: {type: string, description: The answer's X-Request-ID}
