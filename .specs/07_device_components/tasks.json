@@ -5,7 +5,8 @@
   "schema_version": 3,
   "test_commands": {
     "all_tests": "make check",
-    "linter": "go vet ./..."
+    "linter": "go vet ./...",
+    "evidence_tests": "go run ./internal/evidencetests {tests}"
   },
   "dependencies": [
     {
@@ -22,6 +23,7 @@
         "REQ-2"
       ],
       "steps": [
+        "Before any test of the package is recorded, add the runner the package's `evidence_tests` command names, `internal/evidencetests`, a Go main package run as `go run ./internal/evidencetests <identifier>...`: an identifier `cargo:<crate>:<target>:<test>` is run with `cargo test -p <crate>` for the target `lib`, `bin` or the named file under the crate's `tests/`, matching the test's name exactly, and any other identifier is a Go test `<package>:<Test>[/<subtest>]` run with `go test -count=1`; it prints on stdout one JSON line per identifier, `{\"test\": <identifier>, \"status\": \"pass\" | \"fail\" | \"error\" | \"missing\" | \"skipped\"}`, where `error` is a test that could not be built or run and `missing` one that does not exist, sends everything else to stderr, and has tests of its own for how it reads the two tools' output",
         "Write the behaviours of this task as failing tests first: what `make -n check` and `make -n build` name, the Rust checks failing on a crate with a formatting defect, a clippy warning and a failing test, and ticker's lines, health check, defaults, refusals and signals",
         "Add a Cargo workspace at the repository's root with resolver 2, its members the directories under `crates/`, a committed `Cargo.lock`, and `target/` in `.gitignore`; `cargo build` at the root needs no Go and `go build ./...` needs no Cargo",
         "Add the crate `crates/ticker` with the binary `ticker`: `ticker --config <path>` (default `/etc/ticker/config.toml`) and `ticker health --config <path>`",
@@ -40,6 +42,7 @@
         "crates/ticker",
         "crates/ticker/tests/run.rs",
         "test/check/check_test.go",
+        "internal/evidencetests",
         "AGENTS.md",
         "README.md",
         "docs/device.md"

@@ -127,6 +127,7 @@ Decisions of this run:
 42. **How do the device programs log, and with which exit codes?** `ticker` writes its message lines to stdout; the agents and the device-state service write one JSON object per line to stderr, with `level`, `event` and the event's fields. Exit 2 is a mistake in how the program was called or configured, exit 1 a failure. Why: The lines are read by tests and by the journal; the exit codes follow `fleetctl`.
 43. **How often does the QM agent ask again when the host agent is silent?** Every 10 s, after waiting 5 s for an answer. Why: 5 s is the PRD's limit for the host agent's answer; a fixed pause is enough on a local socket.
 44. **Where are the checks that need an image?** Nowhere in this package: every check runs the programs on the machine `make check` runs on. Why: The image and QEMU come with the next package.
+45. **How does `speca` run a Rust test as evidence?** Through `go run ./internal/evidencetests {tests}`, the package's `evidence_tests` command, which task 1 adds: an identifier that starts with `cargo:` is `cargo:<crate>:<target>:<test>`, the target being `lib`, `bin` or the name of a file under the crate's `tests/`, and is run with `cargo test`; any other identifier is a Go test, `<package>:<Test>[/<subtest>]`, run with `go test`. It prints one JSON line per test with its status. Why: Without such a command the format's tools can run Go tests only, and nearly every test of this package is a Rust test. Added when the package was repaired in place before its first task, by the person's decision.
 
 ## Dependencies
 
@@ -452,6 +453,7 @@ in crates/qm-agent/tests/smoke.rs (new): start `device-state serve` and `host-ag
 
 - **all_tests:** `make check`
 - **linter:** `go vet ./...`
+- **evidence_tests:** `go run ./internal/evidencetests {tests}`
 
 ## Dependencies
 
@@ -465,15 +467,16 @@ in crates/qm-agent/tests/smoke.rs (new): start `device-state serve` and `host-ag
 
 **Steps:**
 
-- 1.1 Write the behaviours of this task as failing tests first: what `make -n check` and `make -n build` name, the Rust checks failing on a crate with a formatting defect, a clippy warning and a failing test, and ticker's lines, health check, defaults, refusals and signals
-- 1.2 Add a Cargo workspace at the repository's root with resolver 2, its members the directories under `crates/`, a committed `Cargo.lock`, and `target/` in `.gitignore`; `cargo build` at the root needs no Go and `go build ./...` needs no Cargo
-- 1.3 Add the crate `crates/ticker` with the binary `ticker`: `ticker --config <path>` (default `/etc/ticker/config.toml`) and `ticker health --config <path>`
-- 1.4 Read the TOML config strictly: `message` required and non-empty, `name` default `ticker`, `interval_seconds` 1 to 3600 default 10, `health_listen` default `127.0.0.1:8080`, any other key refused; a config that cannot be used ends the program with exit 2 and one line on stderr naming the file and the key, before anything is bound or printed
-- 1.5 Bind `health_listen` before the first line is written, exit 1 naming the address when it cannot be bound, then write `<name>: <message>` to stdout at start and once per interval, flushing each line, and answer `GET /healthz` with 200 and the JSON body of name and status `ok`
-- 1.6 Make `ticker health` ask `GET /healthz` on the config's `health_listen` with a 2 s limit and exit 0 on a 200, else 1 with one line on stderr naming the address
-- 1.7 End with exit 0 within 2 s on SIGTERM and SIGINT
-- 1.8 Extend `make check` with three Rust targets run after the Go ones, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`, each failing the target when it fails, and `make build` with `cargo build --workspace --release`; keep each of them a target of its own so that the Rust part can be run alone
-- 1.9 Update what the change makes wrong: the paragraph of `AGENTS.md` that says what `make check` runs today, the README's section on building and checking (Rust 1.88 or later with rustfmt and clippy beside Go), and add `docs/device.md` with a section on the workspace and one on ticker: its config keys, its lines, its health check and its exit codes
+- 1.1 Before any test of the package is recorded, add the runner the package's `evidence_tests` command names, `internal/evidencetests`, a Go main package run as `go run ./internal/evidencetests <identifier>...`: an identifier `cargo:<crate>:<target>:<test>` is run with `cargo test -p <crate>` for the target `lib`, `bin` or the named file under the crate's `tests/`, matching the test's name exactly, and any other identifier is a Go test `<package>:<Test>[/<subtest>]` run with `go test -count=1`; it prints on stdout one JSON line per identifier, `{"test": <identifier>, "status": "pass" | "fail" | "error" | "missing" | "skipped"}`, where `error` is a test that could not be built or run and `missing` one that does not exist, sends everything else to stderr, and has tests of its own for how it reads the two tools' output
+- 1.2 Write the behaviours of this task as failing tests first: what `make -n check` and `make -n build` name, the Rust checks failing on a crate with a formatting defect, a clippy warning and a failing test, and ticker's lines, health check, defaults, refusals and signals
+- 1.3 Add a Cargo workspace at the repository's root with resolver 2, its members the directories under `crates/`, a committed `Cargo.lock`, and `target/` in `.gitignore`; `cargo build` at the root needs no Go and `go build ./...` needs no Cargo
+- 1.4 Add the crate `crates/ticker` with the binary `ticker`: `ticker --config <path>` (default `/etc/ticker/config.toml`) and `ticker health --config <path>`
+- 1.5 Read the TOML config strictly: `message` required and non-empty, `name` default `ticker`, `interval_seconds` 1 to 3600 default 10, `health_listen` default `127.0.0.1:8080`, any other key refused; a config that cannot be used ends the program with exit 2 and one line on stderr naming the file and the key, before anything is bound or printed
+- 1.6 Bind `health_listen` before the first line is written, exit 1 naming the address when it cannot be bound, then write `<name>: <message>` to stdout at start and once per interval, flushing each line, and answer `GET /healthz` with 200 and the JSON body of name and status `ok`
+- 1.7 Make `ticker health` ask `GET /healthz` on the config's `health_listen` with a 2 s limit and exit 0 on a 200, else 1 with one line on stderr naming the address
+- 1.8 End with exit 0 within 2 s on SIGTERM and SIGINT
+- 1.9 Extend `make check` with three Rust targets run after the Go ones, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`, each failing the target when it fails, and `make build` with `cargo build --workspace --release`; keep each of them a target of its own so that the Rust part can be run alone
+- 1.10 Update what the change makes wrong: the paragraph of `AGENTS.md` that says what `make check` runs today, the README's section on building and checking (Rust 1.88 or later with rustfmt and clippy beside Go), and add `docs/device.md` with a section on the workspace and one on ticker: its config keys, its lines, its health check and its exit codes
 
 **Touches:**
 
@@ -484,6 +487,7 @@ in crates/qm-agent/tests/smoke.rs (new): start `device-state serve` and `host-ag
 - `crates/ticker`
 - `crates/ticker/tests/run.rs`
 - `test/check/check_test.go`
+- `internal/evidencetests`
 - `AGENTS.md`
 - `README.md`
 - `docs/device.md`
@@ -610,6 +614,7 @@ in crates/qm-agent/tests/smoke.rs (new): start `device-state serve` and `host-ag
 - `crates/ticker`
 - `crates/ticker/tests/run.rs`
 - `test/check/check_test.go`
+- `internal/evidencetests`
 - `AGENTS.md`
 - `README.md`
 - `docs/device.md`
