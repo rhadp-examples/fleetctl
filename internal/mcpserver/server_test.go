@@ -4,16 +4,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/txsvc/apikit"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/mcpserver"
 )
 
 // The tests of this package start the real fleet service, which sets
@@ -274,5 +279,43 @@ func TestToolListIsTheSameForEveryCaller(t *testing.T) {
 	}
 	if !bytes.Equal(admin, narrow) {
 		t.Errorf("tools for audit:read differ from the admin's:\n%s\nwant\n%s", narrow, admin)
+	}
+}
+
+func TestACredentialCheckThatFailsForAnotherReasonIsLoggedWithoutTheCredential(t *testing.T) {
+	logged := logtest.NewGlobal()
+	t.Cleanup(func() { logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks)) })
+	const credential = "fleetctl_pat_secret"
+	h := mcpserver.Authenticated(
+		func(context.Context, string) error { return errors.New("database is locked") },
+		http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("the request was passed on") }),
+	)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer "+credential)
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status %d, want 500", rec.Code)
+	}
+	if e := fleetdtest.DecodeError(t, rec.Body.Bytes()); e.Error.Code != http.StatusInternalServerError {
+		t.Errorf("error = %+v, want code 500", e.Error)
+	}
+	var errorsLogged []string
+	for _, entry := range logged.AllEntries() {
+		line, err := entry.String()
+		if err != nil {
+			t.Fatalf("format log entry: %v", err)
+		}
+		if strings.Contains(line, credential) {
+			t.Errorf("log entry %q holds the credential", line)
+		}
+		if entry.Level == logrus.ErrorLevel {
+			errorsLogged = append(errorsLogged, line)
+		}
+	}
+	if len(errorsLogged) != 1 || !strings.Contains(errorsLogged[0], "database is locked") {
+		t.Errorf("error log entries %q, want one with the cause, database is locked", errorsLogged)
 	}
 }

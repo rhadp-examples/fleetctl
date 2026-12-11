@@ -1,7 +1,6 @@
 package mcpserver_test
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -12,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/labstack/echo/v4"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/txsvc/apikit"
 	"github.com/txsvc/fleetctl/internal/audit"
 	"github.com/txsvc/fleetctl/internal/fleetd"
@@ -141,47 +141,7 @@ func TestAToolAnotherPartOfTheFleetServiceRegistersFollowsTheRulesOfEveryTool(t 
 	reader := svc.CreateToken(t, svc.CreateLocalUser(t, "reader"), "things:read")
 
 	t.Run("tools/list offers both with schemas and annotations", func(t *testing.T) {
-		listed := map[string]toolJSON{}
-		for _, tool := range listTools(t, connect(t, svc, reader)) {
-			raw, err := json.Marshal(tool)
-			if err != nil {
-				t.Fatalf("marshal tool %s: %v", tool.Name, err)
-			}
-			var tj toolJSON
-			fleetdtest.Decode(t, raw, &tj)
-			listed[tj.Name] = tj
-		}
-		tests := []struct {
-			tool        string
-			required    []string
-			destructive bool
-		}{
-			{"thing_create", []string{"name"}, false},
-			{"thing_delete", []string{"confirm", "name"}, true},
-		}
-		for _, tt := range tests {
-			tool, ok := listed[tt.tool]
-			if !ok {
-				t.Errorf("tools/list has no %s", tt.tool)
-				continue
-			}
-			s := tool.InputSchema
-			if s.Type != "object" || s.AdditionalProperties == nil || *s.AdditionalProperties {
-				t.Errorf("%s: schema type %q, additionalProperties %v; want a closed object", tt.tool, s.Type, s.AdditionalProperties)
-			}
-			if s.Properties["name"]["type"] != "string" {
-				t.Errorf("%s: argument name = %v, want a string", tt.tool, s.Properties["name"])
-			}
-			required := append([]string(nil), s.Required...)
-			sort.Strings(required)
-			if !reflect.DeepEqual(required, tt.required) {
-				t.Errorf("%s: required = %v, want %v", tt.tool, required, tt.required)
-			}
-			a := tool.Annotations
-			if a == nil || a.ReadOnlyHint || a.DestructiveHint == nil || *a.DestructiveHint != tt.destructive {
-				t.Errorf("%s: annotations %+v, want readOnlyHint false and destructiveHint %v", tt.tool, a, tt.destructive)
-			}
-		}
+		checkThingTools(t, toolsOf(t, connect(t, svc, reader)))
 	})
 
 	t.Run("a call without a credential is refused before the tool", func(t *testing.T) {
@@ -243,31 +203,107 @@ func TestAToolAnotherPartOfTheFleetServiceRegistersFollowsTheRulesOfEveryTool(t 
 	})
 
 	t.Run("a delete without confirm is refused and deletes nothing", func(t *testing.T) {
-		session := connect(t, svc, writer)
-		for _, arguments := range []map[string]any{{"name": "a"}, {"name": "a", "confirm": false}} {
-			e := toolError(t, callTool(t, session, "thing_delete", arguments))
-			if e.Error.Code != http.StatusBadRequest || e.Error.ErrorType != "confirm-required" {
-				t.Errorf("%v: error = %+v, want code 400 and error_type confirm-required", arguments, e.Error)
-			}
-			if !th.has("a") {
-				t.Fatalf("%v: thing a was deleted", arguments)
-			}
-		}
-		got := resultJSON(t, callTool(t, session, "thing_delete", map[string]any{"name": "a", "confirm": true}))
-		if !jsonEqual(t, got, []byte("{}")) {
-			t.Errorf("result %s, want {}", got)
-		}
-		if th.has("a") {
-			t.Error("thing a is still there after the delete")
-		}
-		if n := len(entriesOn(t, svc, "things/a")); n != 2 {
-			t.Errorf("%d audit entries on things/a, want 2: the create and the delete", n)
-		}
+		checkThingDelete(t, svc, th, connect(t, svc, writer))
 	})
 }
 
-func TestBuildingTheMCPServerFailsOnAToolNamedTwiceOrWithoutAFleetctlCommand(t *testing.T) {
-	withThings := append(mcpserver.FleetctlCommands(), "thing_create", "thing_delete")
+// thingList is an action GET /things of the tests' part of the fleet
+// service, with the arguments args.
+func thingList(args ...mcpserver.Arg) mcpserver.Action {
+	return mcpserver.Action{Name: "thing_list", Description: "List things. Needs things:read.", Method: http.MethodGet, Path: "/things", Args: args}
+}
+
+// thingShow is an action GET /things/:name of the tests' part of the fleet
+// service, with the arguments args.
+func thingShow(args ...mcpserver.Arg) mcpserver.Action {
+	return mcpserver.Action{Name: "thing_show", Description: "Show a thing. Needs things:read.", Method: http.MethodGet, Path: "/things/:name", Args: args}
+}
+
+// thingArg is an argument of a thing action named name, of kind.
+func thingArg(name string, kind mcpserver.ArgKind) mcpserver.Arg {
+	return mcpserver.Arg{Name: name, Kind: kind, Description: "A " + name + "."}
+}
+
+// checkThingTools fails the test unless listed, the tools tools/list offers
+// by name, holds thing_create and thing_delete, each with a closed schema of
+// a string name, its required arguments, and the annotations of a change
+// and of a delete.
+func checkThingTools(t *testing.T, listed map[string]toolJSON) {
+	t.Helper()
+	tests := []struct {
+		tool        string
+		required    []string
+		destructive bool
+	}{
+		{"thing_create", []string{"name"}, false},
+		{"thing_delete", []string{"confirm", "name"}, true},
+	}
+	for _, tt := range tests {
+		tool, ok := listed[tt.tool]
+		if !ok {
+			t.Errorf("tools/list has no %s", tt.tool)
+			continue
+		}
+		s := tool.InputSchema
+		if s.Type != "object" || s.AdditionalProperties == nil || *s.AdditionalProperties {
+			t.Errorf("%s: schema type %q, additionalProperties %v; want a closed object", tt.tool, s.Type, s.AdditionalProperties)
+		}
+		if s.Properties["name"]["type"] != "string" {
+			t.Errorf("%s: argument name = %v, want a string", tt.tool, s.Properties["name"])
+		}
+		required := append([]string(nil), s.Required...)
+		sort.Strings(required)
+		if !reflect.DeepEqual(required, tt.required) {
+			t.Errorf("%s: required = %v, want %v", tt.tool, required, tt.required)
+		}
+		a := tool.Annotations
+		if a == nil || a.ReadOnlyHint || a.DestructiveHint == nil || *a.DestructiveHint != tt.destructive {
+			t.Errorf("%s: annotations %+v, want readOnlyHint false and destructiveHint %v", tt.tool, a, tt.destructive)
+		}
+	}
+}
+
+// checkThingDelete fails the test unless thing_delete over session refuses
+// to delete the thing a without confirm and with confirm false, deleting
+// nothing, and deletes it with confirm true, the audit log then holding its
+// create and its delete.
+func checkThingDelete(t *testing.T, svc *fleetdtest.Service, th *things, session *mcp.ClientSession) {
+	t.Helper()
+	for _, arguments := range []map[string]any{{"name": "a"}, {"name": "a", "confirm": false}} {
+		e := toolError(t, callTool(t, session, "thing_delete", arguments))
+		if e.Error.Code != http.StatusBadRequest || e.Error.ErrorType != "confirm-required" {
+			t.Errorf("%v: error = %+v, want code 400 and error_type confirm-required", arguments, e.Error)
+		}
+		if !th.has("a") {
+			t.Fatalf("%v: thing a was deleted", arguments)
+		}
+	}
+	got := resultJSON(t, callTool(t, session, "thing_delete", map[string]any{"name": "a", "confirm": true}))
+	if !jsonEqual(t, got, []byte("{}")) {
+		t.Errorf("result %s, want {}", got)
+	}
+	if th.has("a") {
+		t.Error("thing a is still there after the delete")
+	}
+	if n := len(entriesOn(t, svc, "things/a")); n != 2 {
+		t.Errorf("%d audit entries on things/a, want 2: the create and the delete", n)
+	}
+}
+
+func TestBuildingTheMCPServerFailsOnAToolThatCannotBeOfferedOrSent(t *testing.T) {
+	withThings := append(mcpserver.FleetctlCommands(), "thing_create", "thing_delete", "thing_list", "thing_show")
+	forcedDelete := thingDelete
+	forcedDelete.Args = append([]mcpserver.Arg{thingArg("force", mcpserver.KindBoolean)}, thingDelete.Args...)
+	twoBodies := thingCreate
+	twoBodies.Args = []mcpserver.Arg{
+		{Name: "thing", Kind: mcpserver.KindStringMap, Body: true, Required: true, Description: "The thing."},
+		{Name: "note", Kind: mcpserver.KindString, Description: "A note."},
+	}
+	requiredName := mcpserver.Arg{Name: "name", Kind: mcpserver.KindString, Required: true, Description: "The thing's name."}
+	optionalName := requiredName
+	optionalName.Required = false
+	numberName := requiredName
+	numberName.Kind = mcpserver.KindInteger
 	tests := []struct {
 		name     string
 		actions  []mcpserver.Action
@@ -280,6 +316,19 @@ func TestBuildingTheMCPServerFailsOnAToolNamedTwiceOrWithoutAFleetctlCommand(t *
 		}}, withThings, "device_type_list"},
 		{"a name with no matching command", []mcpserver.Action{thingCreate}, nil, "thing_create"},
 		{"a name with no matching command among commands given", []mcpserver.Action{thingDelete}, append(mcpserver.FleetctlCommands(), "thing_create"), "thing_delete"},
+		{"a delete with an argument outside its path", []mcpserver.Action{forcedDelete}, withThings, "thing_delete"},
+		{"a read with a boolean argument", []mcpserver.Action{thingList(thingArg("all", mcpserver.KindBoolean))}, withThings, "thing_list"},
+		{"a read with a nullable string argument", []mcpserver.Action{thingList(thingArg("owner", mcpserver.KindNullableString))}, withThings, "thing_list"},
+		{"a read with an object argument", []mcpserver.Action{thingList(thingArg("selector", mcpserver.KindStringMap))}, withThings, "thing_list"},
+		{"a read with an object argument of nullable strings", []mcpserver.Action{thingList(thingArg("changes", mcpserver.KindNullableStringMap))}, withThings, "thing_list"},
+		{"a read with a list of objects argument", []mcpserver.Action{thingList(thingArg("filters", mcpserver.KindObjectList))}, withThings, "thing_list"},
+		{"a path segment no argument names", []mcpserver.Action{thingShow()}, withThings, "thing_show"},
+		{"a path argument that is optional", []mcpserver.Action{thingShow(optionalName)}, withThings, "thing_show"},
+		{"a path argument that is not a string", []mcpserver.Action{thingShow(numberName)}, withThings, "thing_show"},
+		{"a whole body beside another argument of the body", []mcpserver.Action{twoBodies}, withThings, "thing_create"},
+		{"a method a tool does not send", []mcpserver.Action{{
+			Name: "thing_list", Description: "Check for things.", Method: http.MethodHead, Path: "/things",
+		}}, withThings, "thing_list"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -293,8 +342,11 @@ func TestBuildingTheMCPServerFailsOnAToolNamedTwiceOrWithoutAFleetctlCommand(t *
 		})
 	}
 
-	t.Run("tools with one name each and a command each build", func(t *testing.T) {
-		if _, err := mcpserver.NewHandler(mcpserver.Config{Actions: []mcpserver.Action{thingCreate, thingDelete}, Commands: withThings}); err != nil {
+	t.Run("tools with one name each, a command each and arguments that can be sent build", func(t *testing.T) {
+		sendable := []mcpserver.Action{thingCreate, thingDelete, thingShow(requiredName), thingList(
+			thingArg("owner", mcpserver.KindString), thingArg("limit", mcpserver.KindInteger), thingArg("tag", mcpserver.KindStringList),
+		)}
+		if _, err := mcpserver.NewHandler(mcpserver.Config{Actions: sendable, Commands: withThings}); err != nil {
 			t.Errorf("NewHandler: %v", err)
 		}
 		if _, err := mcpserver.NewHandler(mcpserver.Config{}); err != nil {

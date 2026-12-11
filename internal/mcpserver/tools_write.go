@@ -1,6 +1,9 @@
 package mcpserver
 
-import "net/http"
+import (
+	"net/http"
+	"slices"
+)
 
 // The arguments of the actions that change a fleet or a device.
 var (
@@ -56,6 +59,13 @@ var appSchema = map[string]any{
 // the object itself as their arguments, as the JSON file of fleetctl's create
 // commands holds it.
 func writeActions() []Action {
+	return slices.Concat(deviceTypeWriteActions(), releaseWriteActions(), fleetWriteActions(),
+		deviceWriteActions(), enrollmentWriteActions())
+}
+
+// deviceTypeWriteActions create, set the default release of and delete
+// device types.
+func deviceTypeWriteActions() []Action {
 	return []Action{
 		{
 			Name:        "device_type_create",
@@ -86,6 +96,12 @@ func writeActions() []Action {
 			Args:        []Arg{nameArg("device type")},
 			Confirms:    "device type",
 		},
+	}
+}
+
+// releaseWriteActions create and delete releases.
+func releaseWriteActions() []Action {
+	return []Action{
 		{
 			Name:        "release_create",
 			Description: "Create a release: an OS image and apps, each image pinned by its digest, for one device type. A release never changes after it is created. Needs releases:write.",
@@ -106,6 +122,12 @@ func writeActions() []Action {
 			Args:        []Arg{nameArg("release")},
 			Confirms:    "release",
 		},
+	}
+}
+
+// fleetWriteActions create, change and delete fleets.
+func fleetWriteActions() []Action {
+	return []Action{
 		{
 			Name:        "fleet_create",
 			Description: "Create a fleet: the devices of one type whose labels match its selector, with the release, update mode and config values they share. Every member's desired state is worked out before the answer. Needs fleets:write.",
@@ -122,7 +144,7 @@ func writeActions() []Action {
 		},
 		{
 			Name:        "fleet_set",
-			Description: "Change the release, update mode, selector or config values of a fleet; each argument given replaces that part alone, and at least one is needed. Every member's desired state is worked out before the answer, whose change is the change's number. With release and wait_seconds, the tool waits until every member's desired state has taken the change in and returns {fleet, devices}, or the timeout error with the devices reached so far; otherwise it returns the fleet. Needs fleets:write, and devices:read to wait.",
+			Description: "Change the release, update mode, selector or config values of a fleet; each argument given replaces that part alone, and at least one is needed. Every member's desired state is worked out before the answer, whose change is the change's number. With wait_seconds and a release other than the fleet's, the tool waits until every member's desired state has taken the change in and returns {fleet, devices}, or the timeout error with the devices reached so far; otherwise it returns the fleet. Needs fleets:write, and fleets:read and devices:read to wait.",
 			Method:      http.MethodPatch,
 			Path:        "/fleets/:name",
 			Args: []Arg{
@@ -142,6 +164,13 @@ func writeActions() []Action {
 			Args:        []Arg{nameArg("fleet")},
 			Confirms:    "fleet",
 		},
+	}
+}
+
+// deviceWriteActions label devices, set and clear their overrides, and
+// delete them.
+func deviceWriteActions() []Action {
+	return []Action{
 		{
 			Name:        "device_label",
 			Description: "Set or remove labels of a device; the labels not named stay. Needs devices:write.",
@@ -178,6 +207,13 @@ func writeActions() []Action {
 			Args:        []Arg{didArg},
 			Confirms:    "device",
 		},
+	}
+}
+
+// enrollmentWriteActions issue and revoke enrollment tokens, and approve,
+// deny and reopen enrollment requests.
+func enrollmentWriteActions() []Action {
+	return []Action{
 		{
 			Name:        "enrollment_token_create",
 			Description: "Issue one-time enrollment tokens, each admitting one enrollment request; the answer holds their plaintexts, which no later answer shows. Needs enrollments:write.",

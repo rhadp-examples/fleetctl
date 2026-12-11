@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
 	"github.com/txsvc/fleetctl/internal/apierr"
 )
@@ -73,15 +74,24 @@ func NewHandler(cfg Config) (http.Handler, error) {
 		// its call ends with the HTTP request that carries it.
 		PropagateRequestCancellation: true,
 	})
-	return &authenticated{db: cfg.DB, next: streamable}, nil
+	return &authenticated{validate: credentialCheck(cfg.DB), next: streamable}, nil
 }
 
-// authenticated passes a request on to next only when its Authorization
-// header carries a valid bearer credential, and answers it with the error
-// envelope otherwise, as the REST API does.
+// credentialCheck checks the Authorization header of a request against db
+// with apikit, as the REST API does.
+func credentialCheck(db *apikit.DB) func(context.Context, string) error {
+	return func(ctx context.Context, header string) error {
+		_, err := apikit.ValidateCredential(ctx, db, header)
+		return err
+	}
+}
+
+// authenticated passes a request on to next only when validate accepts the
+// bearer credential of its Authorization header, and answers it with the
+// error envelope otherwise, as the REST API does.
 type authenticated struct {
-	db   *apikit.DB
-	next http.Handler
+	validate func(ctx context.Context, header string) error
+	next     http.Handler
 }
 
 func (h *authenticated) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -98,12 +108,13 @@ func (h *authenticated) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusUnauthorized, "missing token")
 		return
 	}
-	if _, err := apikit.ValidateCredential(r.Context(), h.db, header); err != nil {
+	if err := h.validate(r.Context(), header); err != nil {
 		var authErr *apikit.AuthError
 		if errors.As(err, &authErr) {
 			refuse(w, authErr.Code, authErr.Message)
 			return
 		}
+		logrus.WithFields(logrus.Fields{"error": err.Error()}).Error("MCP request's credential not checked")
 		refuse(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
@@ -124,8 +135,10 @@ const confirmRequired = "confirm-required"
 // and, for an action that deletes an object, that confirm is true, then
 // sends the action's REST request to api with the caller's Authorization
 // header, and returns the answer as the tool's result. A call of an action
-// that waits for a fleet's members, with wait_seconds and release, returns
-// when they have taken the change in, or when the seconds run out.
+// that waits for a fleet's members, with wait_seconds and a release other
+// than the fleet's, first reads the fleet and its members as the wait will
+// (watchFleet), and returns when they have taken the change in, or when the
+// seconds run out.
 func (a Action) handle(api http.Handler) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args, err := a.checkArguments(req.Params.Arguments)
@@ -139,11 +152,22 @@ func (a Action) handle(api http.Handler) mcp.ToolHandler {
 		if req.Extra != nil {
 			authorization = req.Extra.Header.Get("Authorization")
 		}
+		seconds, wait, err := a.waitFor(args)
+		if err != nil {
+			return toolError(http.StatusInternalServerError, err.Error(), "internal"), nil
+		}
+		if wait {
+			waits, refusal := watchFleet(ctx, api, authorization, args)
+			if refusal != nil {
+				return refusal, nil
+			}
+			wait = waits
+		}
 		status, body, err := a.send(ctx, api, args, authorization)
 		if err != nil {
 			return toolError(http.StatusInternalServerError, err.Error(), "internal"), nil
 		}
-		if seconds, ok := a.waitFor(args); ok && status < http.StatusBadRequest {
+		if wait && status < http.StatusBadRequest {
 			return waitForFleet(ctx, api, authorization, body, seconds), nil
 		}
 		return toolResult(status, body), nil

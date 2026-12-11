@@ -2,6 +2,7 @@ package mcpserver_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
@@ -100,10 +101,15 @@ func TestFleetSetWithWaitSecondsReturnsOnceEveryMemberHasTakenTheNewReleaseIn(t 
 		t.Errorf("devices %v, want %s and %s", dids, did(1), did(2))
 	}
 
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{
+		"name": "spare", "device_type": "demo-a", "selector": map[string]any{"env": "none"},
+	}, http.StatusCreated)
 	tests := []struct {
 		name      string
 		arguments map[string]any
 	}{
+		{"the release the fleet already has", map[string]any{"name": "prod", "release": "r2", "wait_seconds": 30}},
+		{"no release for a fleet that has none", map[string]any{"name": "spare", "release": nil, "wait_seconds": 30}},
 		{"a change that leaves the release", map[string]any{"name": "prod", "update_mode": "safe", "wait_seconds": 30}},
 		{"no wait_seconds", map[string]any{"name": "prod", "release": "r1"}},
 	}
@@ -114,7 +120,13 @@ func TestFleetSetWithWaitSecondsReturnsOnceEveryMemberHasTakenTheNewReleaseIn(t 
 			if elapsed := time.Since(start); elapsed >= 5*time.Second {
 				t.Errorf("fleet_set returned after %s, want under 5 s", elapsed)
 			}
-			if want := mustDo(t, svc, http.MethodGet, "/api/v1/fleets/prod", nil, http.StatusOK); !jsonEqual(t, got, want) {
+			var result map[string]any
+			fleetdtest.Decode(t, got, &result)
+			if _, ok := result["devices"]; ok {
+				t.Errorf("result %s has devices, want the fleet object alone", got)
+			}
+			path := fmt.Sprintf("/api/v1/fleets/%s", tt.arguments["name"])
+			if want := mustDo(t, svc, http.MethodGet, path, nil, http.StatusOK); !jsonEqual(t, got, want) {
 				t.Errorf("result %s, want the fleet object alone, %s", got, want)
 			}
 		})
@@ -172,27 +184,127 @@ func TestFleetSetRefusesAWaitThatIsNotAnIntegerFromOneToThreeHundredAndChangesNo
 	svc := startFleetOfTwo(t)
 	session := connect(t, svc, svc.AdminToken)
 
-	for _, value := range []any{0, 301, "soon", 1.5} {
-		t.Run("refused", func(t *testing.T) {
+	refused := []struct {
+		name  string
+		value any
+	}{
+		{"0", 0},
+		{"301", 301},
+		{"the string soon", "soon"},
+		{"1.5", 1.5},
+		{"the numeric string 5", "5"},
+	}
+	for _, tt := range refused {
+		t.Run(tt.name, func(t *testing.T) {
 			before := fleetState(t, svc)
-			res := callTool(t, session, "fleet_set", map[string]any{"name": "prod", "release": "r2", "wait_seconds": value})
+			res := callTool(t, session, "fleet_set", map[string]any{"name": "prod", "release": "r2", "wait_seconds": tt.value})
 			envelope := toolError(t, res)
 			if envelope.Error.ErrorType != "invalid-request" || envelope.Error.Code != http.StatusBadRequest ||
 				!strings.Contains(envelope.Error.Message, "wait_seconds") {
-				t.Errorf("wait_seconds %v: error %+v, want 400 invalid-request naming wait_seconds", value, envelope.Error)
+				t.Errorf("wait_seconds %v: error %+v, want 400 invalid-request naming wait_seconds", tt.value, envelope.Error)
 			}
 			if after := fleetState(t, svc); after != before {
-				t.Errorf("wait_seconds %v changed the fleet service:\nbefore %s\nafter  %s", value, before, after)
+				t.Errorf("wait_seconds %v changed the fleet service:\nbefore %s\nafter  %s", tt.value, before, after)
 			}
 		})
 	}
-	for _, value := range []any{1, 300} {
-		t.Run("accepted", func(t *testing.T) {
-			res := callTool(t, session, "fleet_set", map[string]any{"name": "prod", "update_mode": "safe", "wait_seconds": value})
+	accepted := []struct {
+		name  string
+		value any
+	}{
+		{"1", 1},
+		{"300", 300},
+	}
+	for _, tt := range accepted {
+		t.Run(tt.name, func(t *testing.T) {
+			res := callTool(t, session, "fleet_set", map[string]any{"name": "prod", "update_mode": "safe", "wait_seconds": tt.value})
 			if res.IsError {
-				t.Errorf("wait_seconds %v: refused: %s", value, resultText(t, res))
+				t.Errorf("wait_seconds %v: refused: %s", tt.value, resultText(t, res))
 			}
 		})
+	}
+}
+
+func TestFleetSetThatWouldWaitWithoutThePermissionsToWatchTheFleetIsRefusedAndChangesNothing(t *testing.T) {
+	tests := []struct {
+		name        string
+		permissions []string
+	}{
+		{"without devices:read", []string{"fleets:write", "fleets:read"}},
+		{"without fleets:read", []string{"fleets:write", "devices:read"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := startFleetOfTwo(t)
+			token := svc.CreateToken(t, svc.CreateLocalUser(t, "agent"), tt.permissions...)
+			before := fleetState(t, svc)
+
+			res := callTool(t, connect(t, svc, token), "fleet_set", map[string]any{"name": "prod", "release": "r2", "wait_seconds": 5})
+			if e := toolError(t, res); e.Error.Code != http.StatusForbidden || e.Error.ErrorType != "forbidden" {
+				t.Errorf("error = %+v, want code 403 and error_type forbidden", e.Error)
+			}
+			if after := fleetState(t, svc); after != before {
+				t.Errorf("the fleet service changed:\n%s\nwas\n%s", after, before)
+			}
+		})
+	}
+}
+
+func TestAWaitWhoseListingIsRefusedMidwayStillReturnsTheAcceptedChange(t *testing.T) {
+	svc := startFleetOfTwo(t)
+	agent := svc.CreateLocalUser(t, "agent")
+	session := connect(t, svc, svc.CreateToken(t, agent, "fleets:write", "fleets:read", "devices:read"))
+	release := svc.Server.Fleets().HoldWorkingOut()
+	t.Cleanup(func() { _ = release(context.Background()) })
+
+	results := make(chan *mcp.CallToolResult, 1)
+	go func() {
+		res, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "fleet_set", Arguments: map[string]any{
+			"name": "prod", "release": "r2", "wait_seconds": 30,
+		}})
+		if err != nil {
+			t.Errorf("tools/call fleet_set: %v", err)
+		}
+		results <- res
+	}()
+
+	// Once the change is accepted, the agent's user is blocked, so that the
+	// wait's next listing of the members is refused.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var fleet struct {
+			Release *string `json:"release"`
+		}
+		fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/fleets/prod", nil, http.StatusOK), &fleet)
+		if nameOf(fleet.Release) == "r2" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fleet_set did not change the release within 10 s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if status, raw := svc.Do(t, http.MethodPost, "/api/v1/users/"+agent+"/block", svc.AdminToken, nil); status/100 != 2 {
+		t.Fatalf("block the agent: status %d: %s", status, raw)
+	}
+
+	res := <-results
+	if res == nil {
+		t.FailNow()
+	}
+	if e := toolError(t, res); e.Error.Code != http.StatusForbidden || !strings.Contains(e.Error.Message, "accepted") {
+		t.Errorf("error = %+v, want code 403 with a message that says the change was accepted", e.Error)
+	}
+	var accepted struct {
+		Fleet *struct {
+			Name    string  `json:"name"`
+			Release *string `json:"release"`
+			Change  int64   `json:"change"`
+		} `json:"fleet"`
+	}
+	fleetdtest.Decode(t, []byte(resultText(t, res)), &accepted)
+	if accepted.Fleet == nil || accepted.Fleet.Name != "prod" || nameOf(accepted.Fleet.Release) != "r2" || accepted.Fleet.Change == 0 {
+		t.Errorf("fleet beside the error = %+v, want prod with release r2 and its change", accepted.Fleet)
 	}
 }
 

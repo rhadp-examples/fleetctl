@@ -11,7 +11,8 @@ sampling or notifications. How it is built, and why, is
 - **Transport:** streamable HTTP, stateless, with JSON responses: every
   request is a `POST /mcp` with one JSON-RPC message and is answered on its
   own. There is no session, and nothing to lose when the fleet service
-  restarts. A request other than POST is answered 405.
+  restarts. A request with a valid credential and a method other than POST
+  is answered 405.
 - **Credential:** `Authorization: Bearer <credential>` on every request, the
   same credentials as the REST API (the admin token, an API key from
   `fleetctl login`, or a personal access token). An agent normally holds a PAT
@@ -85,7 +86,7 @@ Every tool has `openWorldHint: false`: it acts on the fleet service alone.
 | `fleet_create` | `POST /api/v1/fleets` | **`name`**, **`device_type`**, `selector`, `release` (string or null), `update_mode`, `config_values` | `fleets:write` |
 | `fleet_list` | `GET /api/v1/fleets` | `limit`, `cursor` | `fleets:read` |
 | `fleet_show` | `GET /api/v1/fleets/<name>` | **`name`** | `fleets:read` |
-| `fleet_set` | `PATCH /api/v1/fleets/<name>` | **`name`**, `release` (string or null), `selector`, `update_mode`, `config_values`, at least one of them; `wait_seconds` | `fleets:write` (and `devices:read` to wait) |
+| `fleet_set` | `PATCH /api/v1/fleets/<name>` | **`name`**, `release` (string or null), `selector`, `update_mode`, `config_values`, at least one of them; `wait_seconds` | `fleets:write` (and `fleets:read` and `devices:read` to wait) |
 | `fleet_delete` | `DELETE /api/v1/fleets/<name>` | **`name`**, **`confirm`** | `fleets:write` |
 | `device_list` | `GET /api/v1/devices` | `fleet`, `type`, `label` (array of `k=v`), `state`, `limit`, `cursor` | `devices:read` |
 | `device_show` | `GET /api/v1/devices/<did>` | **`did`** | `devices:read` |
@@ -104,10 +105,21 @@ Every tool has `openWorldHint: false`: it acts on the fleet service alone.
 A path argument goes into the path, the others into the query of a GET and
 into the JSON body of any other method (`device_label`'s `labels` is the whole
 body), as [api.md](api.md) describes each endpoint. The create tools take the
-object itself as arguments, the JSON a `create <file>` command reads. `limit`,
-`count` and `wait_seconds` are integers, `confirm` a boolean, `selector`,
-`config_values` and `labels` objects of strings, and every other argument a
-string.
+object itself as arguments, the JSON a `create <file>` command reads. The
+argument types:
+
+| Type | Arguments |
+|---|---|
+| integer | `limit`, `count`, `wait_seconds`: a JSON number without a fraction; `1e2` and `5.0` are taken as `100` and `5`, and a string such as `"5"` is refused |
+| boolean | `confirm` |
+| string or null | `release` (of `fleet_create`, `fleet_set` and `device_override_set`), `default_release`, `device_override_set`'s `update_mode` |
+| array of strings | `device_list`'s `label`, each `k=v` |
+| array of objects | `release_create`'s `apps`, each an app as the REST API takes it |
+| object of strings | `selector`, `config_values`, `enrollment_approve`'s `labels` |
+| object of strings or null | `device_label`'s `labels` (null removes the label) |
+| string | every other argument |
+
+A null inside an object of strings or an array of strings is refused.
 
 ## Results
 
@@ -143,8 +155,13 @@ Reads, refused calls, `tools/list` and `initialize` are not in the audit log
 
 `fleet_set` takes an optional integer `wait_seconds`, 1 to 300 (another value
 is a tool error `invalid-request` naming `wait_seconds`, and nothing changes).
-It is never sent to the REST API. When the call carries both `release` and
-`wait_seconds`, the tool waits once the change is accepted. It lists the
+It is never sent to the REST API. When the call carries `wait_seconds` and a
+`release` other than the fleet's current one, the tool first reads the fleet
+(`GET /api/v1/fleets/<name>`) and its members (`GET /api/v1/devices?fleet=<name>`)
+with the caller's credential, so waiting needs `fleets:read` and
+`devices:read` besides `fleets:write`. A refusal of either is the tool's
+result, as the REST API gives it, and nothing changes. Then it sends the
+change, and waits once it is accepted. It lists the
 fleet's members (`GET /api/v1/devices?fleet=<name>`, every page) at most once a
 second, until each one's desired state shows the change's number or a later
 one. It then returns:
@@ -163,8 +180,12 @@ accepted:
  "devices": [{"did": "…", "state": "Enrolled", "desired_release": "r1", "done": false}]}
 ```
 
-Without `wait_seconds`, or without `release`, the result is the fleet and the
-call does not wait. `fleetctl fleet set --wait` does the same, for up to 3600
+When the listing is refused during the wait (the token was revoked, say), the
+tool error is the REST API's refusal with `"fleet"` beside it, and its message
+says that the change was accepted and stays.
+
+Without `wait_seconds`, without `release`, or with the release the fleet has
+already, the result is the fleet and the call does not wait. `fleetctl fleet set --wait` does the same, for up to 3600
 seconds ([cli.md](cli.md#fleets-and-devices)).
 
 ## Tools of other parts of the fleet service
@@ -184,4 +205,9 @@ The actions go to the fleet service in `fleetd.Options.Extensions`, each
 actions. Their tools get the credential check, the argument check, the
 `confirm` rule, the refusals and the audit entries of the tools above. The
 fleet service does not start, and `fleetd serve` exits 1 with an error naming
-the tool, when a name is registered twice or no `fleetctl` command has it.
+the tool, when a name is registered twice, when no `fleetctl` command has it,
+or when the action cannot be sent as described: a method other than GET,
+POST, PUT, PATCH or DELETE, a `:name` path segment that no argument names, a
+path argument that is not a required string, a GET argument that is not a
+string, an integer or an array of strings, a DELETE argument outside the
+path, or a whole-body argument beside other body arguments.

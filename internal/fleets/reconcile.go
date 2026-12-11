@@ -29,6 +29,12 @@ import (
 // held back, as a start works in what a stop left out, and returns the error
 // of doing so. Holds do not nest. Only tests hold; the fleet service never
 // does, and a store that is not held pays one atomic load per working-out.
+//
+// Call release only after every change made during the hold has been
+// answered: a change whose transaction saw the hold, and that commits after
+// release has read the devices, is left out of the working-in, and its
+// devices stay as they were until a later change of them or a start works
+// them out.
 func (s *Store) HoldWorkingOut() (release func(context.Context) error) {
 	s.held.Store(true)
 	return func(ctx context.Context) error {

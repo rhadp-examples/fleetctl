@@ -1,6 +1,9 @@
 package mcpserver
 
-import "net/http"
+import (
+	"net/http"
+	"slices"
+)
 
 // The arguments every list action takes, to page through what it lists.
 var (
@@ -21,6 +24,12 @@ var didArg = Arg{Name: "did", Kind: KindString, Required: true, Description: "Th
 // the list and show of device types, releases, fleets, devices, enrollment
 // tokens and enrollment requests.
 func readActions() []Action {
+	return slices.Concat(serviceReadActions(), deviceTypeReadActions(), releaseReadActions(),
+		fleetReadActions(), deviceReadActions(), enrollmentReadActions())
+}
+
+// serviceReadActions read the fleet service's own: its CA and its audit log.
+func serviceReadActions() []Action {
 	return []Action{
 		{
 			Name:        "ca_show",
@@ -40,6 +49,12 @@ func readActions() []Action {
 				limitArg, cursorArg,
 			},
 		},
+	}
+}
+
+// deviceTypeReadActions list and show device types.
+func deviceTypeReadActions() []Action {
+	return []Action{
 		{
 			Name:        "device_type_list",
 			Description: "List device types in the order of their names. Needs device_types:read.",
@@ -54,6 +69,12 @@ func readActions() []Action {
 			Path:        "/device-types/:name",
 			Args:        []Arg{nameArg("device type")},
 		},
+	}
+}
+
+// releaseReadActions list and show releases.
+func releaseReadActions() []Action {
+	return []Action{
 		{
 			Name:        "release_list",
 			Description: "List releases in the order of their names. Needs releases:read.",
@@ -71,6 +92,12 @@ func readActions() []Action {
 			Path:        "/releases/:name",
 			Args:        []Arg{nameArg("release")},
 		},
+	}
+}
+
+// fleetReadActions list and show fleets.
+func fleetReadActions() []Action {
+	return []Action{
 		{
 			Name:        "fleet_list",
 			Description: "List fleets in the order of their names. Needs fleets:read.",
@@ -85,6 +112,12 @@ func readActions() []Action {
 			Path:        "/fleets/:name",
 			Args:        []Arg{nameArg("fleet")},
 		},
+	}
+}
+
+// deviceReadActions list and show devices.
+func deviceReadActions() []Action {
+	return []Action{
 		{
 			Name:        "device_list",
 			Description: "List devices in the order of their DIDs; the filters given must all match. Needs devices:read.",
@@ -105,6 +138,12 @@ func readActions() []Action {
 			Path:        "/devices/:did",
 			Args:        []Arg{didArg},
 		},
+	}
+}
+
+// enrollmentReadActions list enrollment tokens and enrollment requests.
+func enrollmentReadActions() []Action {
+	return []Action{
 		{
 			Name:        "enrollment_token_list",
 			Description: "List enrollment tokens, newest first, without their plaintexts. Needs enrollments:read.",

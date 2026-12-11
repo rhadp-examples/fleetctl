@@ -61,6 +61,13 @@ that comes through the proxy.
   as `_`; they are an input of the check (`Config.Commands`,
   `fleetd.Options.Commands`), so that a test can register an action without
   adding a command to `fleetctl`.
+  The same check refuses an action that cannot be sent as it is described
+  (`checkSendable`): a method other than GET, POST, PUT, PATCH or DELETE, a
+  path segment no argument names, a path argument that is not a required
+  string, a GET argument a query cannot carry, a DELETE argument outside the
+  path, or a whole-body argument beside other body arguments.
+- An integer argument is a JSON number without a fraction, never a string;
+  `1e2` and `5.0` are taken as `100` and `5` and sent in that form.
 
 ## Consequences
 

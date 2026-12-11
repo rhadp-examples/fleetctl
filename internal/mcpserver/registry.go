@@ -13,9 +13,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -158,10 +162,12 @@ func FleetctlCommands() []string {
 }
 
 // checkActions reports an error naming every tool of actions that cannot be
-// offered: one whose name another action has too, or one whose name is not
-// among commands, the names of fleetctl's commands. A tool is the command of
+// offered: one whose name another action has too, one whose name is not
+// among commands, the names of fleetctl's commands, and one whose arguments
+// its REST request cannot carry (checkSendable). A tool is the command of
 // the same name for an agent, so one without a command, or two of one name,
-// would be a fleet service whose agents and operators disagree.
+// would be a fleet service whose agents and operators disagree; and a tool
+// whose arguments cannot all be sent would fail, or drop one, on a call.
 func checkActions(actions []Action, commands []string) error {
 	isCommand := map[string]bool{}
 	for _, name := range commands {
@@ -179,7 +185,69 @@ func checkActions(actions []Action, commands []string) error {
 		if !isCommand[a.Name] {
 			errs = append(errs, fmt.Errorf("tool %q, for %s %s, has no fleetctl command of its name", a.Name, a.Method, a.Path))
 		}
+		if err := a.checkSendable(); err != nil {
+			errs = append(errs, fmt.Errorf("tool %q, for %s %s: %w", a.Name, a.Method, a.Path, err))
+		}
 	}
+	return errors.Join(errs...)
+}
+
+// checkSendable reports an error when the action's REST request cannot carry
+// its arguments as request sends them: a segment ":name" of its path needs a
+// required string argument of that name; a GET carries its other arguments
+// in the query, which holds strings, integers and lists of strings alone; a
+// DELETE carries none but those of its path; a POST, PUT or PATCH carries
+// them in its JSON body, where an argument that is the whole body leaves no
+// room for another; and no other method is sent.
+func (a Action) checkSendable() error {
+	switch a.Method {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+	default:
+		return fmt.Errorf("the method %q is not one a tool sends: GET, POST, PUT, PATCH or DELETE", a.Method)
+	}
+	inPath := map[string]bool{}
+	for _, seg := range strings.Split(a.Path, "/") {
+		if name, ok := strings.CutPrefix(seg, ":"); ok {
+			inPath[name] = true
+		}
+	}
+	byName := map[string]Arg{}
+	for _, ar := range a.Args {
+		byName[ar.Name] = ar
+	}
+	var errs []error
+	for name := range inPath {
+		ar, ok := byName[name]
+		switch {
+		case !ok:
+			errs = append(errs, fmt.Errorf("no argument names the path segment :%s", name))
+		case !ar.Required || ar.Kind != KindString:
+			errs = append(errs, fmt.Errorf("the path argument %q must be a required string", name))
+		}
+	}
+	var inBody, wholeBody []string
+	for _, ar := range a.Args {
+		if inPath[ar.Name] {
+			continue
+		}
+		switch a.Method {
+		case http.MethodGet:
+			if ar.Kind != KindString && ar.Kind != KindInteger && ar.Kind != KindStringList {
+				errs = append(errs, fmt.Errorf("the argument %q cannot be a query parameter: only strings, integers and lists of strings can", ar.Name))
+			}
+		case http.MethodDelete:
+			errs = append(errs, fmt.Errorf("the argument %q is not in the path, and a DELETE sends nothing else", ar.Name))
+		default:
+			inBody = append(inBody, ar.Name)
+			if ar.Body {
+				wholeBody = append(wholeBody, ar.Name)
+			}
+		}
+	}
+	if len(wholeBody) > 0 && len(inBody) > 1 {
+		errs = append(errs, fmt.Errorf("the argument %q is the whole body, beside the arguments %q of the body", wholeBody[0], inBody))
+	}
+	sort.Slice(errs, func(i, j int) bool { return errs[i].Error() < errs[j].Error() })
 	return errors.Join(errs...)
 }
 
@@ -204,18 +272,6 @@ func (a Action) arguments() []Arg {
 		args = append(args, waitSecondsArg)
 	}
 	return args
-}
-
-// Tools returns the tools of the package's own actions, as tools/list answers
-// them, in the order of their names; the actions other parts of the fleet
-// service register come in addition.
-func Tools() []*mcp.Tool {
-	var tools []*mcp.Tool
-	for _, a := range actions() {
-		tools = append(tools, a.tool())
-	}
-	sort.Slice(tools, func(i, j int) bool { return tools[i].Name < tools[j].Name })
-	return tools
 }
 
 // tool is the action's tool: its name, its description with what the action
@@ -325,9 +381,10 @@ func (e *argumentError) Error() string { return e.message }
 
 // checkArguments decodes a call's arguments and checks them against the
 // action's: every argument is one the schema names, every required one is
-// there, and each has its type. It returns the arguments by name, or an
-// *argumentError naming the first argument that does not match. A missing
-// confirm is left to the confirm rule, which refuses it as such.
+// there, and each has its type. It returns the arguments by name, each
+// integer in its canonical form, or an *argumentError naming the first
+// argument that does not match. A missing confirm is left to the confirm
+// rule, which refuses it as such.
 func (a Action) checkArguments(raw json.RawMessage) (map[string]json.RawMessage, error) {
 	args := map[string]json.RawMessage{}
 	if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
@@ -359,9 +416,11 @@ func (a Action) checkArguments(raw json.RawMessage) (map[string]json.RawMessage,
 			}
 			continue
 		}
-		if err := ar.check(value); err != nil {
+		canonical, err := ar.check(value)
+		if err != nil {
 			return nil, err
 		}
+		args[ar.Name] = canonical
 	}
 	return args, nil
 }
@@ -389,62 +448,85 @@ func (a Action) unconfirmed(args map[string]json.RawMessage) string {
 	return fmt.Sprintf("deleting %s %q needs the argument %s set to true; nothing was deleted", a.Confirms, object, confirmName)
 }
 
-// check reports an *argumentError when value is not of the argument's type.
-func (ar Arg) check(value json.RawMessage) error {
+// check returns value, an integer in its canonical form, or an
+// *argumentError when value is not of the argument's type.
+func (ar Arg) check(value json.RawMessage) (json.RawMessage, error) {
 	switch ar.Kind {
 	case KindInteger:
-		var n json.Number
-		dec := json.NewDecoder(bytes.NewReader(value))
-		dec.UseNumber()
-		if dec.Decode(&n) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be an integer%s", ar.Name, ar.bounds())}
-		}
-		i, err := n.Int64()
-		if err != nil || (ar.Minimum != nil && i < *ar.Minimum) || (ar.Maximum != nil && i > *ar.Maximum) {
-			return &argumentError{fmt.Sprintf("argument %q must be an integer%s", ar.Name, ar.bounds())}
-		}
+		return ar.checkInteger(value)
 	case KindStringList:
-		var list []string
-		if !startsWith(value, '[') || json.Unmarshal(value, &list) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be an array of strings", ar.Name)}
+		var list []*string
+		if !startsWith(value, '[') || json.Unmarshal(value, &list) != nil || slices.Contains(list, nil) {
+			return nil, &argumentError{fmt.Sprintf("argument %q must be an array of strings", ar.Name)}
 		}
 	case KindBoolean:
 		var b bool
 		if isNull(value) || json.Unmarshal(value, &b) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be true or false", ar.Name)}
+			return nil, &argumentError{fmt.Sprintf("argument %q must be true or false", ar.Name)}
 		}
 	case KindNullableString:
 		var s *string
 		if !(startsWith(value, '"') || isNull(value)) || json.Unmarshal(value, &s) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be a string or null", ar.Name)}
+			return nil, &argumentError{fmt.Sprintf("argument %q must be a string or null", ar.Name)}
 		}
 	case KindStringMap:
-		var m map[string]string
-		if !startsWith(value, '{') || json.Unmarshal(value, &m) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be an object whose values are strings", ar.Name)}
+		var m map[string]*string
+		if !startsWith(value, '{') || json.Unmarshal(value, &m) != nil || slices.Contains(slices.Collect(maps.Values(m)), nil) {
+			return nil, &argumentError{fmt.Sprintf("argument %q must be an object whose values are strings", ar.Name)}
 		}
 	case KindNullableStringMap:
 		var m map[string]*string
 		if !startsWith(value, '{') || json.Unmarshal(value, &m) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be an object whose values are strings or null", ar.Name)}
+			return nil, &argumentError{fmt.Sprintf("argument %q must be an object whose values are strings or null", ar.Name)}
 		}
 	case KindObjectList:
 		var list []map[string]json.RawMessage
 		if !startsWith(value, '[') || json.Unmarshal(value, &list) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be an array of objects", ar.Name)}
+			return nil, &argumentError{fmt.Sprintf("argument %q must be an array of objects", ar.Name)}
 		}
 		for i, item := range list {
 			if item == nil {
-				return &argumentError{fmt.Sprintf("argument %q must be an array of objects: item %d is null", ar.Name, i)}
+				return nil, &argumentError{fmt.Sprintf("argument %q must be an array of objects: item %d is null", ar.Name, i)}
 			}
 		}
 	default:
 		var s string
 		if !startsWith(value, '"') || json.Unmarshal(value, &s) != nil {
-			return &argumentError{fmt.Sprintf("argument %q must be a string", ar.Name)}
+			return nil, &argumentError{fmt.Sprintf("argument %q must be a string", ar.Name)}
 		}
 	}
-	return nil
+	return value, nil
+}
+
+// checkInteger returns value, a JSON number whose value is an integer
+// within the argument's Minimum and Maximum, in its canonical form: 1e2 and
+// 100.0 are the integer 100, as JSON Schema counts them, and are sent as 100.
+// A string, such as "5", is not a number, and a fraction, an integer beyond
+// 64 bits or one outside the bounds is refused with an *argumentError.
+func (ar Arg) checkInteger(value json.RawMessage) (json.RawMessage, error) {
+	refused := &argumentError{fmt.Sprintf("argument %q must be an integer%s", ar.Name, ar.bounds())}
+	trimmed := bytes.TrimSpace(value)
+	if len(trimmed) == 0 || (trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9')) {
+		return nil, refused
+	}
+	var n json.Number
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if dec.Decode(&n) != nil {
+		return nil, refused
+	}
+	i, err := n.Int64()
+	if err != nil {
+		r, ok := new(big.Rat).SetString(n.String())
+		if !ok || !r.IsInt() || !r.Num().IsInt64() {
+			return nil, refused
+		}
+		i = r.Num().Int64()
+	}
+	if (ar.Minimum != nil && i < *ar.Minimum) || (ar.Maximum != nil && i > *ar.Maximum) {
+		return nil, refused
+	}
+	return json.RawMessage(strconv.FormatInt(i, 10)), nil
 }
 
 // bounds says, for the refusal of an integer argument, which values the

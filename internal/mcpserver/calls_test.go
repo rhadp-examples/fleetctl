@@ -64,6 +64,9 @@ func TestCallsWithArgumentsThatDoNotMatchTheSchemaAreRefused(t *testing.T) {
 		{"a string argument given a number", "device_type_show", map[string]any{"name": 7}, "name"},
 		{"an integer argument given a string", "fleet_list", map[string]any{"limit": "ten"}, "limit"},
 		{"an integer argument given a fraction", "audit_list", map[string]any{"limit": 1.5}, "limit"},
+		{"an integer argument given a numeric string", "audit_list", map[string]any{"limit": "5"}, "limit"},
+		{"an integer argument of a change given a numeric string", "enrollment_token_create", map[string]any{"count": "2"}, "count"},
+		{"an integer argument beyond 64 bits", "audit_list", map[string]any{"limit": json.RawMessage("1e30")}, "limit"},
 		{"a list argument given a string", "device_list", map[string]any{"label": "env=prod"}, "label"},
 		{"a string argument of a change given a number", "device_type_create", map[string]any{
 			"name": "demo-a", "os_image_repository": "quay.io/ns/os", "architecture": 7,
@@ -75,6 +78,10 @@ func TestCallsWithArgumentsThatDoNotMatchTheSchemaAreRefused(t *testing.T) {
 		{"an object argument with a value that is not a string", "enrollment_approve", map[string]any{
 			"did": did(1), "labels": map[string]any{"env": 7},
 		}, "labels"},
+		{"an object of strings with a null value", "enrollment_approve", map[string]any{
+			"did": did(1), "labels": map[string]any{"env": nil},
+		}, "labels"},
+		{"a list of strings with a null item", "device_list", map[string]any{"label": []any{"env=prod", nil}}, "label"},
 		{"a list of objects given an object", "release_create", map[string]any{
 			"name": "r1", "device_type": "demo-a", "os_image_digest": digest("a"), "apps": map[string]any{},
 		}, "apps"},
@@ -87,49 +94,6 @@ func TestCallsWithArgumentsThatDoNotMatchTheSchemaAreRefused(t *testing.T) {
 			}
 			if !strings.Contains(e.Error.Message, tt.argument) {
 				t.Errorf("message %q does not name the argument %s", e.Error.Message, tt.argument)
-			}
-		})
-	}
-}
-
-func TestAReadingToolReturnsWhatItsEndpointReturns(t *testing.T) {
-	svc := fleetdtest.Start(t)
-	if status, raw := svc.Do(t, http.MethodPost, "/api/v1/device-types", svc.AdminToken, map[string]any{
-		"name": "demo-a", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
-	}); status != http.StatusCreated {
-		t.Fatalf("create device type: status %d: %s", status, raw)
-	}
-	session := connect(t, svc, svc.AdminToken)
-
-	tests := []struct {
-		tool      string
-		arguments map[string]any
-		path      string
-	}{
-		{"device_type_show", map[string]any{"name": "demo-a"}, "/api/v1/device-types/demo-a"},
-		{"device_type_list", map[string]any{"limit": 1}, "/api/v1/device-types?limit=1"},
-		{"device_list", map[string]any{"label": []string{"env=prod"}}, "/api/v1/devices?label=env%3Dprod"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.tool, func(t *testing.T) {
-			status, want := svc.Do(t, http.MethodGet, tt.path, svc.AdminToken, nil)
-			if status != http.StatusOK {
-				t.Fatalf("GET %s: status %d: %s", tt.path, status, want)
-			}
-			res := callTool(t, session, tt.tool, tt.arguments)
-			text := resultText(t, res)
-			if res.IsError {
-				t.Fatalf("result is a tool error: %s", text)
-			}
-			if !jsonEqual(t, []byte(text), want) {
-				t.Errorf("text = %s, want %s", text, want)
-			}
-			structured, err := json.Marshal(res.StructuredContent)
-			if err != nil {
-				t.Fatalf("marshal structured content: %v", err)
-			}
-			if !jsonEqual(t, structured, want) {
-				t.Errorf("structured content = %s, want %s", structured, want)
 			}
 		})
 	}
@@ -239,7 +203,7 @@ func resultJSON(t *testing.T, res *mcp.CallToolResult) []byte {
 		t.Fatalf("marshal structured content: %v", err)
 	}
 	if !jsonEqual(t, []byte(text), structured) {
-		t.Errorf("structured content %s is not the text %s", structured, text)
+		t.Fatalf("structured content %s is not the text %s", structured, text)
 	}
 	return []byte(text)
 }

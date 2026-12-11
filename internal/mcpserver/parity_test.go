@@ -5,10 +5,12 @@ import (
 	"net/http"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 	"github.com/txsvc/fleetctl/internal/cli"
 	"github.com/txsvc/fleetctl/internal/enrollment"
@@ -32,44 +34,36 @@ type toolJSON struct {
 	} `json:"annotations"`
 }
 
-// registeredTools returns every tool the MCP server offers, as a client sees
-// it, by name.
-func registeredTools(t *testing.T) map[string]toolJSON {
+// toolsOf returns every tool tools/list offers over session, as a client
+// sees it, by name, and fails the test when a name comes twice.
+func toolsOf(t *testing.T, session *mcp.ClientSession) map[string]toolJSON {
 	t.Helper()
 	tools := map[string]toolJSON{}
-	for _, tool := range mcpserver.Tools() {
+	for _, tool := range listTools(t, session) {
 		raw, err := json.Marshal(tool)
 		if err != nil {
 			t.Fatalf("marshal tool %s: %v", tool.Name, err)
 		}
 		var tj toolJSON
-		if err := json.Unmarshal(raw, &tj); err != nil {
-			t.Fatalf("decode tool %s: %v", tool.Name, err)
+		fleetdtest.Decode(t, raw, &tj)
+		if _, twice := tools[tj.Name]; twice {
+			t.Errorf("tools/list offers %s twice", tj.Name)
 		}
 		tools[tj.Name] = tj
-	}
-	if len(tools) == 0 {
-		t.Fatal("the MCP server offers no tools")
 	}
 	return tools
 }
 
-// commandMethods returns the HTTP method of the REST action of every fleetctl
-// command that sends one, by the name its tool has: the command's words
-// below the root joined with underscores, a hyphen becoming an underscore.
-func commandMethods() map[string]string {
-	methods := map[string]string{}
-	var walk func(cmd *cobra.Command, words []string)
-	walk = func(cmd *cobra.Command, words []string) {
-		if method := cmd.Annotations["method"]; method != "" && !cmd.HasSubCommands() {
-			methods[strings.ReplaceAll(strings.Join(words, "_"), "-", "_")] = method
-		}
-		for _, sub := range cmd.Commands() {
-			walk(sub, append(append([]string(nil), words...), sub.Name()))
-		}
+// registeredTools returns every tool the MCP server of a started fleet
+// service offers, as tools/list sends it to a client, by name.
+func registeredTools(t *testing.T) map[string]toolJSON {
+	t.Helper()
+	svc := fleetdtest.Start(t)
+	tools := toolsOf(t, connect(t, svc, svc.AdminToken))
+	if len(tools) == 0 {
+		t.Fatal("the MCP server offers no tools")
 	}
-	walk(cli.NewRoot(), nil)
-	return methods
+	return tools
 }
 
 func TestEveryToolSchemaIsAClosedObjectOfTypedDescribedArguments(t *testing.T) {
@@ -125,7 +119,9 @@ func TestToolsRequireTheirArguments(t *testing.T) {
 		{"fleet_delete", []string{"confirm", "name"}},
 		{"device_delete", []string{"confirm", "did"}},
 	}
+	inTable := map[string]bool{}
 	for _, tt := range tests {
+		inTable[tt.tool] = true
 		t.Run(tt.tool, func(t *testing.T) {
 			tool, ok := tools[tt.tool]
 			if !ok {
@@ -139,18 +135,39 @@ func TestToolsRequireTheirArguments(t *testing.T) {
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("required = %v, want %v", got, tt.want)
 			}
+			if slices.Contains(tt.want, "confirm") {
+				if prop := tool.InputSchema.Properties["confirm"]; prop == nil || prop["type"] != "boolean" {
+					t.Errorf("confirm = %v, want a boolean argument", prop)
+				}
+			}
 		})
+	}
+
+	// Every tool that deletes an object is a row above, which requires
+	// confirm, and there are four of them.
+	deletes := 0
+	for name := range tools {
+		if strings.HasSuffix(name, "_delete") {
+			deletes++
+			if !inTable[name] {
+				t.Errorf("tool %s deletes an object and is not in the table, which requires confirm of each", name)
+			}
+		}
+	}
+	if deletes != 4 {
+		t.Errorf("%d tools delete an object, want 4", deletes)
 	}
 }
 
 func TestEveryToolSaysByItsAnnotationsAndDescriptionWhatItsActionDoes(t *testing.T) {
-	methods := commandMethods()
+	commands := fleetctlCommands()
 	for name, tool := range registeredTools(t) {
 		t.Run(name, func(t *testing.T) {
-			method, ok := methods[name]
+			command, ok := commands[name]
 			if !ok {
 				t.Fatalf("no fleetctl command for tool %s", name)
 			}
+			method := command.Method
 			a := tool.Annotations
 			if a == nil {
 				t.Fatal("tool has no annotations")
@@ -179,31 +196,6 @@ func TestEveryToolSaysByItsAnnotationsAndDescriptionWhatItsActionDoes(t *testing
 				t.Errorf("unexpected method %s", method)
 			}
 		})
-	}
-}
-
-func TestEveryToolThatDeletesAnObjectRequiresConfirm(t *testing.T) {
-	deletes := 0
-	for name, tool := range registeredTools(t) {
-		if !strings.HasSuffix(name, "_delete") {
-			continue
-		}
-		deletes++
-		t.Run(name, func(t *testing.T) {
-			if prop := tool.InputSchema.Properties["confirm"]; prop == nil || prop["type"] != "boolean" {
-				t.Errorf("confirm = %v, want a boolean argument", prop)
-			}
-			found := false
-			for _, arg := range tool.InputSchema.Required {
-				found = found || arg == "confirm"
-			}
-			if !found {
-				t.Errorf("required = %v, want it to hold confirm", tool.InputSchema.Required)
-			}
-		})
-	}
-	if deletes != 4 {
-		t.Errorf("%d tools delete an object, want 4", deletes)
 	}
 }
 
@@ -246,15 +238,12 @@ func TestEveryFleetctlCommandHasExactlyOneToolOfItsNameAndNoToolIsWithoutOne(t *
 	if len(commands) == 0 {
 		t.Fatal("fleetctl has no commands of its own")
 	}
-	tools := map[string]int{}
-	for _, tool := range mcpserver.Tools() {
-		tools[tool.Name]++
-	}
+	tools := registeredTools(t)
 	routes := mcpserver.Routes()
 
 	for name := range commands {
-		if tools[name] != 1 {
-			t.Errorf("the fleetctl command of tool name %s has %d tools of that name, want 1", name, tools[name])
+		if _, ok := tools[name]; !ok {
+			t.Errorf("the fleetctl command of tool name %s has no tool of that name", name)
 		}
 	}
 	for name := range tools {
@@ -341,8 +330,8 @@ type parityFleet struct {
 }
 
 // seedParityFleet starts the fleet service and seeds it: the device type
-// demo-a, its releases r1 and r2, the fleet prod, the devices 1 and 2,
-// two unused enrollment tokens, and enrollment requests in every state:
+// demo-a, its releases r1 and r2, the fleet prod, the devices 1, labelled
+// env=prod and so a member of prod, and 2, two unused enrollment tokens, and enrollment requests in every state:
 // Approved for devices 1 and 2, Pending for 3 to 6, and Rejected for 7 and
 // 8.
 func seedParityFleet(t *testing.T) parityFleet {
@@ -356,6 +345,7 @@ func seedParityFleet(t *testing.T) parityFleet {
 	}, http.StatusCreated)
 	enrollDevice(t, svc, did(1), "demo-a")
 	enrollDevice(t, svc, did(2), "demo-a")
+	mustDo(t, svc, http.MethodPatch, "/api/v1/devices/"+did(1)+"/labels", map[string]any{"env": "prod"}, http.StatusOK)
 	for n := 3; n <= 8; n++ {
 		svc.RequestEnrollment(t, did(n), "demo-a")
 	}
@@ -378,9 +368,27 @@ func seedParityFleet(t *testing.T) parityFleet {
 	}
 }
 
-func TestEveryToolReturnsWhatItsEndpointReturnsToTheSameCaller(t *testing.T) {
-	f := seedParityFleet(t)
-	session := connect(t, f.svc, f.token)
+// parityRow is one row of the parity table: a call of a tool and the REST
+// request it stands for, then a call the endpoint refuses and its REST
+// request. A row whose tool creates, changes the state of or deletes an
+// object acts on one object through the tool and on another of the same kind
+// through REST; names are the two, which compare as one.
+type parityRow struct {
+	tool        string
+	arguments   map[string]any
+	rest        restRequest
+	names       []string
+	refused     map[string]any
+	refusedREST restRequest
+	// whileRefused, when set, makes the fleet service refuse the call for a
+	// reason other than its arguments.
+	whileRefused func(t *testing.T)
+}
+
+// parityRows are the rows of the parity table on the fleet f, one for each
+// tool, in the order they run: the reads, the changes, then the deletes of
+// what the changes created.
+func parityRows(f parityFleet) []parityRow {
 	get := func(path string) restRequest { return restRequest{http.MethodGet, "/api/v1" + path, nil} }
 	post := func(path string, body any) restRequest { return restRequest{http.MethodPost, "/api/v1" + path, body} }
 	patch := func(path string, body any) restRequest { return restRequest{http.MethodPatch, "/api/v1" + path, body} }
@@ -396,30 +404,15 @@ func TestEveryToolReturnsWhatItsEndpointReturnsToTheSameCaller(t *testing.T) {
 		return map[string]any{"name": name, "device_type": "demo-a", "selector": map[string]any{"fleet": name}}
 	}
 
-	// Each row calls the tool and sends the REST request it stands for, then
-	// does the same with arguments the endpoint refuses. A row whose tool
-	// creates, changes the state of or deletes an object acts on one object
-	// through the tool and on another of the same kind through REST; names
-	// are the two, which compare as one.
-	tests := []struct {
-		tool        string
-		arguments   map[string]any
-		rest        restRequest
-		names       []string
-		refused     map[string]any
-		refusedREST restRequest
-		// whileRefused, when set, makes the fleet service refuse the call
-		// for a reason other than its arguments.
-		whileRefused func(t *testing.T)
-	}{
+	return []parityRow{
 		{tool: "ca_show", arguments: map[string]any{}, rest: get("/ca"),
 			refused: map[string]any{}, refusedREST: get("/ca"),
 			whileRefused: func(t *testing.T) {
 				t.Setenv(enrollment.CACertFileEnv, filepath.Join(t.TempDir(), "missing.crt"))
 			}},
-		{tool: "audit_list", arguments: map[string]any{"limit": 5}, rest: get("/audit?limit=5"),
+		{tool: "audit_list", arguments: map[string]any{"limit": json.RawMessage("1e1")}, rest: get("/audit?limit=10"),
 			refused: map[string]any{"since": "yesterday"}, refusedREST: get("/audit?since=yesterday")},
-		{tool: "device_type_list", arguments: map[string]any{}, rest: get("/device-types"),
+		{tool: "device_type_list", arguments: map[string]any{"limit": 1}, rest: get("/device-types?limit=1"),
 			refused: map[string]any{"cursor": "nope"}, refusedREST: get("/device-types?cursor=nope")},
 		{tool: "device_type_show", arguments: map[string]any{"name": "demo-a"}, rest: get("/device-types/demo-a"),
 			refused: map[string]any{"name": "nope"}, refusedREST: get("/device-types/nope")},
@@ -431,7 +424,8 @@ func TestEveryToolReturnsWhatItsEndpointReturnsToTheSameCaller(t *testing.T) {
 			refused: map[string]any{"cursor": "nope"}, refusedREST: get("/fleets?cursor=nope")},
 		{tool: "fleet_show", arguments: map[string]any{"name": "prod"}, rest: get("/fleets/prod"),
 			refused: map[string]any{"name": "nope"}, refusedREST: get("/fleets/nope")},
-		{tool: "device_list", arguments: map[string]any{"type": "demo-a"}, rest: get("/devices?type=demo-a"),
+		{tool: "device_list", arguments: map[string]any{"type": "demo-a", "label": []string{"env=prod"}},
+			rest:    get("/devices?type=demo-a&label=env%3Dprod"),
 			refused: map[string]any{"label": []string{"nope"}}, refusedREST: get("/devices?label=nope")},
 		{tool: "device_show", arguments: map[string]any{"did": did(1)}, rest: get("/devices/" + did(1)),
 			refused: map[string]any{"did": did(99)}, refusedREST: get("/devices/" + did(99))},
@@ -463,7 +457,7 @@ func TestEveryToolReturnsWhatItsEndpointReturnsToTheSameCaller(t *testing.T) {
 			refused: map[string]any{"did": did(99), "release": "r2"}, refusedREST: put("/devices/"+did(99)+"/override", map[string]any{"release": "r2"})},
 		{tool: "device_override_clear", arguments: map[string]any{"did": did(1)}, rest: del("/devices/" + did(1) + "/override"),
 			refused: map[string]any{"did": did(99)}, refusedREST: del("/devices/" + did(99) + "/override")},
-		{tool: "enrollment_token_create", arguments: map[string]any{"count": 1, "ttl": "1h"},
+		{tool: "enrollment_token_create", arguments: map[string]any{"count": json.RawMessage("1.0"), "ttl": "1h"},
 			rest:    post("/enrollment-tokens", map[string]any{"count": 1, "ttl": "1h"}),
 			refused: map[string]any{"ttl": "soon"}, refusedREST: post("/enrollment-tokens", map[string]any{"ttl": "soon"})},
 		{tool: "enrollment_token_revoke", arguments: map[string]any{"id": f.tokens[0]}, rest: del("/enrollment-tokens/" + f.tokens[1]),
@@ -488,36 +482,53 @@ func TestEveryToolReturnsWhatItsEndpointReturnsToTheSameCaller(t *testing.T) {
 		{tool: "device_delete", arguments: map[string]any{"did": did(3), "confirm": true}, rest: del("/devices/" + did(4)),
 			refused: map[string]any{"did": did(99), "confirm": true}, refusedREST: del("/devices/" + did(99))},
 	}
+}
+
+func TestEveryToolReturnsWhatItsEndpointReturnsToTheSameCaller(t *testing.T) {
+	f := seedParityFleet(t)
+	session := connect(t, f.svc, f.token)
 
 	var covered []string
-	for _, tt := range tests {
-		covered = append(covered, tt.tool)
-		t.Run(tt.tool, func(t *testing.T) {
-			got := resultJSON(t, callTool(t, session, tt.tool, tt.arguments))
-			status, want := f.svc.Do(t, tt.rest.method, tt.rest.path, f.token, tt.rest.body)
-			if status/100 != 2 {
-				t.Fatalf("%s %s: status %d: %s", tt.rest.method, tt.rest.path, status, want)
-			}
-			if g, w := normalised(t, got, tt.names...), normalised(t, want, tt.names...); g != w {
-				t.Errorf("tool result\n%s\nwant what %s %s answers\n%s", g, tt.rest.method, tt.rest.path, w)
-			}
-
-			if tt.whileRefused != nil {
-				tt.whileRefused(t)
-			}
-			res := callTool(t, session, tt.tool, tt.refused)
-			status, raw := f.svc.Do(t, tt.refusedREST.method, tt.refusedREST.path, f.token, tt.refusedREST.body)
-			if status < 400 {
-				t.Fatalf("%s %s: status %d, want a refusal: %s", tt.refusedREST.method, tt.refusedREST.path, status, raw)
-			}
-			e, w := toolError(t, res), fleetdtest.DecodeError(t, raw)
-			if e.Error.Code != status || e.Error != w.Error {
-				t.Errorf("tool error %+v, want the REST API's %d %+v", e.Error, status, w.Error)
-			}
-		})
+	for _, row := range parityRows(f) {
+		covered = append(covered, row.tool)
+		t.Run(row.tool, func(t *testing.T) { checkParity(t, f, session, row) })
 	}
 	sort.Strings(covered)
 	if !reflect.DeepEqual(covered, everyTool) {
 		t.Errorf("the table covers %v, want every tool %v", covered, everyTool)
+	}
+}
+
+// checkParity calls the tool of row over session and sends its REST request
+// with f's token, and fails the test unless the tool returns what REST
+// answers, exactly for a read; then it does the same with the call the endpoint refuses, and
+// fails the test unless the tool error is the REST API's refusal.
+func checkParity(t *testing.T, f parityFleet, session *mcp.ClientSession, row parityRow) {
+	t.Helper()
+	got := resultJSON(t, callTool(t, session, row.tool, row.arguments))
+	status, want := f.svc.Do(t, row.rest.method, row.rest.path, f.token, row.rest.body)
+	if status/100 != 2 {
+		t.Fatalf("%s %s: status %d: %s", row.rest.method, row.rest.path, status, want)
+	}
+	if g, w := normalised(t, got, row.names...), normalised(t, want, row.names...); g != w {
+		t.Errorf("tool result\n%s\nwant what %s %s answers\n%s", g, row.rest.method, row.rest.path, w)
+	}
+	// A read reads the same objects through the tool and through REST, so
+	// even the values that differ by call are the same.
+	if row.rest.method == http.MethodGet && !jsonEqual(t, got, want) {
+		t.Errorf("tool result %s, want exactly what %s answers, %s", got, row.rest.path, want)
+	}
+
+	if row.whileRefused != nil {
+		row.whileRefused(t)
+	}
+	res := callTool(t, session, row.tool, row.refused)
+	status, raw := f.svc.Do(t, row.refusedREST.method, row.refusedREST.path, f.token, row.refusedREST.body)
+	if status < 400 {
+		t.Fatalf("%s %s: status %d, want a refusal: %s", row.refusedREST.method, row.refusedREST.path, status, raw)
+	}
+	e, w := toolError(t, res), fleetdtest.DecodeError(t, raw)
+	if e.Error.Code != status || e.Error != w.Error {
+		t.Errorf("tool error %+v, want the REST API's %d %+v", e.Error, status, w.Error)
 	}
 }

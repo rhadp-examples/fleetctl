@@ -1183,8 +1183,8 @@ paths:
         tools/call). A tool sends its action's REST request to the fleet
         service's own handlers with the caller's credential; its result and
         its refusals are in the JSON-RPC answer (docs/mcp.md). The credential
-        is checked before the message is read. Any other method is answered
-        405.
+        is checked before the message is read; with a valid credential, any
+        other method is answered 405.
       operationId: mcp
       requestBody:
         required: true
