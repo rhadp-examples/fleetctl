@@ -1,6 +1,7 @@
 // Package devkit is what the devkit command does: it builds the device image
 // from the manifest and the units under device/, with Podman and the image
-// builder as the only tools.
+// builder as the only tools, and starts devices from that image in QEMU on
+// the machine it runs on.
 package devkit
 
 import (

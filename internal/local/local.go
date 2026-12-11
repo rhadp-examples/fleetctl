@@ -290,7 +290,7 @@ func (o Options) removeDatabase() {
 // ensureCerts loads the CA and the server certificate from the state
 // directory, creating the CA when there is none and issuing the server
 // certificate when there is none, it is about to expire, or it misses a name
-// or an address the machine now has.
+// or an address the machine now has, or the address QEMU devices call.
 func (o Options) ensureCerts(now time.Time) (*pki.KeyPair, error) {
 	caCert, caKey := o.path(CACertFile), o.path(CAKeyFile)
 	var ca *pki.KeyPair
@@ -316,6 +316,9 @@ func (o Options) ensureCerts(now time.Time) (*pki.KeyPair, error) {
 	}
 
 	names, ips := machineAddresses()
+	if !slices.ContainsFunc(ips, qemuHostAddress.Equal) {
+		ips = append(ips, qemuHostAddress)
+	}
 	srvCert, srvKey := o.path(ServerCertFile), o.path(ServerKeyFile)
 	if exists(srvCert) && exists(srvKey) {
 		if cur, err := pki.Load(srvCert, srvKey); err == nil && issuedBy(cur, ca, now) && covers(cur, names, ips) {
@@ -586,3 +589,10 @@ func exists(path string) bool {
 // machineAddresses is where the server certificate's names and addresses
 // come from.
 var machineAddresses = pki.MachineAddresses
+
+// qemuHostAddress is the address under which a device in QEMU, on QEMU's user
+// networking, reaches the machine that runs it. No interface of the machine
+// has it, so the server certificate names it beside the machine's own
+// addresses: a device trusts only a certificate that names the address it
+// called.
+var qemuHostAddress = net.IPv4(10, 0, 2, 2).To4()

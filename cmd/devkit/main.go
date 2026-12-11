@@ -3,6 +3,7 @@
 //
 //	devkit image --device-type <type>
 //	devkit device-images --device-type <type> --version <version> --namespace <namespace> [--registry <registry>]
+//	devkit vm up --count <n> --device-type <type> [--state-dir <dir>] [--vm-dir <dir>] [--tls-port <port>]
 //
 // It exits 2 for a mistake in how it was called, 1 for a failure and 0
 // otherwise, and names a refusal or a failure in one line on stderr,
@@ -26,6 +27,8 @@ commands:
   image --device-type <type>   build the device image images/<type>-<arch>.qcow2
   device-images --device-type <type> --version <version> --namespace <namespace> [--registry <registry>]
                                build and push the images a release names, and print them as JSON
+  vm up --count <n> --device-type <type> [--state-dir <dir>] [--vm-dir <dir>] [--tls-port <port>]
+                               start n devices in QEMU from the image of the device type, against the local fleet service
 `
 
 func main() {
@@ -43,6 +46,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return image(args[1:], stdout, stderr)
 	case "device-images":
 		return deviceImages(args[1:], stdout, stderr)
+	case "vm":
+		return vm(args[1:], stdout, stderr)
 	case "-h", "-help", "--help", "help":
 		fmt.Fprint(stderr, usage)
 		return 0
@@ -93,6 +98,44 @@ func deviceImages(args []string, stdout, stderr io.Writer) int {
 	enc := json.NewEncoder(stdout)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(images); err != nil {
+		return fail(stderr, err)
+	}
+	return 0
+}
+
+// vm runs the command of the devices in QEMU that args name.
+func vm(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stderr, usage)
+		return devkit.ExitUsage
+	}
+	switch args[0] {
+	case "up":
+		return vmUp(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "devkit: unknown command %q\n\n%s", "vm "+args[0], usage)
+		return devkit.ExitUsage
+	}
+}
+
+// vmUp starts devices in QEMU from the image of a device type, each with
+// what it needs to find the local fleet service at its first boot.
+func vmUp(args []string, _, stderr io.Writer) int {
+	fs := flag.NewFlagSet("vm up", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	opts := devkit.VMUpOptions{Stderr: stderr}
+	// The count is taken as it was written, so that one that is no number
+	// is refused as a count and not as a flag.
+	fs.StringVar(&opts.Count, "count", "", "the number of devices to start, 1 to 8")
+	fs.StringVar(&opts.DeviceType, "device-type", "", "the device type whose image the devices boot, a name of the catalog")
+	fs.StringVar(&opts.StateDir, "state-dir", devkit.DefaultStateDir, "the state directory of the local fleet service")
+	fs.StringVar(&opts.VMDir, "vm-dir", devkit.DefaultVMDir, "the directory the devices' files are made in")
+	fs.IntVar(&opts.TLSPort, "tls-port", devkit.DefaultTLSPort, "the port of the local fleet service's TLS proxy")
+	if code, ok := parse(fs, args, stderr); !ok {
+		return code
+	}
+
+	if err := devkit.VMUp(opts); err != nil {
 		return fail(stderr, err)
 	}
 	return 0

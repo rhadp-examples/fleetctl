@@ -83,6 +83,21 @@ device-images: ## Build and push the OS image of DEVICE_TYPE and ticker's (DEVIC
 	@go build -o bin/devkit ./cmd/devkit >&2
 	@bin/devkit device-images --device-type "$(DEVICE_TYPE)" --version "$(VERSION)" --namespace "$(NAMESPACE)" --registry "$(REGISTRY)"
 
+# Devices on this machine: `make vm-up N=<count> DEVICE_TYPE=<type>` starts
+# up to 8 devices in QEMU from the image `make image` built for that device
+# type, against the fleet service `make cloud-up` started in STATE_DIR. Each
+# device has its files under .vms/<index>/, the index counting from 1: its own
+# copy of the image, its serial log, and the fleet service's URL, its CA
+# certificate and a one-time enrollment token, which the built fleetctl
+# creates with the caller's credential (FLEETCTL_API_KEY or fleetctl's
+# configuration), which needs enrollments:write. devkit finds that fleetctl
+# on PATH.
+.PHONY: vm-up
+vm-up: ## Start N devices of DEVICE_TYPE in QEMU against the local fleet service (N=... DEVICE_TYPE=... required)
+	@go build -o bin/devkit ./cmd/devkit >&2
+	@go build -ldflags "$(FLEETCTL_LDFLAGS)" -o bin/fleetctl ./cmd/fleetctl >&2
+	@PATH="$(CURDIR)/bin:$$PATH" bin/devkit vm up --count "$(N)" --device-type "$(DEVICE_TYPE)" --state-dir $(STATE_DIR)
+
 # The checks that build a device image and boot devices from it in QEMU: they
 # need rootful Podman, QEMU and tens of minutes. `make check` skips them.
 .PHONY: e2e-device

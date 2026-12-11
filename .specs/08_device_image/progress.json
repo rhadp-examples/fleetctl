@@ -3,7 +3,7 @@
   "spec_id": "08",
   "spec_name": "device_image",
   "schema_version": 3,
-  "updated_at": "2026-12-11T20:30:47Z",
+  "updated_at": "2026-12-11T20:43:03Z",
   "tasks": [
     {
       "id": 1,
@@ -341,7 +341,172 @@
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-6.1",
+          "tests": [
+            {
+              "test": "./internal/local:TestUpIssuesTheServerCertificateForTheAddressQEMUDevicesCall",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.2",
+          "tests": [
+            {
+              "test": "./internal/local:TestUpReissuesAServerCertificateThatDoesNotNameTheAddressQEMUDevicesCall",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.3",
+          "no_red": "written and seen failing with the target in task 1 (step 1.7), commit db5c121",
+          "tests": [
+            {
+              "test": "./test/check:TestDeviceChecksRunOnlyWhenAskedForWithADeviceType",
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMUpStartsEachDeviceWithItsOwnDiskLogPortAndSeed",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestAirArgumentsShareTheSeedAsTheOperatingSystemCan",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestMakeVMUpRunsDevkitWithTheCountAndTheDeviceType",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMUpGivesEightDevicesDifferentDisksLogsPortsAndTokens",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.3",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMUpRefusesACountThatIsNotOneToEight",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.4",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMUpRefusesWithoutQEMUAnImageAFleetServiceOrWithDevices",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.5",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMUpPassesOnTheRefusalOfACredentialWithoutEnrollmentsWrite",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.6",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestVMUpUndoesTheRunWhenADeviceEndsAtOnce",
+              "failed": {
+                "at": "2026-12-11T20:36:39Z",
+                "tree": "e02c92ad4cd1721e42820535cd6dbd69853ed8b6"
+              },
+              "passed": {
+                "at": "2026-12-11T20:42:38Z",
+                "tree": "bec3a49eaf836c7d953ae0d122d1a899f4b4b50b"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,

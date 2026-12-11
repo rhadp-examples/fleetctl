@@ -12,8 +12,9 @@ import (
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
-// devkitBin is the binary TestMain builds once for every test.
-var devkitBin string
+// devkitBin is the binary TestMain builds once for every test, and
+// fleetctlDir the directory that holds the fleetctl it builds.
+var devkitBin, fleetctlDir string
 
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "devkit-test-")
@@ -22,6 +23,12 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	devkitBin, err = testutil.Build(dir, "devkit", testutil.DevkitPackage, "")
+	if err == nil {
+		// fleetctl gets a directory of its own, which the tests that start
+		// devices put on PATH without devkit beside it.
+		fleetctlDir = filepath.Join(dir, "fleetctl")
+		_, err = testutil.Build(fleetctlDir, "fleetctl", testutil.FleetctlPackage, testutil.FleetctlLDFlags)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.RemoveAll(dir)

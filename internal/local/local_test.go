@@ -16,11 +16,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/txsvc/fleetctl/internal/pki"
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
@@ -305,6 +307,120 @@ func TestUpSecondRunReusesTheFirstStart(t *testing.T) {
 	client := httpsClient(t, ep.CAFile)
 	if code := get(t, client, ep.EndpointURL+"/api/v1/users", strings.TrimSpace(string(tokenAfter))); code != http.StatusOK {
 		t.Errorf("GET /api/v1/users with the first run's admin token = %d, want 200", code)
+	}
+}
+
+// qemuHost is the address under which a device in QEMU reaches the machine
+// that runs it.
+var qemuHost = net.ParseIP("10.0.2.2")
+
+// loadCert reads the one certificate of a PEM file.
+func loadCert(t *testing.T, path string) *x509.Certificate {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read certificate: %v", err)
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		t.Fatalf("%s holds no PEM block", path)
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	return cert
+}
+
+// checkNamesQEMUHost asserts that the server certificate in stateDir names
+// the address QEMU devices call and is valid for it under the CA there.
+func checkNamesQEMUHost(t *testing.T, stateDir string) {
+	t.Helper()
+	server := loadCert(t, filepath.Join(stateDir, ServerCertFile))
+	if !slices.ContainsFunc(server.IPAddresses, qemuHost.Equal) {
+		t.Errorf("server certificate IPs = %v, want %v among them", server.IPAddresses, qemuHost)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(loadCert(t, filepath.Join(stateDir, CACertFile)))
+	if _, err := server.Verify(x509.VerifyOptions{Roots: roots, DNSName: qemuHost.String()}); err != nil {
+		t.Errorf("the server certificate does not verify under ca.crt for %v: %v", qemuHost, err)
+	}
+}
+
+func TestUpIssuesTheServerCertificateForTheAddressQEMUDevicesCall(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	plain, tlsPort := freePort(t), freePort(t)
+
+	if _, stderr, exit := localUp(t, fleetdEnv("ADMIN_EMAIL="+testAdminEmail), stateDir, plain, tlsPort); exit != 0 {
+		t.Fatalf("fleetd local up exit = %d, want 0; stderr: %s", exit, stderr)
+	}
+	checkNamesQEMUHost(t, stateDir)
+
+	// It still names what it named before: the machine's own name and
+	// loopback address.
+	server := loadCert(t, filepath.Join(stateDir, ServerCertFile))
+	if !slices.Contains(server.DNSNames, "localhost") {
+		t.Errorf("server certificate names = %v, want localhost among them", server.DNSNames)
+	}
+	if own := net.ParseIP("127.0.0.1"); !slices.ContainsFunc(server.IPAddresses, own.Equal) {
+		t.Errorf("server certificate IPs = %v, want %v among them", server.IPAddresses, own)
+	}
+}
+
+func TestUpReissuesAServerCertificateThatDoesNotNameTheAddressQEMUDevicesCall(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	plain, tlsPort := freePort(t), freePort(t)
+
+	// A state directory as an earlier fleetd left it: its CA, and a server
+	// certificate for everything the machine has, which 10.0.2.2 is not.
+	now := time.Now()
+	ca, err := pki.NewCA(now)
+	if err != nil {
+		t.Fatalf("NewCA: %v", err)
+	}
+	caFile, serverFile := filepath.Join(stateDir, CACertFile), filepath.Join(stateDir, ServerCertFile)
+	if err := ca.Write(caFile, filepath.Join(stateDir, CAKeyFile)); err != nil {
+		t.Fatalf("write CA: %v", err)
+	}
+	names, ips := pki.MachineAddresses()
+	if slices.ContainsFunc(ips, qemuHost.Equal) {
+		t.Skipf("the machine itself has the address %v", qemuHost)
+	}
+	old, err := pki.NewServerCert(ca, now, names, ips)
+	if err != nil {
+		t.Fatalf("NewServerCert: %v", err)
+	}
+	if err := old.Write(serverFile, filepath.Join(stateDir, ServerKeyFile)); err != nil {
+		t.Fatalf("write server certificate: %v", err)
+	}
+	caBefore, err := os.ReadFile(caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, stderr, exit := localUp(t, fleetdEnv("ADMIN_EMAIL="+testAdminEmail), stateDir, plain, tlsPort)
+	if exit != 0 {
+		t.Fatalf("fleetd local up exit = %d, want 0; stderr: %s", exit, stderr)
+	}
+
+	caAfter, err := os.ReadFile(caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(caBefore, caAfter) {
+		t.Errorf("the CA certificate changed")
+	}
+	if server := loadCert(t, serverFile); server.SerialNumber.Cmp(old.Cert.SerialNumber) == 0 {
+		t.Errorf("server.crt is the certificate that was there, which does not name %v", qemuHost)
+	}
+	checkNamesQEMUHost(t, stateDir)
+	// The proxy serves the new certificate.
+	ep := decodeEndpoint(t, stdout)
+	if code := get(t, httpsClient(t, ep.CAFile), ep.EndpointURL+"/readyz", ""); code != http.StatusOK {
+		t.Errorf("GET /readyz through the proxy = %d, want 200", code)
 	}
 }
 
