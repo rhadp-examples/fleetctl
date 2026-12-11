@@ -10,8 +10,9 @@ the CA's private key never enters the fleet service.
 ## Prerequisites
 
 - An OpenShift cluster with cert-manager (`cert-manager.io/v1`: `Issuer`,
-  `Certificate`, `CertificateRequest`) and a storage class that gives a
-  `ReadWriteOnce` volume.
+  `Certificate`, `CertificateRequest`), cert-manager's `openshift-routes`
+  controller, which gives the route its certificate, and a storage class that
+  gives a `ReadWriteOnce` volume.
 - `oc`, logged in to that cluster, and an existing namespace.
 - A container registry the cluster can pull from (`quay.io` by default), and
   `podman` (or another tool, `CONTAINER_TOOL`) logged in to it.
@@ -68,13 +69,12 @@ oc apply -k <copy of the overlay>
 | `Issuer` | `fleetd-selfsigned` | Self-signed issuer that signs the CA. |
 | `Certificate`, `Secret` | `fleetd-ca` | The CA: ECDSA P-256, valid for 10 years (`87600h`), renewed by cert-manager 60 days (`1440h`) before it expires. |
 | `Issuer` | `fleetd-ca` | CA issuer over `fleetd-ca`; signs the server certificate and the device certificates. |
-| `Certificate`, `Secret` | `fleetd-tls` | The server certificate for the route's host, a `kubernetes.io/tls` Secret whose `ca.crt` is the CA. |
 | `PersistentVolumeClaim` | `fleetd-data` | The database and the admin token's file of an unfinished first start, at `/var/lib/fleetd`. |
 | `Job` | `fleetd-bootstrap` | Runs `fleetd bootstrap` once (below). |
 | `Deployment` | `fleetd` | One pod running `fleetd serve` on plain HTTP, port 8080, strategy `Recreate`. |
 | `Service` | `fleetd` | `ClusterIP`, port 8080. |
-| `Route` | `fleetd` | Edge termination with no insecure policy; its certificate is the Secret `fleetd-tls` (`spec.tls.externalCertificate`). |
-| `ServiceAccount`, `Role`, `RoleBinding` | `fleetd`, `fleetd-bootstrap`, `fleetd-route-certificate` | The rights below. |
+| `Route` | `fleetd` | Edge termination with no insecure policy; its `cert-manager.io/issuer-name: fleetd-ca` annotation asks for its certificate (below). |
+| `ServiceAccount`, `Role`, `RoleBinding` | `fleetd`, `fleetd-bootstrap` | The rights below. |
 
 The fleet service's pod mounts the Secret `fleetd-admin-token` and the
 `ca.crt` key alone of `fleetd-ca` (as `FLEETD_CA_CERT_FILE`,
@@ -89,11 +89,22 @@ capability dropped, no privilege escalation, `seccompProfile: RuntimeDefault`,
 a read-only root filesystem with the volume as the only writable path
 (`TMPDIR` points at it), and requests and limits.
 
-The route reads its certificate from the Secret `fleetd-tls`, which
-cert-manager creates after the apply has begun. Not yet tried on a cluster:
-whether OpenShift refuses a route whose `externalCertificate` Secret does not
-exist yet. If it does, the first `oc apply -k` exits non-zero on the Route
-alone, and applying again once `fleetd-tls` exists creates it.
+The manifests hold no server certificate. The route's annotations ask
+cert-manager's `openshift-routes` controller for one: it has the issuer
+`fleetd-ca` sign a certificate for the route's host (ECDSA P-256, valid for
+90 days), writes the certificate and its key into the route's
+`spec.tls.certificate` and `spec.tls.key`, and renews them. For that it keeps
+a `Certificate` `fleetd-cert`, owned by the route, and the Secret
+`fleetd-tls`. The apply sets neither field of the route, so applying again
+leaves the certificate as it is. On a cluster without the controller the
+route is created and presents the router's default certificate, which
+`fleetctl` refuses under the fleet's CA.
+
+The route does not read the certificate from a Secret
+(`spec.tls.externalCertificate`): OpenShift refuses such a route while the
+Secret does not exist, and cert-manager creates it only after the apply has
+begun, so the first apply could fail on the route alone
+(`docs/adr/09-ask-cert-managers-route-controller-for-the-routes-certificate.md`).
 
 TLS ends at the route. From the route to the pod, inside the cluster, the
 request is plain HTTP; the pod's port is reached only through the Service and
@@ -105,7 +116,6 @@ the route (no `NodePort`, `LoadBalancer` or `hostPort`).
 |---|---|
 | `fleetd` (the fleet service) | `create`, `get` and `delete` on `certificaterequests.cert-manager.io`, and nothing else. |
 | `fleetd-bootstrap` (the Job) | `create` on `secrets`, and `get` on the Secret `fleetd-admin-token`. |
-| `router` of `openshift-ingress` | `get`, `list` and `watch` on the Secret `fleetd-tls`, which the route reads its certificate from. |
 
 The fleet service never holds the CA's private key.
 
@@ -148,7 +158,7 @@ While the token's file is on the volume, `fleetd serve` does not serve.
 
 ```sh
 oc get secret fleetd-admin-token -o jsonpath='{.data.admin-token}' | base64 -d > admin-token
-oc get secret fleetd-tls -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
+oc get secret fleetd-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
 fleetctl version --endpoint-url https://<route host> --api-key "$(cat admin-token)" --ca-file ca.crt
 fleetctl ca show --endpoint-url https://<route host> --api-key "$(cat admin-token)" --ca-file ca.crt
 ```

@@ -89,9 +89,18 @@ const (
 	adminTokenKey      = "admin-token"
 	caSecret           = "fleetd-ca"
 	caCertificateName  = "fleetd-ca"
-	serverSecret       = "fleetd-tls"
-	serverPodSelector  = "app.kubernetes.io/name=fleetd,app.kubernetes.io/component=server"
-	fleetdPodSelector  = "app.kubernetes.io/name=fleetd"
+	// serverSecret is where cert-manager's openshift-routes controller keeps
+	// the route's server certificate: the route's name and "-tls".
+	serverSecret = "fleetd-tls"
+	// issuerNameAnnotation and issuerKindAnnotation, on a Route, ask that
+	// controller for the route's certificate.
+	issuerNameAnnotation = "cert-manager.io/issuer-name"
+	issuerKindAnnotation = "cert-manager.io/issuer-kind"
+	// certificateNameAnnotation is on the CertificateRequests cert-manager
+	// makes for a Certificate, and names it.
+	certificateNameAnnotation = "cert-manager.io/certificate-name"
+	serverPodSelector         = "app.kubernetes.io/name=fleetd,app.kubernetes.io/component=server"
+	fleetdPodSelector         = "app.kubernetes.io/name=fleetd"
 )
 
 // renderValues are the values the offline checks fill the e2e overlay with.
@@ -182,24 +191,27 @@ func TestTheFleetServiceIsPublishedOnlyThroughItsServiceAndAnEdgeRoute(t *testin
 	forEachOverlay(t, func(t *testing.T, objs []object) {
 		assertPublishedOnlyThroughAnEdgeRoute(t, objs)
 
-		route := spec[routeSpec](t, one(t, objs, "Route"))
-		var serverCert *certificateSpec
+		// The route asks for its certificate, and the manifests hold none:
+		// the first apply depends on no Secret cert-manager has yet to make.
+		routeObj := one(t, objs, "Route")
+		route := spec[routeSpec](t, routeObj)
+		if route.Host == "" {
+			t.Error("the route names no host for its certificate")
+		}
+		if route.TLS.Certificate != "" || route.TLS.Key != "" {
+			t.Error("the manifests hold a certificate or key for the route")
+		}
+		if kind := routeObj.Metadata.Annotations[issuerKindAnnotation]; kind != "" && kind != "Issuer" {
+			t.Errorf("the route's certificate is asked of a %s, want an Issuer of the namespace", kind)
+		}
+		name := routeObj.Metadata.Annotations[issuerNameAnnotation]
+		if issuer := find(objs, "Issuer", name); issuer == nil || spec[issuerSpec](t, *issuer).CA == nil {
+			t.Errorf("the route's certificate is not asked of the CA issuer: %s is %q", issuerNameAnnotation, name)
+		}
 		for _, o := range ofKind(objs, "Certificate") {
-			if s := spec[certificateSpec](t, o); s.SecretName == routeSecret(t, objs) {
-				serverCert = &s
+			if !spec[certificateSpec](t, o).IsCA {
+				t.Errorf("the manifests hold the Certificate %s besides the CA's: the route's is the controller's to make", o.Metadata.Name)
 			}
-		}
-		if serverCert == nil {
-			t.Fatalf("no Certificate writes the Secret %q the route presents", routeSecret(t, objs))
-		}
-		if route.Host == "" || !slices.Contains(serverCert.DNSNames, route.Host) {
-			t.Errorf("the server certificate's dnsNames %v do not hold the route's host %q", serverCert.DNSNames, route.Host)
-		}
-		if serverCert.IsCA {
-			t.Error("the server certificate is a CA")
-		}
-		if issuer := find(objs, "Issuer", serverCert.IssuerRef.Name); issuer == nil || spec[issuerSpec](t, *issuer).CA == nil {
-			t.Errorf("the server certificate is not issued by the CA issuer: issuerRef %+v", serverCert.IssuerRef)
 		}
 	})
 }
@@ -239,10 +251,8 @@ func TestTheFleetServiceMayOnlyCreateGetAndDeleteCertificateRequests(t *testing.
 			t.Errorf("the Job's service account may %v secrets, want create and get", verbs)
 		}
 
-		routerWant := []policyRule{{APIGroups: []string{""}, Resources: []string{"secrets"},
-			ResourceNames: []string{routeSecret(t, objs)}, Verbs: []string{"get", "list", "watch"}}}
-		if got := rulesOf(t, objs, "router", "openshift-ingress"); !sameRules(got, routerWant) {
-			t.Errorf("the router's service account may %v, want %v", got, routerWant)
+		if got := rulesOf(t, objs, "router", "openshift-ingress"); len(got) != 0 {
+			t.Errorf("the router's service account may %v, want nothing: the route carries its certificate", got)
 		}
 
 		assertMountsNoCAKey(t, deployment.Template.Spec, caSecretName(t, objs))
@@ -598,7 +608,7 @@ func TestAnOperatorDeploysTheFleetServiceAndEnrollsADeviceUnderCertManagersCA(t 
 	testutil.DecodeOneJSON(t, d.mustFleetctl(t, d.AdminToken, "ca", "show"), &shown)
 	ca := parseOneCertificate(t, d.CAPEM)
 	if len(shown.Certificates) != 1 || !bytes.Equal(parseOneCertificate(t, []byte(shown.Certificates[0].PEM)).Raw, ca.Raw) {
-		t.Fatalf("fleetctl ca show printed %d certificates, want the one CA of the Secret %s", len(shown.Certificates), serverSecret)
+		t.Fatalf("fleetctl ca show printed %d certificates, want the one CA of the Secret %s", len(shown.Certificates), caSecret)
 	}
 
 	// The operator creates a device type and issues an enrollment token; a
@@ -640,8 +650,16 @@ func TestAnOperatorDeploysTheFleetServiceAndEnrollsADeviceUnderCertManagersCA(t 
 		t.Errorf("the device's certificate does not verify for client authentication against the CA: %v", err)
 	}
 
-	if left := d.list(t, "certificaterequests.cert-manager.io"); len(left) != 0 {
-		t.Errorf("%d CertificateRequests are left in %s, want none: %v", len(left), d.Namespace, names(left))
+	// cert-manager keeps the requests of its own Certificates, the CA's and
+	// the route's; the fleet service leaves none of the device's.
+	var left []object
+	for _, r := range d.list(t, "certificaterequests.cert-manager.io") {
+		if r.Metadata.Annotations[certificateNameAnnotation] == "" {
+			left = append(left, r)
+		}
+	}
+	if len(left) != 0 {
+		t.Errorf("%d CertificateRequests of the fleet service are left in %s, want none: %v", len(left), d.Namespace, names(left))
 	}
 	if secret := d.get(t, "secret", adminTokenSecret); len(secret.Data) != 1 || secret.Data[adminTokenKey] == "" {
 		t.Errorf("the Secret %s holds the keys %v, want %s alone", adminTokenSecret, keysOf(secret.Data), adminTokenKey)
@@ -801,7 +819,7 @@ func TestPlainHTTPAtTheRouteGetsNoAnswerFromTheFleetService(t *testing.T) {
 	}
 }
 
-func TestCAShowAnswersTheCACertificateOfTheServerCertificatesSecret(t *testing.T) {
+func TestCAShowAnswersTheCACertificateOfTheCAsSecret(t *testing.T) {
 	d := onCluster(t)
 	stdout := d.mustFleetctl(t, d.AdminToken, "ca", "show")
 	var shown struct {
@@ -813,9 +831,9 @@ func TestCAShowAnswersTheCACertificateOfTheServerCertificatesSecret(t *testing.T
 	if len(shown.Certificates) != 1 {
 		t.Fatalf("fleetctl ca show printed %d certificates, want 1: %s", len(shown.Certificates), stdout)
 	}
-	want := d.secretData(t, serverSecret, "ca.crt")
+	want := d.secretData(t, caSecret, "ca.crt")
 	if got := parseOneCertificate(t, []byte(shown.Certificates[0].PEM)); !bytes.Equal(got.Raw, parseOneCertificate(t, want).Raw) {
-		t.Errorf("fleetctl ca show printed\n%s\nwant the ca.crt of the Secret %s:\n%s", shown.Certificates[0].PEM, serverSecret, want)
+		t.Errorf("fleetctl ca show printed\n%s\nwant the ca.crt of the Secret %s:\n%s", shown.Certificates[0].PEM, caSecret, want)
 	}
 }
 
@@ -971,7 +989,7 @@ func TestWithoutCertManagerTheApplyFailsAndTheFleetServiceDoesNotStart(t *testin
 
 // assertPublishedOnlyThroughAnEdgeRoute checks that the fleet service's port
 // is reached only through a ClusterIP Service and one edge Route without an
-// insecure policy whose certificate is a Secret.
+// insecure policy that reads its certificate from no Secret.
 func assertPublishedOnlyThroughAnEdgeRoute(t *testing.T, objs []object) {
 	t.Helper()
 	d := one(t, objs, "Deployment")
@@ -1013,11 +1031,8 @@ func assertPublishedOnlyThroughAnEdgeRoute(t *testing.T, objs []object) {
 	if p := r.TLS.InsecureEdgeTerminationPolicy; p != "" && p != "None" {
 		t.Errorf("the Route's insecureEdgeTerminationPolicy is %q, want none", p)
 	}
-	if r.TLS.ExternalCertificate == nil || r.TLS.ExternalCertificate.Name == "" {
-		t.Error("the Route's certificate is not an external certificate")
-	}
-	if r.TLS.Certificate != "" || r.TLS.Key != "" {
-		t.Error("the Route carries a certificate or key of its own")
+	if r.TLS.ExternalCertificate != nil {
+		t.Errorf("the Route reads its certificate from the Secret %q, which the first apply cannot count on", r.TLS.ExternalCertificate.Name)
 	}
 }
 
@@ -1177,7 +1192,7 @@ type deployment struct {
 	ReadyAfter time.Duration
 	// AdminToken is the token of the Secret fleetd-admin-token.
 	AdminToken string
-	// CAPEM is the ca.crt of the server certificate's Secret, and CAFile a
+	// CAPEM is the ca.crt of the CA's Secret, and CAFile a
 	// file that holds it.
 	CAPEM  []byte
 	CAFile string
@@ -1314,9 +1329,9 @@ func (d *deployment) waitReady(t *testing.T, since time.Time, limit time.Duratio
 		t.Fatalf("the Deployment %s did not roll out within %s: %s", deploymentName, limit, stderr)
 	}
 	for d.CAPEM == nil {
-		out, _, exit := ocRun(t, "", nil, "get", "secret", serverSecret, "-n", d.Namespace, "--ignore-not-found", "-o", "jsonpath={.data.ca\\.crt}")
+		out, _, exit := ocRun(t, "", nil, "get", "secret", caSecret, "-n", d.Namespace, "--ignore-not-found", "-o", "jsonpath={.data.ca\\.crt}")
 		if exit == 0 && strings.TrimSpace(out) != "" {
-			d.CAPEM = d.secretData(t, serverSecret, "ca.crt")
+			d.CAPEM = d.secretData(t, caSecret, "ca.crt")
 			d.CAFile = filepath.Join(d.dir, "ca.pem")
 			if err := os.WriteFile(d.CAFile, d.CAPEM, 0o600); err != nil {
 				t.Fatal(err)
@@ -1324,7 +1339,7 @@ func (d *deployment) waitReady(t *testing.T, since time.Time, limit time.Duratio
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the Secret %s holds no ca.crt within %s", serverSecret, limit)
+			t.Fatalf("the Secret %s holds no ca.crt within %s", caSecret, limit)
 		}
 		time.Sleep(2 * time.Second)
 	}
@@ -2117,16 +2132,6 @@ func verbsOn(rules []policyRule, resource string) []string {
 	}
 	slices.Sort(verbs)
 	return slices.Compact(verbs)
-}
-
-// routeSecret is the Secret the route presents as its certificate.
-func routeSecret(t *testing.T, objs []object) string {
-	t.Helper()
-	r := spec[routeSpec](t, one(t, objs, "Route"))
-	if r.TLS == nil || r.TLS.ExternalCertificate == nil || r.TLS.ExternalCertificate.Name == "" {
-		t.Fatal("the Route presents no external certificate")
-	}
-	return r.TLS.ExternalCertificate.Name
 }
 
 // caSecretName is the Secret the CA issuer reads: the CA's.

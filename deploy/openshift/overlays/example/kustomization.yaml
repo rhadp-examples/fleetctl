@@ -29,7 +29,7 @@ configMapGenerator:
     literals:
       - ADMIN_EMAIL=admin@example.com
 
-# The route's host; it becomes the server certificate's name too.
+# The route's host; the server certificate is issued for it.
 patches:
   - target:
       kind: Route
@@ -38,15 +38,3 @@ patches:
       - op: replace
         path: /spec/host
         value: fleetd.apps.cluster.example.com
-
-replacements:
-  - source:
-      kind: Route
-      name: fleetd
-      fieldPath: spec.host
-    targets:
-      - select:
-          kind: Certificate
-          name: fleetd-tls
-        fieldPaths:
-          - spec.dnsNames.0
