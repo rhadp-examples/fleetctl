@@ -278,7 +278,8 @@ fleetd local down [--state-dir dir]
   `ADMIN_EMAIL` must be set for, it does the first start and moves the admin
   token to `admin-token` (mode 0600), and creates `ca.crt`/`ca.key` (ECDSA
   P-256, 10 years) and `server.crt`/`server.key` for `localhost`,
-  `127.0.0.1`, `::1` and the machine's addresses; keys are mode 0600. It
+  `127.0.0.1`, `::1`, the machine's addresses and `10.0.2.2`, under which a
+  device in QEMU reaches this machine; keys are mode 0600. It
   checks both ports are free before starting anything, starts `serve` on
   `127.0.0.1:<port>` with `FLEETD_CA_CERT_FILE` and `FLEETD_CA_KEY_FILE` naming
   `ca.crt` and `ca.key`, and `proxy` on `:<tls-port>` in the background (process
@@ -287,7 +288,7 @@ fleetd local down [--state-dir dir]
   waits up to 30 s for `/readyz` through the proxy, and prints
   `{"endpoint_url","admin_token_file","ca_file"}`. Later runs reuse the CA,
   the admin token and the database; the server certificate is reused unless
-  it expires within 30 days or misses a name or address the machine now has
+  it expires within 30 days or misses one of those names and addresses
   ([ADR 04](adr/04-renew-the-local-server-certificate-under-the-same-ca.md)).
   The state directory is kept at mode 0700.
   When a step fails it stops what it started and exits non-zero.

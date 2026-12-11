@@ -31,6 +31,11 @@ The device side is four programs, described in
 - `qm-agent`, the OTA agent in QM: in its first version it reads the host
   agent's status and signals over that socket and logs them.
 
+`devkit`, a third Go program behind the make targets `image`,
+`device-images` and `vm-up`, `vm-list` and `vm-down`, builds the four into
+a device image, an AutoSD bootc system with a QM partition, and starts
+devices from it in QEMU against the local fleet service.
+
 ## Building and checking
 
 `make build` and `make check` need Go 1.27 and Rust 1.88 or later with
@@ -38,10 +43,12 @@ The device side is four programs, described in
 `cargo build` alone needs no Go.
 
 ```sh
-make build   # bin/fleetd and bin/fleetctl, and the device programs under target/release/
+make build   # bin/fleetd, bin/fleetctl and bin/devkit, and the device programs under target/release/
 make check   # gofmt check, go vet ./..., go test ./... -count=1, then
              # cargo fmt --all --check, cargo clippy --workspace --all-targets -- -D warnings, cargo test --workspace
 make images NAMESPACE=<registry namespace>   # build and push the fleet service's image
+make image DEVICE_TYPE=<device type>         # build the device image images/<device type>-<arch>.qcow2
+make vm-up N=2 DEVICE_TYPE=<device type>     # start two devices in QEMU; make vm-list, make vm-down
 ```
 
 `make images` pushes to `$(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)`
@@ -64,8 +71,8 @@ ADMIN_EMAIL=you@example.com make cloud-up
 
 The first run does apikit's first start with `ADMIN_EMAIL`, keeps the admin
 token in `.fleetd/admin-token` (mode 0600), creates a certificate authority
-(valid for 10 years) and a server certificate for `localhost` and the
-machine's addresses, starts `fleetd serve` on `127.0.0.1:8080` and the TLS
+(valid for 10 years) and a server certificate for `localhost`, the
+machine's addresses and 10.0.2.2 (the machine as a QEMU device sees it), starts `fleetd serve` on `127.0.0.1:8080` and the TLS
 proxy on port 8443, and prints one JSON object once the fleet service answers
 through the proxy:
 
@@ -105,7 +112,8 @@ put `endpoint_url`, `api_key` and `ca_file` in `~/.fleetctl/config.toml`.
 - [docs/enrollment.md](docs/enrollment.md): how a device enrolls, its
   endpoints, the signed request for the outcome, and the signer.
 - [docs/device.md](docs/device.md): the programs that run on a device, the
-  socket between the host agent and the QM agent, and the Rust workspace.
+  socket between the host agent and the QM agent, the Rust workspace, the
+  device image, the images a release names and devices in QEMU.
 - [docs/openshift.md](docs/openshift.md): the image, the manifests, the
   first start as a Job, cert-manager's certificates and the checks on a
   cluster.
