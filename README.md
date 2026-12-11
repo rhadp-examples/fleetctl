@@ -53,7 +53,7 @@ unless set), and prints the image reference as the last line of stdout.
 
 Copy `deploy/openshift/overlays/example`, set the namespace, the image, the
 admin email and the route's host, and run `oc apply -k` on it, on a cluster
-with cert-manager. The admin token ends up in the Secret
+with cert-manager and its `openshift-routes` controller. The admin token ends up in the Secret
 `fleetd-admin-token`; [docs/openshift.md](docs/openshift.md) says the rest.
 
 ## Running the fleet service locally

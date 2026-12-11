@@ -31,15 +31,3 @@ patches:
       - op: replace
         path: /spec/host
         value: ${FLEETD_E2E_ROUTE_HOST}
-
-replacements:
-  - source:
-      kind: Route
-      name: fleetd
-      fieldPath: spec.host
-    targets:
-      - select:
-          kind: Certificate
-          name: fleetd-tls
-        fieldPaths:
-          - spec.dnsNames.0

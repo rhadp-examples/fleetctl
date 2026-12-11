@@ -1,6 +1,6 @@
-# cert-manager makes the fleet's CA and the route's server certificate. The
-# CA's key stays in the Secret fleetd-ca, which only cert-manager reads: the
-# fleet service mounts the CA's certificate alone and asks cert-manager, with
+# cert-manager makes the fleet's CA and signs under it. The CA's key stays in
+# the Secret fleetd-ca, which only cert-manager reads: the fleet service
+# mounts the CA's certificate alone and asks cert-manager, with
 # CertificateRequests to the issuer fleetd-ca, to sign device certificates.
 
 # Signs the CA's own certificate.
@@ -35,8 +35,9 @@ spec:
     kind: Issuer
     name: fleetd-selfsigned
 ---
-# Signs under the CA: the server certificate, and the device certificates the
-# fleet service asks for (FLEETD_SIGNER_ISSUER).
+# Signs under the CA: the route's server certificate, which cert-manager's
+# openshift-routes controller asks for (route.yaml), and the device
+# certificates the fleet service asks for (FLEETD_SIGNER_ISSUER).
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
@@ -46,26 +47,3 @@ metadata:
 spec:
   ca:
     secretName: fleetd-ca
----
-# The route's server certificate. Its Secret's ca.crt is the CA's
-# certificate. The overlay copies the route's host into dnsNames.
-apiVersion: cert-manager.io/v1
-kind: Certificate
-metadata:
-  name: fleetd-tls
-  labels:
-    app.kubernetes.io/name: fleetd
-spec:
-  secretName: fleetd-tls
-  dnsNames:
-    - fleetd.apps.example.com
-  usages:
-    - server auth
-    - digital signature
-  privateKey:
-    algorithm: ECDSA
-    size: 256
-  issuerRef:
-    group: cert-manager.io
-    kind: Issuer
-    name: fleetd-ca

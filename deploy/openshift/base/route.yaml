@@ -1,12 +1,19 @@
 # The fleet service's one way in from outside the cluster: TLS ends at the
-# router with the server certificate cert-manager keeps in the Secret
-# fleetd-tls; plain HTTP gets no answer from the fleet service. The router
-# reads that Secret under the Role fleetd-route-certificate. The overlay sets
-# the host.
+# router with a server certificate for the route's host under the fleet's CA;
+# plain HTTP gets no answer from the fleet service. The annotations ask
+# cert-manager's openshift-routes controller for that certificate: it has the
+# issuer fleetd-ca sign one, writes it and its key into spec.tls of this
+# route, and renews it. The apply sets neither field, so applying again
+# leaves them as they are. The overlay sets the host.
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
   name: fleetd
+  annotations:
+    cert-manager.io/issuer-kind: Issuer
+    cert-manager.io/issuer-name: fleetd-ca
+    cert-manager.io/private-key-algorithm: ECDSA
+    cert-manager.io/private-key-size: "256"
   labels:
     app.kubernetes.io/name: fleetd
     app.kubernetes.io/component: server
@@ -21,5 +28,3 @@ spec:
   tls:
     termination: edge
     insecureEdgeTerminationPolicy: None
-    externalCertificate:
-      name: fleetd-tls
