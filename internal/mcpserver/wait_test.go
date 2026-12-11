@@ -1,0 +1,352 @@
+package mcpserver_test
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+)
+
+// waitedDevice is one device of a wait's result: its DID, its state, the
+// release of its desired state and whether that has taken the change in.
+type waitedDevice struct {
+	DID            string  `json:"did"`
+	State          string  `json:"state"`
+	DesiredRelease *string `json:"desired_release"`
+	Done           bool    `json:"done"`
+}
+
+// startFleetOfTwo starts the fleet service with the device type demo-a, its
+// releases r1 and r2, the fleet prod of every device of demo-a with release
+// r1, and two enrolled devices, did(1) and did(2), its members.
+func startFleetOfTwo(t *testing.T) *fleetdtest.Service {
+	t.Helper()
+	svc := fleetdtest.Start(t)
+	createDeviceType(t, svc, "demo-a")
+	createRelease(t, svc, "r1", "demo-a")
+	createRelease(t, svc, "r2", "demo-a")
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{
+		"name": "prod", "device_type": "demo-a", "selector": map[string]any{}, "release": "r1",
+	}, http.StatusCreated)
+	enrollDevice(t, svc, did(1), "demo-a")
+	enrollDevice(t, svc, did(2), "demo-a")
+	return svc
+}
+
+// members returns the members of the fleet prod as GET /devices lists them,
+// with the release and the change of each one's desired state.
+func members(t *testing.T, svc *fleetdtest.Service) []struct {
+	DID     string `json:"did"`
+	Desired struct {
+		Release *string `json:"release"`
+		Change  int64   `json:"change"`
+	} `json:"desired"`
+} {
+	t.Helper()
+	var page struct {
+		Items []struct {
+			DID     string `json:"did"`
+			Desired struct {
+				Release *string `json:"release"`
+				Change  int64   `json:"change"`
+			} `json:"desired"`
+		} `json:"items"`
+	}
+	fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/devices?fleet=prod&limit=1000", nil, http.StatusOK), &page)
+	return page.Items
+}
+
+// nameOf returns the release a fleet or a device's desired state names, or
+// "<none>".
+func nameOf(r *string) string {
+	if r == nil {
+		return "<none>"
+	}
+	return *r
+}
+
+func TestFleetSetWithWaitSecondsReturnsOnceEveryMemberHasTakenTheNewReleaseIn(t *testing.T) {
+	svc := startFleetOfTwo(t)
+	session := connect(t, svc, svc.AdminToken)
+
+	start := time.Now()
+	res := callTool(t, session, "fleet_set", map[string]any{"name": "prod", "release": "r2", "wait_seconds": 30})
+	if elapsed := time.Since(start); elapsed >= 30*time.Second {
+		t.Errorf("fleet_set with release and wait_seconds 30 returned after %s, want under 30 s", elapsed)
+	}
+	var waited struct {
+		Fleet   map[string]any `json:"fleet"`
+		Devices []waitedDevice `json:"devices"`
+	}
+	fleetdtest.Decode(t, resultJSON(t, res), &waited)
+	if waited.Fleet["name"] != "prod" || waited.Fleet["release"] != "r2" {
+		t.Errorf("fleet = %v, want prod with release r2", waited.Fleet)
+	}
+	var dids []string
+	for _, d := range waited.Devices {
+		dids = append(dids, d.DID)
+		if !d.Done || nameOf(d.DesiredRelease) != "r2" || d.State == "" {
+			t.Errorf("device %s: done %v, desired_release %s, state %q; want done with r2 and a state",
+				d.DID, d.Done, nameOf(d.DesiredRelease), d.State)
+		}
+	}
+	sort.Strings(dids)
+	if strings.Join(dids, ",") != did(1)+","+did(2) {
+		t.Errorf("devices %v, want %s and %s", dids, did(1), did(2))
+	}
+
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{
+		"name": "spare", "device_type": "demo-a", "selector": map[string]any{"env": "none"},
+	}, http.StatusCreated)
+	tests := []struct {
+		name      string
+		arguments map[string]any
+	}{
+		{"the release the fleet already has", map[string]any{"name": "prod", "release": "r2", "wait_seconds": 30}},
+		{"no release for a fleet that has none", map[string]any{"name": "spare", "release": nil, "wait_seconds": 30}},
+		{"a change that leaves the release", map[string]any{"name": "prod", "update_mode": "safe", "wait_seconds": 30}},
+		{"no wait_seconds", map[string]any{"name": "prod", "release": "r1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start := time.Now()
+			got := resultJSON(t, callTool(t, session, "fleet_set", tt.arguments))
+			if elapsed := time.Since(start); elapsed >= 5*time.Second {
+				t.Errorf("fleet_set returned after %s, want under 5 s", elapsed)
+			}
+			var result map[string]any
+			fleetdtest.Decode(t, got, &result)
+			if _, ok := result["devices"]; ok {
+				t.Errorf("result %s has devices, want the fleet object alone", got)
+			}
+			path := fmt.Sprintf("/api/v1/fleets/%s", tt.arguments["name"])
+			if want := mustDo(t, svc, http.MethodGet, path, nil, http.StatusOK); !jsonEqual(t, got, want) {
+				t.Errorf("result %s, want the fleet object alone, %s", got, want)
+			}
+		})
+	}
+}
+
+func TestFleetSetWhoseWaitRunsOutReturnsTheTimeoutWithTheDevicesReachedSoFar(t *testing.T) {
+	svc := startFleetOfTwo(t)
+	session := connect(t, svc, svc.AdminToken)
+
+	release := svc.Server.Fleets().HoldWorkingOut()
+	start := time.Now()
+	res := callTool(t, session, "fleet_set", map[string]any{"name": "prod", "release": "r2", "wait_seconds": 2})
+	elapsed := time.Since(start)
+	if elapsed < 2*time.Second || elapsed > 4*time.Second {
+		t.Errorf("fleet_set with wait_seconds 2 returned after %s, want 2 to 4 s", elapsed)
+	}
+	envelope := toolError(t, res)
+	if envelope.Error.ErrorType != "timeout" || envelope.Error.Message == "" || envelope.Error.Code == 0 {
+		t.Errorf("error = %+v, want a code, a message and error_type timeout", envelope.Error)
+	}
+	var reached struct {
+		Devices []waitedDevice `json:"devices"`
+	}
+	fleetdtest.Decode(t, []byte(resultText(t, res)), &reached)
+	if len(reached.Devices) != 2 {
+		t.Fatalf("devices %+v, want the two members", reached.Devices)
+	}
+	for _, d := range reached.Devices {
+		if d.Done || nameOf(d.DesiredRelease) != "r1" {
+			t.Errorf("device %s: done %v, desired_release %s; want not done, still r1", d.DID, d.Done, nameOf(d.DesiredRelease))
+		}
+	}
+
+	if err := release(context.Background()); err != nil {
+		t.Fatalf("releasing the working-out: %v", err)
+	}
+	var fleet struct {
+		Release *string `json:"release"`
+		Change  int64   `json:"change"`
+	}
+	fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/fleets/prod", nil, http.StatusOK), &fleet)
+	if nameOf(fleet.Release) != "r2" {
+		t.Errorf("fleet release %s after the timeout, want r2: the change stays accepted", nameOf(fleet.Release))
+	}
+	for _, d := range members(t, svc) {
+		if nameOf(d.Desired.Release) != "r2" || d.Desired.Change < fleet.Change {
+			t.Errorf("device %s: desired release %s at change %d, want r2 at %d or later once worked in",
+				d.DID, nameOf(d.Desired.Release), d.Desired.Change, fleet.Change)
+		}
+	}
+}
+
+func TestFleetSetRefusesAWaitThatIsNotAnIntegerFromOneToThreeHundredAndChangesNothing(t *testing.T) {
+	svc := startFleetOfTwo(t)
+	session := connect(t, svc, svc.AdminToken)
+
+	refused := []struct {
+		name  string
+		value any
+	}{
+		{"0", 0},
+		{"301", 301},
+		{"the string soon", "soon"},
+		{"1.5", 1.5},
+		{"the numeric string 5", "5"},
+	}
+	for _, tt := range refused {
+		t.Run(tt.name, func(t *testing.T) {
+			before := fleetState(t, svc)
+			res := callTool(t, session, "fleet_set", map[string]any{"name": "prod", "release": "r2", "wait_seconds": tt.value})
+			envelope := toolError(t, res)
+			if envelope.Error.ErrorType != "invalid-request" || envelope.Error.Code != http.StatusBadRequest ||
+				!strings.Contains(envelope.Error.Message, "wait_seconds") {
+				t.Errorf("wait_seconds %v: error %+v, want 400 invalid-request naming wait_seconds", tt.value, envelope.Error)
+			}
+			if after := fleetState(t, svc); after != before {
+				t.Errorf("wait_seconds %v changed the fleet service:\nbefore %s\nafter  %s", tt.value, before, after)
+			}
+		})
+	}
+	accepted := []struct {
+		name  string
+		value any
+	}{
+		{"1", 1},
+		{"300", 300},
+	}
+	for _, tt := range accepted {
+		t.Run(tt.name, func(t *testing.T) {
+			res := callTool(t, session, "fleet_set", map[string]any{"name": "prod", "update_mode": "safe", "wait_seconds": tt.value})
+			if res.IsError {
+				t.Errorf("wait_seconds %v: refused: %s", tt.value, resultText(t, res))
+			}
+		})
+	}
+}
+
+func TestFleetSetThatWouldWaitWithoutThePermissionsToWatchTheFleetIsRefusedAndChangesNothing(t *testing.T) {
+	tests := []struct {
+		name        string
+		permissions []string
+	}{
+		{"without devices:read", []string{"fleets:write", "fleets:read"}},
+		{"without fleets:read", []string{"fleets:write", "devices:read"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := startFleetOfTwo(t)
+			token := svc.CreateToken(t, svc.CreateLocalUser(t, "agent"), tt.permissions...)
+			before := fleetState(t, svc)
+
+			res := callTool(t, connect(t, svc, token), "fleet_set", map[string]any{"name": "prod", "release": "r2", "wait_seconds": 5})
+			if e := toolError(t, res); e.Error.Code != http.StatusForbidden || e.Error.ErrorType != "forbidden" {
+				t.Errorf("error = %+v, want code 403 and error_type forbidden", e.Error)
+			}
+			if after := fleetState(t, svc); after != before {
+				t.Errorf("the fleet service changed:\n%s\nwas\n%s", after, before)
+			}
+		})
+	}
+}
+
+func TestAWaitWhoseListingIsRefusedMidwayStillReturnsTheAcceptedChange(t *testing.T) {
+	svc := startFleetOfTwo(t)
+	agent := svc.CreateLocalUser(t, "agent")
+	session := connect(t, svc, svc.CreateToken(t, agent, "fleets:write", "fleets:read", "devices:read"))
+	release := svc.Server.Fleets().HoldWorkingOut()
+	t.Cleanup(func() { _ = release(context.Background()) })
+
+	results := make(chan *mcp.CallToolResult, 1)
+	go func() {
+		res, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "fleet_set", Arguments: map[string]any{
+			"name": "prod", "release": "r2", "wait_seconds": 30,
+		}})
+		if err != nil {
+			t.Errorf("tools/call fleet_set: %v", err)
+		}
+		results <- res
+	}()
+
+	// Once the change is accepted, the agent's user is blocked, so that the
+	// wait's next listing of the members is refused.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var fleet struct {
+			Release *string `json:"release"`
+		}
+		fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/fleets/prod", nil, http.StatusOK), &fleet)
+		if nameOf(fleet.Release) == "r2" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fleet_set did not change the release within 10 s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if status, raw := svc.Do(t, http.MethodPost, "/api/v1/users/"+agent+"/block", svc.AdminToken, nil); status/100 != 2 {
+		t.Fatalf("block the agent: status %d: %s", status, raw)
+	}
+
+	res := <-results
+	if res == nil {
+		t.FailNow()
+	}
+	if e := toolError(t, res); e.Error.Code != http.StatusForbidden || !strings.Contains(e.Error.Message, "accepted") {
+		t.Errorf("error = %+v, want code 403 with a message that says the change was accepted", e.Error)
+	}
+	var accepted struct {
+		Fleet *struct {
+			Name    string  `json:"name"`
+			Release *string `json:"release"`
+			Change  int64   `json:"change"`
+		} `json:"fleet"`
+	}
+	fleetdtest.Decode(t, []byte(resultText(t, res)), &accepted)
+	if accepted.Fleet == nil || accepted.Fleet.Name != "prod" || nameOf(accepted.Fleet.Release) != "r2" || accepted.Fleet.Change == 0 {
+		t.Errorf("fleet beside the error = %+v, want prod with release r2 and its change", accepted.Fleet)
+	}
+}
+
+func TestFleetSetOffersWaitSecondsAsAnOptionalIntegerFromOneToThreeHundred(t *testing.T) {
+	tool := registeredTools(t)["fleet_set"]
+	prop, ok := tool.InputSchema.Properties["wait_seconds"]
+	if !ok {
+		t.Fatalf("fleet_set has no argument wait_seconds: %v", tool.InputSchema.Properties)
+	}
+	if prop["type"] != "integer" || prop["minimum"] != float64(1) || prop["maximum"] != float64(300) {
+		t.Errorf("wait_seconds = %v, want an integer from 1 to 300", prop)
+	}
+	if d, _ := prop["description"].(string); d == "" {
+		t.Error("wait_seconds has no description")
+	}
+	for _, name := range tool.InputSchema.Required {
+		if name == "wait_seconds" {
+			t.Error("wait_seconds is required, want optional")
+		}
+	}
+}
+
+func TestAWaitStopsWhenTheCallerGoesAway(t *testing.T) {
+	svc := startFleetOfTwo(t)
+	session := connect(t, svc, svc.AdminToken)
+	release := svc.Server.Fleets().HoldWorkingOut()
+	t.Cleanup(func() { _ = release(context.Background()) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "fleet_set", Arguments: map[string]any{
+		"name": "prod", "release": "r2", "wait_seconds": 30,
+	}})
+	if err == nil {
+		t.Fatal("fleet_set with wait_seconds 30 returned within 1 s while the working-out was held, want it still waiting")
+	}
+
+	// Stopping the fleet service waits for every request in flight, so it
+	// takes as long as the wait goes on after its caller left.
+	start := time.Now()
+	svc.Stop(t)
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("the wait went on %s after its caller went away, want it to stop at once", elapsed)
+	}
+}

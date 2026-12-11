@@ -9,7 +9,13 @@ package fleetdtest
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
@@ -22,6 +28,7 @@ import (
 
 	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleetd"
+	"github.com/txsvc/fleetctl/internal/pki"
 )
 
 // Service is a fleet service started for one test on a fresh database that
@@ -73,6 +80,12 @@ type Config struct {
 	Signer enrollment.Signer
 	// SignTimeout is how long an approval waits for the signer; 30 s when 0.
 	SignTimeout time.Duration
+	// Extensions are parts of the fleet service beyond its own, such as a
+	// test's routes and the MCP tools of their actions.
+	Extensions []fleetd.Extension
+	// Commands are the names of fleetctl's commands every MCP tool needs one
+	// of; fleetctl's own when nil.
+	Commands []string
 }
 
 // StartWith starts the fleet service as cfg says on a free loopback port: on
@@ -97,6 +110,7 @@ func StartWith(t testing.TB, cfg Config) *Service {
 	}
 	srv, err := fleetd.New(fleetd.Options{
 		DBPath: dbPath, Addr: "127.0.0.1:0", Now: cfg.Now, Signer: cfg.Signer, SignTimeout: cfg.SignTimeout,
+		Extensions: cfg.Extensions, Commands: cfg.Commands,
 	})
 	if err != nil {
 		t.Fatalf("fleetd.New: %v", err)
@@ -232,4 +246,69 @@ func (s *Service) CreateToken(t testing.TB, userID string, permissions ...string
 	}
 	Decode(t, raw, &tok)
 	return tok.Token
+}
+
+// RequestEnrollment has a new device with the DID did ask to enroll as a
+// device of the device type deviceType, for aarch64, with an enrollment token
+// it issues with the admin token, as RequestEnrollmentWith does.
+func (s *Service) RequestEnrollment(t testing.TB, did, deviceType string) {
+	t.Helper()
+	status, raw := s.Do(t, http.MethodPost, "/api/v1/enrollment-tokens", s.AdminToken, map[string]any{})
+	if status != http.StatusCreated {
+		t.Fatalf("issue enrollment token: status %d: %s", status, raw)
+	}
+	var issued struct {
+		Items []struct {
+			Token string `json:"token"`
+		} `json:"items"`
+	}
+	Decode(t, raw, &issued)
+	if len(issued.Items) != 1 {
+		t.Fatalf("issued %d enrollment tokens, want 1: %s", len(issued.Items), raw)
+	}
+	s.RequestEnrollmentWith(t, issued.Items[0].Token, did, deviceType)
+}
+
+// RequestEnrollmentWith has a new device with the DID did ask to enroll as a
+// device of the device type deviceType, for aarch64, with the enrollment token
+// token: it sends the device's enrollment request with a signing request of a
+// new key with did as its common name, and fails the test unless the request
+// is Pending. When FLEETD_CA_CERT_FILE names no CA, it first gives the fleet
+// service a CA of its own, in files of a temporary directory, for the rest of
+// the test, so that an approval of the request with
+// POST /api/v1/enrollments/<did>/approve adds the device.
+func (s *Service) RequestEnrollmentWith(t testing.TB, token, did, deviceType string) {
+	t.Helper()
+	if os.Getenv(enrollment.CACertFileEnv) == "" {
+		ca, err := pki.NewCA(time.Now())
+		if err != nil {
+			t.Fatalf("make CA: %v", err)
+		}
+		dir := t.TempDir()
+		certFile, keyFile := filepath.Join(dir, "ca.crt"), filepath.Join(dir, "ca.key")
+		if err := ca.Write(certFile, keyFile); err != nil {
+			t.Fatalf("write CA: %v", err)
+		}
+		t.Setenv(enrollment.CACertFileEnv, certFile)
+		t.Setenv(enrollment.CAKeyFileEnv, keyFile)
+	}
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate device key: %v", err)
+	}
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: did}}, key)
+	if err != nil {
+		t.Fatalf("create signing request: %v", err)
+	}
+	status, raw := s.Do(t, http.MethodPost, "/enroll/requests", "", map[string]string{
+		"token":        token,
+		"did":          did,
+		"device_type":  deviceType,
+		"architecture": "aarch64",
+		"csr":          string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})),
+	})
+	if status != http.StatusAccepted {
+		t.Fatalf("enrollment request of %s: status %d, want 202: %s", did, status, raw)
+	}
 }

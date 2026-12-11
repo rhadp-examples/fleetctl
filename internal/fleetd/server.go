@@ -19,6 +19,7 @@ import (
 	"github.com/txsvc/fleetctl/internal/catalog"
 	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleets"
+	"github.com/txsvc/fleetctl/internal/mcpserver"
 )
 
 // DefaultAddr is where the fleet service listens when neither Options.Addr
@@ -50,6 +51,25 @@ type Options struct {
 	// SignTimeout is how long an approval waits for the signer;
 	// enrollment.DefaultSignTimeout, 30 s, when 0.
 	SignTimeout time.Duration
+	// Extensions are parts of the fleet service beyond its own, each with
+	// its permissions, its routes and the MCP tools of its actions.
+	Extensions []Extension
+	// Commands are the names of fleetctl's commands that every MCP tool must
+	// have one of, as mcpserver.FleetctlCommands gives them; that when nil.
+	Commands []string
+}
+
+// Extension is a part of the fleet service beyond its own: the permissions a
+// personal access token may carry for it, its routes, and the actions of its
+// MCP tools, each of which needs a fleetctl command of its name.
+type Extension struct {
+	// Permissions are the permissions of the part's resources.
+	Permissions []apikit.Permission
+	// Register adds the part's routes to the group under /api/v1, behind
+	// apikit's auth middleware; nothing when nil.
+	Register func(api *echo.Group)
+	// Actions are the part's actions, offered as MCP tools.
+	Actions []mcpserver.Action
 }
 
 // BootstrapCompleteError is what New returns when apikit's first start made
@@ -88,8 +108,11 @@ type Server struct {
 // audit log: every change an operator makes is recorded, and GET /api/v1/audit
 // lists the entries; the catalog of device types and releases under /api/v1;
 // the fleets under /api/v1; the enrollment tokens and the operator's
-// decisions on enrollment requests under /api/v1; and the device's
-// enrollment endpoints under /enroll.
+// decisions on enrollment requests under /api/v1; the device's
+// enrollment endpoints under /enroll; the routes of opts.Extensions; and the
+// MCP server at /mcp, with a tool for each action. A tool registered twice,
+// or without a fleetctl command of its name, is an error naming it, and the
+// fleet service does not start.
 func New(opts Options) (*Server, error) {
 	cfg, err := apikit.LoadConfig()
 	if err != nil {
@@ -116,7 +139,7 @@ func New(opts Options) (*Server, error) {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
 
-	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout)
+	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, opts.Extensions, opts.Commands)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -124,7 +147,7 @@ func New(opts Options) (*Server, error) {
 	return srv, nil
 }
 
-func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration) (*Server, error) {
+func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration, extensions []Extension, commands []string) (*Server, error) {
 	err := apikit.Bootstrap(context.Background(), db, apikit.BootstrapOptions{AdminEmail: adminEmail})
 	if errors.Is(err, apikit.ErrBootstrapComplete) {
 		return nil, &BootstrapCompleteError{TokenFile: tokenFile()}
@@ -164,7 +187,13 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	// answers returned errors, so that it sees the status that was sent.
 	api.Echo().Use(recorder.middleware())
 	api.Echo().Use(errorTypeMiddleware())
-	if err := api.MountHandlers(db, Permissions()...); err != nil {
+	permissions := Permissions()
+	var extraActions []mcpserver.Action
+	for _, ext := range extensions {
+		permissions = append(permissions, ext.Permissions...)
+		extraActions = append(extraActions, ext.Actions...)
+	}
+	if err := api.MountHandlers(db, permissions...); err != nil {
 		return nil, fmt.Errorf("mounting handlers: %w", err)
 	}
 	// Routes added after MountHandlers run behind apikit's auth middleware.
@@ -179,6 +208,20 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	if err := enrollment.RegisterDevice(api.Echo(), enroll); err != nil {
 		return nil, err
 	}
+	for _, ext := range extensions {
+		if ext.Register != nil {
+			ext.Register(api.APIGroup())
+		}
+	}
+	// The MCP server is outside /api/v1 and checks the credential itself; its
+	// tools send their REST requests to this server's own handlers.
+	mcpHandler, err := mcpserver.NewHandler(mcpserver.Config{
+		API: api.Echo(), DB: db, Version: apikit.Version, Actions: extraActions, Commands: commands,
+	})
+	if err != nil {
+		return nil, err
+	}
+	api.Echo().Any("/mcp", echo.WrapHandler(mcpHandler))
 	return &Server{
 		api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store, purgeInterval),
 		catalog: cat, fleets: fl, enrollment: enroll,

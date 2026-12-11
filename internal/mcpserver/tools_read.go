@@ -1,0 +1,165 @@
+package mcpserver
+
+import (
+	"net/http"
+	"slices"
+)
+
+// The arguments every list action takes, to page through what it lists.
+var (
+	limitArg  = Arg{Name: "limit", Kind: KindInteger, Description: "Most items to return, 1 to 1000; the fleet service's default when left out."}
+	cursorArg = Arg{Name: "cursor", Kind: KindString, Description: "The next_cursor of the previous page, to continue after it."}
+)
+
+// nameArg is the required name of the device type, release or fleet an action
+// is on.
+func nameArg(noun string) Arg {
+	return Arg{Name: "name", Kind: KindString, Required: true, Description: "The name of the " + noun + "."}
+}
+
+// didArg is the required DID of the device an action is on.
+var didArg = Arg{Name: "did", Kind: KindString, Required: true, Description: "The device's DID, 32 hexadecimal characters."}
+
+// readActions are the actions that only read: the CA, the audit log, and
+// the list and show of device types, releases, fleets, devices, enrollment
+// tokens and enrollment requests.
+func readActions() []Action {
+	return slices.Concat(serviceReadActions(), deviceTypeReadActions(), releaseReadActions(),
+		fleetReadActions(), deviceReadActions(), enrollmentReadActions())
+}
+
+// serviceReadActions read the fleet service's own: its CA and its audit log.
+func serviceReadActions() []Action {
+	return []Action{
+		{
+			Name:        "ca_show",
+			Description: "Show the CA certificates the fleet service runs under, in PEM form, with when each expires. Any credential may call it.",
+			Method:      http.MethodGet,
+			Path:        "/ca",
+		},
+		{
+			Name:        "audit_list",
+			Description: "List audit log entries, newest first: who changed what, with which credential, and the request id. Needs audit:read.",
+			Method:      http.MethodGet,
+			Path:        "/audit",
+			Args: []Arg{
+				{Name: "since", Kind: KindString, Description: "Only entries made at or after this time, in RFC 3339."},
+				{Name: "user", Kind: KindString, Description: "Only entries made by this user id, or admin-token."},
+				{Name: "resource", Kind: KindString, Description: "Only entries on this resource, such as fleets/prod, or below it."},
+				limitArg, cursorArg,
+			},
+		},
+	}
+}
+
+// deviceTypeReadActions list and show device types.
+func deviceTypeReadActions() []Action {
+	return []Action{
+		{
+			Name:        "device_type_list",
+			Description: "List device types in the order of their names. Needs device_types:read.",
+			Method:      http.MethodGet,
+			Path:        "/device-types",
+			Args:        []Arg{limitArg, cursorArg},
+		},
+		{
+			Name:        "device_type_show",
+			Description: "Show a device type: its OS image repository, architecture and default release. Needs device_types:read.",
+			Method:      http.MethodGet,
+			Path:        "/device-types/:name",
+			Args:        []Arg{nameArg("device type")},
+		},
+	}
+}
+
+// releaseReadActions list and show releases.
+func releaseReadActions() []Action {
+	return []Action{
+		{
+			Name:        "release_list",
+			Description: "List releases in the order of their names. Needs releases:read.",
+			Method:      http.MethodGet,
+			Path:        "/releases",
+			Args: []Arg{
+				{Name: "type", Kind: KindString, Description: "Only releases of this device type."},
+				limitArg, cursorArg,
+			},
+		},
+		{
+			Name:        "release_show",
+			Description: "Show a release: its device type, OS image digest and apps. Needs releases:read.",
+			Method:      http.MethodGet,
+			Path:        "/releases/:name",
+			Args:        []Arg{nameArg("release")},
+		},
+	}
+}
+
+// fleetReadActions list and show fleets.
+func fleetReadActions() []Action {
+	return []Action{
+		{
+			Name:        "fleet_list",
+			Description: "List fleets in the order of their names. Needs fleets:read.",
+			Method:      http.MethodGet,
+			Path:        "/fleets",
+			Args:        []Arg{limitArg, cursorArg},
+		},
+		{
+			Name:        "fleet_show",
+			Description: "Show a fleet: its device type, selector, release, update mode and config values. Needs fleets:read.",
+			Method:      http.MethodGet,
+			Path:        "/fleets/:name",
+			Args:        []Arg{nameArg("fleet")},
+		},
+	}
+}
+
+// deviceReadActions list and show devices.
+func deviceReadActions() []Action {
+	return []Action{
+		{
+			Name:        "device_list",
+			Description: "List devices in the order of their DIDs; the filters given must all match. Needs devices:read.",
+			Method:      http.MethodGet,
+			Path:        "/devices",
+			Args: []Arg{
+				{Name: "fleet", Kind: KindString, Description: "Only the members of this fleet."},
+				{Name: "type", Kind: KindString, Description: "Only devices of this device type."},
+				{Name: "label", Kind: KindStringList, Description: "Only devices with every one of these labels, each k=v."},
+				{Name: "state", Kind: KindString, Description: "Only devices in this state."},
+				limitArg, cursorArg,
+			},
+		},
+		{
+			Name:        "device_show",
+			Description: "Show a device with its labels, override and desired state. Needs devices:read.",
+			Method:      http.MethodGet,
+			Path:        "/devices/:did",
+			Args:        []Arg{didArg},
+		},
+	}
+}
+
+// enrollmentReadActions list enrollment tokens and enrollment requests.
+func enrollmentReadActions() []Action {
+	return []Action{
+		{
+			Name:        "enrollment_token_list",
+			Description: "List enrollment tokens, newest first, without their plaintexts. Needs enrollments:read.",
+			Method:      http.MethodGet,
+			Path:        "/enrollment-tokens",
+			Args:        []Arg{limitArg, cursorArg},
+		},
+		{
+			Name:        "enrollment_list",
+			Description: "List enrollment requests, newest first. Needs enrollments:read.",
+			Method:      http.MethodGet,
+			Path:        "/enrollments",
+			Args: []Arg{
+				{Name: "state", Kind: KindString, Description: "Only requests in this state: Pending, Approved or Rejected."},
+				limitArg, cursorArg,
+			},
+		},
+	}
+}
