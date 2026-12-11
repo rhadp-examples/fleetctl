@@ -123,15 +123,15 @@ func TestLocalSignerCannotIssueWithoutTheCAFiles(t *testing.T) {
 func TestUnknownSignerStopsTheFleetServiceAtStart(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
-	t.Setenv("FLEETD_SIGNER", "cert-manager")
+	t.Setenv("FLEETD_SIGNER", "vault")
 	dbPath := filepath.Join(dir, "fleetd.db")
 
 	srv, err := fleetd.New(fleetd.Options{DBPath: dbPath, Addr: "127.0.0.1:0", AdminEmail: "admin@example.invalid"})
 	if srv != nil {
 		_ = srv.Shutdown(context.Background())
-		t.Fatalf("New returned a fleet service with FLEETD_SIGNER=cert-manager")
+		t.Fatalf("New returned a fleet service with FLEETD_SIGNER=vault")
 	}
-	if err == nil || !strings.Contains(err.Error(), "FLEETD_SIGNER") || !strings.Contains(err.Error(), "cert-manager") {
+	if err == nil || !strings.Contains(err.Error(), "FLEETD_SIGNER") || !strings.Contains(err.Error(), "vault") {
 		t.Errorf("New: error %v, want one naming FLEETD_SIGNER and its value", err)
 	}
 	if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
@@ -148,5 +148,34 @@ func TestUnknownSignerStopsTheFleetServiceAtStart(t *testing.T) {
 				t.Errorf("no certificate with FLEETD_SIGNER=%q", value)
 			}
 		})
+	}
+}
+
+func TestCertManagerSignerWithoutAnIssuerStopsTheFleetServiceAtStart(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("FLEETD_SIGNER", "cert-manager")
+	t.Setenv("FLEETD_SIGNER_ISSUER", "")
+	dbPath := filepath.Join(dir, "fleetd.db")
+
+	if signer, err := enrollment.NewSigner("cert-manager", nil); err == nil || !strings.Contains(err.Error(), "FLEETD_SIGNER_ISSUER") {
+		t.Errorf("NewSigner(cert-manager) without an issuer: %v, %v; want an error naming FLEETD_SIGNER_ISSUER", signer, err)
+	}
+
+	srv, err := fleetd.New(fleetd.Options{DBPath: dbPath, Addr: "127.0.0.1:0", AdminEmail: "admin@example.invalid"})
+	if srv != nil {
+		_ = srv.Shutdown(context.Background())
+		t.Fatalf("New returned a fleet service with FLEETD_SIGNER=cert-manager and no issuer")
+	}
+	if err == nil || !strings.Contains(err.Error(), "FLEETD_SIGNER_ISSUER") {
+		t.Errorf("New: error %v, want one naming FLEETD_SIGNER_ISSUER", err)
+	}
+	if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the database exists after the refused start: %v", err)
+	}
+
+	t.Setenv("FLEETD_SIGNER_ISSUER", "fleetd-ca-issuer")
+	if signer, err := enrollment.NewSigner("cert-manager", nil); err != nil || signer == nil {
+		t.Errorf("NewSigner(cert-manager) with an issuer: %v, %v; want a signer", signer, err)
 	}
 }
