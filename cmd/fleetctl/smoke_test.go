@@ -7,12 +7,14 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
 	"github.com/txsvc/fleetctl/internal/audit"
 	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/fleets"
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
@@ -222,5 +224,132 @@ func TestOperatorDefinesADeviceTypeAndAReleaseAndMakesItTheDefault(t *testing.T)
 		if !actions[want] {
 			t.Errorf("audit list --resource device-types/demo-a lacks %s: %+v", want, listed.Items)
 		}
+	}
+}
+
+func TestOperatorGivesAFleetAReleaseAndWaitsUntilEveryMemberIsTold(t *testing.T) {
+	endpoint, adminToken, srv := startFleetService(t)
+	as := []string{"--endpoint-url", endpoint, "--api-key", adminToken}
+	run := func(want int, args ...string) string {
+		t.Helper()
+		stdout, stderr, exit := runFleetctl(t, nil, append(args, as...)...)
+		if exit != want {
+			t.Fatalf("%s: exit %d, want %d; stdout %s; stderr %s", strings.Join(args, " "), exit, want, stdout, stderr)
+		}
+		return stdout
+	}
+	digest := func(c string) string { return "sha256:" + strings.Repeat(c, 64) }
+	release := func(name, c, apps string) string {
+		return writeFile(t, name+".json", `{"name":"`+name+`","device_type":"demo-a","os_image_digest":"`+digest(c)+`","apps":`+apps+`}`)
+	}
+	// r1 and r2 carry an app whose config file is filled in from the device's
+	// labels and the fleet's values; r0, the type's default, has no app.
+	ticker := `[{"name":"ticker","class":"independent","image":"quay.io/example/ticker@` + digest("b") + `",
+		"config_files":[{"path":"/etc/ticker.conf","content":"region={{ .labels.region }} site={{ .labels.site }} interval={{ .values.interval }}"}],
+		"activation":"restart"}]`
+
+	run(0, "device-type", "create", writeFile(t, "demo-a.json", `{"name":"demo-a","os_image_repository":"quay.io/example/demo-os","architecture":"aarch64"}`))
+	run(0, "release", "create", release("r0", "0", `[]`))
+	run(0, "release", "create", release("r1", "1", ticker))
+	run(0, "release", "create", release("r2", "2", ticker))
+	run(0, "device-type", "set", "demo-a", "--default-release", "r0")
+
+	// Enrollment arrives with a later package: the devices are added through
+	// the device store, as an approved enrollment will add them.
+	const (
+		overridden = "0000000000000000000000000000000a"
+		other      = "0000000000000000000000000000000b"
+		outsider   = "0000000000000000000000000000000c"
+	)
+	for did, labels := range map[string]map[string]string{
+		overridden: {"region": "eu", "site": "north"},
+		other:      {"region": "eu", "site": "south"},
+		outsider:   {"region": "us", "site": "west"},
+	} {
+		if _, err := srv.Fleets().AddDevice(context.Background(), fleets.Device{DID: did, DeviceType: "demo-a", Labels: labels}); err != nil {
+			t.Fatalf("add device %s: %v", did, err)
+		}
+	}
+
+	run(0, "fleet", "create", writeFile(t, "f1.json",
+		`{"name":"f1","device_type":"demo-a","selector":{"region":"eu"},"config_values":{"interval":"5"}}`))
+
+	started := time.Now()
+	var waited struct {
+		Fleet struct {
+			Name    string  `json:"name"`
+			Release *string `json:"release"`
+		} `json:"fleet"`
+		Devices []struct {
+			DID            string  `json:"did"`
+			State          string  `json:"state"`
+			DesiredRelease *string `json:"desired_release"`
+			Done           bool    `json:"done"`
+		} `json:"devices"`
+	}
+	testutil.DecodeOneJSON(t, run(0, "fleet", "set", "f1", "--release", "r1", "--wait", "30"), &waited)
+	if elapsed := time.Since(started); elapsed > 30*time.Second {
+		t.Errorf("fleet set --wait 30 returned after %s, want within 30 s", elapsed)
+	}
+	if waited.Fleet.Name != "f1" || waited.Fleet.Release == nil || *waited.Fleet.Release != "r1" {
+		t.Errorf("fleet set printed the fleet %+v, want f1 on r1", waited.Fleet)
+	}
+	members := map[string]bool{}
+	for _, d := range waited.Devices {
+		members[d.DID] = true
+		if !d.Done || d.State != "Enrolled" || d.DesiredRelease == nil || *d.DesiredRelease != "r1" {
+			t.Errorf("fleet set printed device %+v, want done, Enrolled, on r1", d)
+		}
+	}
+	if len(waited.Devices) != 2 || !members[overridden] || !members[other] {
+		t.Errorf("fleet set printed devices %+v, want %s and %s", waited.Devices, overridden, other)
+	}
+
+	run(0, "device", "override", "set", overridden, "--release", "r2")
+
+	type shownDevice struct {
+		Fleet   *string `json:"fleet"`
+		Desired struct {
+			Release *string `json:"release"`
+			Apps    []struct {
+				ConfigFiles []struct {
+					Content string `json:"content"`
+				} `json:"config_files"`
+			} `json:"apps"`
+		} `json:"desired"`
+	}
+	show := func(did string) shownDevice {
+		t.Helper()
+		var d shownDevice
+		testutil.DecodeOneJSON(t, run(0, "device", "show", did), &d)
+		return d
+	}
+	config := func(d shownDevice) string {
+		if len(d.Desired.Apps) != 1 || len(d.Desired.Apps[0].ConfigFiles) != 1 {
+			return ""
+		}
+		return d.Desired.Apps[0].ConfigFiles[0].Content
+	}
+
+	d := show(overridden)
+	if d.Desired.Release == nil || *d.Desired.Release != "r2" {
+		t.Errorf("the overridden device's desired release is %v, want r2", d.Desired.Release)
+	}
+	if got, want := config(d), "region=eu site=north interval=5"; got != want {
+		t.Errorf("the overridden device's config file is %q, want %q", got, want)
+	}
+	d = show(other)
+	if d.Desired.Release == nil || *d.Desired.Release != "r1" {
+		t.Errorf("the other member's desired release is %v, want r1", d.Desired.Release)
+	}
+	if got, want := config(d), "region=eu site=south interval=5"; got != want {
+		t.Errorf("the other member's config file is %q, want %q", got, want)
+	}
+	d = show(outsider)
+	if d.Fleet != nil {
+		t.Errorf("the device labelled region=us is a member of %q, want none", *d.Fleet)
+	}
+	if d.Desired.Release == nil || *d.Desired.Release != "r0" {
+		t.Errorf("the device labelled region=us has desired release %v, want the type's default r0", d.Desired.Release)
 	}
 }
