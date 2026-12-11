@@ -237,6 +237,7 @@ unchanged with exit 1.
 
 ```
 fleetd serve [--addr host:port] [--db path] [--admin-email email]
+fleetd bootstrap [--db path] [--admin-email email]
 fleetd proxy --listen [host]:port --upstream host:port --cert file --key file
 fleetd local up [--state-dir dir] [--port port] [--tls-port port]
 fleetd local down [--state-dir dir]
@@ -253,11 +254,20 @@ fleetd local down [--state-dir dir]
   `admin_token` beside `config.toml`, names that file on stderr and exits 0
   without serving. `FLEETD_CA_CERT_FILE` names the CA certificate
   `GET /api/v1/ca` serves. Device certificates are issued by the signer
-  `FLEETD_SIGNER` names, `local` when unset and the only one so far; any
-  other value stops `serve` at start, naming the variable. The local signer
-  signs with the CA key in the file `FLEETD_CA_KEY_FILE` names, under the
-  certificate of `FLEETD_CA_CERT_FILE`, both read at each approval
-  ([enrollment.md](enrollment.md#approval-and-the-signer)).
+  `FLEETD_SIGNER` names, `local` when unset, or `cert-manager`; any other
+  value stops `serve` at start, naming the variable, and so does
+  `cert-manager` without `FLEETD_SIGNER_ISSUER`. The local signer signs with
+  the CA key in the file `FLEETD_CA_KEY_FILE` names, under the certificate of
+  `FLEETD_CA_CERT_FILE`, both read at each approval; the cert-manager signer
+  asks the cert-manager `Issuer` `FLEETD_SIGNER_ISSUER` names for each
+  certificate ([enrollment.md](enrollment.md#approval-and-the-signer)).
+- `bootstrap` is the first start on OpenShift, run by a one-time Job: it does
+  apikit's first start on the database (`--db`, else `FLEETD_DB`) with
+  `--admin-email`, else `ADMIN_EMAIL`, and stores the admin token in the
+  Secret `fleetd-admin-token` of the pod's namespace, key `admin-token`; it
+  does nothing when the Secret exists. It exits 0 on success, 1 with
+  `fleetd bootstrap: <error>` on stderr, and 2 for a misused flag
+  ([openshift.md](openshift.md#the-first-start-fleetd-bootstrap)).
 - `proxy` ends TLS with the given certificate and passes every request to the
   upstream's plain address; a request that does not arrive over TLS is
   answered 400 by the TLS listener and never passed on. When the upstream

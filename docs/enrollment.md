@@ -129,9 +129,9 @@ device and sets the request `Approved` with the certificate. A DID that has a
 device by then is 409 `did-in-use`. Every refusal leaves the request
 `Pending`, with no device and no certificate, and the approval can be repeated.
 
-The signer is chosen by `FLEETD_SIGNER`. Its one value is `local`, also when
-unset; any other value stops `fleetd serve` at start with
-`FLEETD_SIGNER="<value>" names no signer; the one signer is "local"`. The
+The signer is chosen by `FLEETD_SIGNER`: `local`, also when unset, or
+`cert-manager`. Any other value stops `fleetd serve` at start with
+`FLEETD_SIGNER="<value>" names no signer; the signers are "local" and "cert-manager"`. The
 local signer reads the CA's private key from `FLEETD_CA_KEY_FILE` (PKCS#8 PEM,
 ECDSA) and its certificate from `FLEETD_CA_CERT_FILE` at each approval, so a
 replaced file is used without a restart. `fleetd local up` passes both,
@@ -142,4 +142,37 @@ as common name, a random 128-bit serial number, valid from 30 s before the
 approval for 365 days, with the key usage digital signature and the extended
 key usage client authentication alone. An approval waits at most 30 s for
 the signer; a key or certificate file that is not set or cannot be read, or a
-signer that does not answer in time, is 503 `unavailable`.
+signer that does not answer in time, is 503 `unavailable`, with the message
+`the device certificate could not be issued: the signer is not configured, cannot read the CA or did not answer in time; the request stays Pending, try again later`.
+
+### The cert-manager signer
+
+On OpenShift the fleet service does not hold the CA's key: with
+`FLEETD_SIGNER=cert-manager` it asks cert-manager for each certificate
+([openshift.md](openshift.md)). `FLEETD_SIGNER_ISSUER` names the CA's
+cert-manager `Issuer` in the fleet service's own namespace; without it
+`fleetd serve` stops at start with
+`FLEETD_SIGNER=cert-manager needs FLEETD_SIGNER_ISSUER, the name of the CA's cert-manager Issuer`.
+`FLEETD_CA_CERT_FILE` still names the CA certificates `GET /api/v1/ca` and
+the device's outcome answer; `FLEETD_CA_KEY_FILE` is not read.
+
+On approval it creates a `CertificateRequest` (`cert-manager.io/v1`) in its
+namespace, named `fleetd-<did>-` and a suffix the API adds, with the device's
+signing request, `duration: 8760h`, the usages `client auth` and
+`digital signature`, and the issuer (`kind: Issuer`, `group: cert-manager.io`).
+It reads the request once a second: it is issued when its `Ready` condition is
+`True` and `status.certificate` holds the certificate; it is refused when its
+`Denied` or `InvalidRequest` condition is `True`, or `Ready` is `False` with
+the reason `Denied` or `Failed`. It deletes the `CertificateRequest` in every
+case, also when the approval ended first. The Kubernetes API is reached with
+the pod's service account, read at each approval; the one right it needs is
+`create`, `get` and `delete` on `certificaterequests.cert-manager.io` in its
+namespace.
+
+A refusal by cert-manager is 503 `unavailable` with cert-manager's reason:
+`the device certificate could not be issued: cert-manager <denied|failed|found invalid> the CertificateRequest <namespace>/<name>: <reason>: <message>; the request stays Pending, try again later`,
+the reason and the message being the condition's own when it has them.
+A certificate not issued within the approval's 30 s, a Kubernetes API that
+cannot be reached or refuses the credential, and service account files that
+cannot be read are 503 `unavailable` with the message above. Every refusal
+leaves the request `Pending`.
