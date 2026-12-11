@@ -1,0 +1,201 @@
+# The programs that run on a device
+
+Everything that runs on a device is written in Rust and lives in one Cargo
+workspace: `Cargo.toml` at the repository's root, one crate per directory
+under `crates/`. This page describes the four programs the workspace builds
+and how they talk to each other. Nothing in them names a vehicle: signals
+are `name=value` data, and `ticker` stands for any workload.
+
+They are not yet built into a device image. They run where they are built,
+started by hand or by a test.
+
+## The workspace
+
+| Crate | What it is |
+|---|---|
+| `crates/ticker` | the program `ticker`, the demo workload |
+| `crates/device-state` | the program `device-state`, and as a library the client of its service |
+| `crates/hostlink` | the link between the two agents: names, operations, payloads, the socket, the Zenoh configuration, and the asking side (`Link`) |
+| `crates/host-agent` | the program `host-agent` |
+| `crates/qm-agent` | the program `qm-agent` |
+| `crates/testkit` | what the tests of the programs share: building and starting a program, reading its lines, signals |
+
+`cargo build` at the root builds all of them; `make build` runs
+`cargo build --workspace --release` after the Go builds and leaves the
+programs under `target/release/`. `make check` runs, after the Go checks,
+the targets `rust-fmt-check` (`cargo fmt --all --check`), `rust-clippy`
+(`cargo clippy --workspace --all-targets -- -D warnings`) and `rust-test`
+(`cargo test --workspace`); each can be run alone.
+
+Every program exits 2 for a mistake in how it was called or configured, 1
+for a failure, and 0 when SIGTERM or SIGINT ends it, within 2 s. `ticker`
+writes its lines to stdout; the other three log one JSON object per line on
+stderr, with `level`, `event` and the event's fields.
+
+## ticker
+
+```sh
+ticker [--config <path>]          # run; the default is /etc/ticker/config.toml
+ticker health [--config <path>]   # the health check
+```
+
+The config is a TOML file with these keys and no others:
+
+| Key | Default | |
+|---|---|---|
+| `message` | required, not empty | what every line says |
+| `name` | `ticker` | what every line starts with |
+| `interval_seconds` | `10` | 1 to 3600 |
+| `health_listen` | `127.0.0.1:8080` | the address the health check is answered on |
+
+`ticker` writes `<name>: <message>` to stdout at start and once per
+interval, and answers `GET /healthz` on `health_listen` with 200 and
+`{"name":"<name>","status":"ok"}`. `ticker health` asks that address and
+exits 0 on a 200 within 2 s; otherwise it exits 1 with one line on stderr
+naming the address. It is the command a container's health check runs, so
+the image needs no other tool.
+
+A config file that is missing, is not TOML, holds another key, has no
+`message` or an empty one, or an `interval_seconds` outside 1 to 3600 ends
+`ticker` with exit 2 and one line on stderr naming the file and the key,
+before anything is written or bound. A `health_listen` that cannot be bound
+ends it with exit 1 naming the address.
+
+## The device-state service
+
+The service holds the device's signals in memory. A signal has no meaning
+to it. Signals do not outlive the service: one that is started again holds
+none.
+
+```sh
+device-state serve [--socket <path>]
+device-state set <name>=<value>... [--socket <path>]
+device-state get [--socket <path>]
+```
+
+The socket is `--socket`, else `$DEVICE_STATE_SOCKET`, else
+`/run/device-state/device-state.sock`. The service creates the socket's
+directory when it is missing and the socket with mode 0600, replaces a
+socket file left by a service that is gone, and exits 1 when a running
+service answers on the path.
+
+`set` stores every pair it is given, replacing the value a name had, and
+`get` reads; both print every signal the service holds as one JSON object,
+the names in ascending order:
+
+```sh
+$ device-state set safe-to-update=true accessory=connected
+{"signals":{"accessory":"connected","safe-to-update":"true"}}
+```
+
+An argument is split at its first `=`. A name is a lowercase letter
+followed by up to 63 lowercase letters, digits and hyphens; a value is 1 to
+256 characters with no control character. The service holds at most 256
+signals.
+
+| Outcome | Exit | stderr |
+|---|---|---|
+| `set` with no pair or an invalid one: nothing of the call is stored | 2 | names the argument |
+| a `set` that would hold more than 256 signals: nothing of the call is stored | 1 | `device-state: too-many-signals: the service holds at most 256 signals` |
+| no service answers on the socket within 2 s | 1 | `device-state service unreachable at <socket>` |
+
+On the socket, each connection carries one request as one line of JSON,
+`{"op":"get"}` or `{"op":"set","signals":{...}}`, and is answered with one
+line: `{"signals":{...}}` or `{"error":{"type":...,"message":...}}`. The
+service logs the names a `set` changed, never the values.
+
+## The link between the host agent and the QM agent
+
+The two agents exchange uProtocol messages over Zenoh on one Unix socket,
+which the host agent listens on and the QM agent connects to: `--socket`,
+else `$HOSTLINK_SOCKET`, else `/run/hostlink/hostlink.sock`. Neither side
+uses a network address, and both have Zenoh's multicast and gossip scouting
+off, so neither finds a peer its configuration does not name.
+
+| | Authority | Entity | Version |
+|---|---|---|---|
+| host agent | `host` | 1 | 1 |
+| QM agent | `qm` | 2 | 1 |
+
+The DID is not the authority here: the QM agent learns the DID over this
+link.
+
+## The host agent
+
+```sh
+host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>]
+```
+
+The host agent answers these requests, the resources 1 to 5 of its entity,
+and nothing else. Answers carry JSON.
+
+| Resource | Operation | Answer |
+|---|---|---|
+| 1 | read status | `{"did":"<machine id>","architecture":"aarch64"}` (or `x86_64`) |
+| 2 | stage | status `UNIMPLEMENTED`, message `not-implemented` |
+| 3 | activate | status `UNIMPLEMENTED`, message `not-implemented` |
+| 4 | roll back | status `UNIMPLEMENTED`, message `not-implemented` |
+| 5 | read signals | `{"signals":{...}}`, what the device-state service holds |
+| any other | | status `PERMISSION_DENIED`, message `operation-not-allowed`, and a log line with the event `refused` and the `resource_id` |
+
+Stage, activate and roll back are on the list from the first version and
+change nothing yet; whatever a request's payload says, the host agent
+starts no process and writes no file.
+
+The DID is the content of the machine-id file (`--machine-id-file`, default
+`/etc/machine-id`): 32 lowercase hexadecimal characters. A file that is
+missing or holds anything else ends the host agent with exit 1 naming the
+file, before it creates the socket.
+
+Read signals asks the device-state service (`--device-state-socket`, else
+`$DEVICE_STATE_SOCKET`, else its default). When the service does not answer
+within 2 s, the answer is the status `UNAVAILABLE` with the message
+`device-state-unavailable`, and the other operations keep working.
+
+At its end the host agent removes the socket file.
+
+## The QM agent
+
+```sh
+qm-agent [--socket <path>]
+```
+
+In this version the QM agent proves the link. At start it asks the host
+agent for its status and its signals and logs both:
+
+```json
+{"architecture":"aarch64","did":"0123456789abcdef0123456789abcdef","event":"host-status","level":"info"}
+{"event":"signals","level":"info","signals":{"accessory":"connected","safe-to-update":"true"}}
+```
+
+When the host agent does not answer within 5 s, or the socket cannot be
+connected in that time, it logs the event `host-agent-unreachable` with
+level `warn`, keeps running, and asks again every 10 s until both answers
+are logged. A read signals answered `UNAVAILABLE` is logged as
+`signals-unavailable` and asked again the same way.
+
+## Running the three programs by hand
+
+```sh
+make build
+mkdir -p /tmp/dev && printf '0123456789abcdef0123456789abcdef\n' > /tmp/dev/machine-id
+
+target/release/device-state serve --socket /tmp/dev/state.sock &
+target/release/host-agent --socket /tmp/dev/link.sock \
+    --device-state-socket /tmp/dev/state.sock --machine-id-file /tmp/dev/machine-id &
+target/release/device-state set safe-to-update=true accessory=connected --socket /tmp/dev/state.sock
+target/release/qm-agent --socket /tmp/dev/link.sock
+```
+
+Keep socket paths short: a Unix socket's path is limited to about 100
+characters.
+
+## Running a test as evidence
+
+`go run ./internal/evidencetests <identifier>...` runs tests by identifier
+and prints one JSON line per test, `{"test": <identifier>, "status":
+"pass" | "fail" | "error" | "missing" | "skipped"}`; it is the
+`evidence_tests` command of the specification packages whose tests are not
+all Go tests. `cargo:<crate>:<target>:<test>` is a Rust test, the target
+being `lib`, `bin` or the name of a file under the crate's `tests/`; any
+other identifier is a Go test, `<package>:<Test>[/<subtest>]`.

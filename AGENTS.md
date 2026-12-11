@@ -52,10 +52,10 @@ is set up for the other.
 - `make check` is the one quality command. It runs the formatting check,
   the linter and the tests of every Go and every Rust component, and exits
   non-zero when any of them fails.
-- It covers only the languages that have code: until the first Rust crate
-  exists it runs the Go checks alone, and the other way round.
 - Today it runs `gofmt -l .` (failing when it lists a file), `go vet ./...`
-  and `go test ./... -count=1`. Every later change that adds a language or a
+  and `go test ./... -count=1`, then `cargo fmt --all --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings` and
+  `cargo test --workspace`. Every later change that adds a language or a
   kind of check extends that target instead of adding another command.
 - Run `make check` before every commit of code. A documentation-only change
   does not need it.

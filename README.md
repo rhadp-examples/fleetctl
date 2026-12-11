@@ -2,9 +2,12 @@
 
 Fleet Control - Experiments with managing fleets of AutoSD devices
 
-The repository builds two programs, both in Go (module
+The repository builds the cloud side in Go (module
 `github.com/txsvc/fleetctl`), on [apikit](https://github.com/txsvc/apikit)
-v0.5.0:
+v0.5.0, and the programs that run on a device in Rust (one Cargo workspace,
+its crates under `crates/`).
+
+The cloud side is two programs:
 
 - `fleetd`, the fleet service: apikit's REST API under `/api/v1` with the
   fleet's permissions, the CA endpoint, the audit log, device types and
@@ -16,13 +19,28 @@ v0.5.0:
 - `fleetctl`, the CLI people and AI agents drive the fleet service with. It
   prints JSON only on stdout and never prompts.
 
+The device side is four programs, described in
+[docs/device.md](docs/device.md):
+
+- `ticker`, the demo workload: it logs a message at an interval and answers
+  a health check.
+- `device-state`, the service on the host that holds the device's signals
+  as `name=value` pairs, and the commands that set and read them.
+- `host-agent`, the OTA agent on the host: it answers a fixed list of
+  operations over a socket shared with QM and refuses everything else.
+- `qm-agent`, the OTA agent in QM: in its first version it reads the host
+  agent's status and signals over that socket and logs them.
+
 ## Building and checking
 
-Go 1.27 is the only tool `make build` and `make check` need.
+`make build` and `make check` need Go 1.27 and Rust 1.88 or later with
+`rustfmt` and `clippy`. `go build ./...` alone needs no Rust, and
+`cargo build` alone needs no Go.
 
 ```sh
-make build   # bin/fleetd and bin/fleetctl
-make check   # gofmt check, go vet ./..., go test ./... -count=1
+make build   # bin/fleetd and bin/fleetctl, and the device programs under target/release/
+make check   # gofmt check, go vet ./..., go test ./... -count=1, then
+             # cargo fmt --all --check, cargo clippy --workspace --all-targets -- -D warnings, cargo test --workspace
 make images NAMESPACE=<registry namespace>   # build and push the fleet service's image
 ```
 
@@ -86,6 +104,8 @@ put `endpoint_url`, `api_key` and `ca_file` in `~/.fleetctl/config.toml`.
   each device's desired state is worked out.
 - [docs/enrollment.md](docs/enrollment.md): how a device enrolls, its
   endpoints, the signed request for the outcome, and the signer.
+- [docs/device.md](docs/device.md): the programs that run on a device, the
+  socket between the host agent and the QM agent, and the Rust workspace.
 - [docs/openshift.md](docs/openshift.md): the image, the manifests, the
   first start as a Job, cert-manager's certificates and the checks on a
   cluster.
