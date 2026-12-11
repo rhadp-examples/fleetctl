@@ -1,0 +1,139 @@
+# The fleet service: one pod running `fleetd serve` on plain HTTP, its
+# database on a ReadWriteOnce volume, reached through the Service and the
+# edge route only.
+#
+# The pod mounts the Secret fleetd-admin-token, which the one-time Job makes,
+# and the CA's certificate from the Secret fleetd-ca, which cert-manager
+# makes, so it starts only after both. It mounts the CA's certificate, never
+# its key.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fleetd-data
+  labels:
+    app.kubernetes.io/name: fleetd
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fleetd
+  labels:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: server
+spec:
+  replicas: 1
+  # The old pod releases the volume before the new one starts.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fleetd
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fleetd
+        app.kubernetes.io/component: server
+    spec:
+      serviceAccountName: fleetd
+      # The Service fleetd would otherwise put FLEETD_PORT and the like into
+      # the environment, where the fleet service's own settings are.
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: fleetd
+          image: fleetd
+          args: ["serve"]
+          env:
+            - name: FLEETD_ADDR
+              value: 0.0.0.0:8080
+            - name: FLEETD_DB
+              value: /var/lib/fleetd/fleetd.db
+            - name: XDG_CONFIG_HOME
+              value: /var/lib/fleetd
+            - name: TMPDIR
+              value: /var/lib/fleetd
+            - name: FLEETD_SIGNER
+              value: cert-manager
+            - name: FLEETD_SIGNER_ISSUER
+              value: fleetd-ca
+            - name: FLEETD_CA_CERT_FILE
+              value: /etc/fleetd/ca/ca.crt
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/fleetd
+            - name: ca
+              mountPath: /etc/fleetd/ca
+              readOnly: true
+            - name: admin-token
+              mountPath: /etc/fleetd/admin-token
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: fleetd-data
+        - name: ca
+          secret:
+            secretName: fleetd-ca
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: admin-token
+          secret:
+            secretName: fleetd-admin-token
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fleetd
+  labels:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: server
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: server
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
