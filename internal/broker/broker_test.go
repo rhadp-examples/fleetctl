@@ -1,0 +1,812 @@
+package broker_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/eclipse/paho.golang/packets"
+	"github.com/eclipse/paho.golang/paho"
+
+	"github.com/txsvc/fleetctl/internal/broker"
+	"github.com/txsvc/fleetctl/internal/pki"
+)
+
+// The DIDs of the tests' devices.
+const (
+	deviceD = "0123456789abcdef0123456789abcdef"
+	deviceE = "fedcba9876543210fedcba9876543210"
+)
+
+// notAuthorized is the MQTT 5 reason code Not authorized.
+const notAuthorized = 0x87
+
+// patience is how long a test waits for something the broker has to do.
+const patience = 5 * time.Second
+
+// logLines collects what the broker logs.
+type logLines struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *logLines) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+// lines returns the complete lines logged so far, and fails the test when
+// one of them is not a JSON object with an event and a level.
+func (l *logLines) lines(t *testing.T) []map[string]any {
+	t.Helper()
+	l.mu.Lock()
+	text := l.buf.String()
+	l.mu.Unlock()
+
+	var lines []map[string]any
+	for len(text) > 0 {
+		raw, rest, complete := strings.Cut(text, "\n")
+		if !complete {
+			break
+		}
+		text = rest
+		var line map[string]any
+		if err := json.Unmarshal([]byte(raw), &line); err != nil {
+			t.Fatalf("log line %q is not one JSON object: %v", raw, err)
+		}
+		for _, key := range []string{"event", "level"} {
+			if s, _ := line[key].(string); s == "" {
+				t.Fatalf("log line %q has no %s", raw, key)
+			}
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// with returns the logged lines that hold every field of want.
+func (l *logLines) with(t *testing.T, want map[string]any) []map[string]any {
+	t.Helper()
+	var found []map[string]any
+	for _, line := range l.lines(t) {
+		holds := true
+		for key, value := range want {
+			if line[key] != value {
+				holds = false
+			}
+		}
+		if holds {
+			found = append(found, line)
+		}
+	}
+	return found
+}
+
+// expect waits for a logged line that holds every field of want.
+func (l *logLines) expect(t *testing.T, want map[string]any) map[string]any {
+	t.Helper()
+	var found []map[string]any
+	waitFor(t, fmt.Sprintf("a log line with %v", want), func() bool {
+		found = l.with(t, want)
+		return len(found) > 0
+	})
+	return found[0]
+}
+
+// waitFor fails the test unless cond holds within patience.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(patience)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("waited %s for %s", patience, what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// testBroker is a broker on a port of its own with a CA of its own.
+type testBroker struct {
+	broker *broker.Broker
+	ca     *pki.KeyPair
+	caFile string
+	addr   string
+	log    *logLines
+}
+
+// newCA makes a CA that is three years old, so that a certificate under it
+// can have expired since.
+func newCA(t *testing.T) *pki.KeyPair {
+	t.Helper()
+	ca, err := pki.NewCA(time.Now().Add(-3 * 365 * 24 * time.Hour))
+	if err != nil {
+		t.Fatalf("NewCA: %v", err)
+	}
+	return ca
+}
+
+// startBroker starts a broker on 127.0.0.1 and stops it when the test ends.
+func startBroker(t *testing.T) *testBroker {
+	t.Helper()
+	ca := newCA(t)
+	server, err := pki.NewServerCert(ca, time.Now(), nil, []net.IP{net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatalf("NewServerCert: %v", err)
+	}
+	dir := t.TempDir()
+	tb := &testBroker{ca: ca, caFile: filepath.Join(dir, "ca.crt"), log: &logLines{}}
+	if err := ca.Write(tb.caFile, filepath.Join(dir, "ca.key")); err != nil {
+		t.Fatalf("write the CA: %v", err)
+	}
+	certFile, keyFile := filepath.Join(dir, "broker.crt"), filepath.Join(dir, "broker.key")
+	if err := server.Write(certFile, keyFile); err != nil {
+		t.Fatalf("write the server certificate: %v", err)
+	}
+
+	b, err := broker.Start(broker.Options{
+		Addr:     "127.0.0.1:0",
+		CertFile: certFile,
+		KeyFile:  keyFile,
+		CAFile:   tb.caFile,
+		Log:      tb.log,
+	})
+	if err != nil {
+		t.Fatalf("start the broker: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := b.Close(); err != nil {
+			t.Errorf("stop the broker: %v", err)
+		}
+		if t.Failed() {
+			tb.log.mu.Lock()
+			defer tb.log.mu.Unlock()
+			t.Logf("the broker's log:\n%s", tb.log.buf.String())
+		}
+	})
+	tb.broker, tb.addr = b, b.Addr()
+	return tb
+}
+
+// certFor issues a client certificate for commonName under ca, valid from
+// now.
+func certFor(t *testing.T, ca *pki.KeyPair, now time.Time, commonName string) *pki.KeyPair {
+	t.Helper()
+	cert, err := pki.NewClientCert(ca, now, commonName)
+	if err != nil {
+		t.Fatalf("NewClientCert: %v", err)
+	}
+	return cert
+}
+
+// message is a publication a client received.
+type message struct{ topic, payload string }
+
+// client is an MQTT 5 client of the tests.
+type client struct {
+	conn *tls.Conn
+	paho *paho.Client
+
+	mu       sync.Mutex
+	messages []message
+	// dropped receives the DISCONNECT the broker sent, if it sent one.
+	dropped chan *paho.Disconnect
+}
+
+var clientIDs atomic.Int64
+
+// newConnect is a CONNECT with a client id no other client of the test
+// process uses.
+func newConnect() *paho.Connect {
+	return &paho.Connect{
+		ClientID:   fmt.Sprintf("test-client-%d", clientIDs.Add(1)),
+		KeepAlive:  30,
+		CleanStart: true,
+	}
+}
+
+// attempt connects with cert, or with no certificate when cert is nil, and
+// returns the client when the broker admitted it. Otherwise it returns the
+// CONNACK, if the broker sent one, and the error.
+func (tb *testBroker) attempt(t *testing.T, cert *pki.KeyPair, connect *paho.Connect) (*client, *paho.Connack, error) {
+	t.Helper()
+	roots := x509.NewCertPool()
+	roots.AddCert(tb.ca.Cert)
+	cfg := &tls.Config{RootCAs: roots, ServerName: "127.0.0.1"}
+	if cert != nil {
+		cfg.Certificates = []tls.Certificate{{Certificate: [][]byte{cert.Cert.Raw}, PrivateKey: cert.Key}}
+	}
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: patience}, "tcp", tb.addr, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	c := &client{conn: conn, dropped: make(chan *paho.Disconnect, 1)}
+	c.paho = paho.NewClient(paho.ClientConfig{
+		// A packet is several writes, and the client's keep-alive writes
+		// beside the test's calls: without the lock of this wrapper a
+		// PINGREQ lands in the middle of another packet.
+		Conn:          packets.NewThreadSafeConn(conn),
+		PacketTimeout: patience,
+		OnPublishReceived: []func(paho.PublishReceived) (bool, error){
+			func(r paho.PublishReceived) (bool, error) {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				c.messages = append(c.messages, message{r.Packet.Topic, string(r.Packet.Payload)})
+				return true, nil
+			},
+		},
+		OnServerDisconnect: func(d *paho.Disconnect) {
+			select {
+			case c.dropped <- d:
+			default:
+			}
+		},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	defer cancel()
+	ack, err := c.paho.Connect(ctx, connect)
+	if err != nil {
+		conn.Close()
+		return nil, ack, err
+	}
+	t.Cleanup(func() { _ = c.paho.Disconnect(&paho.Disconnect{}) })
+	return c, ack, nil
+}
+
+// connect connects with a certificate for commonName under the broker's CA
+// and fails the test unless the broker admits the client.
+func (tb *testBroker) connect(t *testing.T, commonName string) *client {
+	t.Helper()
+	c, ack, err := tb.attempt(t, certFor(t, tb.ca, time.Now(), commonName), newConnect())
+	if err != nil {
+		t.Fatalf("connect as %s: %v (CONNACK %+v)", commonName, err, ack)
+	}
+	if ack.ReasonCode != 0 {
+		t.Fatalf("connect as %s: CONNACK reason 0x%02X, want success", commonName, ack.ReasonCode)
+	}
+	return c
+}
+
+// publish publishes payload on topic and returns the broker's answer, which
+// a publication with QoS 0 does not get.
+func (c *client) publish(topic, payload string, qos byte, retain bool) (*paho.PublishResponse, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	defer cancel()
+	return c.paho.Publish(ctx, &paho.Publish{Topic: topic, Payload: []byte(payload), QoS: qos, Retain: retain})
+}
+
+// mustPublish publishes payload on topic with QoS 1 and fails the test
+// unless the broker accepts it.
+func (c *client) mustPublish(t *testing.T, topic, payload string) {
+	t.Helper()
+	if resp, err := c.publish(topic, payload, 1, false); err != nil {
+		t.Fatalf("publish on %s: %v (PUBACK %+v)", topic, err, resp)
+	}
+}
+
+// publishList publishes the enrolled DIDs as the fleet service does.
+func (c *client) publishList(t *testing.T, dids ...string) {
+	t.Helper()
+	if dids == nil {
+		dids = []string{}
+	}
+	payload, err := json.Marshal(map[string][]string{"devices": dids})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := c.publish(broker.ListTopic, string(payload), 1, true); err != nil {
+		t.Fatalf("publish the list %s: %v (PUBACK %+v)", payload, err, resp)
+	}
+}
+
+// subscribe subscribes to filter and returns the broker's answer.
+func (c *client) subscribe(filter string) (*paho.Suback, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	defer cancel()
+	return c.paho.Subscribe(ctx, &paho.Subscribe{Subscriptions: []paho.SubscribeOptions{{Topic: filter, QoS: 1}}})
+}
+
+func (c *client) mustSubscribe(t *testing.T, filter string) {
+	t.Helper()
+	if ack, err := c.subscribe(filter); err != nil {
+		t.Fatalf("subscribe to %s: %v (SUBACK %+v)", filter, err, ack)
+	}
+}
+
+func (c *client) received() []message {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.messages)
+}
+
+// expectExactly waits until the client has received as many messages as
+// want holds, and fails the test unless they are want, in that order. A test
+// ends what it sends with a message of its own, so that a message the broker
+// should have dropped would have arrived before it.
+func (c *client) expectExactly(t *testing.T, who string, want ...message) {
+	t.Helper()
+	deadline := time.Now().Add(patience)
+	for len(c.received()) < len(want) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := c.received(); !slices.Equal(got, want) {
+		t.Fatalf("%s received %v, want %v", who, got, want)
+	}
+}
+
+// expectDropped waits for the broker to close the client's connection with
+// the reason Not authorized, within limit.
+func (c *client) expectDropped(t *testing.T, limit time.Duration) {
+	t.Helper()
+	select {
+	case d := <-c.dropped:
+		if d.ReasonCode != notAuthorized {
+			t.Errorf("DISCONNECT reason 0x%02X, want 0x%02X", d.ReasonCode, notAuthorized)
+		}
+	case <-time.After(limit):
+		t.Fatalf("the broker sent no DISCONNECT within %s", limit)
+	}
+	select {
+	case <-c.paho.Done():
+	case <-time.After(limit):
+		t.Fatalf("the connection was not closed within %s", limit)
+	}
+}
+
+// expectRefused fails the test unless a connection attempt ended in a
+// CONNACK with the reason Not authorized.
+func expectRefused(t *testing.T, c *client, ack *paho.Connack, err error) {
+	t.Helper()
+	if err == nil || c != nil {
+		t.Fatalf("the broker admitted the client (CONNACK %+v)", ack)
+	}
+	if ack == nil {
+		t.Fatalf("no CONNACK: %v", err)
+	}
+	if ack.ReasonCode != notAuthorized {
+		t.Fatalf("CONNACK reason 0x%02X, want 0x%02X", ack.ReasonCode, notAuthorized)
+	}
+}
+
+func TestAdmitsTheFleetServiceAndAnEnrolledDeviceAndLogsEachAsConnected(t *testing.T) {
+	tb := startBroker(t)
+
+	fleet := tb.connect(t, broker.FleetService)
+	fleet.publishList(t, deviceD)
+	tb.connect(t, deviceD)
+
+	var names []any
+	waitFor(t, "two connected lines", func() bool {
+		names = nil
+		for _, line := range tb.log.with(t, map[string]any{"event": "connected"}) {
+			names = append(names, line["common_name"])
+		}
+		return len(names) >= 2
+	})
+	if want := []any{broker.FleetService, deviceD}; !slices.Equal(names, want) {
+		t.Errorf("connected lines name %v, want %v", names, want)
+	}
+	if refused := tb.log.with(t, map[string]any{"event": "refused"}); len(refused) > 0 {
+		t.Errorf("the log holds refusals: %v", refused)
+	}
+}
+
+func TestRefusesAConnectionItCannotAdmitAndLogsTheReason(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name string
+		// list is what the fleet service published before; nil is no list.
+		list []string
+		// cert makes the client's certificate; nil is a client without one.
+		cert func(t *testing.T, tb *testBroker) *pki.KeyPair
+		// handshake says that the TLS handshake fails; otherwise the
+		// broker answers the CONNECT with Not authorized.
+		handshake  bool
+		commonName string
+		reason     string
+	}{
+		{
+			name:      "no certificate",
+			list:      []string{deviceD},
+			handshake: true,
+			reason:    "no-certificate",
+		},
+		{
+			name: "a certificate under another CA",
+			list: []string{deviceD},
+			cert: func(t *testing.T, _ *testBroker) *pki.KeyPair {
+				return certFor(t, newCA(t), now, deviceD)
+			},
+			handshake:  true,
+			commonName: deviceD,
+			reason:     "untrusted",
+		},
+		{
+			name: "an expired certificate",
+			list: []string{deviceD},
+			cert: func(t *testing.T, tb *testBroker) *pki.KeyPair {
+				return certFor(t, tb.ca, now.Add(-2*365*24*time.Hour), deviceD)
+			},
+			handshake:  true,
+			commonName: deviceD,
+			reason:     "expired",
+		},
+		{
+			name: "a common name that is no enrolled DID",
+			list: []string{deviceD},
+			cert: func(t *testing.T, tb *testBroker) *pki.KeyPair {
+				return certFor(t, tb.ca, now, deviceE)
+			},
+			commonName: deviceE,
+			reason:     "not-enrolled",
+		},
+		{
+			name: "a device before the first list",
+			cert: func(t *testing.T, tb *testBroker) *pki.KeyPair {
+				return certFor(t, tb.ca, now, deviceD)
+			},
+			commonName: deviceD,
+			reason:     "no-device-list",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tb := startBroker(t)
+			watcher := tb.connect(t, broker.FleetService)
+			watcher.mustSubscribe(t, "#")
+			var seen []message
+			if tc.list != nil {
+				watcher.publishList(t, tc.list...)
+				seen = append(seen, message{broker.ListTopic, `{"devices":["` + deviceD + `"]}`})
+			}
+
+			var cert *pki.KeyPair
+			if tc.cert != nil {
+				cert = tc.cert(t, tb)
+			}
+			connect := newConnect()
+			connect.WillMessage = &paho.WillMessage{Topic: deviceD + "/fleet", Payload: []byte("will"), QoS: 1}
+			c, ack, err := tb.attempt(t, cert, connect)
+
+			if tc.handshake {
+				if err == nil || c != nil {
+					t.Fatalf("the broker admitted the client (CONNACK %+v)", ack)
+				}
+				if ack != nil {
+					t.Fatalf("the broker answered the CONNECT (reason 0x%02X); the TLS handshake should have failed", ack.ReasonCode)
+				}
+			} else {
+				expectRefused(t, c, ack, err)
+			}
+
+			want := map[string]any{"event": "refused", "reason": tc.reason}
+			if tc.commonName != "" {
+				want["common_name"] = tc.commonName
+			}
+			line := tb.log.expect(t, want)
+			if _, named := line["common_name"]; named && tc.commonName == "" {
+				t.Errorf("the refusal %v names a common name; the client had no certificate", line)
+			}
+			if connected := tb.log.with(t, map[string]any{"event": "connected"}); len(connected) != 1 {
+				t.Errorf("connected lines = %v, want the watcher's only", connected)
+			}
+
+			watcher.mustPublish(t, "tests/end", "end")
+			watcher.expectExactly(t, "a subscriber of #", append(seen, message{"tests/end", "end"})...)
+		})
+	}
+}
+
+func TestDeliversBetweenADeviceAndTheFleetServiceOnTheDevicesOwnTopics(t *testing.T) {
+	tb := startBroker(t)
+	fleet := tb.connect(t, broker.FleetService)
+	fleet.publishList(t, deviceD)
+	fleet.mustSubscribe(t, "+/fleet")
+	device := tb.connect(t, deviceD)
+
+	device.mustSubscribe(t, "fleet/"+deviceD)
+	device.mustPublish(t, deviceD+"/fleet", "a")
+	fleet.mustPublish(t, "fleet/"+deviceD, "b")
+
+	fleet.expectExactly(t, "the fleet service", message{deviceD + "/fleet", "a"})
+	device.expectExactly(t, "the device", message{"fleet/" + deviceD, "b"})
+	if refused := tb.log.with(t, map[string]any{"event": "refused"}); len(refused) > 0 {
+		t.Errorf("the log holds refusals: %v", refused)
+	}
+}
+
+func TestRefusesADevicesPublicationsAndSubscriptionsOutsideItsOwnTopics(t *testing.T) {
+	tb := startBroker(t)
+	fleet := tb.connect(t, broker.FleetService)
+	fleet.publishList(t, deviceD, deviceE)
+	fleet.mustSubscribe(t, "#")
+	// The list is retained, so the subscription delivers it.
+	list := message{broker.ListTopic, `{"devices":["` + deviceD + `","` + deviceE + `"]}`}
+	fleet.expectExactly(t, "the fleet service", list)
+	other := tb.connect(t, deviceE)
+	other.mustSubscribe(t, "fleet/"+deviceE)
+	device := tb.connect(t, deviceD)
+
+	refusal := func(topic string) map[string]any {
+		return map[string]any{"event": "refused", "did": deviceD, "topic": topic, "reason": "not-your-topic"}
+	}
+
+	for _, topic := range []string{deviceE + "/fleet", "fleet/" + deviceD, broker.ListTopic, deviceD + "/other"} {
+		t.Run("a publication on "+topic, func(t *testing.T) {
+			resp, err := device.publish(topic, `{"devices":[]}`, 1, false)
+			if err == nil {
+				t.Fatalf("the broker accepted it (PUBACK %+v)", resp)
+			}
+			if resp == nil || resp.ReasonCode != notAuthorized {
+				t.Fatalf("PUBACK %+v (%v), want the reason 0x%02X", resp, err, notAuthorized)
+			}
+			tb.log.expect(t, refusal(topic))
+		})
+	}
+
+	t.Run("a publication the broker does not acknowledge", func(t *testing.T) {
+		topic := deviceE + "/unacknowledged"
+		if _, err := device.publish(topic, "x", 0, false); err != nil {
+			t.Fatalf("publish with QoS 0: %v", err)
+		}
+		tb.log.expect(t, refusal(topic))
+	})
+
+	filters := []string{"fleet/" + deviceE, "#", "+/fleet", "fleet/+"}
+	for _, filter := range filters {
+		t.Run("a subscription to "+filter, func(t *testing.T) {
+			ack, err := device.subscribe(filter)
+			if err == nil {
+				t.Fatalf("the broker accepted it (SUBACK %+v)", ack)
+			}
+			if ack == nil || len(ack.Reasons) != 1 || ack.Reasons[0] != notAuthorized {
+				t.Fatalf("SUBACK %+v (%v), want the reason 0x%02X", ack, err, notAuthorized)
+			}
+			tb.log.expect(t, refusal(filter))
+		})
+	}
+
+	// The refused subscriptions deliver nothing, the device is still
+	// connected and still admitted, and the list it published was not taken.
+	fleet.mustPublish(t, "fleet/"+deviceE, "for E")
+	fleet.mustPublish(t, deviceE+"/fleet", "from E")
+	device.mustSubscribe(t, "fleet/"+deviceD)
+	fleet.mustPublish(t, "fleet/"+deviceD, "for D")
+	device.mustPublish(t, deviceD+"/fleet", "from D")
+	tb.connect(t, deviceD)
+
+	device.expectExactly(t, "the device", message{"fleet/" + deviceD, "for D"})
+	other.expectExactly(t, "the other device", message{"fleet/" + deviceE, "for E"})
+	fleet.expectExactly(t, "the fleet service",
+		list,
+		message{"fleet/" + deviceE, "for E"},
+		message{deviceE + "/fleet", "from E"},
+		message{"fleet/" + deviceD, "for D"},
+		message{deviceD + "/fleet", "from D"},
+	)
+	select {
+	case d := <-device.dropped:
+		t.Errorf("the broker disconnected the device (reason 0x%02X)", d.ReasonCode)
+	default:
+	}
+}
+
+func TestDisconnectsADeviceThatLeftTheListAndAdmitsItAgainOnceListed(t *testing.T) {
+	tb := startBroker(t)
+	fleet := tb.connect(t, broker.FleetService)
+	fleet.publishList(t, deviceD, deviceE)
+	device := tb.connect(t, deviceD)
+	other := tb.connect(t, deviceE)
+
+	fleet.publishList(t, deviceE)
+
+	device.expectDropped(t, 2*time.Second)
+	tb.log.expect(t, map[string]any{"event": "disconnected", "did": deviceD, "reason": "not-enrolled"})
+	c, ack, err := tb.attempt(t, certFor(t, tb.ca, time.Now(), deviceD), newConnect())
+	expectRefused(t, c, ack, err)
+	tb.log.expect(t, map[string]any{"event": "refused", "common_name": deviceD, "reason": "not-enrolled"})
+
+	// The device that is still listed was left alone.
+	other.mustPublish(t, deviceE+"/fleet", "still here")
+
+	fleet.publishList(t)
+	other.expectDropped(t, 2*time.Second)
+
+	fleet.publishList(t, deviceD)
+	again := tb.connect(t, deviceD)
+	again.mustPublish(t, deviceD+"/fleet", "back")
+}
+
+func TestKeepsTheListWhenTheFleetServicePublishesOneItCannotRead(t *testing.T) {
+	tb := startBroker(t)
+	fleet := tb.connect(t, broker.FleetService)
+	fleet.publishList(t, deviceD)
+	device := tb.connect(t, deviceD)
+
+	for _, payload := range []string{"", "not JSON", `{"devices":"all"}`, `{}`, `{"devices":null}`} {
+		resp, err := fleet.publish(broker.ListTopic, payload, 1, true)
+		if err == nil {
+			t.Errorf("the broker accepted the list %q (PUBACK %+v)", payload, resp)
+		}
+	}
+
+	tb.log.expect(t, map[string]any{"event": "refused", "common_name": broker.FleetService, "topic": broker.ListTopic, "reason": "invalid-device-list"})
+	device.mustPublish(t, deviceD+"/fleet", "still here")
+	tb.connect(t, deviceD)
+}
+
+func TestReadsTheCAFileAnewForEachConnection(t *testing.T) {
+	tb := startBroker(t)
+	tb.connect(t, broker.FleetService)
+
+	next := newCA(t)
+	if err := next.Write(tb.caFile, filepath.Join(t.TempDir(), "ca.key")); err != nil {
+		t.Fatalf("replace the CA file: %v", err)
+	}
+
+	c, ack, err := tb.attempt(t, certFor(t, next, time.Now(), broker.FleetService), newConnect())
+	if err != nil {
+		t.Fatalf("connect with a certificate under the file's new CA: %v (CONNACK %+v)", err, ack)
+	}
+	c.mustPublish(t, "tests/admitted", "x")
+	if c, _, err := tb.attempt(t, certFor(t, tb.ca, time.Now(), broker.FleetService), newConnect()); err == nil || c != nil {
+		t.Fatalf("the broker admitted a certificate under the CA the file no longer holds")
+	}
+	tb.log.expect(t, map[string]any{"event": "refused", "common_name": broker.FleetService, "reason": "untrusted"})
+}
+
+func TestKeepsClientsWithOneClientIDAndDifferentCertificatesApart(t *testing.T) {
+	tb := startBroker(t)
+	fleet := tb.connect(t, broker.FleetService)
+	fleet.publishList(t, deviceD, deviceE)
+	fleet.mustSubscribe(t, "+/fleet")
+
+	connectAs := func(commonName string) *client {
+		connect := newConnect()
+		connect.ClientID = "one-client-id"
+		c, ack, err := tb.attempt(t, certFor(t, tb.ca, time.Now(), commonName), connect)
+		if err != nil {
+			t.Fatalf("connect as %s: %v (CONNACK %+v)", commonName, err, ack)
+		}
+		return c
+	}
+	first := connectAs(deviceD)
+	first.mustSubscribe(t, "fleet/"+deviceD)
+	second := connectAs(deviceE)
+	second.mustSubscribe(t, "fleet/"+deviceE)
+
+	// Neither took the other's session over: both are connected and each
+	// receives what is published for it.
+	fleet.mustPublish(t, "fleet/"+deviceD, "for D")
+	fleet.mustPublish(t, "fleet/"+deviceE, "for E")
+	first.mustPublish(t, deviceD+"/fleet", "from D")
+	second.mustPublish(t, deviceE+"/fleet", "from E")
+
+	first.expectExactly(t, "the first client", message{"fleet/" + deviceD, "for D"})
+	second.expectExactly(t, "the second client", message{"fleet/" + deviceE, "for E"})
+	fleet.expectExactly(t, "the fleet service", message{deviceD + "/fleet", "from D"}, message{deviceE + "/fleet", "from E"})
+	select {
+	case d := <-first.dropped:
+		t.Errorf("the broker disconnected the first client (reason 0x%02X)", d.ReasonCode)
+	default:
+	}
+}
+
+func TestSendsADevicesWillOnItsOwnTopicOnly(t *testing.T) {
+	tb := startBroker(t)
+	fleet := tb.connect(t, broker.FleetService)
+	fleet.publishList(t, deviceD, deviceE)
+	fleet.mustSubscribe(t, "+/+")
+	// The list is retained, so the subscription delivers it.
+	list := message{broker.ListTopic, `{"devices":["` + deviceD + `","` + deviceE + `"]}`}
+
+	for _, topic := range []string{"fleet/" + deviceE, deviceD + "/fleet"} {
+		connect := newConnect()
+		connect.WillMessage = &paho.WillMessage{Topic: topic, Payload: []byte("gone"), QoS: 1}
+		c, ack, err := tb.attempt(t, certFor(t, tb.ca, time.Now(), deviceD), connect)
+		if err != nil {
+			t.Fatalf("connect with a will on %s: %v (CONNACK %+v)", topic, err, ack)
+		}
+		c.mustPublish(t, deviceD+"/fleet", "here")
+		// The connection ends without a DISCONNECT, which is when a broker
+		// sends the will.
+		c.conn.Close()
+		tb.log.expect(t, map[string]any{"event": "disconnected", "did": deviceD})
+		fleet.mustPublish(t, "tests/end", "end of "+topic)
+	}
+
+	tb.log.expect(t, map[string]any{"event": "refused", "did": deviceD, "topic": "fleet/" + deviceE, "reason": "not-your-topic"})
+	fleet.expectExactly(t, "the fleet service",
+		list,
+		message{deviceD + "/fleet", "here"},
+		message{"tests/end", "end of fleet/" + deviceE},
+		message{deviceD + "/fleet", "here"},
+		message{deviceD + "/fleet", "gone"},
+		message{"tests/end", "end of " + deviceD + "/fleet"},
+	)
+}
+
+func TestRefusesAClientThatDoesNotSpeakMQTT5(t *testing.T) {
+	tb := startBroker(t)
+	roots := x509.NewCertPool()
+	roots.AddCert(tb.ca.Cert)
+	cert := certFor(t, tb.ca, time.Now(), broker.FleetService)
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: patience}, "tcp", tb.addr, &tls.Config{
+		RootCAs:      roots,
+		ServerName:   "127.0.0.1",
+		Certificates: []tls.Certificate{{Certificate: [][]byte{cert.Cert.Raw}, PrivateKey: cert.Key}},
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(patience))
+
+	// A CONNECT of MQTT 3.1.1: clean session, keep-alive 60 s, client id "a".
+	connect := []byte{0x10, 13, 0, 4, 'M', 'Q', 'T', 'T', 4, 0x02, 0, 60, 0, 1, 'a'}
+	if _, err := conn.Write(connect); err != nil {
+		t.Fatalf("send CONNECT: %v", err)
+	}
+	answer, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read the answer: %v", err)
+	}
+	// MQTT 3.1.1's CONNACK: no session, return code 1, unacceptable
+	// protocol version.
+	if want := []byte{0x20, 2, 0, 1}; !bytes.Equal(answer, want) {
+		t.Errorf("the broker answered % x, want % x and the connection closed", answer, want)
+	}
+}
+
+func TestStopsWhileClientsAreConnectedOrStillConnecting(t *testing.T) {
+	tb := startBroker(t)
+	fleet := tb.connect(t, broker.FleetService)
+	// A client that has connected and says nothing, not even a TLS hello.
+	silent, err := net.DialTimeout("tcp", tb.addr, patience)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer silent.Close()
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- tb.broker.Close() }()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatalf("stop the broker: %v", err)
+		}
+	case <-time.After(patience):
+		t.Fatalf("the broker has not stopped after %s", patience)
+	}
+
+	select {
+	case d := <-fleet.dropped:
+		// 0x8B is Server shutting down.
+		if d.ReasonCode != 0x8B {
+			t.Errorf("DISCONNECT reason 0x%02X, want 0x8B", d.ReasonCode)
+		}
+	case <-time.After(patience):
+		t.Errorf("the broker sent its client no DISCONNECT")
+	}
+	_ = silent.SetReadDeadline(time.Now().Add(patience))
+	if _, err := silent.Read(make([]byte, 1)); err != io.EOF {
+		t.Errorf("the silent client's connection is not closed: %v", err)
+	}
+	if conn, err := net.DialTimeout("tcp", tb.addr, time.Second); err == nil {
+		conn.Close()
+		t.Errorf("something still listens on %s", tb.addr)
+	}
+	tb.log.expect(t, map[string]any{"event": "stopped"})
+}

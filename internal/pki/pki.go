@@ -1,5 +1,6 @@
-// Package pki makes the certificate authority of a local fleet service and
-// the server certificate its TLS proxy presents.
+// Package pki makes the certificate authority of a local fleet service, the
+// server certificates its TLS proxy and its broker present, and the client
+// certificates the broker admits.
 package pki
 
 import (
@@ -23,6 +24,11 @@ const CAValidity = 10 * 365 * 24 * time.Hour
 // ServerCertValidity is how long a server certificate made by NewServerCert
 // is valid: 825 days, the most macOS and iOS accept for a TLS server.
 const ServerCertValidity = 825 * 24 * time.Hour
+
+// ClientCertValidity is how long a client certificate made by NewClientCert
+// is valid: 365 days, as long as the device certificates the fleet service
+// signs.
+const ClientCertValidity = 365 * 24 * time.Hour
 
 // backdate moves NotBefore into the past, so a clock that runs a little
 // behind still accepts a certificate made a moment ago.
@@ -90,6 +96,40 @@ func NewServerCert(ca *KeyPair, now time.Time, dnsNames []string, ips []net.IP) 
 		BasicConstraintsValid: true,
 		DNSNames:              dnsNames,
 		IPAddresses:           ips,
+	}
+	return sign(tmpl, ca, key)
+}
+
+// NewClientCert issues a TLS client certificate under ca for commonName,
+// with an ECDSA P-256 key of its own, valid from now for ClientCertValidity
+// but never beyond the CA.
+func NewClientCert(ca *KeyPair, now time.Time, commonName string) (*KeyPair, error) {
+	if ca == nil || ca.Cert == nil || ca.Key == nil {
+		return nil, errors.New("issuing client certificate: no CA")
+	}
+	if commonName == "" {
+		return nil, errors.New("issuing client certificate: no common name")
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("generating client key: %w", err)
+	}
+	serial, err := newSerial()
+	if err != nil {
+		return nil, err
+	}
+	notAfter := now.Add(ClientCertValidity)
+	if notAfter.After(ca.Cert.NotAfter) {
+		notAfter = ca.Cert.NotAfter
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: commonName, Organization: []string{"fleetd"}},
+		NotBefore:             now.Add(-backdate),
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
 	}
 	return sign(tmpl, ca, key)
 }

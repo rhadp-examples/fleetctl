@@ -3,6 +3,7 @@
 //	fleetd serve [--addr host:port] [--db path] [--admin-email email]
 //	fleetd bootstrap [--db path] [--admin-email email]
 //	fleetd proxy --listen [host]:port --upstream host:port --cert file --key file
+//	fleetd broker
 //	fleetd local up [--state-dir dir] [--port port] [--tls-port port]
 //	fleetd local down [--state-dir dir]
 package main
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/txsvc/fleetctl/internal/bootstrap"
+	"github.com/txsvc/fleetctl/internal/broker"
 	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/kube"
 	"github.com/txsvc/fleetctl/internal/local"
@@ -32,6 +34,7 @@ commands:
   serve        serve the fleet service's REST API over plain HTTP
   bootstrap    do the first start in a cluster and store the admin token in a Secret
   proxy        end TLS in front of the fleet service
+  broker       run the MQTT broker between the devices and the fleet service
   local up     start the fleet service on this machine behind the TLS proxy
   local down   stop the fleet service and the TLS proxy local up started
 `
@@ -43,6 +46,14 @@ const defaultStateDir = ".fleetd"
 // proxyShutdownTimeout bounds how long the proxy waits for requests in flight
 // when it is stopped.
 const proxyShutdownTimeout = 10 * time.Second
+
+// The settings of `fleetd broker`.
+const (
+	brokerAddrEnv     = "FLEETD_BROKER_ADDR"
+	brokerCertFileEnv = "FLEETD_BROKER_CERT_FILE"
+	brokerKeyFileEnv  = "FLEETD_BROKER_KEY_FILE"
+	caCertFileEnv     = "FLEETD_CA_CERT_FILE"
+)
 
 // bootstrapKube is where `fleetd bootstrap` finds the Kubernetes API and its
 // service account: the pod's when zero, which it is outside tests.
@@ -65,6 +76,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return bootstrapCmd(args[1:], stderr)
 	case "proxy":
 		return proxy(args[1:], stderr)
+	case "broker":
+		return brokerCmd(args[1:], stderr)
 	case "local":
 		return localCmd(args[1:], stdout, stderr)
 	case "-h", "-help", "--help", "help":
@@ -185,6 +198,63 @@ func proxy(args []string, stderr io.Writer) int {
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "fleetd proxy: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// brokerCmd runs the MQTT broker until SIGTERM or SIGINT. Its settings are
+// environment variables: FLEETD_BROKER_ADDR (default :8883), the server
+// certificate in FLEETD_BROKER_CERT_FILE and FLEETD_BROKER_KEY_FILE, and
+// the CA certificates a client's certificate must be under in
+// FLEETD_CA_CERT_FILE. Its log, one JSON object per line, goes to stderr.
+func brokerCmd(args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("broker", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if code, ok := parse(fs, args, stderr); !ok {
+		return code
+	}
+
+	opts := broker.Options{
+		Addr:     os.Getenv(brokerAddrEnv),
+		CertFile: os.Getenv(brokerCertFileEnv),
+		KeyFile:  os.Getenv(brokerKeyFileEnv),
+		CAFile:   os.Getenv(caCertFileEnv),
+		Log:      stderr,
+	}
+	// The setting of each file, by the Options field a broker.FileError names.
+	settings := []struct{ field, env, value string }{
+		{"CertFile", brokerCertFileEnv, opts.CertFile},
+		{"KeyFile", brokerKeyFileEnv, opts.KeyFile},
+		{"CAFile", caCertFileEnv, opts.CAFile},
+	}
+	for _, s := range settings {
+		if s.value == "" {
+			fmt.Fprintf(stderr, "fleetd broker: %s is not set\n", s.env)
+			return 2
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	b, err := broker.Start(opts)
+	if err != nil {
+		var fileErr *broker.FileError
+		if errors.As(err, &fileErr) {
+			for _, s := range settings {
+				if s.field == fileErr.Field {
+					err = fmt.Errorf("%s: %w", s.env, err)
+				}
+			}
+		}
+		fmt.Fprintf(stderr, "fleetd broker: %v\n", err)
+		return 1
+	}
+
+	<-ctx.Done()
+	if err := b.Close(); err != nil {
+		fmt.Fprintf(stderr, "fleetd broker: %v\n", err)
 		return 1
 	}
 	return 0

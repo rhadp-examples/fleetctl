@@ -3,11 +3,109 @@
   "spec_id": "09",
   "spec_name": "device_link",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-11T22:54:40Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "./internal/broker:TestAdmitsTheFleetServiceAndAnEnrolledDeviceAndLogsEachAsConnected",
+              "failed": {
+                "at": "2026-12-11T22:38:22Z",
+                "tree": "55dcd7110be38eba6816dc5f0e99879f26929227"
+              },
+              "passed": {
+                "at": "2026-12-11T22:54:37Z",
+                "tree": "ced8414ccbe5293b72f221100461b2ceb706d927"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "tests": [
+            {
+              "test": "./internal/broker:TestRefusesAConnectionItCannotAdmitAndLogsTheReason",
+              "failed": {
+                "at": "2026-12-11T22:38:22Z",
+                "tree": "55dcd7110be38eba6816dc5f0e99879f26929227"
+              },
+              "passed": {
+                "at": "2026-12-11T22:54:37Z",
+                "tree": "ced8414ccbe5293b72f221100461b2ceb706d927"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "./internal/broker:TestDeliversBetweenADeviceAndTheFleetServiceOnTheDevicesOwnTopics",
+              "failed": {
+                "at": "2026-12-11T22:38:22Z",
+                "tree": "55dcd7110be38eba6816dc5f0e99879f26929227"
+              },
+              "passed": {
+                "at": "2026-12-11T22:54:37Z",
+                "tree": "ced8414ccbe5293b72f221100461b2ceb706d927"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.4",
+          "tests": [
+            {
+              "test": "./internal/broker:TestRefusesADevicesPublicationsAndSubscriptionsOutsideItsOwnTopics",
+              "failed": {
+                "at": "2026-12-11T22:38:22Z",
+                "tree": "55dcd7110be38eba6816dc5f0e99879f26929227"
+              },
+              "passed": {
+                "at": "2026-12-11T22:54:37Z",
+                "tree": "ced8414ccbe5293b72f221100461b2ceb706d927"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.5",
+          "tests": [
+            {
+              "test": "./internal/broker:TestDisconnectsADeviceThatLeftTheListAndAdmitsItAgainOnceListed",
+              "failed": {
+                "at": "2026-12-11T22:38:22Z",
+                "tree": "55dcd7110be38eba6816dc5f0e99879f26929227"
+              },
+              "passed": {
+                "at": "2026-12-11T22:54:37Z",
+                "tree": "ced8414ccbe5293b72f221100461b2ceb706d927"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.6",
+          "tests": [
+            {
+              "test": "./cmd/fleetd:TestBrokerCommandRefusesToStartOnSettingsItCannotUse",
+              "failed": {
+                "at": "2026-12-11T22:38:22Z",
+                "tree": "55dcd7110be38eba6816dc5f0e99879f26929227"
+              },
+              "passed": {
+                "at": "2026-12-11T22:54:37Z",
+                "tree": "ced8414ccbe5293b72f221100461b2ceb706d927"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,
