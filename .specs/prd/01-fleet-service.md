@@ -213,9 +213,9 @@ Status: **verified**
 
 ### cert-manager on OpenShift
 
-Assumed: `Issuer` and `Certificate` resources of `cert-manager.io/v1` give a CA and server certificates in Secrets, and the fleet service can issue device certificates under that same CA. The version on the cluster and how device certificates are issued under it were not checked.
+Read with `oc` on a live cluster (2026-12-11): OpenShift 4.22.25, Kubernetes v1.35.10, cert-manager Operator for Red Hat OpenShift v1.21.0 with cert-manager v1.21.3, and cert-manager's `openshift-routes` controller v0.12.0. The resources `issuers`, `clusterissuers`, `certificates` and `certificaterequests` of `cert-manager.io/v1` are served. A server-side dry run, which creates nothing, accepted: a self-signed `Issuer`; a `Certificate` with `isCA: true`, a 10-year duration and an ECDSA P-256 key, into a Secret; an `Issuer` of kind `ca` over that Secret; and a `CertificateRequest` to that issuer carrying a signing request with a DID as common name, `duration: 8760h` and the usages `client auth` and `digital signature`. So a device certificate can be issued either by the fleet service signing with the CA key from the Secret or by a `CertificateRequest`. No `CertificateRequestPolicy` exists and no approver-policy controller runs, so cert-manager's built-in approver approves requests. A route can carry a certificate from a Secret: `route.spec.tls.externalCertificate` exists on this cluster, and the `openshift-routes` controller is installed; passthrough routes are in use on the cluster as well. The cluster also has a `ClusterIssuer` `letsencrypt-prod`, which this PRD does not use. Not tried: issuing a certificate for real, and a route serving one.
 
-Status: **unverified**
+Status: **verified**
 
 ## Glossary
 
