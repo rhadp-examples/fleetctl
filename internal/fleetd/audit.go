@@ -160,18 +160,21 @@ func auditFilter(c echo.Context) (audit.Filter, error) {
 	return f, nil
 }
 
-// purger removes the entries past the retention when it starts and every 24
-// hours after, until it is stopped.
+// purger removes the entries past the retention when it starts and every
+// interval after, until it is stopped.
 type purger struct {
-	store *audit.Store
-	stop  chan struct{}
-	done  chan struct{}
-	start sync.Once
-	end   sync.Once
+	store    *audit.Store
+	interval time.Duration
+	stop     chan struct{}
+	done     chan struct{}
+	start    sync.Once
+	end      sync.Once
 }
 
-func newPurger(store *audit.Store) *purger {
-	return &purger{store: store, stop: make(chan struct{}), done: make(chan struct{})}
+// newPurger returns a purger of store that repeats the removal every interval;
+// the fleet service runs it with purgeInterval.
+func newPurger(store *audit.Store, interval time.Duration) *purger {
+	return &purger{store: store, interval: interval, stop: make(chan struct{}), done: make(chan struct{})}
 }
 
 // run starts the removal in the background; only its first call does.
@@ -179,7 +182,7 @@ func (p *purger) run() {
 	p.start.Do(func() {
 		go func() {
 			defer close(p.done)
-			ticker := time.NewTicker(purgeInterval)
+			ticker := time.NewTicker(p.interval)
 			defer ticker.Stop()
 			for {
 				p.purge()

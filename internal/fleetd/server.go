@@ -127,7 +127,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string) (*Server, e
 	// Routes added after MountHandlers run behind apikit's auth middleware.
 	registerCA(api.APIGroup())
 	registerAudit(api.APIGroup(), store)
-	return &Server{api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store)}, nil
+	return &Server{api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store, purgeInterval)}, nil
 }
 
 // Bootstrap runs apikit's first start on the database opts names and returns
