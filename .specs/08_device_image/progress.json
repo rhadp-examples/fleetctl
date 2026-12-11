@@ -3,7 +3,7 @@
   "spec_id": "08",
   "spec_name": "device_image",
   "schema_version": 3,
-  "updated_at": "2026-12-11T20:24:34Z",
+  "updated_at": "2026-12-11T20:30:47Z",
   "tasks": [
     {
       "id": 1,
@@ -238,7 +238,106 @@
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestDeviceImagesBuildsPushesAndPrintsTheImagesOfARelease",
+              "failed": {
+                "at": "2026-12-11T20:28:03Z",
+                "tree": "8dd0815d3b7eb72ead04b5e805ca109d810baa2c"
+              },
+              "passed": {
+                "at": "2026-12-11T20:30:42Z",
+                "tree": "a29b27b2e172a6e2028a133737ebb652bcaf00a9"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestMakeDeviceImagesRunsDevkitWithTheVariables",
+              "failed": {
+                "at": "2026-12-11T20:28:03Z",
+                "tree": "8dd0815d3b7eb72ead04b5e805ca109d810baa2c"
+              },
+              "passed": {
+                "at": "2026-12-11T20:30:42Z",
+                "tree": "a29b27b2e172a6e2028a133737ebb652bcaf00a9"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestDeviceImagesPushesToQuayUnlessARegistryIsGiven",
+              "failed": {
+                "at": "2026-12-11T20:28:03Z",
+                "tree": "8dd0815d3b7eb72ead04b5e805ca109d810baa2c"
+              },
+              "passed": {
+                "at": "2026-12-11T20:30:42Z",
+                "tree": "a29b27b2e172a6e2028a133737ebb652bcaf00a9"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestMakeDeviceImagesRunsDevkitWithTheVariables",
+              "failed": {
+                "at": "2026-12-11T20:28:03Z",
+                "tree": "8dd0815d3b7eb72ead04b5e805ca109d810baa2c"
+              },
+              "passed": {
+                "at": "2026-12-11T20:30:42Z",
+                "tree": "a29b27b2e172a6e2028a133737ebb652bcaf00a9"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestMakeDeviceImagesRefusesWithoutAVersionOrANamespace",
+              "failed": {
+                "at": "2026-12-11T20:28:03Z",
+                "tree": "8dd0815d3b7eb72ead04b5e805ca109d810baa2c"
+              },
+              "passed": {
+                "at": "2026-12-11T20:30:42Z",
+                "tree": "a29b27b2e172a6e2028a133737ebb652bcaf00a9"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestDeviceImagesRefusesWithoutAVersionOrANamespace",
+              "failed": {
+                "at": "2026-12-11T20:28:03Z",
+                "tree": "8dd0815d3b7eb72ead04b5e805ca109d810baa2c"
+              },
+              "passed": {
+                "at": "2026-12-11T20:30:42Z",
+                "tree": "a29b27b2e172a6e2028a133737ebb652bcaf00a9"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.4",
+          "tests": [
+            {
+              "test": "./internal/devkit:TestDeviceImagesReportsAPushTheRegistryRefuses",
+              "failed": {
+                "at": "2026-12-11T20:28:03Z",
+                "tree": "8dd0815d3b7eb72ead04b5e805ca109d810baa2c"
+              },
+              "passed": {
+                "at": "2026-12-11T20:30:42Z",
+                "tree": "a29b27b2e172a6e2028a133737ebb652bcaf00a9"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,

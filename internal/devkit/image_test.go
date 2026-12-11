@@ -78,13 +78,18 @@ type podman struct {
 	machine string
 	// failBuild makes every `podman build` exit 1.
 	failBuild bool
+	// refusePush is the push, counted from 1, that the registry refuses:
+	// it prints what a registry answers without a login and exits 125.
+	// None when 0.
+	refusePush int
 }
 
 // standInPodman writes a script named podman into a new directory, to be put
 // first on PATH, and returns the directory and the log the script appends
 // each call's arguments to. It says that it works through a machine, so
 // that devkit asks for the machine on every operating system; it builds
-// nothing, and a `cp` creates the file it is asked to copy to.
+// nothing, a `cp` creates the file it is asked to copy to, and the nth `push`
+// writes the digest pushDigest(n) to the file --digestfile names.
 func standInPodman(t *testing.T, p podman) (dir, log string) {
 	t.Helper()
 	dir = t.TempDir()
@@ -109,6 +114,17 @@ func standInPodman(t *testing.T, p podman) (dir, log string) {
 		"build) echo \"podman stdout: build\"; echo \"podman stderr: build\" >&2; " + build + " ;;\n" +
 		"create) echo c0ffee ;;\n" +
 		"cp) mkdir -p \"$(dirname \"$last\")\" && echo program > \"$last\" ;;\n" +
+		"push)\n" +
+		"  n=$(grep -c '^push ' '" + log + "')\n" +
+		"  echo \"podman stderr: push $n\" >&2\n" +
+		"  if [ \"$n\" = '" + fmt.Sprint(p.refusePush) + "' ]; then\n" +
+		"    echo 'Error: unauthorized: access to the requested resource is not authorized' >&2; exit 125\n" +
+		"  fi\n" +
+		"  prev=\n" +
+		"  for arg; do\n" +
+		"    if [ \"$prev\" = --digestfile ]; then printf 'sha256:%064d' \"$n\" > \"$arg\"; fi\n" +
+		"    prev=$arg\n" +
+		"  done ;;\n" +
 		"esac\n"
 	if err := os.WriteFile(filepath.Join(dir, "podman"), []byte(script), 0o755); err != nil {
 		t.Fatalf("write podman stand-in: %v", err)
@@ -119,9 +135,9 @@ func standInPodman(t *testing.T, p podman) (dir, log string) {
 // standInBuilder writes a script that stands in for the image builder and
 // returns its path and the log it appends each call's arguments to; beside
 // the log, in <log>.env, it notes the container storage it was given. It
-// prints to stdout and stderr as the builder does, and a `build` writes its
-// last argument, the image. With fail, the `build` writes half an image and
-// exits 3.
+// prints to stdout and stderr as the builder does, and a `build` that is
+// given a disk image as its last argument writes it. With fail, that `build`
+// writes half an image and exits 3.
 func standInBuilder(t *testing.T, fail bool) (builder, log string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -137,7 +153,7 @@ func standInBuilder(t *testing.T, fail bool) (builder, log string) {
 		"for last; do :; done\n" +
 		"echo \"builder stdout: $1\"\n" +
 		"echo \"builder stderr: $1\" >&2\n" +
-		"if [ \"$1\" = build ]; then " + image + "; fi\n"
+		"if [ \"$1\" = build ]; then case \"$last\" in *.qcow2) " + image + " ;; esac; fi\n"
 	if err := os.WriteFile(builder, []byte(script), 0o755); err != nil {
 		t.Fatalf("write builder stand-in: %v", err)
 	}

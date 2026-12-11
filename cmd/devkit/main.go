@@ -2,6 +2,7 @@
 // what the device targets of the Makefile run, in the repository's root.
 //
 //	devkit image --device-type <type>
+//	devkit device-images --device-type <type> --version <version> --namespace <namespace> [--registry <registry>]
 //
 // It exits 2 for a mistake in how it was called, 1 for a failure and 0
 // otherwise, and names a refusal or a failure in one line on stderr,
@@ -9,6 +10,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,6 +24,8 @@ const usage = `usage: devkit <command> [flags]
 
 commands:
   image --device-type <type>   build the device image images/<type>-<arch>.qcow2
+  device-images --device-type <type> --version <version> --namespace <namespace> [--registry <registry>]
+                               build and push the images a release names, and print them as JSON
 `
 
 func main() {
@@ -37,6 +41,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "image":
 		return image(args[1:], stdout, stderr)
+	case "device-images":
+		return deviceImages(args[1:], stdout, stderr)
 	case "-h", "-help", "--help", "help":
 		fmt.Fprint(stderr, usage)
 		return 0
@@ -62,6 +68,33 @@ func image(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, err)
 	}
 	fmt.Fprintln(stdout, path)
+	return 0
+}
+
+// deviceImages builds and pushes the OS image of a device type and the image
+// of ticker, and prints what a release names of them as one JSON object,
+// the only thing on stdout, once both are pushed.
+func deviceImages(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("device-images", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	opts := devkit.DeviceImagesOptions{Stderr: stderr}
+	fs.StringVar(&opts.DeviceType, "device-type", "", "the device type the OS image is built for, a name of the catalog")
+	fs.StringVar(&opts.Version, "version", "", "the version of the release, the tag of both images")
+	fs.StringVar(&opts.Namespace, "namespace", "", "the namespace of the registry the images are pushed to")
+	fs.StringVar(&opts.Registry, "registry", devkit.DefaultRegistry, "the registry the images are pushed to")
+	if code, ok := parse(fs, args, stderr); !ok {
+		return code
+	}
+
+	images, err := devkit.DeviceImages(opts)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(images); err != nil {
+		return fail(stderr, err)
+	}
 	return 0
 }
 

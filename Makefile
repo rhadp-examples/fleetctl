@@ -69,6 +69,20 @@ image: ## Build the device image images/DEVICE_TYPE-<arch>.qcow2 (DEVICE_TYPE=..
 	@go build -o bin/devkit ./cmd/devkit >&2
 	@bin/devkit image --device-type "$(DEVICE_TYPE)"
 
+# The images a release names: `make device-images DEVICE_TYPE=<type>
+# VERSION=<version> NAMESPACE=<namespace>` builds the OS image of that device
+# type as a bootc container image and the image of ticker, pushes them to
+# REGISTRY/NAMESPACE as <type>-os:<version> and ticker:<version> with the
+# login Podman holds, and prints their repositories and digests as one JSON
+# object, the only thing on stdout. VERSION has a value of its own above, for
+# the programs' builds, so it counts here only when the caller gave it.
+.PHONY: device-images
+device-images: ## Build and push the OS image of DEVICE_TYPE and ticker's (DEVICE_TYPE=... VERSION=... NAMESPACE=... required)
+	$(if $(and $(filter command environment,$(origin VERSION)),$(strip $(VERSION))),,$(error VERSION is not set: make device-images DEVICE_TYPE=<device type> VERSION=<version> NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/<device type>-os:<version>))
+	$(if $(strip $(NAMESPACE)),,$(error NAMESPACE is not set: make device-images DEVICE_TYPE=<device type> VERSION=<version> NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/<device type>-os:<version>))
+	@go build -o bin/devkit ./cmd/devkit >&2
+	@bin/devkit device-images --device-type "$(DEVICE_TYPE)" --version "$(VERSION)" --namespace "$(NAMESPACE)" --registry "$(REGISTRY)"
+
 # The checks that build a device image and boot devices from it in QEMU: they
 # need rootful Podman, QEMU and tens of minutes. `make check` skips them.
 .PHONY: e2e-device
