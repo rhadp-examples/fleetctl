@@ -33,7 +33,9 @@ const maxPairLength = 63
 
 // Register adds the routes of the fleets and of the devices to api, the
 // fleet service's API group, whose routes run behind apikit's
-// authentication.
+// authentication. Every change they answer is already worked into the
+// fleet, the conditions and the desired state of each device it can affect,
+// which the device object shows.
 func Register(api *echo.Group, store *Store) {
 	h := &handlers{store: store}
 	api.POST("/fleets", h.createFleet)

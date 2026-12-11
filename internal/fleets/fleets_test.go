@@ -440,7 +440,15 @@ func TestFleetChangeReplacesOnlyTheGivenPartsUnderANewChangeNumber(t *testing.T)
 
 func TestDeletedFleetIsGoneAndItsNameFreeAgain(t *testing.T) {
 	svc := startWithCatalog(t)
+	setDefaultRelease(t, svc, "demo-a", "r2")
 	mustCreateFleet(t, svc, map[string]any{"name": "f1", "device_type": "demo-a", "release": "r1"})
+	members := []string{didOf(1), didOf(2)}
+	for _, did := range members {
+		mustAddDevice(t, svc, did, "demo-a", nil)
+		waitForDevice(t, svc, did, "a member of f1 on r1", func(d fleets.Device) bool {
+			return fleetOf(d) == "f1" && releaseOf(d) == "r1"
+		})
+	}
 
 	status, raw := svc.Do(t, http.MethodDelete, "/api/v1/fleets/f1", svc.AdminToken, nil)
 	if status != http.StatusNoContent || len(raw) != 0 {
@@ -455,6 +463,13 @@ func TestDeletedFleetIsGoneAndItsNameFreeAgain(t *testing.T) {
 	}
 	if n := fleetCount(t, svc); n != 0 {
 		t.Errorf("%d fleets after the delete, want 0", n)
+	}
+
+	// Its members remain, in no fleet, on their type's default release.
+	for _, did := range members {
+		waitForDevice(t, svc, did, "in no fleet on the default release r2", func(d fleets.Device) bool {
+			return d.Fleet == nil && releaseOf(d) == "r2"
+		})
 	}
 
 	again := mustCreateFleet(t, svc, map[string]any{"name": "f1", "device_type": "demo-b"})

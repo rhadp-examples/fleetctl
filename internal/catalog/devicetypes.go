@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/labstack/echo/v4"
@@ -172,6 +174,33 @@ func (h *handlers) setDeviceType(c echo.Context) error {
 	}
 	audit.Name(c, "device-type.set", deviceTypeResource(name))
 	return c.JSON(http.StatusOK, dt)
+}
+
+// DefaultReleaseHook is told that the default release of the device type
+// deviceType was set or cleared. It is called after the change is written,
+// outside its transaction, before the change is answered, with the change's
+// context; it reports its own failures, since the change stands either way.
+type DefaultReleaseHook func(ctx context.Context, deviceType string)
+
+// OnDefaultReleaseChange adds fn to what SetDefaultRelease tells of every
+// default release it sets or clears. The resources whose state rests on a
+// device type's default release register here, as their references do with
+// RegisterReferences.
+func (s *Store) OnDefaultReleaseChange(fn DefaultReleaseHook) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.defaultHooks = append(s.defaultHooks, fn)
+}
+
+// defaultReleaseChanged tells every hook registered with
+// OnDefaultReleaseChange that the default release of deviceType changed.
+func (s *Store) defaultReleaseChanged(ctx context.Context, deviceType string) {
+	s.mu.RLock()
+	hooks := slices.Clone(s.defaultHooks)
+	s.mu.RUnlock()
+	for _, fn := range hooks {
+		fn(ctx, deviceType)
+	}
 }
 
 // defaultRelease returns the release b names, or nil when it clears the

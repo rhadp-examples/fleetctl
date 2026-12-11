@@ -1,0 +1,510 @@
+package fleets_test
+
+import (
+	"context"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/catalog"
+	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/fleets"
+)
+
+// digest is a valid OS image digest.
+var digest = "sha256:" + strings.Repeat("a", 64)
+
+// configApp is an independent app named name with one config file at path
+// holding content.
+func configApp(name, path, content string) catalog.App {
+	image := "quay.io/ns/" + name + "@" + digest
+	return catalog.App{
+		Name:        name,
+		Class:       catalog.ClassIndependent,
+		Image:       &image,
+		ConfigFiles: []catalog.ConfigFile{{Path: path, Content: content}},
+		Activation:  catalog.ActivationRestart,
+	}
+}
+
+// mustCreateReleaseWithApps creates the release name of deviceType with apps
+// in the fleet service's catalog, and fails the test when it is refused.
+func mustCreateReleaseWithApps(t *testing.T, svc *fleetdtest.Service, name, deviceType string, apps ...catalog.App) {
+	t.Helper()
+	_, err := svc.Server.Catalog().CreateRelease(context.Background(), catalog.Release{
+		Name: name, DeviceType: deviceType, OSImageDigest: digest, Apps: apps,
+	})
+	if err != nil {
+		t.Fatalf("create release %s: %v", name, err)
+	}
+}
+
+// setDefaultRelease makes release (a name, or nil to clear it) the default
+// release of deviceType with the admin token, and fails the test unless the
+// fleet service answers 200.
+func setDefaultRelease(t *testing.T, svc *fleetdtest.Service, deviceType string, release any) {
+	t.Helper()
+	status, raw := svc.Do(t, http.MethodPatch, "/api/v1/device-types/"+deviceType, svc.AdminToken, map[string]any{"default_release": release})
+	if status != http.StatusOK {
+		t.Fatalf("set the default release of %s to %v: status %d, want 200: %s", deviceType, release, status, raw)
+	}
+}
+
+// lastChange returns the number of the last change the fleet service took.
+func lastChange(t *testing.T, svc *fleetdtest.Service) int64 {
+	t.Helper()
+	var n int64
+	if err := svc.Server.DB().SqlDB.QueryRow(`SELECT last FROM fleet_changes`).Scan(&n); err != nil {
+		t.Fatalf("read the last change number: %v", err)
+	}
+	return n
+}
+
+// contentOf returns the content of the config file path of the app app in
+// the desired state of d, and whether it has one.
+func contentOf(d fleets.Device, app, path string) (string, bool) {
+	for _, a := range d.Desired.Apps {
+		if a.Name != app {
+			continue
+		}
+		for _, f := range a.ConfigFiles {
+			if f.Path == path {
+				return f.Content, true
+			}
+		}
+	}
+	return "", false
+}
+
+func TestDesiredReleaseComesFromTheOverrideElseTheFleetElseTheTypeDefault(t *testing.T) {
+	tests := []struct {
+		name     string
+		override *fleets.Override
+		fleet    *fleets.Fleet
+		def      *string
+		want     *string
+	}{
+		{"override, fleet and default", &fleets.Override{Release: ptr("r3")}, &fleets.Fleet{Release: ptr("r2")}, ptr("r1"), ptr("r3")},
+		{"override with only an update mode", &fleets.Override{UpdateMode: ptr("safe")}, &fleets.Fleet{Release: ptr("r2")}, ptr("r1"), ptr("r2")},
+		{"fleet without a release", nil, &fleets.Fleet{}, ptr("r1"), ptr("r1")},
+		{"no fleet", nil, nil, ptr("r1"), ptr("r1")},
+		{"no fleet and no default", nil, nil, nil, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := fleets.DesiredRelease(tc.override, tc.fleet, tc.def); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("desired release %v, want %v", deref(got), deref(tc.want))
+			}
+		})
+	}
+}
+
+// deref is *s, or "none" for nil.
+func deref(s *string) string {
+	if s == nil {
+		return "none"
+	}
+	return *s
+}
+
+func TestDesiredUpdateModeComesFromTheOverrideElseTheFleetElseAutomatic(t *testing.T) {
+	tests := []struct {
+		name     string
+		override *fleets.Override
+		fleet    *fleets.Fleet
+		want     string
+	}{
+		{"override safe, fleet automatic", &fleets.Override{UpdateMode: ptr("safe")}, &fleets.Fleet{UpdateMode: "automatic"}, "safe"},
+		{"override with only a release, fleet safe", &fleets.Override{Release: ptr("r1")}, &fleets.Fleet{UpdateMode: "safe"}, "safe"},
+		{"no override, fleet safe", nil, &fleets.Fleet{UpdateMode: "safe"}, "safe"},
+		{"no fleet", nil, nil, "automatic"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := fleets.DesiredUpdateMode(tc.override, tc.fleet); got != tc.want {
+				t.Errorf("desired update mode %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConfigFilesAreRenderedFromTheDeviceLabelsAndTheFleetValues(t *testing.T) {
+	minOS := "9.6"
+	agent := configApp("agent", "/etc/agent.conf", "region={{ .labels.region }} interval={{ .values.interval }}")
+	agent.ConfigFiles = append(agent.ConfigFiles, catalog.ConfigFile{Path: "/etc/static.conf", Content: "fixed"})
+	agent.MinOSVersion = &minOS
+	platform := catalog.App{Name: "base", Class: catalog.ClassPlatformBound, ConfigFiles: []catalog.ConfigFile{}, Activation: catalog.ActivationNone}
+	apps := []catalog.App{agent, platform}
+
+	rendered, failures := fleets.RenderApps(apps, map[string]string{"region": "eu"}, map[string]string{"interval": "5"})
+	if len(failures) != 0 {
+		t.Fatalf("render failed: %v", failures)
+	}
+	if len(rendered) != 2 {
+		t.Fatalf("rendered %d apps, want 2: %+v", len(rendered), rendered)
+	}
+	if got := rendered[0].ConfigFiles; len(got) != 2 ||
+		got[0] != (catalog.ConfigFile{Path: "/etc/agent.conf", Content: "region=eu interval=5"}) ||
+		got[1] != (catalog.ConfigFile{Path: "/etc/static.conf", Content: "fixed"}) {
+		t.Errorf("config files %+v, want the first rendered and the second unchanged", got)
+	}
+	for i, want := range apps {
+		got := rendered[i]
+		if got.Name != want.Name || got.Class != want.Class || !reflect.DeepEqual(got.Image, want.Image) ||
+			got.Activation != want.Activation || !reflect.DeepEqual(got.MinOSVersion, want.MinOSVersion) {
+			t.Errorf("app %d is %+v, want the other fields as the release has them: %+v", i, got, want)
+		}
+	}
+	if apps[0].ConfigFiles[0].Content != "region={{ .labels.region }} interval={{ .values.interval }}" {
+		t.Errorf("rendering changed the release's own app: %+v", apps[0].ConfigFiles)
+	}
+
+	// A device with no release to run has no apps.
+	d := fleets.WorkOut(fleets.Device{DID: didOf(1), DeviceType: "demo-a", Labels: map[string]string{}},
+		fleets.Inputs{DeviceTypes: []catalog.DeviceType{{Name: "demo-a"}}}, 7)
+	if d.Desired.Release != nil || d.Desired.UpdateMode != "automatic" || d.Desired.Apps == nil || len(d.Desired.Apps) != 0 || d.Desired.Change != 7 {
+		t.Errorf("desired state without a release is %+v, want no release, automatic, no apps and change 7", d.Desired)
+	}
+}
+
+func TestRenderErrorKeepsThePreviousDesiredStateAndNamesTheReference(t *testing.T) {
+	tests := []struct {
+		name string
+		// labels are the device's; fleet says whether it is in fleet f1,
+		// which runs r1 and has no config values.
+		labels map[string]string
+		fleet  bool
+		// fail is the change after which the device's release does not
+		// render, and mentions what the render-error names.
+		fail     func(t *testing.T, svc *fleetdtest.Service)
+		mentions []string
+		// recover is the change after which it renders on release want.
+		recover func(t *testing.T, svc *fleetdtest.Service)
+		want    string
+	}{
+		{"a label the device does not have", map[string]string{"region": "eu"}, true,
+			func(t *testing.T, svc *fleetdtest.Service) {
+				patchFleet(t, svc, "f1", map[string]any{"release": "r-zone"})
+			},
+			[]string{"zone-agent", "/etc/zone.conf", ".labels.zone"},
+			func(t *testing.T, svc *fleetdtest.Service) {
+				changeDevice(t, svc, http.MethodPatch, didOf(1), "/labels", map[string]any{"zone": "z1"})
+			}, "r-zone"},
+		{"a config value a fleetless device does not have", map[string]string{}, false,
+			func(t *testing.T, svc *fleetdtest.Service) { setDefaultRelease(t, svc, "demo-a", "r-value") },
+			[]string{"value-agent", "/etc/value.conf", ".values.x"},
+			func(t *testing.T, svc *fleetdtest.Service) {
+				mustCreateFleet(t, svc, map[string]any{"name": "fx", "device_type": "demo-a", "config_values": map[string]string{"x": "1"}})
+			}, "r-value"},
+		{"a file that is not a template", map[string]string{"region": "eu"}, true,
+			func(t *testing.T, svc *fleetdtest.Service) {
+				changeDevice(t, svc, http.MethodPut, didOf(1), "/override", map[string]any{"release": "r-broken"})
+			},
+			[]string{"broken-agent", "/etc/broken.conf"},
+			func(t *testing.T, svc *fleetdtest.Service) {
+				changeDevice(t, svc, http.MethodPut, didOf(1), "/override", map[string]any{"release": "r2"})
+			}, "r2"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := startWithCatalog(t)
+			mustCreateReleaseWithApps(t, svc, "r-zone", "demo-a", configApp("zone-agent", "/etc/zone.conf", "zone={{ .labels.zone }}"))
+			mustCreateReleaseWithApps(t, svc, "r-value", "demo-a", configApp("value-agent", "/etc/value.conf", "x={{ .values.x }}"))
+			mustCreateReleaseWithApps(t, svc, "r-broken", "demo-a", configApp("broken-agent", "/etc/broken.conf", "{{ .labels."))
+			setDefaultRelease(t, svc, "demo-a", "r1")
+			if tc.fleet {
+				mustCreateFleet(t, svc, map[string]any{"name": "f1", "device_type": "demo-a", "selector": map[string]string{"region": "eu"}, "release": "r1"})
+			}
+			mustAddDevice(t, svc, didOf(1), "demo-a", tc.labels)
+			before := waitForDevice(t, svc, didOf(1), "on r1", func(d fleets.Device) bool { return releaseOf(d) == "r1" })
+
+			tc.fail(t, svc)
+			d := waitForDevice(t, svc, didOf(1), "shown with a render error", func(d fleets.Device) bool {
+				return len(conditionsOf(d, fleets.ConditionRenderError)) > 0
+			})
+			msg := conditionsOf(d, fleets.ConditionRenderError)[0].Message
+			for _, m := range tc.mentions {
+				if !strings.Contains(msg, m) {
+					t.Errorf("render-error message %q does not name %s", msg, m)
+				}
+			}
+			if !reflect.DeepEqual(d.Desired, before.Desired) {
+				t.Errorf("desired state with the render error is %+v, want the previous one %+v", d.Desired, before.Desired)
+			}
+
+			tc.recover(t, svc)
+			d = waitForDevice(t, svc, didOf(1), "rendered on "+tc.want, func(d fleets.Device) bool {
+				return releaseOf(d) == tc.want && len(conditionsOf(d, fleets.ConditionRenderError)) == 0
+			})
+			if d.Desired.Change <= before.Desired.Change {
+				t.Errorf("desired change %d after the recovery, want more than %d", d.Desired.Change, before.Desired.Change)
+			}
+		})
+	}
+
+	// The device's label and the fleet's value are filled in once they exist.
+	svc := startWithCatalog(t)
+	mustCreateReleaseWithApps(t, svc, "r-both", "demo-a", configApp("agent", "/etc/agent.conf", "{{ .labels.zone }}/{{ .values.x }}"))
+	mustCreateFleet(t, svc, map[string]any{"name": "f1", "device_type": "demo-a", "release": "r-both", "config_values": map[string]string{"x": "7"}})
+	mustAddDevice(t, svc, didOf(1), "demo-a", map[string]string{"zone": "z1"})
+	d := waitForDevice(t, svc, didOf(1), "on r-both", func(d fleets.Device) bool { return releaseOf(d) == "r-both" })
+	if content, _ := contentOf(d, "agent", "/etc/agent.conf"); content != "z1/7" {
+		t.Errorf("rendered content %q, want z1/7", content)
+	}
+}
+
+func TestEveryKindOfChangeWorksOutTheDesiredStateOfTheDevicesItAffects(t *testing.T) {
+	// d1 is in f1 (region eu, release r-v, config value x=1); d2 (region us)
+	// is in no fleet; d9 is of demo-b, in fb on rb, and no change touches it.
+	d1, d2, d9 := didOf(1), didOf(2), didOf(9)
+
+	type want struct {
+		did     string
+		release string
+		mode    string
+		content string
+	}
+	tests := []struct {
+		name    string
+		prepare func(t *testing.T, svc *fleetdtest.Service)
+		// change makes the change and returns its number.
+		change func(t *testing.T, svc *fleetdtest.Service) int64
+		want   []want
+	}{
+		{"a device type's default release", nil, func(t *testing.T, svc *fleetdtest.Service) int64 {
+			setDefaultRelease(t, svc, "demo-a", "r2")
+			return lastChange(t, svc)
+		}, []want{{did: d2, release: "r2", mode: "automatic"}}},
+		{"a fleet's release", nil, func(t *testing.T, svc *fleetdtest.Service) int64 {
+			return patchFleet(t, svc, "f1", map[string]any{"release": "r2"}).Change
+		}, []want{{did: d1, release: "r2"}}},
+		{"a fleet's update mode", nil, func(t *testing.T, svc *fleetdtest.Service) int64 {
+			return patchFleet(t, svc, "f1", map[string]any{"update_mode": "safe"}).Change
+		}, []want{{did: d1, release: "r-v", mode: "safe"}}},
+		{"a fleet's selector", nil, func(t *testing.T, svc *fleetdtest.Service) int64 {
+			return patchFleet(t, svc, "f1", map[string]any{"selector": map[string]string{"region": "us"}}).Change
+		}, []want{{did: d1, release: ""}, {did: d2, release: "r-v", content: "x=1"}}},
+		{"a fleet's config values", nil, func(t *testing.T, svc *fleetdtest.Service) int64 {
+			return patchFleet(t, svc, "f1", map[string]any{"config_values": map[string]string{"x": "2"}}).Change
+		}, []want{{did: d1, release: "r-v", content: "x=2"}}},
+		{"a device's labels", nil, func(t *testing.T, svc *fleetdtest.Service) int64 {
+			return changeDevice(t, svc, http.MethodPatch, d2, "/labels", map[string]any{"region": "eu"}).Change
+		}, []want{{did: d2, release: "r-v", content: "x=1"}}},
+		{"a device's override set", nil, func(t *testing.T, svc *fleetdtest.Service) int64 {
+			return changeDevice(t, svc, http.MethodPut, d1, "/override", map[string]any{"release": "r1", "update_mode": "safe"}).Change
+		}, []want{{did: d1, release: "r1", mode: "safe"}}},
+		{"a device's override cleared", func(t *testing.T, svc *fleetdtest.Service) {
+			changeDevice(t, svc, http.MethodPut, d1, "/override", map[string]any{"release": "r1"})
+			waitForDevice(t, svc, d1, "on r1", func(d fleets.Device) bool { return releaseOf(d) == "r1" })
+		}, func(t *testing.T, svc *fleetdtest.Service) int64 {
+			return changeDevice(t, svc, http.MethodDelete, d1, "/override", nil).Change
+		}, []want{{did: d1, release: "r-v", content: "x=1"}}},
+		{"a fleet created", nil, func(t *testing.T, svc *fleetdtest.Service) int64 {
+			return mustCreateFleet(t, svc, map[string]any{"name": "f2", "device_type": "demo-a", "selector": map[string]string{"region": "us"}, "release": "r2", "update_mode": "safe"}).Change
+		}, []want{{did: d2, release: "r2", mode: "safe"}}},
+		{"a fleet deleted", nil, func(t *testing.T, svc *fleetdtest.Service) int64 {
+			deleteFleet(t, svc, "f1")
+			return lastChange(t, svc)
+		}, []want{{did: d1, release: "", mode: "automatic"}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := startWithCatalog(t)
+			mustCreateReleaseWithApps(t, svc, "r-v", "demo-a", configApp("agent", "/etc/agent.conf", "x={{ .values.x }}"))
+			mustCreateFleet(t, svc, map[string]any{"name": "f1", "device_type": "demo-a", "selector": map[string]string{"region": "eu"},
+				"release": "r-v", "config_values": map[string]string{"x": "1"}})
+			mustCreateFleet(t, svc, map[string]any{"name": "fb", "device_type": "demo-b", "release": "rb"})
+			mustAddDevice(t, svc, d1, "demo-a", map[string]string{"region": "eu"})
+			mustAddDevice(t, svc, d2, "demo-a", map[string]string{"region": "us"})
+			mustAddDevice(t, svc, d9, "demo-b", map[string]string{})
+			waitForDevice(t, svc, d1, "on r-v", func(d fleets.Device) bool { return releaseOf(d) == "r-v" })
+			bystander := waitForDevice(t, svc, d9, "on rb", func(d fleets.Device) bool { return releaseOf(d) == "rb" })
+			if tc.prepare != nil {
+				tc.prepare(t, svc)
+			}
+
+			n := tc.change(t, svc)
+			if n < 1 {
+				t.Fatalf("the change answered the number %d, want a positive one", n)
+			}
+			for _, w := range tc.want {
+				desc := fmt.Sprintf("on release %q (mode %q, content %q) worked out by change %d or later", w.release, w.mode, w.content, n)
+				waitForDevice(t, svc, w.did, desc, func(d fleets.Device) bool {
+					content, _ := contentOf(d, "agent", "/etc/agent.conf")
+					return d.Desired.Change >= n && releaseOf(d) == w.release &&
+						(w.mode == "" || d.Desired.UpdateMode == w.mode) &&
+						(w.content == "" || content == w.content) &&
+						len(d.Conditions) == 0
+				})
+			}
+			if d := showDeviceObject(t, svc, d9); releaseOf(d) != releaseOf(bystander) {
+				t.Errorf("the untouched device's desired release is %q, want %q as before", releaseOf(d), releaseOf(bystander))
+			}
+		})
+	}
+}
+
+func TestChangeAnsweredButNotWorkedInIsWorkedInAtTheNextStart(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "fleetd.db")
+	open := func() (*apikit.DB, *catalog.Store) {
+		t.Helper()
+		db, err := apikit.OpenDatabase(path)
+		if err != nil {
+			t.Fatalf("open database: %v", err)
+		}
+		cat, err := catalog.NewStore(db, nil)
+		if err != nil {
+			t.Fatalf("catalog.NewStore: %v", err)
+		}
+		return db, cat
+	}
+
+	db, cat := open()
+	if _, err := cat.CreateDeviceType(ctx, catalog.DeviceType{Name: "demo-a", OSImageRepository: "quay.io/ns/os", Architecture: "aarch64"}); err != nil {
+		t.Fatalf("create device type: %v", err)
+	}
+	if _, err := cat.CreateRelease(ctx, catalog.Release{Name: "r1", DeviceType: "demo-a", OSImageDigest: digest}); err != nil {
+		t.Fatalf("create release: %v", err)
+	}
+	s, err := fleets.NewStore(db, cat, nil)
+	if err != nil {
+		t.Fatalf("fleets.NewStore: %v", err)
+	}
+	added, err := s.AddDevice(ctx, fleets.Device{DID: didOf(1), DeviceType: "demo-a"})
+	if err != nil {
+		t.Fatalf("add device: %v", err)
+	}
+	db.Close()
+
+	// The default release changes while no fleets store works changes in,
+	// as when the fleet service stops between the answer and the working-out.
+	db, cat = open()
+	if _, err := cat.SetDefaultRelease(ctx, "demo-a", ptr("r1")); err != nil {
+		t.Fatalf("set the default release: %v", err)
+	}
+	db.Close()
+
+	db, cat = open()
+	s, err = fleets.NewStore(db, cat, nil)
+	if err != nil {
+		t.Fatalf("fleets.NewStore after the restart: %v", err)
+	}
+	d, err := s.Device(ctx, didOf(1))
+	if err != nil {
+		t.Fatalf("read the device: %v", err)
+	}
+	if releaseOf(d) != "r1" || d.Desired.Change <= added.Desired.Change {
+		t.Errorf("desired state after the restart is %+v, want r1 under a later change than %d", d.Desired, added.Desired.Change)
+	}
+	db.Close()
+
+	// A start with nothing left to work in changes no device.
+	db, cat = open()
+	defer db.Close()
+	if s, err = fleets.NewStore(db, cat, nil); err != nil {
+		t.Fatalf("fleets.NewStore after the second restart: %v", err)
+	}
+	again, err := s.Device(ctx, didOf(1))
+	if err != nil {
+		t.Fatalf("read the device: %v", err)
+	}
+	if !reflect.DeepEqual(again.Desired, d.Desired) {
+		t.Errorf("desired state after a start with nothing to work in is %+v, want it as it was: %+v", again.Desired, d.Desired)
+	}
+}
+
+func TestDesiredStateIsTheSameForTheSameInputsInAnyOrder(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261211))
+	keys := []string{"region", "line", "zone"}
+	vals := []string{"eu", "us", "a"}
+	pick := func(xs []string) string { return xs[rng.Intn(len(xs))] }
+	pairs := func(max int) map[string]string {
+		m := map[string]string{}
+		for range rng.Intn(max + 1) {
+			m[pick(keys)] = pick(vals)
+		}
+		return m
+	}
+	maybe := func(s string) *string {
+		if rng.Intn(3) == 0 {
+			return nil
+		}
+		return &s
+	}
+
+	var members, released, conditioned int
+	for i := range 300 {
+		var in fleets.Inputs
+		types := []string{"t0", "t1", "t2"}
+		var releasesOf = map[string][]string{}
+		for ti, tn := range types {
+			for ri := range 1 + rng.Intn(3) {
+				name := fmt.Sprintf("r%d-%d", ti, ri)
+				content := fmt.Sprintf("%s={{ .labels.%s }} v={{ .values.%s }}", pick(keys), pick(keys), pick(keys))
+				if rng.Intn(10) == 0 {
+					content = "{{ .labels."
+				}
+				in.Releases = append(in.Releases, catalog.Release{Name: name, DeviceType: tn, OSImageDigest: digest,
+					Apps: []catalog.App{configApp("agent", "/etc/agent.conf", content), configApp("plain", "/etc/plain.conf", "fixed")}})
+				releasesOf[tn] = append(releasesOf[tn], name)
+			}
+			in.DeviceTypes = append(in.DeviceTypes, catalog.DeviceType{Name: tn, DefaultRelease: maybe(pick(releasesOf[tn]))})
+		}
+		for fi := range rng.Intn(5) {
+			tn := pick(types)
+			in.Fleets = append(in.Fleets, fleets.Fleet{
+				Name: fmt.Sprintf("f%d", fi), DeviceType: tn, Selector: pairs(2),
+				Release: maybe(pick(releasesOf[tn])), UpdateMode: pick([]string{"automatic", "safe"}),
+				ConfigValues: pairs(3),
+			})
+		}
+		tn := pick(types)
+		d := fleets.Device{
+			DID: didOf(i + 1), DeviceType: tn, Labels: pairs(3), State: fleets.StateEnrolled, Conditions: []fleets.Condition{},
+			Desired: fleets.Desired{Release: maybe(pick(releasesOf[tn])), UpdateMode: "automatic", Apps: []catalog.App{}, Change: int64(rng.Intn(5))},
+		}
+		if rng.Intn(3) == 0 {
+			d.Override = &fleets.Override{Release: maybe(pick(releasesOf[tn])), UpdateMode: maybe(pick([]string{"automatic", "safe"}))}
+		}
+		change := int64(10 + i)
+
+		first := fleets.WorkOut(d, in, change)
+		second := fleets.WorkOut(d, in, change)
+		shuffled := fleets.Inputs{
+			DeviceTypes: shuffle(rng, in.DeviceTypes),
+			Releases:    shuffle(rng, in.Releases),
+			Fleets:      shuffle(rng, in.Fleets),
+		}
+		third := fleets.WorkOut(d, shuffled, change)
+		if !reflect.DeepEqual(first, second) || !reflect.DeepEqual(first, third) {
+			t.Fatalf("case %d: the same inputs gave\n%+v\n%+v\n%+v", i, first, second, third)
+		}
+		if first.Fleet != nil {
+			members++
+		}
+		if first.Desired.Release != nil && first.Desired.Change == change {
+			released++
+		}
+		if len(first.Conditions) > 0 {
+			conditioned++
+		}
+	}
+	// The generated inputs reach every outcome: memberships, worked-out
+	// releases and conditions.
+	if members == 0 || released == 0 || conditioned == 0 {
+		t.Errorf("of 300 generated cases %d gave a fleet, %d a worked-out release and %d conditions; want each in some", members, released, conditioned)
+	}
+}
+
+// shuffle returns a shuffled copy of xs.
+func shuffle[T any](rng *rand.Rand, xs []T) []T {
+	out := append([]T(nil), xs...)
+	rng.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
+	return out
+}

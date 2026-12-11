@@ -75,6 +75,10 @@ type Store struct {
 // NewStore returns the fleets and the devices in db, creating their tables
 // and the change counter's when they do not exist. cat is the catalog in the same database;
 // now is the clock creation times are taken from, nil for time.Now.
+//
+// It works in every change that was written and not worked in before the
+// last stop, and registers with cat to work out the devices of a device type
+// whose default release changes.
 func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time) (*Store, error) {
 	if now == nil {
 		now = time.Now
@@ -112,11 +116,18 @@ func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time) (*Store, 
 	)`); err != nil {
 		return nil, fmt.Errorf("creating device table: %w", err)
 	}
-	return &Store{db: db, cat: cat, now: now}, nil
+	s := &Store{db: db, cat: cat, now: now}
+	if err := s.catchUp(context.Background()); err != nil {
+		return nil, fmt.Errorf("working in the changes left before the last stop: %w", err)
+	}
+	if cat != nil {
+		cat.OnDefaultReleaseChange(s.defaultReleaseChanged)
+	}
+	return s, nil
 }
 
-// CreateFleet adds f at the clock's time under a new change number and
-// returns it as stored: a nil selector or config values are empty, and an
+// CreateFleet adds f at the clock's time under a new change number, works
+// out every device it can affect by that change, and returns it as stored: a nil selector or config values are empty, and an
 // empty update mode is automatic. A device type that does not exist is
 // catalog.ErrUnknownDeviceType, a release that does not exist
 // catalog.ErrUnknownRelease, a release of another device type a
@@ -166,7 +177,7 @@ func (s *Store) CreateFleet(ctx context.Context, f Fleet) (Fleet, error) {
 			// The transaction is rolled back, and the change number with it.
 			return ErrFleetExists
 		}
-		return nil
+		return workOutDevices(ctx, tx, f.Change, fleetAffects(nil, &f))
 	})
 	if err != nil {
 		return Fleet{}, err
@@ -186,8 +197,8 @@ func (s *Store) Fleet(ctx context.Context, name string) (Fleet, error) {
 	return f, nil
 }
 
-// SetFleet applies ch to the fleet name under a new change number, and
-// returns the fleet as stored, read in the same transaction as the change. A
+// SetFleet applies ch to the fleet name under a new change number, works out
+// every device the change can affect by it, and returns the fleet as stored, read in the same transaction as the change. A
 // fleet that does not exist is ErrUnknownFleet, a release that does not exist
 // catalog.ErrUnknownRelease, and a release of another device type than the
 // fleet's a *catalog.TypeMismatchError; each changes nothing.
@@ -202,6 +213,7 @@ func (s *Store) SetFleet(ctx context.Context, name string, ch FleetChange) (Flee
 		if err != nil {
 			return fmt.Errorf("reading fleet %q: %w", name, err)
 		}
+		before := f
 		if ch.SetRelease {
 			if ch.Release != nil {
 				if err := releaseOfType(ctx, tx, *ch.Release, f.DeviceType); err != nil {
@@ -231,7 +243,7 @@ func (s *Store) SetFleet(ctx context.Context, name string, ch FleetChange) (Flee
 			selector, nullString(f.Release), f.UpdateMode, values, f.Change, name); err != nil {
 			return fmt.Errorf("changing fleet %q: %w", name, err)
 		}
-		return nil
+		return workOutDevices(ctx, tx, f.Change, fleetAffects(&before, &f))
 	})
 	if err != nil {
 		return Fleet{}, err
@@ -240,22 +252,26 @@ func (s *Store) SetFleet(ctx context.Context, name string, ch FleetChange) (Flee
 }
 
 // DeleteFleet removes the fleet name under a new change number, since its
-// members leave it. A fleet that does not exist is ErrUnknownFleet.
+// members leave it, and works out every device it can affect by that change:
+// its members remain, in no fleet. A fleet that does not exist is
+// ErrUnknownFleet.
 func (s *Store) DeleteFleet(ctx context.Context, name string) error {
 	return s.db.WithTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM fleets WHERE name = ?`, name)
-		if err != nil {
-			return fmt.Errorf("deleting fleet %q: %w", name, err)
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("deleting fleet %q: %w", name, err)
-		}
-		if n == 0 {
+		before, err := scanFleet(tx.QueryRowContext(ctx, `SELECT `+fleetColumns+` FROM fleets WHERE name = ?`, name))
+		if errors.Is(err, sql.ErrNoRows) {
 			return ErrUnknownFleet
 		}
-		_, err = nextChange(ctx, tx)
-		return err
+		if err != nil {
+			return fmt.Errorf("reading fleet %q: %w", name, err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM fleets WHERE name = ?`, name); err != nil {
+			return fmt.Errorf("deleting fleet %q: %w", name, err)
+		}
+		change, err := nextChange(ctx, tx)
+		if err != nil {
+			return err
+		}
+		return workOutDevices(ctx, tx, change, fleetAffects(&before, nil))
 	})
 }
 
@@ -430,10 +446,10 @@ func invalidDevice(err error) error { return &invalidDeviceError{err: err} }
 func validDID(did string) bool { return didPattern.MatchString(did) }
 
 // AddDevice adds the device d.DID of the device type d.DeviceType with the
-// labels d.Labels (nil for none), under a new change number, and returns it
-// as stored: in state Enrolled, created at the clock's time, with no fleet,
-// override or conditions and a desired state not yet worked out (no release,
-// automatic, no apps, change 0). Every other field of d is ignored. It is how
+// labels d.Labels (nil for none), under a new change number, works out its
+// fleet, conditions and desired state by that change, and returns it as
+// stored: in state Enrolled, created at the clock's time, with no override.
+// Every other field of d is ignored. It is how
 // a device comes to exist; no request of the REST API adds one.
 //
 // A DID that is not 32 lowercase hexadecimal characters, or a label key or
@@ -498,6 +514,13 @@ func (s *Store) AddDevice(ctx context.Context, d Device) (Device, error) {
 		if n == 0 {
 			// The transaction is rolled back, and the change number with it.
 			return ErrDeviceExists
+		}
+		if err := workOutDevice(ctx, tx, change, dev.DID); err != nil {
+			return err
+		}
+		dev, err = scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, dev.DID))
+		if err != nil {
+			return fmt.Errorf("reading device %s: %w", dev.DID, err)
 		}
 		return nil
 	})
@@ -606,7 +629,8 @@ func (s *Store) DeleteDevice(ctx context.Context, did string) error {
 }
 
 // changeDevice reads the device did in one transaction, lets change alter its
-// labels or override, and writes them back under a new change number. It
+// labels or override, writes them back under a new change number, and works
+// out the device's fleet, conditions and desired state by that change. It
 // returns the device as written. A device that does not exist is
 // ErrUnknownDevice, and an error of change is returned as it is; either
 // writes nothing.
@@ -639,6 +663,13 @@ func (s *Store) changeDevice(ctx context.Context, did string, change func(tx *sq
 			`UPDATE devices SET labels = ?, override_release = ?, override_update_mode = ?, last_change = ? WHERE did = ?`,
 			string(labels), release, mode, d.Change, did); err != nil {
 			return fmt.Errorf("changing device %s: %w", did, err)
+		}
+		if err := workOutDevice(ctx, tx, d.Change, did); err != nil {
+			return err
+		}
+		d, err = scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, did))
+		if err != nil {
+			return fmt.Errorf("reading device %s: %w", did, err)
 		}
 		return nil
 	})

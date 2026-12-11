@@ -90,9 +90,11 @@ type Store struct {
 	db  *apikit.DB
 	now func() time.Time
 
-	// mu guards sources, the references asked before a delete, by kind.
-	mu      sync.RWMutex
-	sources map[Kind][]ReferenceSource
+	// mu guards sources, the references asked before a delete, by kind, and
+	// defaultHooks, what is told of a changed default release.
+	mu           sync.RWMutex
+	sources      map[Kind][]ReferenceSource
+	defaultHooks []DefaultReleaseHook
 }
 
 // NewStore returns the catalog in db, creating its tables when they do not
@@ -218,6 +220,8 @@ func (s *Store) ListDeviceTypes(ctx context.Context, after string, limit int) ([
 // stored, read in the same transaction as the change. A device type that does not exist is ErrUnknownDeviceType, a
 // release that does not exist ErrUnknownRelease, and a release of another
 // device type a *TypeMismatchError; each leaves the device type as it is.
+// After the change is written, and before it returns, it tells every hook
+// registered with OnDefaultReleaseChange.
 func (s *Store) SetDefaultRelease(ctx context.Context, name string, release *string) (DeviceType, error) {
 	var dt DeviceType
 	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
@@ -255,6 +259,7 @@ func (s *Store) SetDefaultRelease(ctx context.Context, name string, release *str
 	if err != nil {
 		return DeviceType{}, err
 	}
+	s.defaultReleaseChanged(ctx, name)
 	return dt, nil
 }
 
