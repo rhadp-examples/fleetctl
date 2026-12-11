@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -348,5 +349,45 @@ func TestFailedAuditWriteKeepsTheAnswerAndIsCounted(t *testing.T) {
 	}
 	if n := ts.srv.AuditWriteFailures(); n != 1 {
 		t.Errorf("%d write failures counted, want 1", n)
+	}
+}
+
+func TestPurgerRemovesEntriesThatPassTheRetentionWithoutARestart(t *testing.T) {
+	ts := newTestServer(t)
+	var now atomic.Int64
+	now.Store(time.Now().UnixNano())
+	store, err := audit.NewStore(ts.srv.DB().SqlDB, func() time.Time { return time.Unix(0, now.Load()) })
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if _, err := store.Record(context.Background(), audit.Entry{User: "admin-token", Action: "aging", Resource: "users"}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	aging := func() int {
+		t.Helper()
+		var rows int
+		if err := ts.srv.DB().SqlDB.QueryRow(`SELECT COUNT(*) FROM audit_entries WHERE action = 'aging'`).Scan(&rows); err != nil {
+			t.Fatalf("count rows: %v", err)
+		}
+		return rows
+	}
+
+	p := newPurger(store, 10*time.Millisecond)
+	p.run()
+	t.Cleanup(p.halt)
+
+	// The removal at the start and the next few leave a young entry alone.
+	time.Sleep(100 * time.Millisecond)
+	if rows := aging(); rows != 1 {
+		t.Fatalf("%d entries before the retention passed, want 1", rows)
+	}
+
+	now.Add(int64(audit.Retention + time.Hour))
+	deadline := time.Now().Add(5 * time.Second)
+	for aging() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the entry past the retention remains 5s later: the removal did not repeat")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
