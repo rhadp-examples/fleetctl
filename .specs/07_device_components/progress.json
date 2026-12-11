@@ -3,7 +3,7 @@
   "spec_id": "07",
   "spec_name": "device_components",
   "schema_version": 3,
-  "updated_at": "2026-12-11T17:21:41Z",
+  "updated_at": "2026-12-11T17:24:53Z",
   "tasks": [
     {
       "id": 1,
@@ -539,7 +539,21 @@
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:smoke:the_qm_agent_reads_the_signals_an_operator_set_through_the_host_agent",
+              "passed": {
+                "at": "2026-12-11T17:24:04Z",
+                "tree": "e7ba7bbd10c30f378f8c3a28cf6055ec382cfed2"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
