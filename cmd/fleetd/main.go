@@ -4,7 +4,7 @@
 //	fleetd bootstrap [--db path] [--admin-email email]
 //	fleetd proxy --listen [host]:port --upstream host:port --cert file --key file
 //	fleetd broker
-//	fleetd local up [--state-dir dir] [--port port] [--tls-port port]
+//	fleetd local up [--state-dir dir] [--port port] [--tls-port port] [--broker-port port] [--device-address host]
 //	fleetd local down [--state-dir dir]
 package main
 
@@ -35,8 +35,8 @@ commands:
   bootstrap    do the first start in a cluster and store the admin token in a Secret
   proxy        end TLS in front of the fleet service
   broker       run the MQTT broker between the devices and the fleet service
-  local up     start the fleet service on this machine behind the TLS proxy
-  local down   stop the fleet service and the TLS proxy local up started
+  local up     start the fleet service on this machine behind the TLS proxy, and the broker
+  local down   stop the fleet service, the TLS proxy and the broker local up started
 `
 
 // defaultStateDir is where `fleetd local` keeps its state unless --state-dir
@@ -286,8 +286,8 @@ func localCmd(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-// localUp starts the fleet service behind the TLS proxy and prints how to
-// reach it as one JSON object.
+// localUp starts the broker and the fleet service behind the TLS proxy, and
+// prints how to reach them as one JSON object.
 func localUp(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("local up", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -295,6 +295,8 @@ func localUp(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.StateDir, "state-dir", defaultStateDir, "directory of the database, the admin token, the certificates, the process ids and the logs")
 	fs.IntVar(&opts.PlainPort, "port", local.DefaultPlainPort, "the fleet service's plain HTTP port on 127.0.0.1")
 	fs.IntVar(&opts.TLSPort, "tls-port", local.DefaultTLSPort, "the TLS proxy's port")
+	fs.IntVar(&opts.BrokerPort, "broker-port", local.DefaultBrokerPort, "the broker's port")
+	fs.StringVar(&opts.DeviceAddress, "device-address", local.DefaultDeviceAddress, "the name or address devices reach this machine by, which they are told as the broker's")
 	if code, ok := parse(fs, args, stderr); !ok {
 		return code
 	}
@@ -314,8 +316,8 @@ func localUp(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// localDown stops the fleet service and the TLS proxy and keeps the state
-// directory.
+// localDown stops the fleet service, the TLS proxy and the broker, and keeps
+// the state directory.
 func localDown(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("local down", flag.ContinueOnError)
 	fs.SetOutput(stderr)

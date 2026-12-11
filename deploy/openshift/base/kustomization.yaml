@@ -1,8 +1,12 @@
-# The fleet service on OpenShift under cert-manager's CA. An overlay sets the
-# namespace, the two images, the admin email and the route's host:
-# overlays/example is the one an operator copies and edits.
+# The fleet service and its broker on OpenShift under cert-manager's CA. An
+# overlay sets the namespace, the two images, the admin email and the hosts
+# of the two routes: overlays/example is the one an operator copies and
+# edits. The host of the broker's route is told in two more places, the
+# broker's certificate and the fleet service's BROKER_ROUTE_HOST: an overlay
+# sets it at the route and copies it to both with the replacements
+# overlays/example holds.
 #
-# The images are named fleetd (the Deployment's) and fleetd-bootstrap (the
+# The images are named fleetd (the two Deployments') and fleetd-bootstrap (the
 # one-time Job's). An upgrade changes fleetd only: a Job's pod template cannot
 # change once the Job exists (docs/adr/07-give-the-bootstrap-job-an-image-of-its-own.md).
 apiVersion: kustomize.config.k8s.io/v1beta1
@@ -14,6 +18,7 @@ resources:
   - fleetd.yaml
   - bootstrap-job.yaml
   - route.yaml
+  - broker.yaml
 
 # The Job reads ADMIN_EMAIL from this ConfigMap, which an overlay merges its
 # address into. Its name carries no hash, so that a changed address changes

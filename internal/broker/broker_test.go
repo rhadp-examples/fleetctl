@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -141,8 +142,15 @@ func newCA(t *testing.T) *pki.KeyPair {
 // startBroker starts a broker on 127.0.0.1 and stops it when the test ends.
 func startBroker(t *testing.T) *testBroker {
 	t.Helper()
+	return startBrokerNamed(t)
+}
+
+// startBrokerNamed starts a broker on 127.0.0.1 whose server certificate
+// names that address and names, and stops it when the test ends.
+func startBrokerNamed(t *testing.T, names ...string) *testBroker {
+	t.Helper()
 	ca := newCA(t)
-	server, err := pki.NewServerCert(ca, time.Now(), nil, []net.IP{net.ParseIP("127.0.0.1")})
+	server, err := pki.NewServerCert(ca, time.Now(), names, []net.IP{net.ParseIP("127.0.0.1")})
 	if err != nil {
 		t.Fatalf("NewServerCert: %v", err)
 	}
@@ -222,13 +230,20 @@ func newConnect() *paho.Connect {
 // CONNACK, if the broker sent one, and the error.
 func (tb *testBroker) attempt(t *testing.T, cert *pki.KeyPair, connect *paho.Connect) (*client, *paho.Connack, error) {
 	t.Helper()
+	return tb.attemptAt(t, tb.addr, "127.0.0.1", cert, connect)
+}
+
+// attemptAt is attempt for a client that reaches the broker at addr and
+// calls it name.
+func (tb *testBroker) attemptAt(t *testing.T, addr, name string, cert *pki.KeyPair, connect *paho.Connect) (*client, *paho.Connack, error) {
+	t.Helper()
 	roots := x509.NewCertPool()
 	roots.AddCert(tb.ca.Cert)
-	cfg := &tls.Config{RootCAs: roots, ServerName: "127.0.0.1"}
+	cfg := &tls.Config{RootCAs: roots, ServerName: name}
 	if cert != nil {
 		cfg.Certificates = []tls.Certificate{{Certificate: [][]byte{cert.Cert.Raw}, PrivateKey: cert.Key}}
 	}
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: patience}, "tcp", tb.addr, cfg)
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: patience}, "tcp", addr, cfg)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -712,7 +727,7 @@ func TestSendsADevicesWillOnItsOwnTopicOnly(t *testing.T) {
 	// The list is retained, so the subscription delivers it.
 	list := message{broker.ListTopic, `{"devices":["` + deviceD + `","` + deviceE + `"]}`}
 
-	for _, topic := range []string{"fleet/" + deviceE, deviceD + "/fleet"} {
+	for i, topic := range []string{"fleet/" + deviceE, deviceD + "/fleet"} {
 		connect := newConnect()
 		connect.WillMessage = &paho.WillMessage{Topic: topic, Payload: []byte("gone"), QoS: 1}
 		c, ack, err := tb.attempt(t, certFor(t, tb.ca, time.Now(), deviceD), connect)
@@ -723,7 +738,11 @@ func TestSendsADevicesWillOnItsOwnTopicOnly(t *testing.T) {
 		// The connection ends without a DISCONNECT, which is when a broker
 		// sends the will.
 		c.conn.Close()
-		tb.log.expect(t, map[string]any{"event": "disconnected", "did": deviceD})
+		// The broker sends the will before it logs the end of the
+		// connection: of this connection, not of the one before it.
+		waitFor(t, fmt.Sprintf("%d disconnected lines of the device", i+1), func() bool {
+			return len(tb.log.with(t, map[string]any{"event": "disconnected", "did": deviceD})) > i
+		})
 		fleet.mustPublish(t, "tests/end", "end of "+topic)
 	}
 
@@ -772,13 +791,17 @@ func TestRefusesAClientThatDoesNotSpeakMQTT5(t *testing.T) {
 
 func TestStopsWhileClientsAreConnectedOrStillConnecting(t *testing.T) {
 	tb := startBroker(t)
-	fleet := tb.connect(t, broker.FleetService)
 	// A client that has connected and says nothing, not even a TLS hello.
 	silent, err := net.DialTimeout("tcp", tb.addr, patience)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
 	defer silent.Close()
+	// The broker accepts its connections in the order they came, so once
+	// this client is admitted the silent one is in the broker's hands. One
+	// the listener had not accepted yet would be reset when it closes,
+	// instead of closed by the broker.
+	fleet := tb.connect(t, broker.FleetService)
 
 	stopped := make(chan error, 1)
 	go func() { stopped <- tb.broker.Close() }()
@@ -809,4 +832,118 @@ func TestStopsWhileClientsAreConnectedOrStillConnecting(t *testing.T) {
 		t.Errorf("something still listens on %s", tb.addr)
 	}
 	tb.log.expect(t, map[string]any{"event": "stopped"})
+}
+
+// errNamePeeked ends the handshake a passthrough hop starts only to read the
+// name its client asked for.
+var errNamePeeked = errors.New("the name was read")
+
+// recorded is a connection that keeps what was read from it and takes no
+// writes, so that the bytes read can be sent on as they came.
+type recorded struct {
+	net.Conn
+	read bytes.Buffer
+}
+
+func (r *recorded) Read(p []byte) (int, error) {
+	n, err := r.Conn.Read(p)
+	r.read.Write(p[:n])
+	return n, err
+}
+
+func (r *recorded) Write(p []byte) (int, error) { return 0, io.ErrClosedPipe }
+
+// startPassthroughHop listens on 127.0.0.1 as a router with a passthrough
+// route does: it reads the server name of a client's TLS hello, without
+// ending TLS, and passes the connection on to backend, byte for byte, when
+// the name is host. A client that asks for another name is closed. It
+// returns the hop's address.
+func startPassthroughHop(t *testing.T, host, backend string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	var conns sync.WaitGroup
+	t.Cleanup(func() {
+		ln.Close()
+		conns.Wait()
+	})
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns.Add(1)
+			go func() {
+				defer conns.Done()
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(4 * patience))
+				hello := &recorded{Conn: conn}
+				var name string
+				_ = tls.Server(hello, &tls.Config{GetConfigForClient: func(info *tls.ClientHelloInfo) (*tls.Config, error) {
+					name = info.ServerName
+					return nil, errNamePeeked
+				}}).Handshake()
+				if name != host {
+					return
+				}
+				up, err := net.DialTimeout("tcp", backend, patience)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				if _, err := up.Write(hello.read.Bytes()); err != nil {
+					return
+				}
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(up, conn); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(conn, up); done <- struct{}{} }()
+				<-done
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func TestAdmitsADeviceThroughATLSPassthroughHopAndTheFleetServiceDirectly(t *testing.T) {
+	// On OpenShift the fleet service reaches the broker through its Service
+	// and a device through a passthrough route, where the router picks the
+	// broker by the name the device asked for and never sees inside TLS: the
+	// broker itself ends TLS and reads the device's certificate.
+	const routeHost = "fleetd-broker.apps.example.test"
+	tb := startBrokerNamed(t, routeHost)
+	hop := startPassthroughHop(t, routeHost, tb.addr)
+
+	fleet := tb.connect(t, broker.FleetService)
+	fleet.publishList(t, deviceD)
+
+	device, ack, err := tb.attemptAt(t, hop, routeHost, certFor(t, tb.ca, time.Now(), deviceD), newConnect())
+	if err != nil {
+		t.Fatalf("connect as the device through the hop: %v (CONNACK %+v)", err, ack)
+	}
+	if ack.ReasonCode != 0 {
+		t.Fatalf("the device's CONNACK through the hop has the reason 0x%02X, want success", ack.ReasonCode)
+	}
+	tb.log.expect(t, map[string]any{"event": "connected", "common_name": deviceD, "did": deviceD})
+
+	// The connection is the device's own behind the hop as well: it gets
+	// what the fleet service sends it, and is still held to its own topics.
+	device.mustSubscribe(t, "fleet/"+deviceD)
+	fleet.mustPublish(t, "fleet/"+deviceD, "to the device")
+	device.expectExactly(t, "the device", message{"fleet/" + deviceD, "to the device"})
+	if _, err := device.publish(deviceE+"/fleet", "as another device", 1, false); err == nil {
+		t.Error("the broker accepted the device's publication under another DID through the hop")
+	}
+
+	// The hop passes nothing on that asks for another name, and without a
+	// certificate the broker behind it refuses as it does directly.
+	if _, ack, err := tb.attemptAt(t, hop, "127.0.0.1", certFor(t, tb.ca, time.Now(), deviceD), newConnect()); err == nil {
+		t.Errorf("the hop passed on a client that asked for another name (CONNACK %+v)", ack)
+	}
+	if _, ack, err := tb.attemptAt(t, hop, routeHost, nil, newConnect()); err == nil {
+		t.Errorf("the broker admitted a client without a certificate through the hop (CONNACK %+v)", ack)
+	}
+	tb.log.expect(t, map[string]any{"event": "refused", "reason": "no-certificate"})
 }

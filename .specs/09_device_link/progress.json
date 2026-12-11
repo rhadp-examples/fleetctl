@@ -3,7 +3,7 @@
   "spec_id": "09",
   "spec_name": "device_link",
   "schema_version": 3,
-  "updated_at": "2026-12-11T23:07:10Z",
+  "updated_at": "2026-12-11T23:25:36Z",
   "tasks": [
     {
       "id": 1,
@@ -190,7 +190,119 @@
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "./internal/local:TestUpFirstRunPrintsEndpointAndServesThroughTheProxy",
+              "failed": {
+                "at": "2026-12-11T23:18:39Z",
+                "tree": "467fcb1605db202c8bfb459852f127d00c185b4a"
+              },
+              "passed": {
+                "at": "2026-12-11T23:25:26Z",
+                "tree": "cde0d24d2442ea3307ec65441806dba2a9cd52d2"
+              }
+            },
+            {
+              "test": "./internal/local:TestUpTellsAnApprovedDeviceTheBrokerAtTheAddressDevicesReachTheMachineBy",
+              "failed": {
+                "at": "2026-12-11T23:18:39Z",
+                "tree": "467fcb1605db202c8bfb459852f127d00c185b4a"
+              },
+              "passed": {
+                "at": "2026-12-11T23:25:26Z",
+                "tree": "cde0d24d2442ea3307ec65441806dba2a9cd52d2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "./internal/local:TestDownStopsAllThreeAndKeepsTheStateDirectory",
+              "failed": {
+                "at": "2026-12-11T23:18:39Z",
+                "tree": "467fcb1605db202c8bfb459852f127d00c185b4a"
+              },
+              "passed": {
+                "at": "2026-12-11T23:25:26Z",
+                "tree": "cde0d24d2442ea3307ec65441806dba2a9cd52d2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "tests": [
+            {
+              "test": "./internal/local:TestUpRefusesWhenTheBrokerPortIsTaken",
+              "failed": {
+                "at": "2026-12-11T23:18:39Z",
+                "tree": "467fcb1605db202c8bfb459852f127d00c185b4a"
+              },
+              "passed": {
+                "at": "2026-12-11T23:25:26Z",
+                "tree": "cde0d24d2442ea3307ec65441806dba2a9cd52d2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "tests": [
+            {
+              "test": "./test/check:TestTheBaseManifestsDeployTheBrokerBesideTheFleetService",
+              "failed": {
+                "at": "2026-12-11T23:18:39Z",
+                "tree": "467fcb1605db202c8bfb459852f127d00c185b4a"
+              },
+              "passed": {
+                "at": "2026-12-11T23:25:26Z",
+                "tree": "cde0d24d2442ea3307ec65441806dba2a9cd52d2"
+              }
+            },
+            {
+              "test": "./test/e2e:TestTheBrokerIsPublishedThroughAPassthroughRouteUnderACertificateForItsHost",
+              "failed": {
+                "at": "2026-12-11T23:18:39Z",
+                "tree": "467fcb1605db202c8bfb459852f127d00c185b4a"
+              },
+              "passed": {
+                "at": "2026-12-11T23:25:26Z",
+                "tree": "cde0d24d2442ea3307ec65441806dba2a9cd52d2"
+              }
+            },
+            {
+              "test": "./test/e2e:TestOverlaysSetTheNamespaceImageAdminEmailAndRouteHost",
+              "failed": {
+                "at": "2026-12-11T23:18:39Z",
+                "tree": "467fcb1605db202c8bfb459852f127d00c185b4a"
+              },
+              "passed": {
+                "at": "2026-12-11T23:25:26Z",
+                "tree": "cde0d24d2442ea3307ec65441806dba2a9cd52d2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.5",
+          "no_red": "The criterion's check, the cluster test in test/e2e/openshift_test.go, is skipped without FLEETD_E2E_NAMESPACE and was not run on a cluster (survey decision D-7). This test runs here: a device admitted through a TLS passthrough hop chosen by server name, the fleet service directly. The broker has done that since task 1, so it cannot fail first.",
+          "tests": [
+            {
+              "test": "./internal/broker:TestAdmitsADeviceThroughATLSPassthroughHopAndTheFleetServiceDirectly",
+              "passed": {
+                "at": "2026-12-11T23:25:26Z",
+                "tree": "cde0d24d2442ea3307ec65441806dba2a9cd52d2"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,
