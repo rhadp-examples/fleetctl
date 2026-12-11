@@ -554,3 +554,23 @@ func TestDeletedDeviceCanEnrollAgainWithANewToken(t *testing.T) {
 		t.Errorf("listed %+v, want one Pending request of %s", page.Items, did)
 	}
 }
+
+func TestApprovalCancelledByItsCallerIsNotReportedAsATimeout(t *testing.T) {
+	did := didOf(1)
+	signer := newTestSigner(t)
+	svc, _ := pendingWithCA(t, signer, did)
+	signer.set(signerHangs)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	_, err := svc.Server.Enrollment().Approve(ctx, did, nil)
+	if !errors.Is(err, enrollment.ErrSignerUnavailable) {
+		t.Fatalf("approve: %v, want an error of ErrSignerUnavailable", err)
+	}
+	if msg := err.Error(); strings.Contains(msg, "within") || !strings.Contains(msg, "cancelled") {
+		t.Errorf("approve cancelled by its caller: %q, want it to say the approval was cancelled, not that the signer timed out", msg)
+	}
+	if got := requestState(t, svc, did); got != "Pending" {
+		t.Errorf("request is %s after the cancelled approval, want Pending", got)
+	}
+}

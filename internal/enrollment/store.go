@@ -624,12 +624,13 @@ func (s *Store) requestIn(ctx context.Context, tx *sql.Tx, did string) (Request,
 // sign has the signer issue the certificate of did for csr's key, waiting
 // at most the store's timeout, also for a signer that does not heed its
 // context, and returns it as PEM. A signer that fails, answers no
-// certificate or does not answer in time is an error of
-// ErrSignerUnavailable.
+// certificate or does not answer in time, and an approval whose ctx ends
+// first, is an error of ErrSignerUnavailable whose message says which.
 func (s *Store) sign(ctx context.Context, csr *x509.CertificateRequest, did string) ([]byte, error) {
 	if s.signer == nil {
 		return nil, fmt.Errorf("%w: no signer is configured", ErrSignerUnavailable)
 	}
+	caller := ctx
 	ctx, cancel := context.WithTimeout(ctx, s.signTimeout)
 	defer cancel()
 	type result struct {
@@ -643,6 +644,9 @@ func (s *Store) sign(ctx context.Context, csr *x509.CertificateRequest, did stri
 	}()
 	select {
 	case <-ctx.Done():
+		if err := caller.Err(); err != nil {
+			return nil, fmt.Errorf("%w: the approval was cancelled before the signer answered: %v", ErrSignerUnavailable, err)
+		}
 		return nil, fmt.Errorf("%w: no certificate within %s", ErrSignerUnavailable, s.signTimeout)
 	case r := <-done:
 		switch {

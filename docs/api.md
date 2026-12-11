@@ -418,7 +418,8 @@ of a request for the outcome and the signer are described in
 `enrollments:read` for a list and `enrollments:write` for everything else; a
 PAT without it is refused with 403 `forbidden` before anything else is
 looked at, and nothing changes. A body is one JSON object and a field the
-endpoint does not know is refused with 400 `invalid-request`. Both lists
+endpoint does not know is refused with 400 `invalid-request`; reopen reads no
+body. Both lists
 answer newest first, paged as every list is (see [Lists](#lists)). A change
 the database does not take is 503 `unavailable`.
 
@@ -484,8 +485,10 @@ request has this did`). Approve and deny need a `Pending` request, reopen a
 is Approved; only a Pending request can be approved`). A label key or value
 that is empty or longer than 63 characters is 400 (`invalid labels: key ""
 is empty`); a reason that is missing, empty or longer than 500 characters is
-400 (`invalid reason: give a reason of 1 to 500 characters`). The request's
-state is checked before the labels and the reason.
+400 (`invalid reason: give a reason of 1 to 500 characters`). A body that is
+not one JSON object, has an unknown field or a field of the wrong JSON type
+is refused first, with 400; then the request's state is checked, and then
+the labels' and the reason's values.
 
 Approving a request whose device type does not exist is 404
 `unknown-device-type` (`unknown device type "ghost": create it, then approve

@@ -1124,6 +1124,8 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
+        "503":
+          $ref: "#/components/responses/Unavailable"
   /enroll/requests/{did}:
     parameters:
       - name: did

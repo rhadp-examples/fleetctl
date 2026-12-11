@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -166,4 +167,19 @@ func TestOutcomeAnswersEachStateWithTheCertificateOnceApproved(t *testing.T) {
 		t.Fatalf("ca_certificates holds no PEM certificate: %q", bundle)
 	}
 	verifyCertificate(t, cert, key, did, roots)
+}
+
+func TestOutcomeOfAStoredSigningRequestThatCannotBeReadIsRefusedAndLogged(t *testing.T) {
+	did := didOf(1)
+	svc, keys := pendingWithCA(t, nil, did)
+	if _, err := svc.Server.DB().SqlDB.Exec(`UPDATE enrollment_requests SET csr = 'not a signing request' WHERE did = ?`, did); err != nil {
+		t.Fatalf("spoil the stored signing request: %v", err)
+	}
+	logged := captureLog(t)
+
+	status, raw := getOutcome(t, svc, did, signedHeaders(t, keys[did], did, time.Now()))
+	assertRefused(t, status, raw, http.StatusUnauthorized, "unauthenticated")
+	if text := logged.String(); !strings.Contains(text, did) || !strings.Contains(text, "signing request") {
+		t.Errorf("the log does not say that the signing request of %s cannot be read: %s", did, text)
+	}
 }

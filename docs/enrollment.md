@@ -119,8 +119,9 @@ device can enroll again with a new token and a new key ([ADR
 
 ## Approval and the signer
 
-Approving checks, in order: the request is `Pending` (else 409
-`wrong-state`), the labels are valid (keys and values 1 to 63 characters,
+Approving checks, in order: the body is one JSON object with at most
+`labels`, an object of strings (else 400 `invalid-request`), the request is
+`Pending` (else 409 `wrong-state`), the labels are valid (keys and values 1 to 63 characters,
 else 400 `invalid-request`), the device type exists (else 404
 `unknown-device-type`, and the signer is not asked), and the signer issues the
 certificate (else 503 `unavailable`). Then, in one transaction, it adds the

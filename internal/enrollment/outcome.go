@@ -116,6 +116,13 @@ func (h *deviceHandlers) outcome(c echo.Context) error {
 	// refused after the same work as a wrong signature.
 	key, err := csrKey(csr)
 	if err != nil {
+		// Only a request whose signing request was checked is stored, so this
+		// is a damaged row; it is refused as an unknown DID would be.
+		logrus.WithFields(logrus.Fields{
+			"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
+			"did":        did,
+			"error":      err.Error(),
+		}).Error("the stored signing request of an enrollment request cannot be read")
 		known = false
 		if key, err = csrKey(h.standIn); err != nil {
 			return readFailed(c, err)
