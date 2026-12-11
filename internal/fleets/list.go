@@ -1,0 +1,168 @@
+package fleets
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+
+	"github.com/labstack/echo/v4"
+	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/catalog"
+)
+
+// The lists this package serves, named as their collections. A cursor
+// carries the name of the list that issued it.
+const (
+	fleetList  = "fleets"
+	deviceList = "devices"
+)
+
+// deviceStates are the states a device can be in, which a device list may
+// filter by.
+var deviceStates = []string{StateEnrolled}
+
+// Label is one pair of a device's labels: its key and its value.
+type Label struct {
+	Key, Value string
+}
+
+// DeviceFilter chooses the devices of a list: those that are members of the
+// fleet Fleet, of the device type DeviceType, have every pair of Labels and
+// are in the state State. A part that is empty chooses every device.
+type DeviceFilter struct {
+	Fleet      string
+	DeviceType string
+	Labels     []Label
+	State      string
+}
+
+// ListFleets returns at most limit fleets whose names come after after, in
+// the order of their names; an empty after starts at the first.
+func (s *Store) ListFleets(ctx context.Context, after string, limit int) ([]Fleet, error) {
+	rows, err := s.db.SqlDB.QueryContext(ctx,
+		`SELECT `+fleetColumns+` FROM fleets WHERE name > ? ORDER BY name LIMIT ?`, after, limit)
+	if err != nil {
+		return nil, fmt.Errorf("listing fleets: %w", err)
+	}
+	defer rows.Close()
+	fleets := []Fleet{}
+	for rows.Next() {
+		f, err := scanFleet(rows)
+		if err != nil {
+			return nil, fmt.Errorf("reading fleet: %w", err)
+		}
+		fleets = append(fleets, f)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("listing fleets: %w", err)
+	}
+	return fleets, nil
+}
+
+// ListDevices returns at most limit devices that filter chooses and whose
+// DIDs come after after, in the order of their DIDs; an empty after starts
+// at the first.
+func (s *Store) ListDevices(ctx context.Context, filter DeviceFilter, after string, limit int) ([]Device, error) {
+	where := []string{"did > ?"}
+	args := []any{after}
+	if filter.Fleet != "" {
+		where = append(where, "fleet = ?")
+		args = append(args, filter.Fleet)
+	}
+	if filter.DeviceType != "" {
+		where = append(where, "device_type = ?")
+		args = append(args, filter.DeviceType)
+	}
+	for _, l := range filter.Labels {
+		where = append(where, "EXISTS (SELECT 1 FROM json_each(devices.labels) WHERE json_each.key = ? AND json_each.value = ?)")
+		args = append(args, l.Key, l.Value)
+	}
+	if filter.State != "" {
+		where = append(where, "state = ?")
+		args = append(args, filter.State)
+	}
+	args = append(args, limit)
+	rows, err := s.db.SqlDB.QueryContext(ctx,
+		`SELECT `+deviceColumns+` FROM devices WHERE `+strings.Join(where, " AND ")+` ORDER BY did LIMIT ?`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("listing devices: %w", err)
+	}
+	defer rows.Close()
+	devices := []Device{}
+	for rows.Next() {
+		d, err := scanDevice(rows)
+		if err != nil {
+			return nil, fmt.Errorf("reading device: %w", err)
+		}
+		devices = append(devices, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("listing devices: %w", err)
+	}
+	return devices, nil
+}
+
+// listFleets serves GET /fleets for credentials with fleets:read: a page of
+// the fleets in the order of their names, as limit and cursor ask.
+func (h *handlers) listFleets(c echo.Context) error {
+	if err := apikit.RequirePermission(c, "fleets", "read"); err != nil {
+		return err
+	}
+	q, err := catalog.ParseListQuery(c.QueryParams(), fleetList)
+	if err != nil {
+		return invalidRequest(c, err)
+	}
+	fleets, err := h.store.ListFleets(c.Request().Context(), q.After, q.Limit+1)
+	if err != nil {
+		return readFailed(c, err)
+	}
+	return c.JSON(http.StatusOK, catalog.NewPage(fleetList, q, fleets, func(f Fleet) string { return f.Name }))
+}
+
+// listDevices serves GET /devices for credentials with devices:read: a page
+// of the devices the filters fleet, type, label (repeatable, key=value) and
+// state choose together, in the order of their DIDs, as limit and cursor
+// ask.
+func (h *handlers) listDevices(c echo.Context) error {
+	if err := apikit.RequirePermission(c, "devices", "read"); err != nil {
+		return err
+	}
+	params := c.QueryParams()
+	q, err := catalog.ParseListQuery(params, deviceList)
+	if err != nil {
+		return invalidRequest(c, err)
+	}
+	filter, err := parseDeviceFilter(params)
+	if err != nil {
+		return invalidRequest(c, err)
+	}
+	devices, err := h.store.ListDevices(c.Request().Context(), filter, q.After, q.Limit+1)
+	if err != nil {
+		return readFailed(c, err)
+	}
+	return c.JSON(http.StatusOK, catalog.NewPage(deviceList, q, devices, func(d Device) string { return d.DID }))
+}
+
+// parseDeviceFilter reads the filters of a device list from params: fleet,
+// type, each label, which must be key=value with neither empty, and state,
+// which must be a device state. Its error names the parameter it cannot use.
+func parseDeviceFilter(params url.Values) (DeviceFilter, error) {
+	filter := DeviceFilter{Fleet: params.Get("fleet"), DeviceType: params.Get("type")}
+	for _, l := range params["label"] {
+		k, v, ok := strings.Cut(l, "=")
+		if !ok || k == "" || v == "" {
+			return DeviceFilter{}, fmt.Errorf("invalid label: %q is not key=value", l)
+		}
+		filter.Labels = append(filter.Labels, Label{Key: k, Value: v})
+	}
+	if params.Has("state") {
+		filter.State = params.Get("state")
+		if !slices.Contains(deviceStates, filter.State) {
+			return DeviceFilter{}, fmt.Errorf("invalid state: %q is not a device state (%s)", filter.State, strings.Join(deviceStates, ", "))
+		}
+	}
+	return filter, nil
+}

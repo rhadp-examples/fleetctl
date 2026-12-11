@@ -89,7 +89,7 @@ func (h *handlers) createRelease(c echo.Context) error {
 		return err
 	}
 	var body releaseBody
-	if err := decodeBody(c.Request().Body, &body); err != nil {
+	if err := DecodeBody(c.Request().Body, &body); err != nil {
 		return invalidRequest(c, err)
 	}
 	r, err := body.release()
@@ -181,13 +181,13 @@ func (b releaseBody) release() (Release, error) {
 	if b.Name == nil {
 		return Release{}, errors.New("missing name: a release needs a name")
 	}
-	if err := validateName("name", *b.Name); err != nil {
+	if err := ValidateName("name", *b.Name); err != nil {
 		return Release{}, err
 	}
 	if b.DeviceType == nil {
 		return Release{}, errors.New("missing device_type: a release needs the device type it is for")
 	}
-	if err := validateName("device_type", *b.DeviceType); err != nil {
+	if err := ValidateName("device_type", *b.DeviceType); err != nil {
 		return Release{}, err
 	}
 

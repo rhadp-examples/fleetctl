@@ -82,8 +82,8 @@ func newCatalogCreateCmd(path, short string) *cobra.Command {
 }
 
 // newCatalogListCmd returns `list` of the collection at path: GET path with
-// --limit and --cursor, and each of filters as a flag and query parameter of
-// its own name, sent only when given.
+// each of filters as a flag and query parameter of its own name, and --limit
+// and --cursor, each sent only when given.
 func newCatalogListCmd(path, short string, filters ...catalogFilter) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "list",
@@ -97,7 +97,12 @@ func newCatalogListCmd(path, short string, filters ...catalogFilter) *cobra.Comm
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			q := url.Values{}
 			for _, f := range filters {
-				if flag := cmd.Flags().Lookup(f.name); flag.Changed {
+				flag := cmd.Flags().Lookup(f.name)
+				switch {
+				case !flag.Changed:
+				case f.repeatable:
+					q[f.name], _ = cmd.Flags().GetStringArray(f.name)
+				default:
 					q.Set(f.name, flag.Value.String())
 				}
 			}
@@ -112,7 +117,11 @@ func newCatalogListCmd(path, short string, filters ...catalogFilter) *cobra.Comm
 		},
 	}
 	for _, f := range filters {
-		cmd.Flags().String(f.name, "", f.usage)
+		if f.repeatable {
+			cmd.Flags().StringArray(f.name, nil, f.usage)
+		} else {
+			cmd.Flags().String(f.name, "", f.usage)
+		}
 	}
 	cmd.Flags().Int("limit", 0, "Most items to return (1-1000; the fleet service's default when left out)")
 	cmd.Flags().String("cursor", "", "Continue after the page that returned this next_cursor")
@@ -120,10 +129,12 @@ func newCatalogListCmd(path, short string, filters ...catalogFilter) *cobra.Comm
 }
 
 // catalogFilter is a filter of a list command: a string flag sent as the
-// query parameter of the same name.
+// query parameter of the same name. A repeatable filter is a flag that may be
+// given more than once, each value sent as one more parameter of its name.
 type catalogFilter struct {
-	name  string
-	usage string
+	name       string
+	usage      string
+	repeatable bool
 }
 
 // newCatalogShowCmd returns `show <name>` of the collection at path: GET

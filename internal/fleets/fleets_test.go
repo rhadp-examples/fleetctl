@@ -1,0 +1,529 @@
+package fleets_test
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sirupsen/logrus"
+	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/catalog"
+	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/fleets"
+)
+
+// The tests of this package start the real fleet service, which sets
+// XDG_CONFIG_HOME, so they run one at a time.
+func TestMain(m *testing.M) {
+	// apikit logs every request as JSON on stderr; the tests read answers, not logs.
+	logrus.SetOutput(io.Discard)
+	m.Run()
+}
+
+// fleet is a fleet as the fleet service answers it.
+type fleet struct {
+	Name         string            `json:"name"`
+	DeviceType   string            `json:"device_type"`
+	Selector     map[string]string `json:"selector"`
+	Release      *string           `json:"release"`
+	UpdateMode   string            `json:"update_mode"`
+	ConfigValues map[string]string `json:"config_values"`
+	Change       int64             `json:"change"`
+	CreatedAt    string            `json:"created_at"`
+}
+
+// mustCreateDeviceType creates the device type name with the admin token, and
+// fails the test unless the fleet service answers 201.
+func mustCreateDeviceType(t *testing.T, svc *fleetdtest.Service, name string) {
+	t.Helper()
+	status, raw := svc.Do(t, http.MethodPost, "/api/v1/device-types", svc.AdminToken, map[string]any{
+		"name":                name,
+		"os_image_repository": "quay.io/ns/os",
+		"architecture":        "aarch64",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create device type %s: status %d, want 201: %s", name, status, raw)
+	}
+}
+
+// mustCreateRelease creates the release name of deviceType, without apps,
+// with the admin token, and fails the test unless the fleet service answers
+// 201.
+func mustCreateRelease(t *testing.T, svc *fleetdtest.Service, name, deviceType string) {
+	t.Helper()
+	status, raw := svc.Do(t, http.MethodPost, "/api/v1/releases", svc.AdminToken, map[string]any{
+		"name":            name,
+		"device_type":     deviceType,
+		"os_image_digest": "sha256:" + strings.Repeat("a", 64),
+		"apps":            []any{},
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create release %s: status %d, want 201: %s", name, status, raw)
+	}
+}
+
+// startWithCatalog starts the fleet service with the device types demo-a and
+// demo-b, the releases r1 and r2 of demo-a and rb of demo-b.
+func startWithCatalog(t *testing.T) *fleetdtest.Service {
+	t.Helper()
+	svc := fleetdtest.Start(t)
+	mustCreateDeviceType(t, svc, "demo-a")
+	mustCreateDeviceType(t, svc, "demo-b")
+	mustCreateRelease(t, svc, "r1", "demo-a")
+	mustCreateRelease(t, svc, "r2", "demo-a")
+	mustCreateRelease(t, svc, "rb", "demo-b")
+	return svc
+}
+
+// mustCreateFleet creates a fleet from body with the admin token, fails the
+// test unless the fleet service answers 201, and returns the answer.
+func mustCreateFleet(t *testing.T, svc *fleetdtest.Service, body any) fleet {
+	t.Helper()
+	status, raw := svc.Do(t, http.MethodPost, "/api/v1/fleets", svc.AdminToken, body)
+	if status != http.StatusCreated {
+		t.Fatalf("create fleet: status %d, want 201: %s", status, raw)
+	}
+	var f fleet
+	fleetdtest.Decode(t, raw, &f)
+	return f
+}
+
+// showFleet returns the raw answer of GET /fleets/name, and fails the test
+// unless the fleet service answers 200.
+func showFleet(t *testing.T, svc *fleetdtest.Service, name string) []byte {
+	t.Helper()
+	status, raw := svc.Do(t, http.MethodGet, "/api/v1/fleets/"+name, svc.AdminToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("show fleet %s: status %d, want 200: %s", name, status, raw)
+	}
+	return raw
+}
+
+// fleetCount returns how many fleets the fleet service's database holds.
+func fleetCount(t *testing.T, svc *fleetdtest.Service) int {
+	t.Helper()
+	var n int
+	if err := svc.Server.DB().SqlDB.QueryRow(`SELECT COUNT(*) FROM fleets`).Scan(&n); err != nil {
+		t.Fatalf("count fleets: %v", err)
+	}
+	return n
+}
+
+func TestCreatedFleetTakesDefaultsAndIsShownTheSame(t *testing.T) {
+	svc := startWithCatalog(t)
+	before := time.Now().UTC().Add(-time.Second)
+
+	status, raw := svc.Do(t, http.MethodPost, "/api/v1/fleets", svc.AdminToken, map[string]any{
+		"name":        "f1",
+		"device_type": "demo-a",
+		"selector":    map[string]string{"region": "eu"},
+		"release":     "r1",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create: status %d, want 201: %s", status, raw)
+	}
+	var created map[string]any
+	fleetdtest.Decode(t, raw, &created)
+	want := map[string]any{
+		"name":          "f1",
+		"device_type":   "demo-a",
+		"selector":      map[string]any{"region": "eu"},
+		"release":       "r1",
+		"update_mode":   "automatic",
+		"config_values": map[string]any{},
+	}
+	for k, v := range want {
+		if !reflect.DeepEqual(created[k], v) {
+			t.Errorf("create answered %s = %#v, want %#v", k, created[k], v)
+		}
+	}
+	if change, ok := created["change"].(float64); !ok || change < 1 || change != float64(int64(change)) {
+		t.Errorf("create answered change = %#v, want a positive integer", created["change"])
+	}
+	if len(created) != 8 {
+		t.Errorf("create answered %d fields, want 8: %s", len(created), raw)
+	}
+	createdAt, _ := created["created_at"].(string)
+	at, err := time.Parse(time.RFC3339, createdAt)
+	if err != nil || !strings.HasSuffix(createdAt, "Z") {
+		t.Errorf("created_at %q is not an RFC 3339 time in UTC (%v)", createdAt, err)
+	} else if at.Before(before) || at.After(time.Now().Add(time.Second)) {
+		t.Errorf("created_at %s is not the time of the creation", createdAt)
+	}
+
+	var shown map[string]any
+	fleetdtest.Decode(t, showFleet(t, svc, "f1"), &shown)
+	if !reflect.DeepEqual(shown, created) {
+		t.Errorf("show answered %v, want the created %v", shown, created)
+	}
+
+	// A fleet without a selector or a release has an empty selector and no
+	// release; an update mode and config values given are kept.
+	f2 := mustCreateFleet(t, svc, map[string]any{
+		"name":          "f2",
+		"device_type":   "demo-a",
+		"update_mode":   "safe",
+		"config_values": map[string]string{"server": "mqtt.example.invalid"},
+	})
+	if f2.Selector == nil || len(f2.Selector) != 0 || f2.Release != nil || f2.UpdateMode != "safe" ||
+		!reflect.DeepEqual(f2.ConfigValues, map[string]string{"server": "mqtt.example.invalid"}) {
+		t.Errorf("create answered %+v, want an empty selector, no release, safe and the config values", f2)
+	}
+}
+
+// mustBeInvalidRequestNaming fails the test unless status and raw are a 400
+// invalid-request whose message names field.
+func mustBeInvalidRequestNaming(t *testing.T, status int, raw []byte, field string) {
+	t.Helper()
+	if status != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400: %s", status, raw)
+	}
+	e := fleetdtest.DecodeError(t, raw)
+	if e.Error.ErrorType != "invalid-request" {
+		t.Errorf("error_type %q, want invalid-request", e.Error.ErrorType)
+	}
+	if !strings.Contains(e.Error.Message, field) {
+		t.Errorf("message %q does not name %s", e.Error.Message, field)
+	}
+}
+
+func TestInvalidFleetIsRefusedNamingTheFieldAndChangesNothing(t *testing.T) {
+	svc := startWithCatalog(t)
+	mustCreateFleet(t, svc, map[string]any{
+		"name":          "f1",
+		"device_type":   "demo-a",
+		"selector":      map[string]string{"region": "eu"},
+		"release":       "r1",
+		"config_values": map[string]string{"server": "a"},
+	})
+	f1 := showFleet(t, svc, "f1")
+
+	valid := func() map[string]any { return map[string]any{"name": "f2", "device_type": "demo-a"} }
+	without := func(field string) map[string]any {
+		b := valid()
+		delete(b, field)
+		return b
+	}
+	with := func(field string, value any) map[string]any {
+		b := valid()
+		b[field] = value
+		return b
+	}
+	long := strings.Repeat("k", 64)
+
+	creates := []struct {
+		name  string
+		body  any
+		field string
+	}{
+		{"not JSON", []byte(`{"name": "f2",`), "body"},
+		{"not an object", []byte(`["f2"]`), "body"},
+		{"no name", without("name"), "name"},
+		{"no device type", without("device_type"), "device_type"},
+		{"name with capitals and a space", with("name", "Fleet A"), "name"},
+		{"name of 64 characters", with("name", strings.Repeat("n", 64)), "name"},
+		{"name starting with a dot", with("name", ".f2"), "name"},
+		{"name that is not a string", with("name", 7), "name"},
+		{"update mode fast", with("update_mode", "fast"), "update_mode"},
+		{"selector with an empty key", with("selector", map[string]any{"": "eu"}), "selector"},
+		{"selector with an empty value", with("selector", map[string]any{"region": ""}), "selector"},
+		{"selector key of 64 characters", with("selector", map[string]any{long: "eu"}), "selector"},
+		{"selector value of 64 characters", with("selector", map[string]any{"region": long}), "selector"},
+		{"selector value that is a number", with("selector", map[string]any{"region": 7}), "selector"},
+		{"selector that is a list", with("selector", []any{"region=eu"}), "selector"},
+		{"config value with an empty key", with("config_values", map[string]any{"": "a"}), "config_values"},
+		{"config value that is empty", with("config_values", map[string]any{"server": ""}), "config_values"},
+		{"config key of 64 characters", with("config_values", map[string]any{long: "a"}), "config_values"},
+		{"config value of 64 characters", with("config_values", map[string]any{"server": long}), "config_values"},
+		{"unknown extra field", with("colour", "blue"), "colour"},
+	}
+	for _, tc := range creates {
+		t.Run("create/"+tc.name, func(t *testing.T) {
+			status, raw := svc.Do(t, http.MethodPost, "/api/v1/fleets", svc.AdminToken, tc.body)
+			mustBeInvalidRequestNaming(t, status, raw, tc.field)
+			if n := fleetCount(t, svc); n != 1 {
+				t.Errorf("%d fleets after the refusal, want 1", n)
+			}
+		})
+	}
+
+	changes := []struct {
+		name  string
+		body  any
+		field string
+	}{
+		{"not JSON", []byte(`{"release": "r2",`), "body"},
+		{"not an object", []byte(`"r2"`), "body"},
+		{"no part to change", map[string]any{}, "release"},
+		{"update mode fast", map[string]any{"update_mode": "fast"}, "update_mode"},
+		{"update mode null", map[string]any{"update_mode": nil}, "update_mode"},
+		{"selector with an empty key", map[string]any{"selector": map[string]any{"": "eu"}}, "selector"},
+		{"selector value of 64 characters", map[string]any{"selector": map[string]any{"region": long}}, "selector"},
+		{"selector null", map[string]any{"selector": nil}, "selector"},
+		{"config value that is empty", map[string]any{"config_values": map[string]any{"server": ""}}, "config_values"},
+		{"config key of 64 characters", map[string]any{"config_values": map[string]any{long: "a"}}, "config_values"},
+		{"a valid part with an invalid one", map[string]any{"release": "r2", "update_mode": "fast"}, "update_mode"},
+		{"unknown extra field", map[string]any{"colour": "blue"}, "colour"},
+	}
+	for _, tc := range changes {
+		t.Run("change/"+tc.name, func(t *testing.T) {
+			status, raw := svc.Do(t, http.MethodPatch, "/api/v1/fleets/f1", svc.AdminToken, tc.body)
+			mustBeInvalidRequestNaming(t, status, raw, tc.field)
+			if after := showFleet(t, svc, "f1"); string(after) != string(f1) {
+				t.Errorf("fleet after the refusal is %s, want it as it was: %s", after, f1)
+			}
+		})
+	}
+}
+
+func TestFleetNamingATakenNameOrAMissingOrMismatchedReferenceIsRefused(t *testing.T) {
+	svc := startWithCatalog(t)
+	mustCreateFleet(t, svc, map[string]any{"name": "f1", "device_type": "demo-a", "release": "r1"})
+	f1 := showFleet(t, svc, "f1")
+
+	tests := []struct {
+		name      string
+		method    string
+		path      string
+		body      map[string]any
+		status    int
+		errorType string
+		mentions  string
+	}{
+		{"create with a taken name", http.MethodPost, "/api/v1/fleets",
+			map[string]any{"name": "f1", "device_type": "demo-b"}, http.StatusConflict, "already-exists", "f1"},
+		{"create of an unknown device type", http.MethodPost, "/api/v1/fleets",
+			map[string]any{"name": "f2", "device_type": "nope"}, http.StatusNotFound, "unknown-device-type", "nope"},
+		{"create with an unknown release", http.MethodPost, "/api/v1/fleets",
+			map[string]any{"name": "f2", "device_type": "demo-a", "release": "nope"}, http.StatusNotFound, "unknown-release", "nope"},
+		{"create with a release of another type", http.MethodPost, "/api/v1/fleets",
+			map[string]any{"name": "f2", "device_type": "demo-a", "release": "rb"}, http.StatusConflict, "type-mismatch", "rb"},
+		{"change to an unknown release", http.MethodPatch, "/api/v1/fleets/f1",
+			map[string]any{"release": "nope"}, http.StatusNotFound, "unknown-release", "nope"},
+		{"change to a release of another type", http.MethodPatch, "/api/v1/fleets/f1",
+			map[string]any{"release": "rb", "update_mode": "safe"}, http.StatusConflict, "type-mismatch", "rb"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			status, raw := svc.Do(t, tc.method, tc.path, svc.AdminToken, tc.body)
+			if status != tc.status {
+				t.Fatalf("status %d, want %d: %s", status, tc.status, raw)
+			}
+			e := fleetdtest.DecodeError(t, raw)
+			if e.Error.ErrorType != tc.errorType || !strings.Contains(e.Error.Message, tc.mentions) {
+				t.Errorf("error %+v, want %s naming %s", e.Error, tc.errorType, tc.mentions)
+			}
+			if n := fleetCount(t, svc); n != 1 {
+				t.Errorf("%d fleets after the refusal, want 1", n)
+			}
+			if after := showFleet(t, svc, "f1"); string(after) != string(f1) {
+				t.Errorf("fleet after the refusal is %s, want it as it was: %s", after, f1)
+			}
+		})
+	}
+}
+
+func TestUnknownFleetIsRefusedNamingIt(t *testing.T) {
+	svc := startWithCatalog(t)
+	for _, tc := range []struct {
+		method string
+		body   any
+	}{
+		{http.MethodGet, nil},
+		{http.MethodPatch, map[string]any{"update_mode": "safe"}},
+		{http.MethodDelete, nil},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			status, raw := svc.Do(t, tc.method, "/api/v1/fleets/nope", svc.AdminToken, tc.body)
+			if status != http.StatusNotFound {
+				t.Fatalf("status %d, want 404: %s", status, raw)
+			}
+			e := fleetdtest.DecodeError(t, raw)
+			if e.Error.ErrorType != "unknown-fleet" || !strings.Contains(e.Error.Message, `"nope"`) {
+				t.Errorf("error %+v, want unknown-fleet naming \"nope\"", e.Error)
+			}
+		})
+	}
+}
+
+func TestFleetChangeReplacesOnlyTheGivenPartsUnderANewChangeNumber(t *testing.T) {
+	svc := startWithCatalog(t)
+	created := mustCreateFleet(t, svc, map[string]any{
+		"name":          "f1",
+		"device_type":   "demo-a",
+		"selector":      map[string]string{"region": "eu", "line": "a"},
+		"release":       "r1",
+		"update_mode":   "safe",
+		"config_values": map[string]string{"server": "a", "port": "1883"},
+	})
+
+	patch := func(body any) fleet {
+		t.Helper()
+		status, raw := svc.Do(t, http.MethodPatch, "/api/v1/fleets/f1", svc.AdminToken, body)
+		if status != http.StatusOK {
+			t.Fatalf("change %v: status %d, want 200: %s", body, status, raw)
+		}
+		var changed fleet
+		fleetdtest.Decode(t, raw, &changed)
+		var shown fleet
+		fleetdtest.Decode(t, showFleet(t, svc, "f1"), &shown)
+		if !reflect.DeepEqual(shown, changed) {
+			t.Errorf("show answered %+v, want the changed %+v", shown, changed)
+		}
+		return changed
+	}
+
+	f := patch(map[string]any{"release": "r2"})
+	if f.Release == nil || *f.Release != "r2" {
+		t.Errorf("release %v, want r2", f.Release)
+	}
+	if !reflect.DeepEqual(f.Selector, created.Selector) || f.UpdateMode != "safe" ||
+		!reflect.DeepEqual(f.ConfigValues, created.ConfigValues) {
+		t.Errorf("after changing the release the fleet is %+v, want the other parts of %+v", f, created)
+	}
+	if f.Change <= created.Change {
+		t.Errorf("change %d, want more than the creation's %d", f.Change, created.Change)
+	}
+	if f.Name != "f1" || f.DeviceType != "demo-a" || f.CreatedAt != created.CreatedAt {
+		t.Errorf("name, device type or creation time changed: %+v", f)
+	}
+	last := f.Change
+
+	f = patch(map[string]any{"selector": map[string]string{}})
+	if f.Selector == nil || len(f.Selector) != 0 || f.Release == nil || *f.Release != "r2" {
+		t.Errorf("after clearing the selector the fleet is %+v, want an empty selector and release r2", f)
+	}
+	if f.Change <= last {
+		t.Errorf("change %d, want more than the last %d", f.Change, last)
+	}
+	last = f.Change
+
+	f = patch(map[string]any{"config_values": map[string]string{"server": "b"}, "update_mode": "automatic"})
+	if !reflect.DeepEqual(f.ConfigValues, map[string]string{"server": "b"}) || f.UpdateMode != "automatic" {
+		t.Errorf("after replacing the config values and the update mode the fleet is %+v", f)
+	}
+	if f.Change <= last {
+		t.Errorf("change %d, want more than the last %d", f.Change, last)
+	}
+
+	f = patch(map[string]any{"release": nil})
+	if f.Release != nil || f.UpdateMode != "automatic" {
+		t.Errorf("after clearing the release the fleet is %+v, want no release", f)
+	}
+
+	before := showFleet(t, svc, "f1")
+	for _, body := range []map[string]any{
+		{"device_type": "demo-b"},
+		{"name": "f2"},
+		{"name": "f2", "update_mode": "safe"},
+	} {
+		status, raw := svc.Do(t, http.MethodPatch, "/api/v1/fleets/f1", svc.AdminToken, body)
+		if status != http.StatusBadRequest {
+			t.Fatalf("change %v: status %d, want 400: %s", body, status, raw)
+		}
+		e := fleetdtest.DecodeError(t, raw)
+		if e.Error.ErrorType != "invalid-request" {
+			t.Errorf("change %v: error_type %q, want invalid-request", body, e.Error.ErrorType)
+		}
+	}
+	if after := showFleet(t, svc, "f1"); string(after) != string(before) {
+		t.Errorf("fleet after the refused changes is %s, want %s", after, before)
+	}
+}
+
+func TestDeletedFleetIsGoneAndItsNameFreeAgain(t *testing.T) {
+	svc := startWithCatalog(t)
+	setDefaultRelease(t, svc, "demo-a", "r2")
+	mustCreateFleet(t, svc, map[string]any{"name": "f1", "device_type": "demo-a", "release": "r1"})
+	members := []string{didOf(1), didOf(2)}
+	for _, did := range members {
+		mustAddDevice(t, svc, did, "demo-a", nil)
+		waitForDevice(t, svc, did, "a member of f1 on r1", func(d fleets.Device) bool {
+			return fleetOf(d) == "f1" && releaseOf(d) == "r1"
+		})
+	}
+
+	status, raw := svc.Do(t, http.MethodDelete, "/api/v1/fleets/f1", svc.AdminToken, nil)
+	if status != http.StatusNoContent || len(raw) != 0 {
+		t.Fatalf("delete: status %d with %q, want 204 and no body", status, raw)
+	}
+	status, raw = svc.Do(t, http.MethodGet, "/api/v1/fleets/f1", svc.AdminToken, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("show after the delete: status %d, want 404: %s", status, raw)
+	}
+	if e := fleetdtest.DecodeError(t, raw); e.Error.ErrorType != "unknown-fleet" {
+		t.Errorf("show after the delete: error_type %q, want unknown-fleet", e.Error.ErrorType)
+	}
+	if n := fleetCount(t, svc); n != 0 {
+		t.Errorf("%d fleets after the delete, want 0", n)
+	}
+
+	// Its members remain, in no fleet, on their type's default release.
+	for _, did := range members {
+		waitForDevice(t, svc, did, "in no fleet on the default release r2", func(d fleets.Device) bool {
+			return d.Fleet == nil && releaseOf(d) == "r2"
+		})
+	}
+
+	again := mustCreateFleet(t, svc, map[string]any{"name": "f1", "device_type": "demo-b"})
+	if again.DeviceType != "demo-b" || again.Release != nil {
+		t.Errorf("created again as %+v, want a new fleet of demo-b without a release", again)
+	}
+}
+
+func TestChangeNumbersKeepGrowingAcrossARestart(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "fleetd.db")
+
+	// open opens the database at path with the catalog and the fleets in it.
+	open := func() (*apikit.DB, *catalog.Store, *fleets.Store) {
+		t.Helper()
+		db, err := apikit.OpenDatabase(path)
+		if err != nil {
+			t.Fatalf("open database: %v", err)
+		}
+		cat, err := catalog.NewStore(db, nil)
+		if err != nil {
+			t.Fatalf("catalog.NewStore: %v", err)
+		}
+		s, err := fleets.NewStore(db, cat, nil)
+		if err != nil {
+			t.Fatalf("fleets.NewStore: %v", err)
+		}
+		return db, cat, s
+	}
+
+	db, cat, s := open()
+	if _, err := cat.CreateDeviceType(ctx, catalog.DeviceType{Name: "demo-a", OSImageRepository: "quay.io/ns/os", Architecture: "aarch64"}); err != nil {
+		t.Fatalf("create device type: %v", err)
+	}
+	first, err := s.CreateFleet(ctx, fleets.Fleet{Name: "f1", DeviceType: "demo-a"})
+	if err != nil {
+		t.Fatalf("create f1: %v", err)
+	}
+	second, err := s.CreateFleet(ctx, fleets.Fleet{Name: "f2", DeviceType: "demo-a"})
+	if err != nil {
+		t.Fatalf("create f2: %v", err)
+	}
+	if first.Change < 1 || second.Change <= first.Change {
+		t.Errorf("change numbers %d then %d, want positive and growing", first.Change, second.Change)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close database: %v", err)
+	}
+
+	db, _, s = open()
+	defer db.Close()
+	third, err := s.CreateFleet(ctx, fleets.Fleet{Name: "f3", DeviceType: "demo-a"})
+	if err != nil {
+		t.Fatalf("create f3 after the restart: %v", err)
+	}
+	if third.Change <= second.Change {
+		t.Errorf("change number %d after the restart, want more than %d", third.Change, second.Change)
+	}
+}

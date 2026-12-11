@@ -1,0 +1,146 @@
+# Fleets, membership and desired state
+
+The fleet service works out, for every device, one answer to "what should
+this device run": its **desired state**. It rests on the device's type,
+labels and override, the fleets, the releases and each device type's default
+release, and on nothing else. The rules are in `internal/fleets`:
+`Membership` (`membership.go`), `DesiredRelease`, `DesiredUpdateMode`,
+`RenderApps` and `WorkOut` (`desired.go`) are functions of their inputs
+alone, with no clock and no database, and `reconcile.go` is the one place
+that calls them and stores what they give.
+
+## Membership
+
+A fleet has one device type and a selector, a set of `key=value` pairs.
+
+- A device **matches** a selector when it has every pair of it. An empty
+  selector matches every device.
+- A device belongs to the one fleet **of its own device type** whose
+  selector it matches, and to no fleet when none does.
+- When the selectors of two or more fleets of its type match, it belongs to
+  **none** of them, keeps the desired state it had, and shows a condition
+  `fleet-conflict`:
+  `the device's labels match the selectors of the fleets "f1" and "f2"; it belongs to neither and keeps its last desired state`.
+  The condition goes as soon as only one fleet matches.
+- A fleet of **another** device type whose selector has at least one pair
+  and matches gives the device a condition `type-mismatch`, one per such
+  fleet:
+  `the device's labels match the selector of fleet "f1", which is of device type "demo-a", not "demo-b"; it is not a member`.
+  An empty selector of another type's fleet says nothing about labels and
+  gives no condition. The device's own fleet and desired state are what its
+  own type's fleets give it.
+
+## The desired state
+
+```json
+{
+  "release": "r1",
+  "update_mode": "automatic",
+  "apps": [
+    {
+      "name": "ticker",
+      "class": "independent",
+      "image": "quay.io/example/ticker@sha256:<64 hexadecimal characters>",
+      "config_files": [{"path": "/etc/ticker.conf", "content": "region=eu interval=5"}],
+      "activation": "restart",
+      "min_os_version": null
+    }
+  ],
+  "change": 42
+}
+```
+
+- **release**: the device's override's release where it names one, else its
+  fleet's release where the fleet names one, else its device type's default
+  release, else `null`.
+- **update_mode**: the override's where it names one, else its fleet's, else
+  `automatic`.
+- **apps**: the apps of the desired release, every field as the release has
+  it, with each config file filled in. With no release, `[]`.
+- **change**: the number of the change this desired state was worked out by
+  (see [Change numbers](#change-numbers)); `0` for a device whose desired
+  state was never worked out.
+
+A device's override is set with `PUT /api/v1/devices/<did>/override` and
+replaces its fleet's release, update mode or both for that device alone.
+
+### Config files
+
+Each config file is a Go template (`text/template`) over two maps:
+`.labels`, the device's labels, and `.values`, its fleet's config values
+(none for a device in no fleet). For example
+`region={{ .labels.region }} interval={{ .values.interval }}` on a device
+labelled `region=eu` in a fleet with `interval=5` gives
+`region=eu interval=5`. A file with no reference is copied unchanged.
+
+A reference to a key the device or its fleet does not have fails; it never
+renders as an empty string. So does a file that is not a valid template.
+Either way the device keeps the desired state it had, release, update mode,
+apps and change number, and shows one condition `render-error` per file that
+fails, naming the release, the app, the file and the reference:
+
+```
+release "r2": app "ticker", file "/etc/ticker.conf": cannot render .labels.zone: map has no entry for key "zone"; the previous desired state stays in force
+```
+
+A file that does not parse is named `…: not a valid template: <reason>`. The
+condition goes when a later working-out succeeds.
+
+## Conditions
+
+`conditions` on the device object is a list of `{type, message}`, `[]` when
+there is none:
+
+| `type` | When | Desired state |
+|---|---|---|
+| `fleet-conflict` | two or more fleets of the device's type match it | kept as it was |
+| `type-mismatch` | a fleet of another type with a non-empty selector matches it | worked out as usual |
+| `render-error` | a config file of the desired release cannot be rendered, or the release no longer exists | kept as it was |
+
+## When it is worked out
+
+Every change a desired state can rest on works out the devices it can
+affect, under the change's number, **before** the change is answered, in the
+same database transaction as the change:
+
+| Change | Devices worked out again |
+|---|---|
+| a fleet created, changed (release, update mode, selector, config values) or deleted | every device that was its member, and every device whose labels match its selector before or after the change: of its own device type, and of any type when the selector has a pair (for `type-mismatch`) |
+| a device's labels changed | that device |
+| a device's override set or cleared | that device |
+| a device added | that device |
+| a device type's default release set or cleared | every device of that type |
+
+A device type's default release is changed by the catalog, which calls the
+fleets inside its own transaction (`catalog.Store.OnDefaultReleaseChange`);
+the fleets work out the type's devices under a new change number in that
+transaction. When they cannot, the change is refused with 503 `unavailable`
+and the default release stays as it was.
+
+When the fleet service starts, it works out every device once more under the
+change number it shows. A device that comes out different, because what it
+rests on changed without being worked in (a database changed by hand, or a
+fleet service of an earlier version), is worked out again under one new
+change number; when none does, no number is taken.
+
+Working out a desired state is not an operator's change and makes no audit
+entry.
+
+## Change numbers
+
+Every change that can alter a desired state takes a number from one counter
+of the fleet service (table `fleet_changes`), which only grows and survives
+a restart: the creation, change and delete of a fleet, the addition of a
+device, each change of its labels, each override set or cleared, and each
+default release set or cleared. A refused change takes none.
+
+- A fleet and a device carry `change`, the number of their own last change,
+  and the answer of a change carries it.
+- A device's `desired.change` is the number of the change last worked into
+  its desired state. It reaches a change's number once that change has been
+  worked in, unless the device is in `fleet-conflict` or has a
+  `render-error`, which keep their number.
+
+`fleetctl fleet set <name> --release <r> --wait <seconds>` waits on this: it
+reads `change` from the answer and lists the fleet's devices until each shows
+`desired.change` at or above it ([cli.md](cli.md#fleets-and-devices)).

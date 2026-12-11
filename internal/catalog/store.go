@@ -90,9 +90,11 @@ type Store struct {
 	db  *apikit.DB
 	now func() time.Time
 
-	// mu guards sources, the references asked before a delete, by kind.
-	mu      sync.RWMutex
-	sources map[Kind][]ReferenceSource
+	// mu guards sources, the references asked before a delete, by kind, and
+	// defaultHooks, what is told of a changed default release.
+	mu           sync.RWMutex
+	sources      map[Kind][]ReferenceSource
+	defaultHooks []DefaultReleaseHook
 }
 
 // NewStore returns the catalog in db, creating its tables when they do not
@@ -215,26 +217,22 @@ func (s *Store) ListDeviceTypes(ctx context.Context, after string, limit int) ([
 
 // SetDefaultRelease makes release the default release of the device type
 // name, or clears it when release is nil, and returns the device type as
-// stored, read in the same transaction as the change. A device type that does not exist is ErrUnknownDeviceType, a
-// release that does not exist ErrUnknownRelease, and a release of another
-// device type a *TypeMismatchError; each leaves the device type as it is.
+// stored, read in the same transaction as the change. A device type that
+// does not exist is ErrUnknownDeviceType, a release that does not exist
+// ErrUnknownRelease, and a release of another device type a
+// *TypeMismatchError; each leaves the device type as it is. Every hook
+// registered with OnDefaultReleaseChange is called in the transaction of the
+// change, after it is written; the error of one undoes the change and is
+// returned.
 func (s *Store) SetDefaultRelease(ctx context.Context, name string, release *string) (DeviceType, error) {
 	var dt DeviceType
 	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := deviceTypeExists(ctx, tx, name); err != nil {
+		if err := DeviceTypeExists(ctx, tx, name); err != nil {
 			return err
 		}
 		if release != nil {
-			var releaseType string
-			err := tx.QueryRowContext(ctx, `SELECT device_type FROM releases WHERE name = ?`, *release).Scan(&releaseType)
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrUnknownRelease
-			}
-			if err != nil {
-				return fmt.Errorf("reading release %q: %w", *release, err)
-			}
-			if releaseType != name {
-				return &TypeMismatchError{Release: *release, ReleaseType: releaseType, DeviceType: name}
+			if err := ReleaseOfType(ctx, tx, *release, name); err != nil {
+				return err
 			}
 		}
 		var value sql.NullString
@@ -243,6 +241,9 @@ func (s *Store) SetDefaultRelease(ctx context.Context, name string, release *str
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE device_types SET default_release = ? WHERE name = ?`, value, name); err != nil {
 			return fmt.Errorf("setting the default release of device type %q: %w", name, err)
+		}
+		if err := s.defaultReleaseChanged(ctx, tx, name); err != nil {
+			return err
 		}
 		var err error
 		dt, err = scanDeviceType(tx.QueryRowContext(ctx,
@@ -265,7 +266,7 @@ func (s *Store) SetDefaultRelease(ctx context.Context, name string, release *str
 // checked before the removal still holds when it is made.
 func (s *Store) DeleteDeviceType(ctx context.Context, name string) error {
 	return s.db.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := deviceTypeExists(ctx, tx, name); err != nil {
+		if err := DeviceTypeExists(ctx, tx, name); err != nil {
 			return err
 		}
 		if err := s.refuseInUse(ctx, tx, KindDeviceType, name); err != nil {
@@ -278,9 +279,10 @@ func (s *Store) DeleteDeviceType(ctx context.Context, name string) error {
 	})
 }
 
-// deviceTypeExists returns nil when the device type name exists, else
-// ErrUnknownDeviceType.
-func deviceTypeExists(ctx context.Context, tx *sql.Tx, name string) error {
+// DeviceTypeExists returns nil when the device type name exists, else
+// ErrUnknownDeviceType. It reads through tx, so that the answer holds until
+// tx ends; the resources that name a device type check it here.
+func DeviceTypeExists(ctx context.Context, tx *sql.Tx, name string) error {
 	var one int
 	err := tx.QueryRowContext(ctx, `SELECT 1 FROM device_types WHERE name = ?`, name).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -288,6 +290,25 @@ func deviceTypeExists(ctx context.Context, tx *sql.Tx, name string) error {
 	}
 	if err != nil {
 		return fmt.Errorf("reading device type %q: %w", name, err)
+	}
+	return nil
+}
+
+// ReleaseOfType returns nil when the release name exists and is of the
+// device type deviceType; else ErrUnknownRelease, or a *TypeMismatchError
+// naming the type it is of. It reads through tx, so that the answer holds
+// until tx ends; the resources that name a release check it here.
+func ReleaseOfType(ctx context.Context, tx *sql.Tx, name, deviceType string) error {
+	var releaseType string
+	err := tx.QueryRowContext(ctx, `SELECT device_type FROM releases WHERE name = ?`, name).Scan(&releaseType)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrUnknownRelease
+	}
+	if err != nil {
+		return fmt.Errorf("reading release %q: %w", name, err)
+	}
+	if releaseType != deviceType {
+		return &TypeMismatchError{Release: name, ReleaseType: releaseType, DeviceType: deviceType}
 	}
 	return nil
 }
@@ -311,7 +332,7 @@ func (s *Store) CreateRelease(ctx context.Context, r Release) (Release, error) {
 		return Release{}, fmt.Errorf("encoding the apps of release %q: %w", r.Name, err)
 	}
 	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := deviceTypeExists(ctx, tx, r.DeviceType); err != nil {
+		if err := DeviceTypeExists(ctx, tx, r.DeviceType); err != nil {
 			return err
 		}
 		res, err := tx.ExecContext(ctx,
@@ -367,6 +388,30 @@ func (s *Store) Release(ctx context.Context, name string) (Release, error) {
 		return Release{}, fmt.Errorf("reading release %q: %w", name, err)
 	}
 	return r, nil
+}
+
+// ReleasesOfType returns every release of the device type deviceType, in
+// the order of their names, read through tx, so that they hold until tx
+// ends; the resources whose state rests on releases read them here.
+func ReleasesOfType(ctx context.Context, tx *sql.Tx, deviceType string) ([]Release, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT `+releaseColumns+` FROM releases WHERE device_type = ? ORDER BY name`, deviceType)
+	if err != nil {
+		return nil, fmt.Errorf("reading the releases of device type %q: %w", deviceType, err)
+	}
+	defer rows.Close()
+	var releases []Release
+	for rows.Next() {
+		r, err := scanRelease(rows)
+		if err != nil {
+			return nil, fmt.Errorf("reading the releases of device type %q: %w", deviceType, err)
+		}
+		releases = append(releases, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("reading the releases of device type %q: %w", deviceType, err)
+	}
+	return releases, nil
 }
 
 // ListReleases returns at most limit releases whose names come after after,

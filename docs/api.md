@@ -47,8 +47,10 @@ Every error answer is apikit's envelope with an `error_type`:
 TLS proxy answers 502 with the envelope and `error_type` `unavailable`. The
 fleet service's own handlers name their `error_type` where the status alone
 does not say enough (`unknown-device-type`, `unknown-release`,
-`already-exists`, `not-pinned`, `type-mismatch`, `in-use`; see [Device types
-and releases](#device-types-and-releases)). apikit's own handlers answer
+`unknown-fleet`, `unknown-device`, `already-exists`, `not-pinned`,
+`type-mismatch`, `in-use`; see [Device types and
+releases](#device-types-and-releases) and [Fleets and
+devices](#fleets-and-devices)). apikit's own handlers answer
 without an `error_type`; the fleet service adds one from the status, keeping
 `code` and `message`, and keeps an `error_type` a handler set:
 
@@ -143,9 +145,9 @@ such as 2026-12-01T00:00:00Z`, `invalid limit: "<v>" is not an integer from
 
 ## Lists
 
-Every list of the fleet service's own resources (device types and releases;
-the audit log pages newest first, as above) answers one page in the order of
-the items' names:
+Every list of the fleet service's own resources (device types, releases,
+fleets and devices; the audit log pages newest first, as above) answers one
+page in the order of the items' names, devices in the order of their DIDs:
 
 ```json
 {"items": [ … ], "next_cursor": "djE6ZGV2aWNlLXR5cGVzOmRlbW8tYQ"}
@@ -212,8 +214,8 @@ Every change is in the audit log with its own action and resource:
 | `POST /api/v1/device-types` with `name`, `os_image_repository` (not empty) and `architecture` (`aarch64` or `x86_64`) | 201 with the device type, `default_release` null; 409 `already-exists` when the name is taken |
 | `GET /api/v1/device-types` | 200, a page of device types (see [Lists](#lists)) |
 | `GET /api/v1/device-types/<name>` | 200 with the device type |
-| `PATCH /api/v1/device-types/<name>` with exactly `{"default_release": "<release>"}` or `{"default_release": null}` | 200 with the device type, its default release set, or cleared by null; 404 `unknown-release` for a name no release has; 409 `type-mismatch` for a release of another device type; 400 `invalid-request` for any other field |
-| `DELETE /api/v1/device-types/<name>` | 204 with no body; 409 `in-use` while a release is of it |
+| `PATCH /api/v1/device-types/<name>` with exactly `{"default_release": "<release>"}` or `{"default_release": null}` | 200 with the device type, its default release set, or cleared by null; 404 `unknown-release` for a name no release has; 409 `type-mismatch` for a release of another device type; 400 `invalid-request` for any other field. The desired state of every device of the type is worked out again in the same transaction ([desired-state.md](desired-state.md)); when it cannot be, 503 `unavailable` and the default stays as it was |
+| `DELETE /api/v1/device-types/<name>` | 204 with no body; 409 `in-use` while a release, a fleet or a device is of it |
 
 A name no device type has is 404 `unknown-device-type` (`unknown device type
 "<name>"`), for a show, a change, a delete, and a release that names it.
@@ -244,7 +246,7 @@ A name no device type has is 404 `unknown-device-type` (`unknown device type
 | `POST /api/v1/releases` | 201 with the release; 404 `unknown-device-type` when `device_type` names none; 409 `already-exists` when the name is taken, by a release of any device type |
 | `GET /api/v1/releases[?type=<device type>]` | 200, a page of releases (see [Lists](#lists)), only those of the device type when `type` is given (an empty page for one that does not exist) |
 | `GET /api/v1/releases/<name>` | 200 with the release, exactly as it was created |
-| `DELETE /api/v1/releases/<name>` | 204 with no body; 409 `in-use` while a device type names it as its default |
+| `DELETE /api/v1/releases/<name>` | 204 with no body; 409 `in-use` while a device type names it as its default, a fleet as its release, or a device in its override or its desired state |
 
 There is no request that changes a release: `PUT` and `PATCH` are not
 served. A name no release has is 404 `unknown-release` (`unknown release
@@ -280,5 +282,125 @@ and nothing is deleted. The message names up to 10 of the references, as
 resources, and their number: `device type "demo-a" is in use by 12
 references: releases/r01, …, releases/r10 and 2 more`. A device type is
 referred to by its releases; a release by the device types whose default it
-is. Other resources register their references with the catalog
+is, by the fleets of its device type (`fleets/<name>`) and the devices of it
+(`devices/<did>`); a release by the device types whose default it is, the
+fleets that name it, and the devices whose override or desired state names
+it (a device in `fleet-conflict` or with a `render-error` keeps a desired
+state that may name a release nothing else does). Each resource
+registers its references with the catalog
 (`catalog.Store.RegisterReferences`), and every delete asks all of them.
+
+## Fleets and devices
+
+A fleet gives the devices of one device type whose labels match its selector
+a release, an update mode and config values; a device may be overridden
+alone. From these the fleet service works out each device's fleet,
+conditions and desired state, by the rules of
+[desired-state.md](desired-state.md), before it answers the change that
+alters them. Fleets need `fleets:<read|write>`, devices
+`devices:<read|write>`: `read` for a list and a show, `write` for everything
+else. A PAT without it is refused with 403 `forbidden` before anything else
+is looked at, and nothing changes.
+
+A body is one JSON object and a field the endpoint does not know is refused.
+Every invalid body is refused with 400 `invalid-request` and a message
+naming the field, and the key where there is one (`invalid selector: the
+value of "region" is empty`, `invalid labels: key "" is empty`). A change
+the database does not take is 503 `unavailable`; a read that fails is 500
+`internal`.
+
+Every change is in the audit log with its own action and resource; working
+out desired states records nothing:
+
+| Request | `action` | `resource` |
+|---|---|---|
+| `POST /api/v1/fleets` | `fleet.create` | `fleets/<name>` |
+| `PATCH /api/v1/fleets/<name>` | `fleet.set` | `fleets/<name>` |
+| `DELETE /api/v1/fleets/<name>` | `fleet.delete` | `fleets/<name>` |
+| `PATCH /api/v1/devices/<did>/labels` | `device.label` | `devices/<did>` |
+| `PUT /api/v1/devices/<did>/override` | `device.override-set` | `devices/<did>` |
+| `DELETE /api/v1/devices/<did>/override` | `device.override-clear` | `devices/<did>` |
+| `DELETE /api/v1/devices/<did>` | `device.delete` | `devices/<did>` |
+
+`change` on a fleet and on a device is the number of its own last change,
+and the answer of every change carries it; see [Change
+numbers](desired-state.md#change-numbers).
+
+### Fleets
+
+```json
+{
+  "name": "f1",
+  "device_type": "demo-a",
+  "selector": {"region": "eu"},
+  "release": "r1",
+  "update_mode": "automatic",
+  "config_values": {"interval": "5"},
+  "change": 7,
+  "created_at": "2026-12-11T09:40:00Z"
+}
+```
+
+| Request | Answer |
+|---|---|
+| `POST /api/v1/fleets` with `name`, `device_type` and optionally `selector`, `release` (a name or null), `update_mode` and `config_values` | 201 with the fleet; `update_mode` is `automatic`, `selector` and `config_values` `{}` and `release` null when left out; 409 `already-exists` when the name is taken |
+| `GET /api/v1/fleets` | 200, a page of fleets (see [Lists](#lists)) |
+| `GET /api/v1/fleets/<name>` | 200 with the fleet |
+| `PATCH /api/v1/fleets/<name>` with one or more of `release` (a name, or null to clear it), `selector`, `update_mode` and `config_values` | 200 with the fleet and the change's number in `change`; a part the body does not carry stays as it was, and `selector` or `config_values` replaces the whole map. `name` or `device_type` in the body is 400 (`invalid name: the name of a fleet cannot be changed`); a body with no part is 400 `missing change: …` |
+| `DELETE /api/v1/fleets/<name>` | 204 with no body; its members are left in no fleet and take their release from their override or their type's default |
+
+A fleet's name follows the rule of device type names. Its `update_mode` is
+`automatic` or `safe`. `selector` and `config_values` are JSON objects of
+strings (`{}` for none) whose keys and values are 1 to 63 characters. A fleet
+without a release leaves its members on their type's default release.
+
+A `device_type` no device type has is 404 `unknown-device-type`; a
+`release` no release has is 404 `unknown-release`; a release of another
+device type is 409 `type-mismatch` (`invalid release: release "rb" is of
+device type "demo-b", not "demo-a"`), on create and on change. A name no
+fleet has is 404 `unknown-fleet` (`unknown fleet "<name>"`), for a show, a
+change and a delete.
+
+### Devices
+
+```json
+{
+  "did": "0123456789abcdef0123456789abcdef",
+  "device_type": "demo-a",
+  "labels": {"region": "eu"},
+  "state": "Enrolled",
+  "fleet": "f1",
+  "override": null,
+  "conditions": [],
+  "desired": {"release": "r1", "update_mode": "automatic", "apps": [ … ], "change": 7},
+  "change": 3,
+  "created_at": "2026-12-11T09:35:00Z"
+}
+```
+
+A device is added when its enrollment is approved (`fleets.Store.AddDevice`);
+no request of this API adds one. Its DID is 32 lowercase hexadecimal
+characters. `state` is `Enrolled`, the one device state so far. `fleet` is
+null for a device in no fleet; `override` is null, or `{"release",
+"update_mode"}` with the part it does not set null. `conditions` and
+`desired` are described in [desired-state.md](desired-state.md).
+
+| Request | Answer |
+|---|---|
+| `GET /api/v1/devices[?fleet=<name>&type=<device type>&label=<k>=<v>…&state=<state>]` | 200, a page of devices (see [Lists](#lists)) that match every filter given |
+| `GET /api/v1/devices/<did>` | 200 with the device |
+| `PATCH /api/v1/devices/<did>/labels` with a JSON object of label keys, each a string to set or null to remove | 200 with the device and the change's number in `change`; the other labels stay. One key or value that is empty or longer than 63 characters, or a value that is neither a string nor null, refuses the whole body with 400 naming the key; `{}` is 400 `missing labels: …` |
+| `PUT /api/v1/devices/<did>/override` with `release`, `update_mode` or both | 200 with the device and the change's number; the override is replaced, not merged. Neither part is 400 `missing release and update_mode: …`; a release no release has is 404 `unknown-release`; a release of another device type is 409 `type-mismatch` |
+| `DELETE /api/v1/devices/<did>/override` | 200 with the device, `override` null, also when it had none |
+| `DELETE /api/v1/devices/<did>` | 204 with no body |
+
+A DID no device has, or a path segment that is not a DID, is 404
+`unknown-device` (`unknown device "<did>"`), for every device request.
+
+The device list's filters combine with AND: `fleet` keeps the members of the
+fleet (an unknown fleet gives an empty page), `type` the devices of the
+device type, each `label` (repeatable, `key=value`) the devices that have
+that label, and `state` the devices in that state. A `label` that is not
+`key=value` with both sides non-empty (`invalid label: "region" is not
+key=value`), or a `state` that is not a device state (`invalid state:
+"Sleeping" is not a device state (Enrolled)`), is 400 `invalid-request`.

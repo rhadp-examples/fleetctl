@@ -1,0 +1,551 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/txsvc/fleetctl/internal/testutil"
+)
+
+// The DIDs of the devices the fleet and device tests name.
+const (
+	did1 = "0123456789abcdef0123456789abcdef"
+	did2 = "fedcba9876543210fedcba9876543210"
+	did3 = "00000000000000000000000000000003"
+)
+
+const fleetFile = `{"name":"f1","device_type":"demo-a","selector":{"region":"eu"}}`
+
+// oneRequestCase is a command that sends one request to a test server
+// answering status and answer: the request it must send and what it must
+// print.
+type oneRequestCase struct {
+	name       string
+	args       func(t *testing.T) []string
+	status     int
+	answer     string
+	wantMethod string
+	wantPath   string
+	wantQuery  url.Values
+	wantBody   string // "" for a request without a body
+	wantOut    string
+}
+
+// check runs the command of tt against its test server and fails the test
+// unless it exits 0, prints wantOut and sends exactly the one request tt
+// names.
+func (tt oneRequestCase) check(t *testing.T) {
+	t.Helper()
+	s, flags := startCatalogServer(t, tt.status, tt.answer)
+	stdout, stderr, exit := runFleetctl(t, nil, append(tt.args(t), flags...)...)
+	if exit != 0 {
+		t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
+	}
+	var v any
+	testutil.DecodeOneJSON(t, stdout, &v)
+	if !sameJSON(t, []byte(stdout), []byte(tt.wantOut)) {
+		t.Errorf("stdout = %s, want %s", stdout, tt.wantOut)
+	}
+	reqs := s.received()
+	if len(reqs) != 1 {
+		t.Fatalf("test server got %d requests, want 1", len(reqs))
+	}
+	r := reqs[0]
+	if r.Method != tt.wantMethod || r.Path != tt.wantPath {
+		t.Errorf("request = %s %s, want %s %s", r.Method, r.Path, tt.wantMethod, tt.wantPath)
+	}
+	if r.Query.Encode() != tt.wantQuery.Encode() {
+		t.Errorf("query = %q, want %q", r.Query.Encode(), tt.wantQuery.Encode())
+	}
+	if tt.wantBody == "" {
+		if len(r.Body) != 0 {
+			t.Errorf("request body = %s, want none", r.Body)
+		}
+	} else if !sameJSON(t, r.Body, []byte(tt.wantBody)) {
+		t.Errorf("request body = %s, want %s", r.Body, tt.wantBody)
+	}
+}
+
+func TestFleetAndDeviceCommandsSendOneRequestAndPrintTheAnswer(t *testing.T) {
+	t.Parallel()
+	object := `{"name":"f1","answered":"by the test server"}`
+	list := `{"items":[{"name":"a"},{"name":"b"}],"next_cursor":"next"}`
+	tests := []oneRequestCase{
+		{"fleet create", func(t *testing.T) []string {
+			return []string{"fleet", "create", writeFile(t, "f1.json", fleetFile)}
+		}, http.StatusCreated, object, http.MethodPost, "/api/v1/fleets", url.Values{}, fleetFile, object},
+		{"fleet list", args("fleet", "list"),
+			http.StatusOK, list, http.MethodGet, "/api/v1/fleets", url.Values{}, "", list},
+		{"fleet list with limit and cursor", args("fleet", "list", "--limit", "5", "--cursor", "abc"),
+			http.StatusOK, list, http.MethodGet, "/api/v1/fleets", url.Values{"limit": {"5"}, "cursor": {"abc"}}, "", list},
+		{"fleet show", args("fleet", "show", "f1"),
+			http.StatusOK, object, http.MethodGet, "/api/v1/fleets/f1", url.Values{}, "", object},
+		{"fleet set a release", args("fleet", "set", "f1", "--release", "r2"),
+			http.StatusOK, object, http.MethodPatch, "/api/v1/fleets/f1", url.Values{}, `{"release":"r2"}`, object},
+		{"fleet set no release", args("fleet", "set", "f1", "--release", "none"),
+			http.StatusOK, object, http.MethodPatch, "/api/v1/fleets/f1", url.Values{}, `{"release":null}`, object},
+		{"fleet set the update mode", args("fleet", "set", "f1", "--update-mode", "safe"),
+			http.StatusOK, object, http.MethodPatch, "/api/v1/fleets/f1", url.Values{}, `{"update_mode":"safe"}`, object},
+		{"fleet set a selector of two pairs", args("fleet", "set", "f1", "--selector", "a=b", "--selector", "c=d"),
+			http.StatusOK, object, http.MethodPatch, "/api/v1/fleets/f1", url.Values{}, `{"selector":{"a":"b","c":"d"}}`, object},
+		{"fleet set no selector", args("fleet", "set", "f1", "--no-selector"),
+			http.StatusOK, object, http.MethodPatch, "/api/v1/fleets/f1", url.Values{}, `{"selector":{}}`, object},
+		{"fleet set values", args("fleet", "set", "f1", "--value", "interval=30", "--value", "url=https://x/?a=b"),
+			http.StatusOK, object, http.MethodPatch, "/api/v1/fleets/f1", url.Values{}, `{"config_values":{"interval":"30","url":"https://x/?a=b"}}`, object},
+		{"fleet set no values", args("fleet", "set", "f1", "--no-values"),
+			http.StatusOK, object, http.MethodPatch, "/api/v1/fleets/f1", url.Values{}, `{"config_values":{}}`, object},
+		{"fleet set every part", args("fleet", "set", "f1", "--release", "r1", "--update-mode", "automatic", "--selector", "a=b", "--no-values"),
+			http.StatusOK, object, http.MethodPatch, "/api/v1/fleets/f1", url.Values{},
+			`{"release":"r1","update_mode":"automatic","selector":{"a":"b"},"config_values":{}}`, object},
+		{"fleet delete", args("fleet", "delete", "f1", "--confirm"),
+			http.StatusNoContent, "", http.MethodDelete, "/api/v1/fleets/f1", url.Values{}, "", `{}`},
+		{"device list", args("device", "list"),
+			http.StatusOK, list, http.MethodGet, "/api/v1/devices", url.Values{}, "", list},
+		{"device list with every filter", args("device", "list", "--fleet", "f1", "--type", "demo-a",
+			"--label", "a=b", "--label", "c=d", "--state", "Enrolled", "--limit", "2", "--cursor", "c"),
+			http.StatusOK, list, http.MethodGet, "/api/v1/devices", url.Values{
+				"fleet": {"f1"}, "type": {"demo-a"}, "label": {"a=b", "c=d"}, "state": {"Enrolled"},
+				"limit": {"2"}, "cursor": {"c"},
+			}, "", list},
+		{"device list by labels and state", args("device", "list", "--label", "a=b", "--label", "c=d", "--state", "Enrolled"),
+			http.StatusOK, list, http.MethodGet, "/api/v1/devices", url.Values{"label": {"a=b", "c=d"}, "state": {"Enrolled"}}, "", list},
+		{"device show", args("device", "show", did1),
+			http.StatusOK, object, http.MethodGet, "/api/v1/devices/" + did1, url.Values{}, "", object},
+		{"device label sets and removes", args("device", "label", did1, "a=b", "c-"),
+			http.StatusOK, object, http.MethodPatch, "/api/v1/devices/" + did1 + "/labels", url.Values{}, `{"a":"b","c":null}`, object},
+		{"device label with an empty value and a dash in a value", args("device", "label", did1, "a=", "zone=eu-1"),
+			http.StatusOK, object, http.MethodPatch, "/api/v1/devices/" + did1 + "/labels", url.Values{}, `{"a":"","zone":"eu-1"}`, object},
+		{"device override set both parts", args("device", "override", "set", did1, "--release", "r2", "--update-mode", "safe"),
+			http.StatusOK, object, http.MethodPut, "/api/v1/devices/" + did1 + "/override", url.Values{}, `{"release":"r2","update_mode":"safe"}`, object},
+		{"device override set the release", args("device", "override", "set", did1, "--release", "r2"),
+			http.StatusOK, object, http.MethodPut, "/api/v1/devices/" + did1 + "/override", url.Values{}, `{"release":"r2"}`, object},
+		{"device override set the update mode", args("device", "override", "set", did1, "--update-mode", "safe"),
+			http.StatusOK, object, http.MethodPut, "/api/v1/devices/" + did1 + "/override", url.Values{}, `{"update_mode":"safe"}`, object},
+		{"device override clear", args("device", "override", "clear", did1),
+			http.StatusOK, object, http.MethodDelete, "/api/v1/devices/" + did1 + "/override", url.Values{}, "", object},
+		{"device delete", args("device", "delete", did1, "--confirm"),
+			http.StatusNoContent, "", http.MethodDelete, "/api/v1/devices/" + did1, url.Values{}, "", `{}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tt.check(t)
+		})
+	}
+}
+
+// args returns a function that returns the fixed arguments a.
+func args(a ...string) func(*testing.T) []string {
+	return func(*testing.T) []string { return a }
+}
+
+func TestFleetAndDeviceCommandsThatCannotBeSentSendNoRequest(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		args      func(t *testing.T) []string
+		errorType string
+		named     string // what the message must name
+	}{
+		{"fleet create of a missing file", func(t *testing.T) []string {
+			return []string{"fleet", "create", filepath.Join(t.TempDir(), "missing.json")}
+		}, "unreadable-file", "missing.json"},
+		{"fleet create of a file holding an array", func(t *testing.T) []string {
+			return []string{"fleet", "create", writeFile(t, "array.json", "[1,2]")}
+		}, "unreadable-file", "array.json"},
+		{"fleet create of a file holding two objects", func(t *testing.T) []string {
+			return []string{"fleet", "create", writeFile(t, "two.json", fleetFile+fleetFile)}
+		}, "unreadable-file", "two.json"},
+		{"fleet delete without --confirm", args("fleet", "delete", "f1"), "confirm-required", "f1"},
+		{"device delete without --confirm", args("device", "delete", did1), "confirm-required", did1},
+		{"fleet set without a change", args("fleet", "set", "f1"), "usage", "--release"},
+		{"fleet set with only --wait", args("fleet", "set", "f1", "--wait", "10"), "usage", "--release"},
+		{"fleet set with --selector and --no-selector", args("fleet", "set", "f1", "--selector", "a=b", "--no-selector"), "usage", "--no-selector"},
+		{"fleet set with --value and --no-values", args("fleet", "set", "f1", "--value", "a=b", "--no-values"), "usage", "--no-values"},
+		{"fleet set with a selector that is not a pair", args("fleet", "set", "f1", "--selector", "region"), "usage", `"region"`},
+		{"fleet set with a value that has no key", args("fleet", "set", "f1", "--value", "=30"), "usage", `"=30"`},
+		{"device label with a bare word", args("device", "label", did1, "a=b", "zone"), "usage", `"zone"`},
+		{"device label with no key", args("device", "label", did1, "=b"), "usage", `"=b"`},
+		{"device label with a lone dash", args("device", "label", did1, "-"), "usage", `"-"`},
+		{"device label without a label", args("device", "label", did1), "usage", "k=v"},
+		{"device override set with neither flag", args("device", "override", "set", did1), "usage", "--release"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s, flags := startCatalogServer(t, http.StatusOK, `{}`)
+			stdout, stderr, exit := runFleetctl(t, nil, append(tt.args(t), flags...)...)
+			if exit != 2 {
+				t.Errorf("exit = %d, want 2; stdout: %s stderr: %s", exit, stdout, stderr)
+			}
+			var env errorEnvelope
+			testutil.DecodeOneJSON(t, stdout, &env)
+			if env.Error == nil {
+				t.Fatalf("stdout is not an error envelope: %s", stdout)
+			}
+			if env.Error.ErrorType != tt.errorType || env.Error.Code != 2 {
+				t.Errorf("error = {code %d, error_type %q, message %q}, want {code 2, error_type %q}",
+					env.Error.Code, env.Error.ErrorType, env.Error.Message, tt.errorType)
+			}
+			if !strings.Contains(env.Error.Message, tt.named) {
+				t.Errorf("message %q does not name %s", env.Error.Message, tt.named)
+			}
+			if n := len(s.received()); n != 0 {
+				t.Errorf("test server got %d requests, want 0", n)
+			}
+		})
+	}
+}
+
+func TestFleetSetWithAWaitThatIsNotOneToThreeThousandSixHundredSecondsSendsNoRequest(t *testing.T) {
+	t.Parallel()
+	for _, wait := range []string{"0", "3601", "-5", "soon", "1.5"} {
+		t.Run("--wait "+wait, func(t *testing.T) {
+			t.Parallel()
+			s, flags := startCatalogServer(t, http.StatusOK, `{}`)
+			stdout, stderr, exit := runFleetctl(t, nil, append([]string{"fleet", "set", "f1", "--release", "r2", "--wait", wait}, flags...)...)
+			if exit != 2 {
+				t.Errorf("exit = %d, want 2; stdout: %s stderr: %s", exit, stdout, stderr)
+			}
+			var env errorEnvelope
+			testutil.DecodeOneJSON(t, stdout, &env)
+			if env.Error == nil {
+				t.Fatalf("stdout is not an error envelope: %s", stdout)
+			}
+			if env.Error.ErrorType != "usage" || env.Error.Code != 2 {
+				t.Errorf("error = {code %d, error_type %q}, want {code 2, error_type \"usage\"}", env.Error.Code, env.Error.ErrorType)
+			}
+			if !strings.Contains(env.Error.Message, "--wait") {
+				t.Errorf("message %q does not name --wait", env.Error.Message)
+			}
+			if n := len(s.received()); n != 0 {
+				t.Errorf("test server got %d requests, want 0", n)
+			}
+		})
+	}
+}
+
+// waitServer stands in for the fleet service while fleet set waits: it
+// answers the fleet's change with the fleet object carrying change, and the
+// device list with what devices returns for each pass over the list.
+type waitServer struct {
+	requestRecorder
+	// change is the change number the answer to the fleet's change carries.
+	change int
+	// devices answers the device list request with cursor (the first page for
+	// ""), in the pass-th pass over the list, counting from 1.
+	devices func(pass int, cursor string) string
+	// hang makes the device list never answer, until the request is given up.
+	hang bool
+	// passesMu guards passes, the passes over the device list so far.
+	passesMu sync.Mutex
+	passes   int
+}
+
+func (s *waitServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.record(r)
+	if !authorized(w, r) {
+		return
+	}
+	switch {
+	case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/fleets/f1":
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, fleetObject(s.change))
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/devices":
+		if s.hang {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(20 * time.Second):
+			}
+			return
+		}
+		cursor := r.URL.Query().Get("cursor")
+		s.passesMu.Lock()
+		if cursor == "" {
+			s.passes++
+		}
+		pass := s.passes
+		s.passesMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, s.devices(pass, cursor))
+	default:
+		writeError(w, http.StatusNotFound, "not served by the wait test server", "not-found")
+	}
+}
+
+// startWaitServer starts s over HTTPS and returns the flags that point
+// fleetctl at it.
+func startWaitServer(t *testing.T, s *waitServer) []string {
+	t.Helper()
+	ca := newTestCA(t)
+	return connFlags(startTLSServer(t, ca, s), ca)
+}
+
+// fleetObject is the fleet f1 as the fleet service answers it, with change.
+func fleetObject(change int) string {
+	return fmt.Sprintf(`{"name":"f1","device_type":"demo-a","selector":{"region":"eu"},"release":"r2",`+
+		`"update_mode":"automatic","config_values":{},"change":%d,"created_at":"2026-12-11T00:00:00Z"}`, change)
+}
+
+// deviceObject is a device of fleet f1 whose desired state holds release
+// (none for "") as worked out under change.
+func deviceObject(did string, change int, release string) string {
+	desiredRelease := "null"
+	if release != "" {
+		desiredRelease = fmt.Sprintf("%q", release)
+	}
+	return fmt.Sprintf(`{"did":%q,"device_type":"demo-a","labels":{"region":"eu"},"state":"Enrolled","fleet":"f1",`+
+		`"override":null,"conditions":[],"desired":{"release":%s,"update_mode":"automatic","apps":[],"change":%d},`+
+		`"change":%d,"created_at":"2026-12-11T00:00:00Z"}`, did, desiredRelease, change, change)
+}
+
+// devicePage is one page of the device list holding devices, followed by the
+// page at next unless next is "".
+func devicePage(next string, devices ...string) string {
+	page := `{"items":[` + strings.Join(devices, ",") + `]`
+	if next != "" {
+		page += fmt.Sprintf(`,"next_cursor":%q`, next)
+	}
+	return page + "}"
+}
+
+// waitOutput is what fleet set --wait prints: the fleet on success, the error
+// envelope on a timeout, and the devices in both.
+type waitOutput struct {
+	Fleet *struct {
+		Name   string `json:"name"`
+		Change int    `json:"change"`
+	} `json:"fleet"`
+	Error *struct {
+		Code      int    `json:"code"`
+		Message   string `json:"message"`
+		ErrorType string `json:"error_type"`
+	} `json:"error"`
+	Devices []waitDevice `json:"devices"`
+}
+
+// waitDevice is one device of fleet set --wait's output.
+type waitDevice struct {
+	DID            string  `json:"did"`
+	State          string  `json:"state"`
+	DesiredRelease *string `json:"desired_release"`
+	Done           bool    `json:"done"`
+}
+
+func TestFleetSetWaitsUntilEveryMemberHasReachedTheChange(t *testing.T) {
+	t.Parallel()
+	// Two devices on two pages: the first pass shows one of them behind the
+	// change, the second shows both at it or past it.
+	s := &waitServer{change: 7, devices: func(pass int, cursor string) string {
+		first, second := deviceObject(did1, 7, "r2"), deviceObject(did2, 6, "r1")
+		if pass >= 2 {
+			second = deviceObject(did2, 8, "r2")
+		}
+		if cursor == "" {
+			return devicePage("p2", first)
+		}
+		return devicePage("", second)
+	}}
+	flags := startWaitServer(t, s)
+	stdout, stderr, exit := runFleetctl(t, nil, append([]string{"fleet", "set", "f1", "--release", "r2", "--wait", "30"}, flags...)...)
+	if exit != 0 {
+		t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
+	}
+	var out waitOutput
+	testutil.DecodeOneJSON(t, stdout, &out)
+	if out.Error != nil || out.Fleet == nil || out.Fleet.Name != "f1" || out.Fleet.Change != 7 {
+		t.Fatalf("stdout = %s, want the fleet the change was answered with and no error", stdout)
+	}
+	var printed struct {
+		Fleet json.RawMessage `json:"fleet"`
+	}
+	testutil.DecodeOneJSON(t, stdout, &printed)
+	if !sameJSON(t, printed.Fleet, []byte(fleetObject(7))) {
+		t.Errorf("fleet = %s, want the answer %s", printed.Fleet, fleetObject(7))
+	}
+	r2 := "r2"
+	want := []waitDevice{
+		{DID: did1, State: "Enrolled", DesiredRelease: &r2, Done: true},
+		{DID: did2, State: "Enrolled", DesiredRelease: &r2, Done: true},
+	}
+	if !sameDevices(out.Devices, want) {
+		t.Errorf("devices = %s, want both done on r2", stdout)
+	}
+
+	reqs := s.received()
+	if len(reqs) < 5 {
+		t.Fatalf("test server got %d requests, want the change and two passes of two pages", len(reqs))
+	}
+	if reqs[0].Method != http.MethodPatch || !sameJSON(t, reqs[0].Body, []byte(`{"release":"r2"}`)) {
+		t.Errorf("first request = %s %s %s, want PATCH with the release alone", reqs[0].Method, reqs[0].Path, reqs[0].Body)
+	}
+	for _, r := range reqs[1:] {
+		if r.Method != http.MethodGet || r.Path != "/api/v1/devices" || r.Query.Get("fleet") != "f1" {
+			t.Errorf("request = %s %s?%s, want GET /api/v1/devices of fleet f1", r.Method, r.Path, r.Query.Encode())
+		}
+	}
+	if c := reqs[2].Query.Get("cursor"); c != "p2" {
+		t.Errorf("second page asked with cursor %q, want p2", c)
+	}
+}
+
+func TestFleetSetWaitForAFleetWithoutMembersReturnsAtOnce(t *testing.T) {
+	t.Parallel()
+	s := &waitServer{change: 3, devices: func(int, string) string { return devicePage("") }}
+	flags := startWaitServer(t, s)
+	start := time.Now()
+	stdout, stderr, exit := runFleetctl(t, nil, append([]string{"fleet", "set", "f1", "--release", "r2", "--wait", "60"}, flags...)...)
+	elapsed := time.Since(start)
+	if exit != 0 {
+		t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("returned after %s, want at once", elapsed)
+	}
+	var out waitOutput
+	testutil.DecodeOneJSON(t, stdout, &out)
+	if out.Fleet == nil || out.Fleet.Name != "f1" {
+		t.Errorf("stdout = %s, want the fleet", stdout)
+	}
+	var raw struct {
+		Devices json.RawMessage `json:"devices"`
+	}
+	testutil.DecodeOneJSON(t, stdout, &raw)
+	if string(raw.Devices) != "[]" {
+		t.Errorf("devices = %s, want []", raw.Devices)
+	}
+	if n := len(s.received()); n != 2 {
+		t.Errorf("test server got %d requests, want the change and one device list", n)
+	}
+}
+
+func TestFleetSetWaitThatRunsOutPrintsTheDevicesReachedAndExitsOne(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		srv  *waitServer
+		want []waitDevice
+	}{
+		{"a device that never reaches the change", &waitServer{change: 9, devices: func(int, string) string {
+			return devicePage("", deviceObject(did1, 9, "r2"), deviceObject(did3, 4, "r1"))
+		}}, []waitDevice{
+			{DID: did1, State: "Enrolled", DesiredRelease: ptr("r2"), Done: true},
+			{DID: did3, State: "Enrolled", DesiredRelease: ptr("r1"), Done: false},
+		}},
+		{"a device list that never answers", &waitServer{change: 9, hang: true}, []waitDevice{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			flags := startWaitServer(t, tt.srv)
+			start := time.Now()
+			stdout, stderr, exit := runFleetctl(t, nil, append([]string{"fleet", "set", "f1", "--release", "r2", "--wait", "2"}, flags...)...)
+			elapsed := time.Since(start)
+			if exit != 1 {
+				t.Errorf("exit = %d, want 1; stdout: %s stderr: %s", exit, stdout, stderr)
+			}
+			if elapsed < 2*time.Second || elapsed > 4*time.Second {
+				t.Errorf("returned after %s, want 2 to 4 s", elapsed)
+			}
+			var out waitOutput
+			testutil.DecodeOneJSON(t, stdout, &out)
+			if out.Error == nil {
+				t.Fatalf("stdout is not an error envelope: %s", stdout)
+			}
+			if out.Error.Code != 1 || out.Error.ErrorType != "timeout" || out.Error.Message == "" {
+				t.Errorf("error = {code %d, error_type %q, message %q}, want {code 1, error_type \"timeout\"} with a message",
+					out.Error.Code, out.Error.ErrorType, out.Error.Message)
+			}
+			if out.Fleet != nil {
+				t.Errorf("stdout = %s, want no fleet beside the error", stdout)
+			}
+			var raw struct {
+				Devices json.RawMessage `json:"devices"`
+			}
+			testutil.DecodeOneJSON(t, stdout, &raw)
+			if raw.Devices == nil || string(raw.Devices) == "null" {
+				t.Fatalf("stdout = %s, want devices beside the error", stdout)
+			}
+			if !sameDevices(out.Devices, tt.want) {
+				t.Errorf("devices = %+v, want %+v", out.Devices, tt.want)
+			}
+			if reqs := tt.srv.received(); len(reqs) == 0 || reqs[0].Method != http.MethodPatch {
+				t.Errorf("the change was not sent first: %+v", reqs)
+			}
+		})
+	}
+}
+
+func TestFleetSetReturnsAfterTheOneRequestWhenItNeedNotWait(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		args     []string
+		wantBody string
+	}{
+		{"without --wait", []string{"fleet", "set", "f1", "--release", "r2"}, `{"release":"r2"}`},
+		{"with --wait and no release", []string{"fleet", "set", "f1", "--update-mode", "safe", "--wait", "60"}, `{"update_mode":"safe"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			// A device list that would never reach the change: asking for it
+			// would make the command wait.
+			s := &waitServer{change: 5, devices: func(int, string) string {
+				return devicePage("", deviceObject(did1, 1, "r1"))
+			}}
+			flags := startWaitServer(t, s)
+			start := time.Now()
+			stdout, stderr, exit := runFleetctl(t, nil, append(tt.args, flags...)...)
+			elapsed := time.Since(start)
+			if exit != 0 {
+				t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
+			}
+			if elapsed >= 5*time.Second {
+				t.Errorf("returned after %s, want under 5 s", elapsed)
+			}
+			if !sameJSON(t, []byte(stdout), []byte(fleetObject(5))) {
+				t.Errorf("stdout = %s, want the fleet object %s", stdout, fleetObject(5))
+			}
+			reqs := s.received()
+			if len(reqs) != 1 {
+				t.Fatalf("test server got %d requests, want 1: %+v", len(reqs), reqs)
+			}
+			if reqs[0].Method != http.MethodPatch || !sameJSON(t, reqs[0].Body, []byte(tt.wantBody)) {
+				t.Errorf("request = %s %s %s, want PATCH %s", reqs[0].Method, reqs[0].Path, reqs[0].Body, tt.wantBody)
+			}
+		})
+	}
+}
+
+// ptr returns a pointer to s.
+func ptr(s string) *string { return &s }
+
+// sameDevices reports whether got and want list the same devices in the same
+// order.
+func sameDevices(got, want []waitDevice) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		g, w := got[i], want[i]
+		if g.DID != w.DID || g.State != w.State || g.Done != w.Done {
+			return false
+		}
+		if (g.DesiredRelease == nil) != (w.DesiredRelease == nil) ||
+			(g.DesiredRelease != nil && *g.DesiredRelease != *w.DesiredRelease) {
+			return false
+		}
+	}
+	return true
+}

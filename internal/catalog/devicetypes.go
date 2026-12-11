@@ -1,6 +1,8 @@
 package catalog
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +10,7 @@ import (
 	"net/http"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/labstack/echo/v4"
@@ -84,7 +87,7 @@ func (h *handlers) createDeviceType(c echo.Context) error {
 		return err
 	}
 	var body deviceTypeBody
-	if err := decodeBody(c.Request().Body, &body); err != nil {
+	if err := DecodeBody(c.Request().Body, &body); err != nil {
 		return invalidRequest(c, err)
 	}
 	dt, err := body.deviceType()
@@ -148,7 +151,7 @@ func (h *handlers) setDeviceType(c echo.Context) error {
 		return err
 	}
 	var body deviceTypeChange
-	if err := decodeBody(c.Request().Body, &body); err != nil {
+	if err := DecodeBody(c.Request().Body, &body); err != nil {
 		return invalidRequest(c, err)
 	}
 	release, err := body.defaultRelease()
@@ -174,6 +177,38 @@ func (h *handlers) setDeviceType(c echo.Context) error {
 	return c.JSON(http.StatusOK, dt)
 }
 
+// DefaultReleaseHook is told that the default release of the device type
+// deviceType was set or cleared. It is called inside the transaction of the
+// change, after the change is written and before it is committed, and reads
+// and writes through tx; an error it returns undoes the change, which
+// SetDefaultRelease then returns.
+type DefaultReleaseHook func(ctx context.Context, tx *sql.Tx, deviceType string) error
+
+// OnDefaultReleaseChange adds fn to what SetDefaultRelease tells of every
+// default release it sets or clears. The resources whose state rests on a
+// device type's default release register here, as their references do with
+// RegisterReferences.
+func (s *Store) OnDefaultReleaseChange(fn DefaultReleaseHook) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.defaultHooks = append(s.defaultHooks, fn)
+}
+
+// defaultReleaseChanged tells every hook registered with
+// OnDefaultReleaseChange, inside tx, that the default release of deviceType
+// changed, and returns the first error one returns.
+func (s *Store) defaultReleaseChanged(ctx context.Context, tx *sql.Tx, deviceType string) error {
+	s.mu.RLock()
+	hooks := slices.Clone(s.defaultHooks)
+	s.mu.RUnlock()
+	for _, fn := range hooks {
+		if err := fn(ctx, tx, deviceType); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // defaultRelease returns the release b names, or nil when it clears the
 // default. Its error names default_release when b does not carry it or it
 // is neither a name nor null.
@@ -188,7 +223,7 @@ func (b deviceTypeChange) defaultRelease() (*string, error) {
 	if err := json.Unmarshal(b.DefaultRelease, &name); err != nil {
 		return nil, fmt.Errorf("invalid default_release: %s is not the name of a release or null", b.DefaultRelease)
 	}
-	if err := validateName("default_release", name); err != nil {
+	if err := ValidateName("default_release", name); err != nil {
 		return nil, err
 	}
 	return &name, nil
@@ -222,7 +257,7 @@ func (b deviceTypeBody) deviceType() (DeviceType, error) {
 	if b.Name == nil {
 		return DeviceType{}, errors.New("missing name: a device type needs a name")
 	}
-	if err := validateName("name", *b.Name); err != nil {
+	if err := ValidateName("name", *b.Name); err != nil {
 		return DeviceType{}, err
 	}
 	if b.OSImageRepository == nil {
@@ -240,19 +275,21 @@ func (b deviceTypeBody) deviceType() (DeviceType, error) {
 	return DeviceType{Name: *b.Name, OSImageRepository: *b.OSImageRepository, Architecture: *b.Architecture}, nil
 }
 
-// validateName checks that value, the field field of a body, is a name of the
-// catalog.
-func validateName(field, value string) error {
+// ValidateName checks that value, the field field of a body, is a name of the
+// catalog. Resources named by the same rule, such as fleets, check theirs
+// with it too.
+func ValidateName(field, value string) error {
 	if !namePattern.MatchString(value) {
 		return fmt.Errorf(`invalid %s: %q is not 1 to 63 characters of a-z, 0-9, ".", "_" and "-", starting with a letter or a digit`, field, value)
 	}
 	return nil
 }
 
-// decodeBody reads one JSON object from r into v, refusing a field v does not
+// DecodeBody reads one JSON object from r into v, refusing a field v does not
 // have. Its error names the field it cannot use, or "body" when r does not
-// hold one JSON object.
-func decodeBody(r io.Reader, v any) error {
+// hold one JSON object. The handlers of other resources decode their bodies
+// with it too, so that every body is refused the same way.
+func DecodeBody(r io.Reader, v any) error {
 	dec := json.NewDecoder(r)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
