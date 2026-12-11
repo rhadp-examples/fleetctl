@@ -5,14 +5,22 @@ package e2e_test
 // against a local fleet service in a state directory of its own. They need
 // rootful Podman, QEMU and tens of minutes, so they are skipped unless
 // FLEETD_E2E_DEVICE_TYPE names the device type.
+//
+// The checks of the images a release names push to a registry, so they are
+// skipped as well unless FLEETD_E2E_REGISTRY and
+// FLEETD_E2E_REGISTRY_NAMESPACE name one and a namespace of it that the
+// login Podman holds may push to. The registry has to refuse a push without
+// a login. Every run leaves two tags of its own there.
 
 import (
 	"encoding/json"
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -27,6 +35,17 @@ import (
 // deviceTypeEnv names the device type whose image the device checks build
 // and boot; without it they are skipped.
 const deviceTypeEnv = "FLEETD_E2E_DEVICE_TYPE"
+
+const (
+	// registryEnv names the registry the checks of a release's images push
+	// to, and registryNamespaceEnv its namespace; without both they are
+	// skipped.
+	registryEnv          = "FLEETD_E2E_REGISTRY"
+	registryNamespaceEnv = "FLEETD_E2E_REGISTRY_NAMESPACE"
+	// authFileEnv names the file Podman reads its logins from, instead of
+	// its own.
+	authFileEnv = "REGISTRY_AUTH_FILE"
+)
 
 const (
 	// imageBuildTimeout bounds `make image`: the first build pulls the
@@ -56,6 +75,7 @@ const (
 var deviceMakeSettings = []string{
 	"MAKEFLAGS", "MAKELEVEL", "MFLAGS", "MAKEOVERRIDES",
 	"DEVICE_TYPE", "N", "STATE_DIR", "DEVKIT_BUILDER", "DEVKIT_AIR",
+	"VERSION", "NAMESPACE", "REGISTRY",
 }
 
 // listedDevice is one device as `make vm-list` prints it.
@@ -172,6 +192,203 @@ func TestOperatorBuildsTheImageAndStartsTwoDevicesThatBootWithTheirSeed(t *testi
 	for _, d := range devices {
 		checkSeedToken(t, vmDir, d)
 		checkHostStatus(t, d)
+	}
+}
+
+// releaseImages is what `make device-images` prints.
+type releaseImages struct {
+	DeviceType string `json:"device_type"`
+	Version    string `json:"version"`
+	OSImage    struct {
+		Repository string `json:"repository"`
+		Digest     string `json:"digest"`
+	} `json:"os_image"`
+	Apps []struct {
+		Name  string `json:"name"`
+		Image string `json:"image"`
+	} `json:"apps"`
+}
+
+// createdRelease is what `fleetctl release create` prints of a release.
+type createdRelease struct {
+	Name          string `json:"name"`
+	DeviceType    string `json:"device_type"`
+	OSImageDigest string `json:"os_image_digest"`
+	Apps          []struct {
+		Name  string  `json:"name"`
+		Image *string `json:"image"`
+	} `json:"apps"`
+}
+
+var registryDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// releaseRegistry returns the device type, the registry and the namespace the
+// checks of a release's images work with, and the path of Podman; it skips
+// the test unless the environment names all three.
+func releaseRegistry(t *testing.T) (deviceType, registry, namespace, podman string) {
+	t.Helper()
+	deviceType, registry, namespace = os.Getenv(deviceTypeEnv), os.Getenv(registryEnv), os.Getenv(registryNamespaceEnv)
+	if deviceType == "" || registry == "" || namespace == "" {
+		t.Skipf("%s, %s and %s are not all set: no image is built and none pushed", deviceTypeEnv, registryEnv, registryNamespaceEnv)
+	}
+	podman, err := exec.LookPath("podman")
+	if err != nil {
+		t.Fatalf("podman is not on PATH: %v", err)
+	}
+	return deviceType, registry, namespace, podman
+}
+
+// releaseVersion is a version no earlier run pushed: the tags of a run are
+// its own.
+func releaseVersion() string {
+	return "e2e-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+}
+
+// untagAfter removes the names images from Podman's storage when the test
+// ends. A name the build never made is not there to remove.
+func untagAfter(t *testing.T, podman string, env []string, images ...string) {
+	t.Helper()
+	t.Cleanup(func() {
+		for _, image := range images {
+			testutil.Run(t, podman, env, nil, deviceMakeTimeout, "rmi", image)
+		}
+	})
+}
+
+// pulled pulls ref from its registry and returns the id of the image it
+// names there; a reference the registry does not hold fails the test.
+func pulled(t *testing.T, podman string, env []string, ref string) string {
+	t.Helper()
+	stdout, stderr, exit := testutil.Run(t, podman, env, nil, deviceMakeTimeout, "pull", "--quiet", ref)
+	if exit != 0 {
+		t.Fatalf("podman pull %s: exit %d: the registry does not hold it: %s", ref, exit, lastLines(stderr, 10))
+	}
+	return strings.TrimSpace(stdout)
+}
+
+func TestOperatorPushesTheImagesOfAReleaseAndTheFleetServiceTakesThem(t *testing.T) {
+	deviceType, registry, namespace, podman := releaseRegistry(t)
+	root := testutil.RepoRoot(t)
+	fleetd, fleetctl := filepath.Join(root, "bin", "fleetd"), filepath.Join(root, "bin", "fleetctl")
+	for _, built := range []string{fleetd, fleetctl} {
+		if _, err := os.Stat(built); err != nil {
+			t.Fatalf("%s is not built: `make e2e-device` builds it: %v", built, err)
+		}
+	}
+	arch, ok := map[string]string{"arm64": "aarch64", "amd64": "x86_64"}[runtime.GOARCH]
+	if !ok {
+		t.Fatalf("no device image is built on %s", runtime.GOARCH)
+	}
+	env := testutil.MakeEnv(deviceMakeSettings)
+	version := releaseVersion()
+	osRepository := registry + "/" + namespace + "/" + deviceType + "-os"
+	tickerRepository := registry + "/" + namespace + "/ticker"
+	untagAfter(t, podman, env, osRepository+":"+version, tickerRepository+":"+version)
+
+	stdout, stderr, exit := testutil.RunMake(t, env, imageBuildTimeout, "device-images",
+		"DEVICE_TYPE="+deviceType, "VERSION="+version, "NAMESPACE="+namespace, "REGISTRY="+registry)
+	if exit != 0 {
+		t.Fatalf("make device-images: exit %d; the end of stderr:\n%s", exit, lastLines(stderr, 40))
+	}
+	var images releaseImages
+	testutil.DecodeOneJSON(t, stdout, &images)
+	if images.DeviceType != deviceType || images.Version != version {
+		t.Errorf("make device-images printed the device type %q and the version %q, want %q and %q",
+			images.DeviceType, images.Version, deviceType, version)
+	}
+	if images.OSImage.Repository != osRepository || !registryDigestPattern.MatchString(images.OSImage.Digest) {
+		t.Fatalf("make device-images printed the OS image %q at %q, want %s at a sha256 digest",
+			images.OSImage.Repository, images.OSImage.Digest, osRepository)
+	}
+	if len(images.Apps) != 1 || images.Apps[0].Name != "ticker" {
+		t.Fatalf("make device-images printed the apps %+v, want ticker alone", images.Apps)
+	}
+	tickerDigest, pinned := strings.CutPrefix(images.Apps[0].Image, tickerRepository+"@")
+	if !pinned || !registryDigestPattern.MatchString(tickerDigest) {
+		t.Fatalf("make device-images printed ticker's image %q, want %s@<sha256 digest>", images.Apps[0].Image, tickerRepository)
+	}
+
+	// The registry holds each image under the digest that was printed, and
+	// its tag of the version names that image.
+	for _, image := range []struct{ byDigest, byTag string }{
+		{osRepository + "@" + images.OSImage.Digest, osRepository + ":" + version},
+		{images.Apps[0].Image, tickerRepository + ":" + version},
+	} {
+		if id, tagged := pulled(t, podman, env, image.byDigest), pulled(t, podman, env, image.byTag); id != tagged {
+			t.Errorf("%s is the image %s, but %s is the image %s", image.byDigest, id, image.byTag, tagged)
+		}
+	}
+	labels, stderr, exit := testutil.Run(t, podman, env, nil, deviceMakeTimeout, "image", "inspect",
+		"--format", `{{index .Labels "device.type"}} {{index .Labels "version"}}`, osRepository+"@"+images.OSImage.Digest)
+	if exit != 0 || strings.TrimSpace(labels) != deviceType+" "+version {
+		t.Errorf("the OS image the registry holds has the labels device.type and version %q (exit %d: %s), want %q",
+			strings.TrimSpace(labels), exit, stderr, deviceType+" "+version)
+	}
+
+	// The fleet service takes what was printed as a device type and a
+	// release of it, with nothing added but what a release asks of an app.
+	stateDir, token := startFleetService(t, env, fleetd)
+	create := func(what string, body map[string]any, into any) {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("encode the %s: %v", what, err)
+		}
+		stdout, stderr, exit := testutil.Run(t, fleetctl, testutil.FleetctlEnv(t.TempDir()), strings.NewReader(string(raw)),
+			deviceMakeTimeout, what, "create", "-", "--endpoint-url", "https://localhost:8443",
+			"--ca-file", filepath.Join(stateDir, "ca.crt"), "--api-key", token)
+		if exit != 0 {
+			t.Fatalf("fleetctl %s create of %s: exit %d: %s", what, raw, exit, stderr)
+		}
+		if into != nil {
+			testutil.DecodeOneJSON(t, stdout, into)
+		}
+	}
+	create("device-type", map[string]any{
+		"name": images.DeviceType, "os_image_repository": images.OSImage.Repository, "architecture": arch,
+	}, nil)
+	var release createdRelease
+	create("release", map[string]any{
+		"name": "r-" + version, "device_type": images.DeviceType, "os_image_digest": images.OSImage.Digest,
+		"apps": []map[string]any{{
+			"name": images.Apps[0].Name, "image": images.Apps[0].Image, "class": "independent", "activation": "restart",
+		}},
+	}, &release)
+	if release.DeviceType != deviceType || release.OSImageDigest != images.OSImage.Digest ||
+		len(release.Apps) != 1 || release.Apps[0].Image == nil || *release.Apps[0].Image != images.Apps[0].Image {
+		t.Errorf("fleetctl release create printed %+v, want a release of %s with the OS image %s and ticker's image %s",
+			release, deviceType, images.OSImage.Digest, images.Apps[0].Image)
+	}
+}
+
+func TestAPushTheRegistryRefusesIsReportedAndPrintsNoImages(t *testing.T) {
+	deviceType, registry, namespace, podman := releaseRegistry(t)
+	// A file of logins that holds none: Podman pushes as nobody, which the
+	// registry refuses.
+	noLogin := filepath.Join(t.TempDir(), "auth.json")
+	if err := os.WriteFile(noLogin, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loggedIn := testutil.MakeEnv(deviceMakeSettings)
+	env := testutil.MakeEnv(append([]string{authFileEnv}, deviceMakeSettings...), authFileEnv+"="+noLogin)
+	version := releaseVersion()
+	osImage := registry + "/" + namespace + "/" + deviceType + "-os:" + version
+	untagAfter(t, podman, loggedIn, osImage, registry+"/"+namespace+"/ticker:"+version)
+
+	stdout, stderr, exit := testutil.RunMake(t, env, imageBuildTimeout, "device-images",
+		"DEVICE_TYPE="+deviceType, "VERSION="+version, "NAMESPACE="+namespace, "REGISTRY="+registry)
+	if exit == 0 {
+		t.Fatalf("make device-images without a login: exit 0, want a failure; it printed:\n%s", stdout)
+	}
+	if strings.TrimSpace(stdout) != "" {
+		t.Errorf("make device-images without a login printed on stdout, want nothing:\n%s", stdout)
+	}
+	if want := "devkit: push-refused: " + osImage; !strings.Contains(stderr, want) {
+		t.Errorf("stderr does not hold `%s`; its end:\n%s", want, lastLines(stderr, 20))
+	}
+	// With the login that may push, the registry still holds no such image.
+	if _, _, exit := testutil.Run(t, podman, loggedIn, nil, deviceMakeTimeout, "pull", "--quiet", osImage); exit == 0 {
+		t.Errorf("the registry holds %s after the push it refused", osImage)
 	}
 }
 

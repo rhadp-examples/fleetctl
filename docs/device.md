@@ -423,6 +423,23 @@ check needs rootful Podman, QEMU, the ports 8080, 8443,
 2222 and 2223, an empty or missing `.vms/`, and network access for the build
 and for the devices' clocks.
 
+Two more checks of that file run `make device-images` against a registry,
+and only when `FLEETD_E2E_REGISTRY` and `FLEETD_E2E_REGISTRY_NAMESPACE` name
+one and a namespace of it, beside the device type:
+
+```sh
+make e2e-device DEVICE_TYPE=demo-a FLEETD_E2E_REGISTRY=<registry> FLEETD_E2E_REGISTRY_NAMESPACE=<ns>
+```
+
+The first pushes both images with the login Podman holds, pulls each from
+the registry by the digest that was printed and by its tag, reads the OS
+image's two labels, and has `fleetctl device-type create` and `fleetctl
+release create` take what was printed, at a local fleet service of its own.
+The second runs with `REGISTRY_AUTH_FILE` naming a file without a login and
+expects `devkit: push-refused: ...` and an empty stdout. The registry
+therefore has to refuse a push without a login. Each run pushes under a
+version of its own, `e2e-<n>`, and leaves those two tags in the registry.
+
 ## Logging in
 
 The device image is a development image: `root` logs in on the serial
