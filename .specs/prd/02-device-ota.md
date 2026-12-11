@@ -80,13 +80,27 @@ A device that is reflashed gets a new machine id and enrolls as a new device, wi
 
 Failures: on 401 `invalid-enrollment-token` the agent stops asking and writes the refusal to the device's log. While the fleet service is unreachable, or presents a certificate not signed by the given CA, the agent retries with a back-off capped at 5 min and applies no update. While the broker is unreachable, the agent retries with the same back-off, keeps the apps running as they are, and applies no change that needs the fleet service.
 
+### Flow: Renewing device certificates and replacing the CA
+
+A device keeps its place in the fleet when its certificate nears its end and when the CA changes, without enrolling again.
+
+From 30 days before its certificate expires, the QM agent generates a new key pair and asks the fleet service for a new certificate over its connection through the broker; the request is accepted because it comes over a connection made with the current certificate, for the same DID. No operator approves it. The fleet service answers within 60 s with the new certificate, issued as `01-fleet-service.md` says, valid for 365 days, and with every CA certificate it trusts. The device stores them, reconnects with the new certificate within 60 s, and from then on trusts those CAs. `fleetctl device show <did>` shows when the device's certificate expires and which CA it is under.
+
+On OpenShift, cert-manager replaces the CA on its schedule. Within 5 min of the new CA existing, the fleet service starts an overlap of 30 days: every new device certificate is under the new CA; the fleet service and the broker admit devices with a certificate under either CA; their own server certificates stay under the old CA. Every connected device is told at once, and every other device when it next connects, and renews as above without waiting for the 30 days before expiry. `fleetctl ca show` shows the overlap, its end and how many devices are still under the old CA.
+
+When the overlap ends, the old CA is no longer trusted: the fleet service's and the broker's server certificates are under the new CA, and a device that still holds a certificate under the old CA is refused at the broker. Such a device cannot renew. An operator deletes it and starts it again with a new token and the new CA certificate, as for any deleted device.
+
+Locally the CA is not replaced; renewal before expiry works the same.
+
+Failures: a renewal request for a DID other than the connection's is refused and logged, and no certificate is issued. When no certificate could be issued within 60 s, the device keeps its current one and asks again with a back-off capped at 5 min. A device whose certificate has expired is refused at the broker and is treated as one that missed the overlap. A device that is offline for the whole overlap is listed by `fleetctl device list` as `Offline`, and `fleetctl ca show` counted it until the overlap ended.
+
 ### Flow: The MQTT broker in the cloud side
 
 What this PRD adds to the cloud side of `01-fleet-service.md`.
 
 An MQTT 5 broker carries every message between enrolled devices and the fleet service. `make cloud-up` starts it next to the fleet service, with a server certificate under the fleet service's CA; on OpenShift it is part of the same Kustomize manifests, its certificate a cert-manager resource, reached by devices through a passthrough route.
 
-The broker admits a client only with a certificate under the fleet service's CA. A device may publish and subscribe only under its own DID; a message it sends under another DID is refused and logged. The fleet service connects with a certificate of its own.
+The broker admits a client only with a certificate under a CA the fleet service trusts: one, or two while the CA is being replaced. A device may publish and subscribe only under its own DID; a message it sends under another DID is refused and logged. The fleet service connects with a certificate of its own.
 
 `fleetctl status` (needs `devices:read`) prints whether the fleet service is connected to the broker, and how many devices are `Online`.
 
@@ -231,6 +245,10 @@ The host agent accepts requests only over the local socket shared with QM, and a
 25. **Do rollbacks need approval?** No: returning to the last working revision or OS image is never held. Why: A device waiting for approval while broken is worse than one that restarts.
 26. **Are the timings right?** Inventory every 60 s and offline after 180 s; reconcile within 10 s of a nudge and every 15 min; nudge time-to-live 300 s by default, 86400 s at most; app health within 120 s; OS post-boot check within 300 s; 3 boot attempts; 3 pull attempts; outcome asked every 10 s, every 5 min once rejected. Why: Fast enough for a live demo.
 27. **Must images be signed?** No: the device relies on digest pinning and the device-type check. Why: Keeps the first version small.
+28. **How does a device renew its certificate?** By itself, from 30 days before expiry or as soon as a new CA exists, over its existing connection and with no operator approval. Why: The person's decision.
+29. **Who starts a CA replacement?** cert-manager, on its schedule; there is no command for it. Why: The person's decision.
+30. **How long is the old CA trusted?** 30 days from the moment the new one exists. A device that has not renewed by then is deleted and enrolled again. Why: The person's decision.
+31. **When do the server certificates move to the new CA?** At the end of the overlap. Why: A device that has not renewed yet trusts only the old CA and must still be able to verify the fleet service and the broker.
 
 ## Sequencing
 
@@ -240,6 +258,7 @@ The host agent accepts requests only over the local socket shared with QM, and a
 4. **os_image_updates**: Staging, activation, post-boot check and rollback. After: device_link.
 5. **safe_mode_approval**: The two modes, `safe-to-update`, operator approval and `--force`. After: qm_app_updates, os_image_updates.
 6. **features_on_demand**: Features, entitlements, pre-staging, signal activation and removal. After: qm_app_updates, safe_mode_approval.
+7. **certificate_renewal**: Renewing device certificates and the overlap while the CA is replaced. After: device_link.
 
 ## Dependencies
 
