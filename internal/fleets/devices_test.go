@@ -461,6 +461,9 @@ func TestDeletedDeviceIsGone(t *testing.T) {
 	if want := []string{didOf(2)}; !slices.Equal(dids, want) {
 		t.Errorf("the store holds %v after the delete, want %v", dids, want)
 	}
+	if listed, want := listDIDs(t, svc, ""), []string{didOf(2)}; !slices.Equal(listed, want) {
+		t.Errorf("the device list holds %v after the delete, want %v", listed, want)
+	}
 	if after := showDevice(t, svc, didOf(2)); string(after) != string(other) {
 		t.Errorf("the other device is %s after the delete, want it as it was: %s", after, other)
 	}

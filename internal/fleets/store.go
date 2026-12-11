@@ -77,8 +77,10 @@ type Store struct {
 // now is the clock creation times are taken from, nil for time.Now.
 //
 // It works in every change that was written and not worked in before the
-// last stop, and registers with cat to work out the devices of a device type
-// whose default release changes.
+// last stop, registers with cat to work out the devices of a device type
+// whose default release changes, and registers with cat the fleets and the
+// devices that refer to a device type or a release, so that cat refuses to
+// delete it.
 func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time) (*Store, error) {
 	if now == nil {
 		now = time.Now
@@ -122,6 +124,7 @@ func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time) (*Store, 
 	}
 	if cat != nil {
 		cat.OnDefaultReleaseChange(s.defaultReleaseChanged)
+		registerReferences(cat)
 	}
 	return s, nil
 }

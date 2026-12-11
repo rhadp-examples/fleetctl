@@ -10,6 +10,7 @@ import (
 
 	"github.com/labstack/echo/v4"
 	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/audit"
 	"github.com/txsvc/fleetctl/internal/catalog"
 )
 
@@ -20,6 +21,7 @@ const errorTypeUnknownDevice = "unknown-device"
 // registerDevices adds the devices' routes to api. No route adds a device:
 // AddDevice does, when an enrollment is approved.
 func registerDevices(api *echo.Group, h *handlers) {
+	api.GET("/devices", h.listDevices)
 	api.GET("/devices/:did", h.showDevice)
 	api.PATCH("/devices/:did/labels", h.labelDevice)
 	api.PUT("/devices/:did/override", h.setOverride)
@@ -76,7 +78,7 @@ func (h *handlers) labelDevice(c echo.Context) error {
 		return invalidRequest(c, err)
 	}
 	d, err := h.store.LabelDevice(c.Request().Context(), did, labels)
-	return h.answerDevice(c, did, d, err)
+	return h.answerDevice(c, "device.label", did, d, err)
 }
 
 // setOverride serves PUT /devices/:did/override for credentials with
@@ -107,7 +109,7 @@ func (h *handlers) setOverride(c echo.Context) error {
 	case errors.As(err, &mismatch):
 		return typeMismatch(c, mismatch)
 	}
-	return h.answerDevice(c, did, d, err)
+	return h.answerDevice(c, "device.override-set", did, d, err)
 }
 
 // clearOverride serves DELETE /devices/:did/override for credentials with
@@ -122,7 +124,7 @@ func (h *handlers) clearOverride(c echo.Context) error {
 		return unknownDevice(c, did)
 	}
 	d, err := h.store.ClearOverride(c.Request().Context(), did)
-	return h.answerDevice(c, did, d, err)
+	return h.answerDevice(c, "device.override-clear", did, d, err)
 }
 
 // deleteDevice serves DELETE /devices/:did for credentials with
@@ -142,15 +144,18 @@ func (h *handlers) deleteDevice(c echo.Context) error {
 	if err != nil {
 		return writeFailed(c, err)
 	}
+	audit.Name(c, "device.delete", deviceResource(did))
 	return c.NoContent(http.StatusNoContent)
 }
 
 // answerDevice answers a change of the device did: d with 200 when err is
-// nil, else the refusal err stands for, the device being unknown or the
-// change invalid, and 503 for a change the database did not take.
-func (h *handlers) answerDevice(c echo.Context, did string, d Device, err error) error {
+// nil, named action for the audit log, else the refusal err stands for, the
+// device being unknown or the change invalid, and 503 for a change the
+// database did not take.
+func (h *handlers) answerDevice(c echo.Context, action, did string, d Device, err error) error {
 	switch {
 	case err == nil:
+		audit.Name(c, action, deviceResource(did))
 		return c.JSON(http.StatusOK, d)
 	case errors.Is(err, ErrUnknownDevice):
 		return unknownDevice(c, did)

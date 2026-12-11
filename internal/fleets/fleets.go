@@ -11,6 +11,7 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/audit"
 	"github.com/txsvc/fleetctl/internal/catalog"
 )
 
@@ -38,6 +39,7 @@ const maxPairLength = 63
 // which the device object shows.
 func Register(api *echo.Group, store *Store) {
 	h := &handlers{store: store}
+	api.GET("/fleets", h.listFleets)
 	api.POST("/fleets", h.createFleet)
 	api.GET("/fleets/:name", h.showFleet)
 	api.PATCH("/fleets/:name", h.setFleet)
@@ -105,6 +107,7 @@ func (h *handlers) createFleet(c echo.Context) error {
 	case err != nil:
 		return writeFailed(c, err)
 	}
+	audit.Name(c, "fleet.create", fleetResource(created.Name))
 	return c.JSON(http.StatusCreated, created)
 }
 
@@ -153,6 +156,7 @@ func (h *handlers) setFleet(c echo.Context) error {
 	case err != nil:
 		return writeFailed(c, err)
 	}
+	audit.Name(c, "fleet.set", fleetResource(name))
 	return c.JSON(http.StatusOK, f)
 }
 
@@ -170,6 +174,7 @@ func (h *handlers) deleteFleet(c echo.Context) error {
 	if err != nil {
 		return writeFailed(c, err)
 	}
+	audit.Name(c, "fleet.delete", fleetResource(name))
 	return c.NoContent(http.StatusNoContent)
 }
 
