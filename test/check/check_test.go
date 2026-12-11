@@ -170,4 +170,4 @@ func TestBuildBuildsTheGoProgramsAndTheRustWorkspace(t *testing.T) {
 
 // devicePrograms are the programs of the Rust workspace that `make build`
 // leaves under target/release.
-var devicePrograms = []string{"ticker", "device-state", "host-agent"}
+var devicePrograms = []string{"ticker", "device-state", "host-agent", "qm-agent"}

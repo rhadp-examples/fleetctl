@@ -3,7 +3,7 @@
   "spec_id": "07",
   "spec_name": "device_components",
   "schema_version": 3,
-  "updated_at": "2026-12-11T17:07:26Z",
+  "updated_at": "2026-12-11T17:21:41Z",
   "tasks": [
     {
       "id": 1,
@@ -469,7 +469,73 @@
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-5.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:smoke:the_qm_agent_reads_the_signals_an_operator_set_through_the_host_agent",
+              "failed": {
+                "at": "2026-12-11T17:08:28Z",
+                "tree": "4680f5ca0f06ea0c44b172f2ce50b84693693421"
+              },
+              "passed": {
+                "at": "2026-12-11T17:16:53Z",
+                "tree": "f1719402ff569461c0c5c7a82c69af70d74784e2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:link:logs_a_silent_host_agent_keeps_running_and_recovers_when_one_starts",
+              "failed": {
+                "at": "2026-12-11T17:08:28Z",
+                "tree": "4680f5ca0f06ea0c44b172f2ce50b84693693421"
+              },
+              "passed": {
+                "at": "2026-12-11T17:16:53Z",
+                "tree": "f1719402ff569461c0c5c7a82c69af70d74784e2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.3",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:link:takes_the_socket_from_the_flag_then_from_the_variable",
+              "failed": {
+                "at": "2026-12-11T17:08:28Z",
+                "tree": "4680f5ca0f06ea0c44b172f2ce50b84693693421"
+              },
+              "passed": {
+                "at": "2026-12-11T17:16:53Z",
+                "tree": "f1719402ff569461c0c5c7a82c69af70d74784e2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.4",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:link:ends_on_a_signal_whether_or_not_the_host_agent_is_reachable",
+              "failed": {
+                "at": "2026-12-11T17:08:28Z",
+                "tree": "4680f5ca0f06ea0c44b172f2ce50b84693693421"
+              },
+              "passed": {
+                "at": "2026-12-11T17:16:53Z",
+                "tree": "f1719402ff569461c0c5c7a82c69af70d74784e2"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,
