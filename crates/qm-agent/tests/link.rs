@@ -8,16 +8,35 @@ use testkit::{event, Device, Program, DID, SIGINT, SIGTERM};
 
 const QM_AGENT: &str = env!("CARGO_BIN_EXE_qm-agent");
 
+/// The two waits are given as options, so that the test takes seconds: the
+/// defaults are checked where the command line is read.
 #[test]
 fn logs_a_silent_host_agent_keeps_running_and_recovers_when_one_starts() {
-    let device = Device::new();
-    let mut qm = device.qm_agent();
+    const ANSWER_LIMIT: Duration = Duration::from_secs(1);
+    const ASK_AGAIN: Duration = Duration::from_secs(2);
 
-    let (line, unreachable) = event(&qm, "host-agent-unreachable", Duration::from_secs(8))
+    let device = Device::new();
+    let socket = device.socket();
+    let mut qm = Program::start(
+        QM_AGENT,
+        [
+            "--socket",
+            socket.to_str().expect("a path"),
+            "--answer-limit-seconds",
+            "1",
+            "--ask-again-seconds",
+            "2",
+        ],
+        &[],
+    );
+
+    // The second round would log at the earliest after both waits and the
+    // answer limit again; the first line must come well before that.
+    let (line, unreachable) = event(&qm, "host-agent-unreachable", ANSWER_LIMIT + ASK_AGAIN)
         .unwrap_or_else(|| panic!("no host-agent-unreachable in {:?}", qm.stderr()));
     assert_eq!(unreachable["level"], "warn");
     assert!(
-        line.at >= Duration::from_secs(5) && line.at <= Duration::from_secs(7),
+        line.at >= ANSWER_LIMIT && line.at <= ANSWER_LIMIT + Duration::from_secs(1),
         "logged after {:?}",
         line.at
     );
@@ -25,9 +44,9 @@ fn logs_a_silent_host_agent_keeps_running_and_recovers_when_one_starts() {
 
     let _host = device.host_agent();
     let started = Instant::now();
-    let (_, status) = event(&qm, "host-status", Duration::from_secs(15))
+    let (_, status) = event(&qm, "host-status", ANSWER_LIMIT + ASK_AGAIN)
         .unwrap_or_else(|| panic!("no host-status in {:?}", qm.stderr()));
-    assert!(started.elapsed() <= Duration::from_secs(15));
+    assert!(started.elapsed() <= ANSWER_LIMIT + ASK_AGAIN);
     assert_eq!(status["did"], DID);
     assert!(qm.is_running());
 }

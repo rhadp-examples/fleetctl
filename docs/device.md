@@ -163,7 +163,7 @@ At its end the host agent removes the socket file.
 ## The QM agent
 
 ```sh
-qm-agent [--socket <path>]
+qm-agent [--socket <path>] [--answer-limit-seconds <n>] [--ask-again-seconds <n>]
 ```
 
 In this version the QM agent proves the link. At start it asks the host
@@ -179,6 +179,10 @@ connected in that time, it logs the event `host-agent-unreachable` with
 level `warn`, keeps running, and asks again every 10 s until both answers
 are logged. A read signals answered `UNAVAILABLE` is logged as
 `signals-unavailable` and asked again the same way.
+
+The two waits are options, whole seconds of at least 1:
+`--answer-limit-seconds` (default 5) and `--ask-again-seconds` (default 10).
+The agent's own tests shorten them; a device keeps the defaults.
 
 ## Running the three programs by hand
 
