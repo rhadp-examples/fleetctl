@@ -26,7 +26,7 @@ import (
 // the client resolves the CA file under the same names.
 const tokenPrefix = "fleetctl"
 
-// requestTimeout bounds a request whose context has no deadline.
+// requestTimeout bounds every request of fleetctl's own commands.
 const requestTimeout = 30 * time.Second
 
 // Client sends the requests of fleetctl's own commands to the fleet service.
@@ -39,56 +39,36 @@ type Client struct {
 	httpClient  *http.Client
 }
 
-// APIError is an error answer of the fleet service: its HTTP status, message
-// and error_type as the service sent them. apikit's error printer prints all
-// three, and apikit's exit code for it is 1.
-type APIError struct {
-	Code      int
-	Message   string
-	ErrorType string
-}
-
-func (e *APIError) Error() string { return e.Message }
-
-// ErrorCode returns the HTTP status of the answer.
-func (e *APIError) ErrorCode() int { return e.Code }
-
-// ErrorMessage returns the message of the answer.
-func (e *APIError) ErrorMessage() string { return e.Message }
-
-// ErrorErrorType returns the error_type of the answer.
-func (e *APIError) ErrorErrorType() string { return e.ErrorType }
-
 // ClientFromCmd returns the client for cmd. The endpoint URL and the credential
 // are those apikit's root command resolved for cmd, and its refusals are
 // apikit's; the CA file is --ca-file, else FLEETCTL_CA_FILE, else ca_file of
-// config.toml, trusted in addition to the system's authorities.
+// config.toml, trusted in addition to the system's authorities. A setting it
+// cannot use is a usage error.
 func ClientFromCmd(cmd *cobra.Command) (*Client, error) {
 	ac, err := apikit.CLIClientFromCmd(cmd)
 	if err != nil {
-		return nil, err
+		return nil, newClientError(ErrorTypeUsage, err.Error(), err)
 	}
 	caFile, err := resolveCAFile(cmd)
 	if err != nil {
-		return nil, err
+		return nil, newClientError(ErrorTypeUsage, err.Error(), err)
 	}
 	httpClient, err := trustingHTTPClient(ac.EndpointURL(), caFile)
 	if err != nil {
-		return nil, err
+		return nil, newClientError(ErrorTypeUsage, err.Error(), err)
 	}
 	return &Client{endpointURL: ac.EndpointURL(), apiKey: ac.APIKey(), httpClient: httpClient}, nil
 }
 
 // Do sends one request to path below /api/v1 of the fleet service, with query
-// and, unless body is nil, body as JSON, and returns the decoded answer. An
-// error answer is an *APIError. A request that gets no answer fails with
-// apikit's client error, code 2.
+// and, unless body is nil, body as JSON, and returns the decoded answer. The
+// request gets at most 30 s. An error answer is an *APIError; every failure on
+// fleetctl's side is a *ClientError: unreachable when no answer arrived,
+// untrusted-certificate when the server's certificate was refused (nothing was
+// sent then), usage otherwise.
 func (c *Client) Do(ctx context.Context, method, path string, query url.Values, body any) (any, error) {
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, requestTimeout)
-		defer cancel()
-	}
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
 
 	u := strings.TrimRight(c.endpointURL, "/") + "/api/v1" + path
 	if len(query) > 0 {
@@ -98,13 +78,13 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
-			return nil, apikit.NewCLIError(2, fmt.Sprintf("failed to marshal request: %v", err))
+			return nil, newClientError(ErrorTypeUsage, fmt.Sprintf("failed to marshal request: %v", err), err)
 		}
 		bodyReader = bytes.NewReader(data)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u, bodyReader)
 	if err != nil {
-		return nil, apikit.NewCLIError(2, err.Error())
+		return nil, newClientError(ErrorTypeUsage, fmt.Sprintf("invalid endpoint URL %s: %v", c.endpointURL, err), err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	req.Header.Set("Accept", "application/json")
@@ -119,7 +99,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, apikit.NewCLIError(2, err.Error())
+		return nil, c.transportError(err)
 	}
 
 	if resp.StatusCode >= 400 {
@@ -128,7 +108,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 	var result any
 	if len(data) > 0 {
 		if err := json.Unmarshal(data, &result); err != nil {
-			return nil, apikit.NewCLIError(2, fmt.Sprintf("failed to decode response: %v", err))
+			return nil, newClientError(ErrorTypeUsage, fmt.Sprintf("the answer of %s is not JSON: %v", c.endpointURL, err), err)
 		}
 	}
 	return result, nil
@@ -150,18 +130,49 @@ func decodeAPIError(status int, body []byte) *APIError {
 	return &APIError{Code: status, Message: http.StatusText(status)}
 }
 
-// transportError is the error of a request that got no answer, worded as
-// apikit's client words it.
-func (c *Client) transportError(err error) error {
-	var certErr *tls.CertificateVerificationError
-	if errors.As(err, &certErr) {
-		reason := certErr.Error()
-		if certErr.Err != nil {
-			reason = certErr.Err.Error()
-		}
-		return apikit.NewCLIError(2, fmt.Sprintf("server certificate is not trusted: %s: %s", c.endpointURL, reason))
+// transportError is the error of a request that got no answer: untrusted-
+// certificate, worded as apikit's client words it, when the server's
+// certificate failed verification, else unreachable, naming the endpoint URL.
+func (c *Client) transportError(err error) *ClientError {
+	if reason, ok := certificateFailure(err); ok {
+		return newClientError(ErrorTypeUntrustedCertificate,
+			fmt.Sprintf("server certificate is not trusted: %s: %s", c.endpointURL, reason), err)
 	}
-	return apikit.NewCLIError(2, err.Error())
+	reason := err.Error()
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		reason = urlErr.Err.Error()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		reason = "no answer in time"
+	}
+	return newClientError(ErrorTypeUnreachable,
+		fmt.Sprintf("cannot reach the fleet service at %s: %s", c.endpointURL, reason), err)
+}
+
+// certificateFailure reports whether err is a failed verification of the
+// server's certificate, and its reason.
+func certificateFailure(err error) (string, bool) {
+	var verifyErr *tls.CertificateVerificationError
+	if errors.As(err, &verifyErr) {
+		if verifyErr.Err != nil {
+			return verifyErr.Err.Error(), true
+		}
+		return verifyErr.Error(), true
+	}
+	var unknownAuthority x509.UnknownAuthorityError
+	if errors.As(err, &unknownAuthority) {
+		return unknownAuthority.Error(), true
+	}
+	var hostname x509.HostnameError
+	if errors.As(err, &hostname) {
+		return hostname.Error(), true
+	}
+	var invalid x509.CertificateInvalidError
+	if errors.As(err, &invalid) {
+		return invalid.Error(), true
+	}
+	return "", false
 }
 
 // resolveCAFile returns the CA file setting as apikit resolves it: the flag

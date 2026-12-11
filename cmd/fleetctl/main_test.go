@@ -596,3 +596,99 @@ func TestAuditListSendsOnlyTheFiltersGiven(t *testing.T) {
 		})
 	}
 }
+
+func TestClientMistakeIsAUsageErrorAndCallsNoService(t *testing.T) {
+	svc, srv, ca := startFakeService(t)
+
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{"flag value of the wrong kind", append([]string{"audit", "list", "--limit", "abc"}, connFlags(srv, ca)...)},
+		{"no credential anywhere", []string{"ca", "show"}},
+		{"unknown flag", append([]string{"audit", "list", "--nosuchflag"}, connFlags(srv, ca)...)},
+		{"unexpected argument", append([]string{"ca", "show", "extra"}, connFlags(srv, ca)...)},
+		{"unknown command", append([]string{"nosuchcommand"}, connFlags(srv, ca)...)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stdout, stderr, exit := runFleetctl(t, nil, tt.args...)
+			if exit != 2 {
+				t.Errorf("exit = %d, want 2; stdout: %s stderr: %s", exit, stdout, stderr)
+			}
+			var env errorEnvelope
+			decodeOneJSON(t, stdout, &env)
+			if env.Error == nil {
+				t.Fatalf("stdout is not an error envelope: %s", stdout)
+			}
+			if env.Error.ErrorType != "usage" || env.Error.Code != 2 {
+				t.Errorf("error = {code %d, error_type %q}, want {code 2, error_type \"usage\"}",
+					env.Error.Code, env.Error.ErrorType)
+			}
+			if env.Error.Message == "" {
+				t.Errorf("message is empty: %s", stdout)
+			}
+		})
+	}
+	if n := len(svc.received()); n != 0 {
+		t.Errorf("fleet service got %d requests, want 0", n)
+	}
+}
+
+func TestClosedPortIsUnreachableAndExitsTwo(t *testing.T) {
+	ca := newTestCA(t)
+	for _, command := range [][]string{{"ca", "show"}, {"audit", "list"}} {
+		t.Run(strings.Join(command, " "), func(t *testing.T) {
+			endpoint := closedPortURL(t)
+			args := append(command, "--endpoint-url", endpoint, "--api-key", testAPIKey, "--ca-file", ca.pemFile)
+
+			start := time.Now()
+			stdout, stderr, exit := runFleetctl(t, nil, args...)
+			if elapsed := time.Since(start); elapsed >= 30*time.Second {
+				t.Errorf("returned after %s, want under 30s", elapsed)
+			}
+			if exit != 2 {
+				t.Errorf("exit = %d, want 2; stdout: %s stderr: %s", exit, stdout, stderr)
+			}
+			var env errorEnvelope
+			decodeOneJSON(t, stdout, &env)
+			if env.Error == nil {
+				t.Fatalf("stdout is not an error envelope: %s", stdout)
+			}
+			if env.Error.ErrorType != "unreachable" {
+				t.Errorf("error_type = %q, want unreachable", env.Error.ErrorType)
+			}
+			if !strings.Contains(env.Error.Message, endpoint) {
+				t.Errorf("message %q does not name the endpoint %s", env.Error.Message, endpoint)
+			}
+		})
+	}
+}
+
+func TestServerUnderAnotherCAGetsNoRequestAndNoCredential(t *testing.T) {
+	for _, command := range [][]string{{"ca", "show"}, {"audit", "list"}} {
+		t.Run(strings.Join(command, " "), func(t *testing.T) {
+			svc, srv, _ := startFakeService(t)
+			otherCA := newTestCA(t)
+			args := append(command, "--endpoint-url", srv.URL, "--api-key", testAPIKey, "--ca-file", otherCA.pemFile)
+
+			stdout, stderr, exit := runFleetctl(t, nil, args...)
+			if exit != 2 {
+				t.Errorf("exit = %d, want 2; stdout: %s stderr: %s", exit, stdout, stderr)
+			}
+			var env errorEnvelope
+			decodeOneJSON(t, stdout, &env)
+			if env.Error == nil {
+				t.Fatalf("stdout is not an error envelope: %s", stdout)
+			}
+			if env.Error.ErrorType != "untrusted-certificate" {
+				t.Errorf("error_type = %q, want untrusted-certificate", env.Error.ErrorType)
+			}
+			for _, r := range svc.received() {
+				if auth := r.Header.Get("Authorization"); auth != "" {
+					t.Errorf("server got a request carrying Authorization %q", auth)
+				}
+			}
+		})
+	}
+}
