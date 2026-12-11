@@ -24,18 +24,36 @@ func TestMain(m *testing.M) {
 	m.Run()
 }
 
-// readingTools are the tools that only read, sorted by name.
-var readingTools = []string{
+// everyTool is every tool the MCP server offers, one for each action of the
+// fleet service, sorted by name.
+var everyTool = []string{
 	"audit_list",
 	"ca_show",
+	"device_delete",
+	"device_label",
 	"device_list",
+	"device_override_clear",
+	"device_override_set",
 	"device_show",
+	"device_type_create",
+	"device_type_delete",
 	"device_type_list",
+	"device_type_set",
 	"device_type_show",
+	"enrollment_approve",
+	"enrollment_deny",
 	"enrollment_list",
+	"enrollment_reopen",
+	"enrollment_token_create",
 	"enrollment_token_list",
+	"enrollment_token_revoke",
+	"fleet_create",
+	"fleet_delete",
 	"fleet_list",
+	"fleet_set",
 	"fleet_show",
+	"release_create",
+	"release_delete",
 	"release_list",
 	"release_show",
 }
@@ -185,8 +203,8 @@ func TestToolListNamesEveryTool(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	sort.Strings(names)
-	if !reflect.DeepEqual(names, readingTools) {
-		t.Errorf("tools = %v, want %v", names, readingTools)
+	if !reflect.DeepEqual(names, everyTool) {
+		t.Errorf("tools = %v, want %v", names, everyTool)
 	}
 }
 

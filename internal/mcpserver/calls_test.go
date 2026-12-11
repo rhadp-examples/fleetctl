@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 )
 
@@ -63,6 +65,19 @@ func TestCallsWithArgumentsThatDoNotMatchTheSchemaAreRefused(t *testing.T) {
 		{"an integer argument given a string", "fleet_list", map[string]any{"limit": "ten"}, "limit"},
 		{"an integer argument given a fraction", "audit_list", map[string]any{"limit": 1.5}, "limit"},
 		{"a list argument given a string", "device_list", map[string]any{"label": "env=prod"}, "label"},
+		{"a string argument of a change given a number", "device_type_create", map[string]any{
+			"name": "demo-a", "os_image_repository": "quay.io/ns/os", "architecture": 7,
+		}, "architecture"},
+		{"a boolean argument given a string", "fleet_delete", map[string]any{"name": "prod", "confirm": "yes"}, "confirm"},
+		{"an object argument given a list", "fleet_create", map[string]any{
+			"name": "prod", "device_type": "demo-a", "selector": []string{"env=prod"},
+		}, "selector"},
+		{"an object argument with a value that is not a string", "enrollment_approve", map[string]any{
+			"did": did(1), "labels": map[string]any{"env": 7},
+		}, "labels"},
+		{"a list of objects given an object", "release_create", map[string]any{
+			"name": "r1", "device_type": "demo-a", "os_image_digest": digest("a"), "apps": map[string]any{},
+		}, "apps"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -133,4 +148,312 @@ func jsonEqual(t *testing.T, a, b []byte) bool {
 	ca, _ := json.Marshal(va)
 	cb, _ := json.Marshal(vb)
 	return bytes.Equal(ca, cb)
+}
+
+// did returns the DID of device n: n in 32 hexadecimal digits.
+func did(n int) string {
+	return fmt.Sprintf("%032x", n)
+}
+
+// digest returns a sha256 digest whose 64 hexadecimal characters are all c.
+func digest(c string) string {
+	return "sha256:" + strings.Repeat(c, 64)
+}
+
+// mustDo sends one REST request with the admin token, and fails the test
+// unless the fleet service answers status.
+func mustDo(t *testing.T, svc *fleetdtest.Service, method, path string, body any, status int) []byte {
+	t.Helper()
+	got, raw := svc.Do(t, method, path, svc.AdminToken, body)
+	if got != status {
+		t.Fatalf("%s %s: status %d, want %d: %s", method, path, got, status, raw)
+	}
+	return raw
+}
+
+// createDeviceType creates the device type name for aarch64 with the admin
+// token.
+func createDeviceType(t *testing.T, svc *fleetdtest.Service, name string) {
+	t.Helper()
+	mustDo(t, svc, http.MethodPost, "/api/v1/device-types", map[string]any{
+		"name": name, "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+	}, http.StatusCreated)
+}
+
+// createRelease creates the release name of deviceType, without apps, with
+// the admin token.
+func createRelease(t *testing.T, svc *fleetdtest.Service, name, deviceType string) {
+	t.Helper()
+	mustDo(t, svc, http.MethodPost, "/api/v1/releases", map[string]any{
+		"name": name, "device_type": deviceType, "os_image_digest": digest("a"), "apps": []any{},
+	}, http.StatusCreated)
+}
+
+// enrollDevice adds the device did of deviceType through an enrollment
+// request that the admin token approves.
+func enrollDevice(t *testing.T, svc *fleetdtest.Service, did, deviceType string) {
+	t.Helper()
+	svc.RequestEnrollment(t, did, deviceType)
+	mustDo(t, svc, http.MethodPost, "/api/v1/enrollments/"+did+"/approve", map[string]any{}, http.StatusOK)
+}
+
+// everyPermissionBut returns every permission the fleet service registers,
+// each "resource:action", except except.
+func everyPermissionBut(except string) []string {
+	var perms []string
+	for _, p := range fleetd.Permissions() {
+		if name := p.Resource + ":" + p.Action; name != except {
+			perms = append(perms, name)
+		}
+	}
+	return perms
+}
+
+// fleetState returns what the fleet service holds, as the admin token reads
+// it: the device types, the releases, the fleets, the devices, the
+// enrollment tokens and requests, and the audit log.
+func fleetState(t *testing.T, svc *fleetdtest.Service) string {
+	t.Helper()
+	var state strings.Builder
+	for _, path := range []string{
+		"/api/v1/device-types", "/api/v1/releases", "/api/v1/fleets", "/api/v1/devices",
+		"/api/v1/enrollment-tokens", "/api/v1/enrollments", "/api/v1/audit",
+	} {
+		state.Write(mustDo(t, svc, http.MethodGet, path+"?limit=1000", nil, http.StatusOK))
+		state.WriteByte('\n')
+	}
+	return state.String()
+}
+
+// resultJSON returns the JSON of a tool result that is not a tool error, and
+// fails the test unless its text content and its structured content are
+// the same JSON.
+func resultJSON(t *testing.T, res *mcp.CallToolResult) []byte {
+	t.Helper()
+	text := resultText(t, res)
+	if res.IsError {
+		t.Fatalf("result is a tool error: %s", text)
+	}
+	structured, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal structured content: %v", err)
+	}
+	if !jsonEqual(t, []byte(text), structured) {
+		t.Errorf("structured content %s is not the text %s", structured, text)
+	}
+	return []byte(text)
+}
+
+func TestCallsWithoutThePermissionOfTheirActionAreRefusedAndChangeNothing(t *testing.T) {
+	svc := fleetdtest.Start(t)
+	createDeviceType(t, svc, "demo-a")
+	enrollDevice(t, svc, did(1), "demo-a")
+	svc.RequestEnrollment(t, did(2), "demo-a")
+
+	tests := []struct {
+		name      string
+		tool      string
+		arguments map[string]any
+		lacking   string
+	}{
+		{"device_type_create without device_types:write", "device_type_create", map[string]any{
+			"name": "demo-b", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+		}, "device_types:write"},
+		{"device_show without devices:read", "device_show", map[string]any{"did": did(1)}, "devices:read"},
+		{"enrollment_approve without enrollments:write", "enrollment_approve", map[string]any{"did": did(2)}, "enrollments:write"},
+		{"audit_list without audit:read", "audit_list", map[string]any{}, "audit:read"},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			token := svc.CreateToken(t, svc.CreateLocalUser(t, fmt.Sprintf("agent%d", i)), everyPermissionBut(tt.lacking)...)
+			before := fleetState(t, svc)
+
+			e := toolError(t, callTool(t, connect(t, svc, token), tt.tool, tt.arguments))
+			if e.Error.Code != http.StatusForbidden || e.Error.ErrorType != "forbidden" {
+				t.Errorf("error = %+v, want code 403 and error_type forbidden", e.Error)
+			}
+			if after := fleetState(t, svc); after != before {
+				t.Errorf("the fleet service changed:\n%s\nwas\n%s", after, before)
+			}
+		})
+	}
+}
+
+func TestRefusalsOfAnActionComeBackAsTheRESTAPIGivesThem(t *testing.T) {
+	svc := fleetdtest.Start(t)
+	createDeviceType(t, svc, "demo-a")
+	createRelease(t, svc, "r1", "demo-a")
+	mustDo(t, svc, http.MethodPatch, "/api/v1/device-types/demo-a", map[string]any{"default_release": "r1"}, http.StatusOK)
+	enrollDevice(t, svc, did(1), "demo-a")
+	session := connect(t, svc, svc.AdminToken)
+
+	tagged := map[string]any{
+		"name": "r2", "device_type": "demo-a", "os_image_digest": digest("a"),
+		"apps": []any{map[string]any{
+			"name": "ticker", "class": "independent", "image": "quay.io/ns/ticker:1.0", "activation": "restart",
+		}},
+	}
+	tests := []struct {
+		name      string
+		tool      string
+		arguments map[string]any
+		method    string
+		path      string
+		body      any
+		wantCode  int
+		wantType  string
+	}{
+		{"device_type_show of an unknown name", "device_type_show", map[string]any{"name": "nope"},
+			http.MethodGet, "/api/v1/device-types/nope", nil, http.StatusNotFound, "unknown-device-type"},
+		{"release_create with an app image by tag", "release_create", tagged,
+			http.MethodPost, "/api/v1/releases", tagged, http.StatusConflict, "not-pinned"},
+		{"release_delete of a device type's default release", "release_delete", map[string]any{"name": "r1", "confirm": true},
+			http.MethodDelete, "/api/v1/releases/r1", nil, http.StatusConflict, "in-use"},
+		{"enrollment_approve of an approved request", "enrollment_approve", map[string]any{"did": did(1)},
+			http.MethodPost, "/api/v1/enrollments/" + did(1) + "/approve", map[string]any{}, http.StatusConflict, "wrong-state"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := callTool(t, session, tt.tool, tt.arguments)
+			e := toolError(t, res)
+			if e.Error.Code != tt.wantCode || e.Error.ErrorType != tt.wantType {
+				t.Errorf("error = %+v, want code %d and error_type %s", e.Error, tt.wantCode, tt.wantType)
+			}
+			status, want := svc.Do(t, tt.method, tt.path, svc.AdminToken, tt.body)
+			if status != tt.wantCode {
+				t.Fatalf("%s %s: status %d, want %d: %s", tt.method, tt.path, status, tt.wantCode, want)
+			}
+			if got := resultText(t, res); !jsonEqual(t, []byte(got), want) {
+				t.Errorf("tool error %s, want the REST API's %s", got, want)
+			}
+		})
+	}
+}
+
+func TestDeletesWithoutConfirmAreRefusedAndDeleteNothing(t *testing.T) {
+	svc := fleetdtest.Start(t)
+	createDeviceType(t, svc, "demo-a")
+	createDeviceType(t, svc, "spare")
+	createRelease(t, svc, "r1", "demo-a")
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{"name": "prod", "device_type": "demo-a"}, http.StatusCreated)
+	enrollDevice(t, svc, did(1), "demo-a")
+	session := connect(t, svc, svc.AdminToken)
+
+	tests := []struct {
+		tool  string
+		names map[string]any
+		path  string
+	}{
+		{"device_type_delete", map[string]any{"name": "spare"}, "/api/v1/device-types/spare"},
+		{"release_delete", map[string]any{"name": "r1"}, "/api/v1/releases/r1"},
+		{"fleet_delete", map[string]any{"name": "prod"}, "/api/v1/fleets/prod"},
+		{"device_delete", map[string]any{"did": did(1)}, "/api/v1/devices/" + did(1)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.tool, func(t *testing.T) {
+			arguments := func(confirm any) map[string]any {
+				args := map[string]any{}
+				for k, v := range tt.names {
+					args[k] = v
+				}
+				if confirm != nil {
+					args["confirm"] = confirm
+				}
+				return args
+			}
+			for _, refused := range []struct {
+				name      string
+				arguments map[string]any
+			}{
+				{"without confirm", arguments(nil)},
+				{"with confirm false", arguments(false)},
+			} {
+				e := toolError(t, callTool(t, session, tt.tool, refused.arguments))
+				if e.Error.Code != http.StatusBadRequest || e.Error.ErrorType != "confirm-required" {
+					t.Errorf("%s: error = %+v, want code 400 and error_type confirm-required", refused.name, e.Error)
+				}
+				if status, raw := svc.Do(t, http.MethodGet, tt.path, svc.AdminToken, nil); status != http.StatusOK {
+					t.Errorf("%s: GET %s: status %d, want 200, the object still there: %s", refused.name, tt.path, status, raw)
+				}
+			}
+
+			got := resultJSON(t, callTool(t, session, tt.tool, arguments(true)))
+			if !jsonEqual(t, got, []byte("{}")) {
+				t.Errorf("result %s, want {}", got)
+			}
+			if status, raw := svc.Do(t, http.MethodGet, tt.path, svc.AdminToken, nil); status != http.StatusNotFound {
+				t.Errorf("GET %s after the delete: status %d, want 404: %s", tt.path, status, raw)
+			}
+		})
+	}
+}
+
+func TestAChangingToolDoesItsActionAndReturnsWhatItsEndpointReturns(t *testing.T) {
+	svc := fleetdtest.Start(t)
+	session := connect(t, svc, svc.AdminToken)
+
+	// call calls the tool, and fails the test unless the result is the JSON
+	// that GET path answers afterwards, when path is not empty; it returns the
+	// result's JSON.
+	call := func(t *testing.T, tool string, arguments map[string]any, path string) map[string]any {
+		t.Helper()
+		got := resultJSON(t, callTool(t, session, tool, arguments))
+		if path != "" {
+			if want := mustDo(t, svc, http.MethodGet, path, nil, http.StatusOK); !jsonEqual(t, got, want) {
+				t.Errorf("%s: result %s, want what GET %s answers, %s", tool, got, path, want)
+			}
+		}
+		var object map[string]any
+		fleetdtest.Decode(t, got, &object)
+		return object
+	}
+
+	call(t, "device_type_create", map[string]any{
+		"name": "demo-a", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+	}, "/api/v1/device-types/demo-a")
+	svc.RequestEnrollment(t, did(1), "demo-a")
+	svc.RequestEnrollment(t, did(2), "demo-a")
+	call(t, "release_create", map[string]any{
+		"name": "r1", "device_type": "demo-a", "os_image_digest": digest("a"),
+		"apps": []any{map[string]any{
+			"name": "ticker", "class": "independent", "image": "quay.io/ns/ticker@" + digest("b"), "activation": "restart",
+			"config_files": []any{map[string]any{"path": "/etc/ticker.conf", "content": "interval=5\n"}},
+		}},
+	}, "/api/v1/releases/r1")
+	call(t, "device_type_set", map[string]any{"name": "demo-a", "default_release": "r1"}, "/api/v1/device-types/demo-a")
+	call(t, "fleet_create", map[string]any{
+		"name": "prod", "device_type": "demo-a", "selector": map[string]any{"env": "prod"},
+		"release": "r1", "config_values": map[string]any{"tier": "gold"},
+	}, "/api/v1/fleets/prod")
+	call(t, "fleet_set", map[string]any{"name": "prod", "update_mode": "safe", "release": nil}, "/api/v1/fleets/prod")
+
+	if got := call(t, "enrollment_approve", map[string]any{"did": did(1), "labels": map[string]any{"env": "prod"}}, ""); got["state"] != "Approved" {
+		t.Errorf("enrollment_approve: state %v, want Approved", got["state"])
+	}
+	call(t, "device_label", map[string]any{"did": did(1), "labels": map[string]any{"site": "berlin", "env": nil}}, "/api/v1/devices/"+did(1))
+	call(t, "device_override_set", map[string]any{"did": did(1), "release": "r1", "update_mode": nil}, "/api/v1/devices/"+did(1))
+	if got := call(t, "device_override_clear", map[string]any{"did": did(1)}, "/api/v1/devices/"+did(1)); got["override"] != nil {
+		t.Errorf("device_override_clear: override %v, want null", got["override"])
+	}
+	device := call(t, "device_show", map[string]any{"did": did(1)}, "")
+	if labels, _ := device["labels"].(map[string]any); labels["site"] != "berlin" || labels["env"] != nil {
+		t.Errorf("device labels %v, want site=berlin alone", device["labels"])
+	}
+
+	if got := call(t, "enrollment_deny", map[string]any{"did": did(2), "reason": "unknown site"}, ""); got["state"] != "Rejected" {
+		t.Errorf("enrollment_deny: state %v, want Rejected", got["state"])
+	}
+	if got := call(t, "enrollment_reopen", map[string]any{"did": did(2)}, ""); got["state"] != "Pending" {
+		t.Errorf("enrollment_reopen: state %v, want Pending", got["state"])
+	}
+
+	tokens := call(t, "enrollment_token_create", map[string]any{"count": 2, "ttl": "1h"}, "")
+	items, _ := tokens["items"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("enrollment_token_create: %d tokens, want 2: %v", len(items), tokens)
+	}
+	id, _ := items[0].(map[string]any)["id"].(string)
+	if got := call(t, "enrollment_token_revoke", map[string]any{"id": id}, ""); len(got) != 0 {
+		t.Errorf("enrollment_token_revoke: result %v, want {}", got)
+	}
 }

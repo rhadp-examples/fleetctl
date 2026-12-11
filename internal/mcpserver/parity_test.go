@@ -108,6 +108,19 @@ func TestToolsRequireTheirArguments(t *testing.T) {
 		{"fleet_show", []string{"name"}},
 		{"device_list", nil},
 		{"ca_show", nil},
+		{"device_type_create", []string{"architecture", "name", "os_image_repository"}},
+		{"device_type_set", []string{"default_release", "name"}},
+		{"release_create", []string{"apps", "device_type", "name", "os_image_digest"}},
+		{"fleet_create", []string{"device_type", "name"}},
+		{"device_label", []string{"did", "labels"}},
+		{"enrollment_deny", []string{"did", "reason"}},
+		{"enrollment_token_create", nil},
+		{"enrollment_token_revoke", []string{"id"}},
+		{"device_override_clear", []string{"did"}},
+		{"device_type_delete", []string{"confirm", "name"}},
+		{"release_delete", []string{"confirm", "name"}},
+		{"fleet_delete", []string{"confirm", "name"}},
+		{"device_delete", []string{"confirm", "did"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.tool, func(t *testing.T) {
@@ -163,5 +176,92 @@ func TestEveryToolSaysByItsAnnotationsAndDescriptionWhatItsActionDoes(t *testing
 				t.Errorf("unexpected method %s", method)
 			}
 		})
+	}
+}
+
+func TestEveryToolThatDeletesAnObjectRequiresConfirm(t *testing.T) {
+	deletes := 0
+	for name, tool := range registeredTools(t) {
+		if !strings.HasSuffix(name, "_delete") {
+			continue
+		}
+		deletes++
+		t.Run(name, func(t *testing.T) {
+			if prop := tool.InputSchema.Properties["confirm"]; prop == nil || prop["type"] != "boolean" {
+				t.Errorf("confirm = %v, want a boolean argument", prop)
+			}
+			found := false
+			for _, arg := range tool.InputSchema.Required {
+				found = found || arg == "confirm"
+			}
+			if !found {
+				t.Errorf("required = %v, want it to hold confirm", tool.InputSchema.Required)
+			}
+		})
+	}
+	if deletes != 4 {
+		t.Errorf("%d tools delete an object, want 4", deletes)
+	}
+}
+
+// apikitCommands are the commands of fleetctl's root that apikit or cobra
+// add; their actions are apikit's own, and no tool stands for them.
+var apikitCommands = map[string]bool{
+	"login": true, "user": true, "keys": true, "tokens": true, "admin": true,
+	"version": true, "help": true, "completion": true,
+}
+
+// fleetctlCommands returns every command this repository adds to fleetctl,
+// by the name its tool has: the words of the command's path below the root
+// joined with underscores, a hyphen becoming an underscore. Each comes with
+// the REST method and path its annotations name.
+func fleetctlCommands() map[string]mcpserver.Route {
+	commands := map[string]mcpserver.Route{}
+	var walk func(cmd *cobra.Command, words []string)
+	walk = func(cmd *cobra.Command, words []string) {
+		if !cmd.HasSubCommands() {
+			commands[strings.ReplaceAll(strings.Join(words, "_"), "-", "_")] = mcpserver.Route{
+				Method: cmd.Annotations["method"],
+				Path:   cmd.Annotations["path"],
+			}
+			return
+		}
+		for _, sub := range cmd.Commands() {
+			walk(sub, append(append([]string(nil), words...), sub.Name()))
+		}
+	}
+	for _, cmd := range cli.NewRoot().Commands() {
+		if !apikitCommands[cmd.Name()] {
+			walk(cmd, []string{cmd.Name()})
+		}
+	}
+	return commands
+}
+
+func TestEveryFleetctlCommandHasExactlyOneToolOfItsNameAndNoToolIsWithoutOne(t *testing.T) {
+	commands := fleetctlCommands()
+	if len(commands) == 0 {
+		t.Fatal("fleetctl has no commands of its own")
+	}
+	tools := map[string]int{}
+	for _, tool := range mcpserver.Tools() {
+		tools[tool.Name]++
+	}
+	routes := mcpserver.Routes()
+
+	for name := range commands {
+		if tools[name] != 1 {
+			t.Errorf("the fleetctl command of tool name %s has %d tools of that name, want 1", name, tools[name])
+		}
+	}
+	for name := range tools {
+		if _, ok := commands[name]; !ok {
+			t.Errorf("tool %s has no fleetctl command", name)
+		}
+	}
+	for name, command := range commands {
+		if route, ok := routes[name]; ok && route != command {
+			t.Errorf("tool %s sends %s %s, its command %s %s", name, route.Method, route.Path, command.Method, command.Path)
+		}
 	}
 }

@@ -91,7 +91,13 @@ func refuse(w http.ResponseWriter, status int, message string) {
 	apierr.Write(w, status, message, apierr.TypeFor(status))
 }
 
-// handle is the tool handler of the action: it checks the call's arguments,
+// confirmRequired is the error_type of the refusal of a call of a tool that
+// deletes without confirm set to true, as fleetctl's delete commands refuse
+// one without --confirm.
+const confirmRequired = "confirm-required"
+
+// handle is the tool handler of the action: it checks the call's arguments
+// and, for an action that deletes an object, that confirm is true, then
 // sends the action's REST request to api with the caller's Authorization
 // header, and returns the answer as the tool's result.
 func (a action) handle(api http.Handler) mcp.ToolHandler {
@@ -99,6 +105,9 @@ func (a action) handle(api http.Handler) mcp.ToolHandler {
 		args, err := a.checkArguments(req.Params.Arguments)
 		if err != nil {
 			return toolError(http.StatusBadRequest, err.Error(), "invalid-request"), nil
+		}
+		if !a.confirmed(args) {
+			return toolError(http.StatusBadRequest, a.unconfirmed(args), confirmRequired), nil
 		}
 		var authorization string
 		if req.Extra != nil {

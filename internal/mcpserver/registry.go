@@ -35,7 +35,25 @@ const (
 	// kindStringList is a JSON array of strings; in a query, each string is
 	// one more parameter of the argument's name.
 	kindStringList
+	// kindBoolean is true or false.
+	kindBoolean
+	// kindNullableString is a JSON string or null; null clears what the
+	// argument names.
+	kindNullableString
+	// kindStringMap is a JSON object whose values are strings, such as a
+	// selector or config values.
+	kindStringMap
+	// kindNullableStringMap is a JSON object whose values are strings or
+	// null, such as label changes, where null removes a label.
+	kindNullableStringMap
+	// kindObjectList is a JSON array of objects, such as a release's apps;
+	// the fleet service checks the objects themselves.
+	kindObjectList
 )
+
+// confirmName is the name of the boolean argument a tool that deletes an
+// object needs, set to true, before it deletes anything.
+const confirmName = "confirm"
 
 // arg is one argument of an action, as its tool's input schema names it.
 type arg struct {
@@ -43,6 +61,11 @@ type arg struct {
 	kind        argKind
 	description string
 	required    bool
+	// body is set for the argument whose value is the request's whole JSON
+	// body, rather than one field of it.
+	body bool
+	// items is the JSON schema of each object of a kindObjectList argument.
+	items map[string]any
 }
 
 // action is one action of the fleet service, described once: the name and
@@ -57,11 +80,29 @@ type action struct {
 	// path is the action's path below /api/v1, such as /devices/:did.
 	path string
 	args []arg
+	// confirms is the kind of object the action deletes, such as "device
+	// type", when its tool deletes only with the argument confirm set to
+	// true; empty for an action that needs no confirmation.
+	confirms string
 }
 
 // actions are the actions the MCP server offers a tool for.
 func actions() []action {
-	return readActions()
+	return append(readActions(), writeActions()...)
+}
+
+// arguments are every argument of the action's tool: the action's own, and
+// confirm for an action that deletes only when confirmed.
+func (a action) arguments() []arg {
+	if a.confirms == "" {
+		return a.args
+	}
+	return append(append([]arg(nil), a.args...), arg{
+		name:        confirmName,
+		kind:        kindBoolean,
+		required:    true,
+		description: "Must be true: the " + a.confirms + " is deleted only then.",
+	})
 }
 
 // Tools returns the tools the MCP server offers, as tools/list answers them,
@@ -122,7 +163,7 @@ func annotations(method string) *mcp.ToolAnnotations {
 func (a action) inputSchema() map[string]any {
 	properties := map[string]any{}
 	required := []string{}
-	for _, ar := range a.args {
+	for _, ar := range a.arguments() {
 		properties[ar.name] = ar.schema()
 		if ar.required {
 			required = append(required, ar.name)
@@ -146,6 +187,20 @@ func (ar arg) schema() map[string]any {
 		return map[string]any{"type": "integer", "description": ar.description}
 	case kindStringList:
 		return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": ar.description}
+	case kindBoolean:
+		return map[string]any{"type": "boolean", "description": ar.description}
+	case kindNullableString:
+		return map[string]any{"type": []string{"string", "null"}, "description": ar.description}
+	case kindStringMap:
+		return map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": ar.description}
+	case kindNullableStringMap:
+		return map[string]any{"type": "object", "additionalProperties": map[string]any{"type": []string{"string", "null"}}, "description": ar.description}
+	case kindObjectList:
+		items := ar.items
+		if items == nil {
+			items = map[string]any{"type": "object"}
+		}
+		return map[string]any{"type": "array", "items": items, "description": ar.description}
 	default:
 		return map[string]any{"type": "string", "description": ar.description}
 	}
@@ -162,7 +217,8 @@ func (e *argumentError) Error() string { return e.message }
 // checkArguments decodes a call's arguments and checks them against the
 // action's: every argument is one the schema names, every required one is
 // there, and each has its type. It returns the arguments by name, or an
-// *argumentError naming the first argument that does not match.
+// *argumentError naming the first argument that does not match. A missing
+// confirm is left to the confirm rule, which refuses it as such.
 func (a action) checkArguments(raw json.RawMessage) (map[string]json.RawMessage, error) {
 	args := map[string]json.RawMessage{}
 	if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
@@ -172,7 +228,7 @@ func (a action) checkArguments(raw json.RawMessage) (map[string]json.RawMessage,
 	}
 
 	known := map[string]bool{}
-	for _, ar := range a.args {
+	for _, ar := range a.arguments() {
 		known[ar.name] = true
 	}
 	var unknown []string
@@ -186,10 +242,10 @@ func (a action) checkArguments(raw json.RawMessage) (map[string]json.RawMessage,
 		return nil, &argumentError{fmt.Sprintf("unknown argument %q: %s takes no such argument", unknown[0], a.name)}
 	}
 
-	for _, ar := range a.args {
+	for _, ar := range a.arguments() {
 		value, ok := args[ar.name]
 		if !ok {
-			if ar.required {
+			if ar.required && ar.name != confirmName {
 				return nil, &argumentError{fmt.Sprintf("missing required argument %q", ar.name)}
 			}
 			continue
@@ -199,6 +255,29 @@ func (a action) checkArguments(raw json.RawMessage) (map[string]json.RawMessage,
 		}
 	}
 	return args, nil
+}
+
+// confirmed reports whether args, checked by checkArguments, let the action
+// do what it does: always for an action that needs no confirmation, and for
+// one that does only when confirm is true.
+func (a action) confirmed(args map[string]json.RawMessage) bool {
+	if a.confirms == "" {
+		return true
+	}
+	var confirm bool
+	return json.Unmarshal(args[confirmName], &confirm) == nil && confirm
+}
+
+// unconfirmed is the message of the refusal of a call of the action without
+// confirm set to true: what it would have deleted, and that nothing was.
+func (a action) unconfirmed(args map[string]json.RawMessage) string {
+	var object string
+	for _, seg := range strings.Split(a.path, "/") {
+		if name, ok := strings.CutPrefix(seg, ":"); ok {
+			_ = json.Unmarshal(args[name], &object)
+		}
+	}
+	return fmt.Sprintf("deleting %s %q needs the argument %s set to true; nothing was deleted", a.confirms, object, confirmName)
 }
 
 // check reports an *argumentError when value is not of the argument's type.
@@ -219,6 +298,36 @@ func (ar arg) check(value json.RawMessage) error {
 		if !startsWith(value, '[') || json.Unmarshal(value, &list) != nil {
 			return &argumentError{fmt.Sprintf("argument %q must be an array of strings", ar.name)}
 		}
+	case kindBoolean:
+		var b bool
+		if isNull(value) || json.Unmarshal(value, &b) != nil {
+			return &argumentError{fmt.Sprintf("argument %q must be true or false", ar.name)}
+		}
+	case kindNullableString:
+		var s *string
+		if !(startsWith(value, '"') || isNull(value)) || json.Unmarshal(value, &s) != nil {
+			return &argumentError{fmt.Sprintf("argument %q must be a string or null", ar.name)}
+		}
+	case kindStringMap:
+		var m map[string]string
+		if !startsWith(value, '{') || json.Unmarshal(value, &m) != nil {
+			return &argumentError{fmt.Sprintf("argument %q must be an object whose values are strings", ar.name)}
+		}
+	case kindNullableStringMap:
+		var m map[string]*string
+		if !startsWith(value, '{') || json.Unmarshal(value, &m) != nil {
+			return &argumentError{fmt.Sprintf("argument %q must be an object whose values are strings or null", ar.name)}
+		}
+	case kindObjectList:
+		var list []map[string]json.RawMessage
+		if !startsWith(value, '[') || json.Unmarshal(value, &list) != nil {
+			return &argumentError{fmt.Sprintf("argument %q must be an array of objects", ar.name)}
+		}
+		for i, item := range list {
+			if item == nil {
+				return &argumentError{fmt.Sprintf("argument %q must be an array of objects: item %d is null", ar.name, i)}
+			}
+		}
 	default:
 		var s string
 		if !startsWith(value, '"') || json.Unmarshal(value, &s) != nil {
@@ -228,6 +337,11 @@ func (ar arg) check(value json.RawMessage) error {
 	return nil
 }
 
+// isNull reports whether the JSON value raw is null.
+func isNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
 // startsWith reports whether the JSON value raw begins with c.
 func startsWith(raw json.RawMessage, c byte) bool {
 	trimmed := bytes.TrimSpace(raw)
@@ -235,7 +349,8 @@ func startsWith(raw json.RawMessage, c byte) bool {
 }
 
 // request is the REST request of the action with args, checked by
-// checkArguments, sent with authorization as its Authorization header.
+// checkArguments, sent with authorization as its Authorization header. The
+// tool's own arguments, such as confirm, are not sent.
 func (a action) request(ctx context.Context, args map[string]json.RawMessage, authorization string) (*http.Request, error) {
 	inPath := map[string]bool{}
 	segments := strings.Split(a.path, "/")
@@ -257,10 +372,13 @@ func (a action) request(ctx context.Context, args map[string]json.RawMessage, au
 	var body io.Reader
 	query := url.Values{}
 	fields := map[string]json.RawMessage{}
+	var whole json.RawMessage
 	for _, ar := range a.args {
 		value, ok := args[ar.name]
 		switch {
 		case !ok || inPath[ar.name]:
+		case hasBody && ar.body:
+			whole = value
 		case hasBody:
 			fields[ar.name] = value
 		case a.method == http.MethodGet:
@@ -276,6 +394,9 @@ func (a action) request(ctx context.Context, args map[string]json.RawMessage, au
 		raw, err := json.Marshal(fields)
 		if err != nil {
 			return nil, fmt.Errorf("encoding the body of %s: %w", a.name, err)
+		}
+		if whole != nil {
+			raw = whole
 		}
 		body = bytes.NewReader(raw)
 	}
