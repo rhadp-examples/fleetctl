@@ -6,8 +6,10 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/txsvc/apikit"
@@ -20,6 +22,29 @@ var ErrDeviceTypeExists = errors.New("device type exists")
 // ErrUnknownDeviceType is the error for a name no device type has.
 var ErrUnknownDeviceType = errors.New("unknown device type")
 
+// ErrReleaseExists is the error of CreateRelease for a name a release has
+// already, of any device type.
+var ErrReleaseExists = errors.New("release exists")
+
+// ErrUnknownRelease is the error for a name no release has.
+var ErrUnknownRelease = errors.New("unknown release")
+
+// TypeMismatchError is the error of SetDefaultRelease for a release of
+// another device type than the one it is to be the default of.
+type TypeMismatchError struct {
+	// Release is the release named as the default.
+	Release string
+	// ReleaseType is the device type the release is of.
+	ReleaseType string
+	// DeviceType is the device type the release was to be the default of.
+	DeviceType string
+}
+
+// Error says which device type the release is of.
+func (e *TypeMismatchError) Error() string {
+	return fmt.Sprintf("release %q is of device type %q, not %q", e.Release, e.ReleaseType, e.DeviceType)
+}
+
 // DeviceType is a kind of device: its name, the repository of its OS image
 // and its one architecture, with the release its devices run when nothing
 // else names one (nil for none).
@@ -31,10 +56,43 @@ type DeviceType struct {
 	CreatedAt         time.Time `json:"created_at"`
 }
 
+// Release is what devices of one device type run: an OS image, pinned by its
+// digest in the device type's repository, and a set of apps. A release is
+// never changed once it is created.
+type Release struct {
+	Name          string    `json:"name"`
+	DeviceType    string    `json:"device_type"`
+	OSImageDigest string    `json:"os_image_digest"`
+	Apps          []App     `json:"apps"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// App is one app of a release. Image, a reference pinned by digest, is nil
+// for a platform-bound app, which comes with the OS image; MinOSVersion is
+// nil when the app runs on any.
+type App struct {
+	Name         string       `json:"name"`
+	Class        string       `json:"class"`
+	Image        *string      `json:"image"`
+	ConfigFiles  []ConfigFile `json:"config_files"`
+	Activation   string       `json:"activation"`
+	MinOSVersion *string      `json:"min_os_version"`
+}
+
+// ConfigFile is a file an app is given: its path and its content.
+type ConfigFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
 // Store is the catalog in the fleet service's database.
 type Store struct {
 	db  *apikit.DB
 	now func() time.Time
+
+	// mu guards sources, the references asked before a delete, by kind.
+	mu      sync.RWMutex
+	sources map[Kind][]ReferenceSource
 }
 
 // NewStore returns the catalog in db, creating its tables when they do not
@@ -52,7 +110,22 @@ func NewStore(db *apikit.DB, now func() time.Time) (*Store, error) {
 	)`); err != nil {
 		return nil, fmt.Errorf("creating device type table: %w", err)
 	}
-	return &Store{db: db, now: now}, nil
+	if _, err := db.SqlDB.Exec(`CREATE TABLE IF NOT EXISTS releases (
+		name            TEXT PRIMARY KEY,
+		device_type     TEXT NOT NULL,
+		os_image_digest TEXT NOT NULL,
+		apps            TEXT NOT NULL,
+		created_ns      INTEGER NOT NULL
+	)`); err != nil {
+		return nil, fmt.Errorf("creating release table: %w", err)
+	}
+	if _, err := db.SqlDB.Exec(`CREATE INDEX IF NOT EXISTS releases_device_type ON releases (device_type, name)`); err != nil {
+		return nil, fmt.Errorf("creating release index: %w", err)
+	}
+	s := &Store{db: db, now: now}
+	s.RegisterReferences(KindDeviceType, releasesOfDeviceType)
+	s.RegisterReferences(KindRelease, deviceTypesDefaultingTo)
+	return s, nil
 }
 
 // CreateDeviceType adds dt, without a default release, at the clock's time,
@@ -102,22 +175,164 @@ func (s *Store) DeviceType(ctx context.Context, name string) (DeviceType, error)
 	return dt, nil
 }
 
-// DeleteDeviceType removes the device type name, or returns
-// ErrUnknownDeviceType. It runs in one transaction, which holds the
-// database's write lock, so that what is checked before the removal still
-// holds when it is made.
+// SetDefaultRelease makes release the default release of the device type
+// name, or clears it when release is nil, and returns the device type as
+// stored. A device type that does not exist is ErrUnknownDeviceType, a
+// release that does not exist ErrUnknownRelease, and a release of another
+// device type a *TypeMismatchError; each leaves the device type as it is.
+func (s *Store) SetDefaultRelease(ctx context.Context, name string, release *string) (DeviceType, error) {
+	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := deviceTypeExists(ctx, tx, name); err != nil {
+			return err
+		}
+		if release != nil {
+			var releaseType string
+			err := tx.QueryRowContext(ctx, `SELECT device_type FROM releases WHERE name = ?`, *release).Scan(&releaseType)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrUnknownRelease
+			}
+			if err != nil {
+				return fmt.Errorf("reading release %q: %w", *release, err)
+			}
+			if releaseType != name {
+				return &TypeMismatchError{Release: *release, ReleaseType: releaseType, DeviceType: name}
+			}
+		}
+		var value sql.NullString
+		if release != nil {
+			value = sql.NullString{String: *release, Valid: true}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE device_types SET default_release = ? WHERE name = ?`, value, name); err != nil {
+			return fmt.Errorf("setting the default release of device type %q: %w", name, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return DeviceType{}, err
+	}
+	return s.DeviceType(ctx, name)
+}
+
+// DeleteDeviceType removes the device type name. A device type that does not
+// exist is ErrUnknownDeviceType; one that something refers to, its releases
+// or a reference registered for KindDeviceType, is an *InUseError. It runs in
+// one transaction, which holds the database's write lock, so that what is
+// checked before the removal still holds when it is made.
 func (s *Store) DeleteDeviceType(ctx context.Context, name string) error {
 	return s.db.WithTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM device_types WHERE name = ?`, name)
-		if err != nil {
+		if err := deviceTypeExists(ctx, tx, name); err != nil {
+			return err
+		}
+		if err := s.refuseInUse(ctx, tx, KindDeviceType, name); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM device_types WHERE name = ?`, name); err != nil {
 			return fmt.Errorf("deleting device type %q: %w", name, err)
+		}
+		return nil
+	})
+}
+
+// deviceTypeExists returns nil when the device type name exists, else
+// ErrUnknownDeviceType.
+func deviceTypeExists(ctx context.Context, tx *sql.Tx, name string) error {
+	var one int
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM device_types WHERE name = ?`, name).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrUnknownDeviceType
+	}
+	if err != nil {
+		return fmt.Errorf("reading device type %q: %w", name, err)
+	}
+	return nil
+}
+
+// CreateRelease adds r at the clock's time and returns it as stored, with
+// every list present, empty when it has no element. A device type that does
+// not exist is ErrUnknownDeviceType, and a name a release has already
+// ErrReleaseExists, which leaves that release as it is.
+func (s *Store) CreateRelease(ctx context.Context, r Release) (Release, error) {
+	if r.Apps == nil {
+		r.Apps = []App{}
+	}
+	for i := range r.Apps {
+		if r.Apps[i].ConfigFiles == nil {
+			r.Apps[i].ConfigFiles = []ConfigFile{}
+		}
+	}
+	r.CreatedAt = s.now().UTC()
+	apps, err := json.Marshal(r.Apps)
+	if err != nil {
+		return Release{}, fmt.Errorf("encoding the apps of release %q: %w", r.Name, err)
+	}
+	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := deviceTypeExists(ctx, tx, r.DeviceType); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx,
+			`INSERT INTO releases (name, device_type, os_image_digest, apps, created_ns)
+			 VALUES (?, ?, ?, ?, ?) ON CONFLICT (name) DO NOTHING`,
+			r.Name, r.DeviceType, r.OSImageDigest, string(apps), r.CreatedAt.UnixNano())
+		if err != nil {
+			return fmt.Errorf("creating release %q: %w", r.Name, err)
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
-			return fmt.Errorf("deleting device type %q: %w", name, err)
+			return fmt.Errorf("creating release %q: %w", r.Name, err)
 		}
 		if n == 0 {
-			return ErrUnknownDeviceType
+			return ErrReleaseExists
+		}
+		return nil
+	})
+	if err != nil {
+		return Release{}, err
+	}
+	return r, nil
+}
+
+// Release returns the release name, or ErrUnknownRelease.
+func (s *Store) Release(ctx context.Context, name string) (Release, error) {
+	var (
+		r         Release
+		apps      string
+		createdNS int64
+	)
+	err := s.db.SqlDB.QueryRowContext(ctx,
+		`SELECT name, device_type, os_image_digest, apps, created_ns FROM releases WHERE name = ?`, name).
+		Scan(&r.Name, &r.DeviceType, &r.OSImageDigest, &apps, &createdNS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Release{}, ErrUnknownRelease
+	}
+	if err != nil {
+		return Release{}, fmt.Errorf("reading release %q: %w", name, err)
+	}
+	if err := json.Unmarshal([]byte(apps), &r.Apps); err != nil {
+		return Release{}, fmt.Errorf("decoding the apps of release %q: %w", name, err)
+	}
+	r.CreatedAt = time.Unix(0, createdNS).UTC()
+	return r, nil
+}
+
+// DeleteRelease removes the release name. A release that does not exist is
+// ErrUnknownRelease; one that something refers to, a device type that has it
+// as its default or a reference registered for KindRelease, is an
+// *InUseError. It runs in one transaction, as DeleteDeviceType does.
+func (s *Store) DeleteRelease(ctx context.Context, name string) error {
+	return s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		var one int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM releases WHERE name = ?`, name).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrUnknownRelease
+		}
+		if err != nil {
+			return fmt.Errorf("reading release %q: %w", name, err)
+		}
+		if err := s.refuseInUse(ctx, tx, KindRelease, name); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM releases WHERE name = ?`, name); err != nil {
+			return fmt.Errorf("deleting release %q: %w", name, err)
 		}
 		return nil
 	})

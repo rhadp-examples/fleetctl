@@ -22,6 +22,10 @@ const (
 	errorTypeInvalidRequest    = "invalid-request"
 	errorTypeAlreadyExists     = "already-exists"
 	errorTypeUnknownDeviceType = "unknown-device-type"
+	errorTypeUnknownRelease    = "unknown-release"
+	errorTypeNotPinned         = "not-pinned"
+	errorTypeTypeMismatch      = "type-mismatch"
+	errorTypeInUse             = "in-use"
 	errorTypeUnavailable       = "unavailable"
 	errorTypeInternal          = "internal"
 )
@@ -42,7 +46,12 @@ func Register(api *echo.Group, store *Store) {
 	h := &handlers{store: store}
 	api.POST("/device-types", h.createDeviceType)
 	api.GET("/device-types/:name", h.showDeviceType)
+	api.PATCH("/device-types/:name", h.setDeviceType)
 	api.DELETE("/device-types/:name", h.deleteDeviceType)
+	// A release is never changed, so it has no PUT or PATCH.
+	api.POST("/releases", h.createRelease)
+	api.GET("/releases/:name", h.showRelease)
+	api.DELETE("/releases/:name", h.deleteRelease)
 }
 
 // handlers serves the catalog from its store.
@@ -56,6 +65,13 @@ type deviceTypeBody struct {
 	Name              *string `json:"name"`
 	OSImageRepository *string `json:"os_image_repository"`
 	Architecture      *string `json:"architecture"`
+}
+
+// deviceTypeChange is the body of PATCH /device-types/:name: the one field a
+// device type's change may carry. DefaultRelease is nil when the field was
+// not given, and the JSON null when it clears the default.
+type deviceTypeChange struct {
+	DefaultRelease json.RawMessage `json:"default_release"`
 }
 
 // createDeviceType serves POST /device-types for credentials with
@@ -103,18 +119,77 @@ func (h *handlers) showDeviceType(c echo.Context) error {
 	return c.JSON(http.StatusOK, dt)
 }
 
+// setDeviceType serves PATCH /device-types/:name for credentials with
+// device_types:write: it sets the device type's default release to the
+// release default_release names, of that device type, or clears it for
+// null, and answers the device type with 200.
+func (h *handlers) setDeviceType(c echo.Context) error {
+	if err := apikit.RequirePermission(c, "device_types", "write"); err != nil {
+		return err
+	}
+	var body deviceTypeChange
+	if err := decodeBody(c.Request().Body, &body); err != nil {
+		return invalidRequest(c, err)
+	}
+	release, err := body.defaultRelease()
+	if err != nil {
+		return invalidRequest(c, err)
+	}
+
+	name := c.Param("name")
+	dt, err := h.store.SetDefaultRelease(c.Request().Context(), name, release)
+	var mismatch *TypeMismatchError
+	switch {
+	case errors.Is(err, ErrUnknownDeviceType):
+		return unknownDeviceType(c, name)
+	case errors.Is(err, ErrUnknownRelease):
+		return unknownRelease(c, *release)
+	case errors.As(err, &mismatch):
+		return apikit.WriteAPIErrorWithType(c, http.StatusConflict,
+			"invalid default_release: "+mismatch.Error(), errorTypeTypeMismatch)
+	case err != nil:
+		return writeFailed(c, err)
+	}
+	audit.Name(c, "device-type.set", deviceTypeResource(name))
+	return c.JSON(http.StatusOK, dt)
+}
+
+// defaultRelease returns the release b names, or nil when it clears the
+// default. Its error names default_release when b does not carry it or it
+// is neither a name nor null.
+func (b deviceTypeChange) defaultRelease() (*string, error) {
+	if b.DefaultRelease == nil {
+		return nil, errors.New("missing default_release: give the name of a release, or null to clear it")
+	}
+	if string(b.DefaultRelease) == "null" {
+		return nil, nil
+	}
+	var name string
+	if err := json.Unmarshal(b.DefaultRelease, &name); err != nil {
+		return nil, fmt.Errorf("invalid default_release: %s is not the name of a release or null", b.DefaultRelease)
+	}
+	if err := validateName("default_release", name); err != nil {
+		return nil, err
+	}
+	return &name, nil
+}
+
 // deleteDeviceType serves DELETE /device-types/:name for credentials with
-// device_types:write, and answers 204 with no body.
+// device_types:write, and answers 204 with no body; a device type something
+// refers to is refused with 409 in-use.
 func (h *handlers) deleteDeviceType(c echo.Context) error {
 	if err := apikit.RequirePermission(c, "device_types", "write"); err != nil {
 		return err
 	}
 	name := c.Param("name")
 	err := h.store.DeleteDeviceType(c.Request().Context(), name)
-	if errors.Is(err, ErrUnknownDeviceType) {
+	var inUse *InUseError
+	switch {
+	case errors.Is(err, ErrUnknownDeviceType):
 		return unknownDeviceType(c, name)
-	}
-	if err != nil {
+	case errors.As(err, &inUse):
+		return apikit.WriteAPIErrorWithType(c, http.StatusConflict, inUse.Error(), errorTypeInUse)
+	case err != nil:
 		return writeFailed(c, err)
 	}
 	audit.Name(c, "device-type.delete", deviceTypeResource(name))

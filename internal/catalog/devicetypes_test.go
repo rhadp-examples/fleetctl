@@ -201,17 +201,22 @@ func TestDuplicateDeviceTypeIsRefusedAndTheExistingOneKept(t *testing.T) {
 func TestUnknownDeviceTypeIsRefusedNamingIt(t *testing.T) {
 	svc := fleetdtest.Start(t)
 	mustCreateDeviceType(t, svc, demoA())
+	mustCreateRelease(t, svc, releaseOf("r1", "demo-a"))
 
 	tests := []struct {
+		name   string
 		method string
+		path   string
 		body   any
 	}{
-		{http.MethodGet, nil},
-		{http.MethodDelete, nil},
+		{"show", http.MethodGet, "/api/v1/device-types/nope", nil},
+		{"change", http.MethodPatch, "/api/v1/device-types/nope", map[string]any{"default_release": "r1"}},
+		{"delete", http.MethodDelete, "/api/v1/device-types/nope", nil},
+		{"named by a release", http.MethodPost, "/api/v1/releases", releaseOf("r2", "nope")},
 	}
 	for _, tc := range tests {
-		t.Run(tc.method, func(t *testing.T) {
-			status, raw := svc.Do(t, tc.method, "/api/v1/device-types/nope", svc.AdminToken, tc.body)
+		t.Run(tc.name, func(t *testing.T) {
+			status, raw := svc.Do(t, tc.method, tc.path, svc.AdminToken, tc.body)
 			if status != http.StatusNotFound {
 				t.Fatalf("status %d, want 404: %s", status, raw)
 			}
@@ -250,4 +255,111 @@ func TestDeletedDeviceTypeIsGoneAndItsNameFree(t *testing.T) {
 	}
 
 	mustCreateDeviceType(t, svc, demoA())
+}
+
+// showDeviceType answers GET /device-types/name with the admin token, and
+// fails the test unless it is 200.
+func showDeviceType(t *testing.T, svc *fleetdtest.Service, name string) deviceType {
+	t.Helper()
+	status, raw := svc.Do(t, http.MethodGet, "/api/v1/device-types/"+name, svc.AdminToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("show device type %s: status %d, want 200: %s", name, status, raw)
+	}
+	var dt deviceType
+	fleetdtest.Decode(t, raw, &dt)
+	return dt
+}
+
+// setDefaultRelease sends PATCH /device-types/name with body and the admin
+// token, and returns the status and the answer.
+func setDefaultRelease(t *testing.T, svc *fleetdtest.Service, name string, body any) (int, []byte) {
+	t.Helper()
+	return svc.Do(t, http.MethodPatch, "/api/v1/device-types/"+name, svc.AdminToken, body)
+}
+
+func TestDefaultReleaseIsSetAndCleared(t *testing.T) {
+	svc := fleetdtest.Start(t)
+	created := mustCreateDeviceType(t, svc, demoA())
+	mustCreateRelease(t, svc, releaseOf("r1", "demo-a"))
+
+	status, raw := setDefaultRelease(t, svc, "demo-a", map[string]any{"default_release": "r1"})
+	if status != http.StatusOK {
+		t.Fatalf("set: status %d, want 200: %s", status, raw)
+	}
+	var answered deviceType
+	fleetdtest.Decode(t, raw, &answered)
+	if answered.DefaultRelease == nil || *answered.DefaultRelease != "r1" {
+		t.Errorf("set answered default_release %v, want r1", answered.DefaultRelease)
+	}
+	shown := showDeviceType(t, svc, "demo-a")
+	if shown.DefaultRelease == nil || *shown.DefaultRelease != "r1" {
+		t.Errorf("show after set: default_release %v, want r1", shown.DefaultRelease)
+	}
+	r1 := "r1"
+	want := created
+	want.DefaultRelease = &r1
+	if !reflect.DeepEqual(shown, want) || !reflect.DeepEqual(answered, want) {
+		t.Errorf("set answered %+v and show %+v, want %+v", answered, shown, want)
+	}
+
+	status, raw = setDefaultRelease(t, svc, "demo-a", map[string]any{"default_release": nil})
+	if status != http.StatusOK {
+		t.Fatalf("clear: status %d, want 200: %s", status, raw)
+	}
+	var cleared map[string]any
+	fleetdtest.Decode(t, raw, &cleared)
+	if dr, ok := cleared["default_release"]; !ok || dr != nil {
+		t.Errorf("clear answered default_release = %v (present %v), want null", dr, ok)
+	}
+	if shown := showDeviceType(t, svc, "demo-a"); !reflect.DeepEqual(shown, created) {
+		t.Errorf("show after clear: %+v, want %+v", shown, created)
+	}
+}
+
+func TestRefusedDefaultReleaseLeavesTheDeviceTypeAsItIs(t *testing.T) {
+	svc := fleetdtest.Start(t)
+	mustCreateDeviceType(t, svc, demoA())
+	demoB := demoA()
+	demoB["name"] = "demo-b"
+	mustCreateDeviceType(t, svc, demoB)
+	mustCreateRelease(t, svc, releaseOf("r1", "demo-a"))
+	mustCreateRelease(t, svc, releaseOf("rb", "demo-b"))
+	if status, raw := setDefaultRelease(t, svc, "demo-a", map[string]any{"default_release": "r1"}); status != http.StatusOK {
+		t.Fatalf("set r1: status %d, want 200: %s", status, raw)
+	}
+	before := showDeviceType(t, svc, "demo-a")
+
+	tests := []struct {
+		name      string
+		body      any
+		status    int
+		errorType string
+		names     string
+	}{
+		{"a release no release has", map[string]any{"default_release": "nope"}, http.StatusNotFound, "unknown-release", "nope"},
+		{"a release of another device type", map[string]any{"default_release": "rb"}, http.StatusConflict, "type-mismatch", "rb"},
+		{"another field", map[string]any{"architecture": "x86_64"}, http.StatusBadRequest, "invalid-request", "architecture"},
+		{"another field beside the default", map[string]any{"default_release": nil, "os_image_repository": "quay.io/x/os"}, http.StatusBadRequest, "invalid-request", "os_image_repository"},
+		{"no field", map[string]any{}, http.StatusBadRequest, "invalid-request", "default_release"},
+		{"a default that is not a name", map[string]any{"default_release": 7}, http.StatusBadRequest, "invalid-request", "default_release"},
+		{"not JSON", []byte(`{"default_release":`), http.StatusBadRequest, "invalid-request", "body"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			status, raw := setDefaultRelease(t, svc, "demo-a", tc.body)
+			if status != tc.status {
+				t.Fatalf("status %d, want %d: %s", status, tc.status, raw)
+			}
+			e := fleetdtest.DecodeError(t, raw)
+			if e.Error.ErrorType != tc.errorType {
+				t.Errorf("error_type %q, want %s", e.Error.ErrorType, tc.errorType)
+			}
+			if !strings.Contains(e.Error.Message, tc.names) {
+				t.Errorf("message %q does not name %s", e.Error.Message, tc.names)
+			}
+			if after := showDeviceType(t, svc, "demo-a"); !reflect.DeepEqual(after, before) {
+				t.Errorf("show after the refusal: %+v, want %+v", after, before)
+			}
+		})
+	}
 }

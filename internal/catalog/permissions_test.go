@@ -24,6 +24,7 @@ func TestChangesAreRefusedAsUnavailableWhileTheDatabaseCannotBeWritten(t *testin
 	svc := fleetdtest.Start(t)
 	mustCreateDeviceType(t, svc, demoA())
 	refuseWrites(t, svc, "device_types")
+	refuseWrites(t, svc, "releases")
 
 	demoB := demoA()
 	demoB["name"] = "demo-b"
@@ -35,6 +36,7 @@ func TestChangesAreRefusedAsUnavailableWhileTheDatabaseCannotBeWritten(t *testin
 	}{
 		{"create a device type", http.MethodPost, "/api/v1/device-types", demoB},
 		{"delete a device type", http.MethodDelete, "/api/v1/device-types/demo-a", nil},
+		{"create a release", http.MethodPost, "/api/v1/releases", releaseOf("r1", "demo-a")},
 	}
 	for _, tc := range changes {
 		t.Run(tc.name, func(t *testing.T) {
