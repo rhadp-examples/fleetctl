@@ -273,7 +273,7 @@ func TestRootHelpJSONListsApikitCommandsAndOwnWithoutOrgs(t *testing.T) {
 			top[words[1]] = true
 		}
 	}
-	for _, want := range []string{"login", "user", "keys", "tokens", "admin", "version", "ca", "audit", "device-type", "release"} {
+	for _, want := range []string{"login", "user", "keys", "tokens", "admin", "version", "ca", "audit", "device-type", "release", "fleet", "device"} {
 		if !top[want] {
 			t.Errorf("command %q missing; commands: %v", want, keys(top))
 		}
@@ -298,6 +298,8 @@ func TestGroupHelpJSONListsTheGroupsCommands(t *testing.T) {
 	groups := map[string][]string{
 		"device-type": {"create", "list", "show", "set", "delete"},
 		"release":     {"create", "list", "show", "delete"},
+		"fleet":       {"create", "list", "show", "set", "delete"},
+		"device":      {"list", "show", "label", "override set", "override clear", "delete"},
 	}
 	for group, commands := range groups {
 		t.Run(group, func(t *testing.T) {

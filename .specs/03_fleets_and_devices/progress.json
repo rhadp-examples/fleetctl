@@ -3,7 +3,7 @@
   "spec_id": "03",
   "spec_name": "fleets_and_devices",
   "schema_version": 3,
-  "updated_at": "2026-12-11T11:42:18Z",
+  "updated_at": "2026-12-11T11:48:56Z",
   "tasks": [
     {
       "id": 1,
@@ -23,7 +23,7 @@
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done"
     },
     {
       "id": 6,
