@@ -446,6 +446,386 @@ paths:
           $ref: "#/components/responses/InUse"
         "503":
           $ref: "#/components/responses/Unavailable"
+  /api/v1/fleets:
+    get:
+      summary: Fleets, in the order of their names
+      description: Needs fleets:read. fleetctl fleet list.
+      operationId: fleet.list
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of fleets.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Page"
+                  - properties:
+                      items:
+                        items:
+                          $ref: "#/components/schemas/Fleet"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      summary: Create a fleet
+      description: >-
+        Needs fleets:write. fleetctl fleet create. The devices of the fleet's
+        device type that match its selector become its members, and their
+        desired state is worked out before the answer. Audit action
+        fleet.create.
+      operationId: fleet.create
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, device_type]
+              properties:
+                name: {$ref: "#/components/schemas/Name"}
+                device_type: {$ref: "#/components/schemas/Name"}
+                selector: {$ref: "#/components/schemas/Pairs"}
+                release:
+                  description: A release of the fleet's device type, or null (left out) for none.
+                  oneOf:
+                    - $ref: "#/components/schemas/Name"
+                    - type: "null"
+                update_mode: {$ref: "#/components/schemas/UpdateMode"}
+                config_values: {$ref: "#/components/schemas/Pairs"}
+      responses:
+        "201":
+          description: The fleet; update_mode automatic and selector and config_values {} when left out.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Fleet"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: >-
+            No device type has the name device_type gives (error_type
+            unknown-device-type), or no release has the name release gives
+            (error_type unknown-release).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: >-
+            The name is taken (error_type already-exists), or the release is of
+            another device type (error_type type-mismatch).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/fleets/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: {$ref: "#/components/schemas/Name"}
+    get:
+      summary: Show a fleet
+      description: Needs fleets:read. fleetctl fleet show.
+      operationId: fleet.show
+      responses:
+        "200":
+          description: The fleet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Fleet"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownFleet"
+    patch:
+      summary: Change a fleet's release, selector, update mode or config values
+      description: >-
+        Needs fleets:write. fleetctl fleet set. Replaces exactly the parts the
+        body carries; selector and config_values replace the whole map. name
+        and device_type cannot be changed (400). The desired state of every
+        device the change can affect is worked out before the answer, whose
+        change is the change's number. Audit action fleet.set.
+      operationId: fleet.set
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                release:
+                  description: A release of the fleet's device type, or null to clear it.
+                  oneOf:
+                    - $ref: "#/components/schemas/Name"
+                    - type: "null"
+                selector: {$ref: "#/components/schemas/Pairs"}
+                update_mode: {$ref: "#/components/schemas/UpdateMode"}
+                config_values: {$ref: "#/components/schemas/Pairs"}
+      responses:
+        "200":
+          description: The fleet, with the change's number in change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Fleet"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: >-
+            No fleet has the name (error_type unknown-fleet), or no release has
+            the name release gives (error_type unknown-release).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: The release is of another device type (error_type type-mismatch).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    delete:
+      summary: Delete a fleet
+      description: >-
+        Needs fleets:write. fleetctl fleet delete --confirm. Its members are
+        left in no fleet and take their release from their override or their
+        type's default. Audit action fleet.delete.
+      operationId: fleet.delete
+      responses:
+        "204":
+          description: Deleted.
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownFleet"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/devices:
+    get:
+      summary: Devices, in the order of their DIDs
+      description: >-
+        Needs devices:read. fleetctl device list. The filters given combine
+        with AND. No request adds a device; an approved enrollment does.
+      operationId: device.list
+      parameters:
+        - name: fleet
+          in: query
+          description: Only the members of this fleet; an empty page for one that does not exist.
+          schema: {type: string}
+        - name: type
+          in: query
+          description: Only devices of this device type.
+          schema: {type: string}
+        - name: label
+          in: query
+          description: Only devices with this label, key=value; repeatable.
+          style: form
+          explode: true
+          schema:
+            type: array
+            items: {type: string, pattern: "^[^=]+=.+$"}
+        - name: state
+          in: query
+          description: Only devices in this state.
+          schema: {$ref: "#/components/schemas/DeviceState"}
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of devices.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Page"
+                  - properties:
+                      items:
+                        items:
+                          $ref: "#/components/schemas/Device"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /api/v1/devices/{did}:
+    parameters:
+      - $ref: "#/components/parameters/DID"
+    get:
+      summary: Show a device with its fleet, conditions and desired state
+      description: Needs devices:read. fleetctl device show.
+      operationId: device.show
+      responses:
+        "200":
+          description: The device.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Device"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownDevice"
+    delete:
+      summary: Delete a device
+      description: Needs devices:write. fleetctl device delete --confirm. Audit action device.delete.
+      operationId: device.delete
+      responses:
+        "204":
+          description: Deleted.
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownDevice"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/devices/{did}/labels:
+    parameters:
+      - $ref: "#/components/parameters/DID"
+    patch:
+      summary: Set and remove labels of a device
+      description: >-
+        Needs devices:write. fleetctl device label. Each key with a string sets
+        the label, each with null removes it, the others stay; one invalid key
+        or value refuses the whole body. Audit action device.label.
+      operationId: device.label
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              propertyNames: {minLength: 1, maxLength: 63}
+              additionalProperties:
+                oneOf:
+                  - {type: string, minLength: 1, maxLength: 63}
+                  - type: "null"
+      responses:
+        "200":
+          description: The device, with the change's number in change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Device"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownDevice"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/devices/{did}/override:
+    parameters:
+      - $ref: "#/components/parameters/DID"
+    put:
+      summary: Replace a device's override
+      description: >-
+        Needs devices:write. fleetctl device override set. The override is
+        replaced, not merged; a part left out or null is not set. Audit action
+        device.override-set.
+      operationId: device.override-set
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                release:
+                  description: A release of the device's type.
+                  oneOf:
+                    - $ref: "#/components/schemas/Name"
+                    - type: "null"
+                update_mode:
+                  oneOf:
+                    - $ref: "#/components/schemas/UpdateMode"
+                    - type: "null"
+      responses:
+        "200":
+          description: The device, with the change's number in change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Device"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: >-
+            No device has the DID (error_type unknown-device), or no release
+            has the name release gives (error_type unknown-release).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: The release is of another device type (error_type type-mismatch).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    delete:
+      summary: Clear a device's override
+      description: >-
+        Needs devices:write. fleetctl device override clear. Answers 200 also
+        when the device had none. Audit action device.override-clear.
+      operationId: device.override-clear
+      responses:
+        "200":
+          description: The device, override null, with the change's number in change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Device"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownDevice"
+        "503":
+          $ref: "#/components/responses/Unavailable"
 components:
   parameters:
     Limit:
@@ -457,6 +837,12 @@ components:
       in: query
       description: The next_cursor of the previous page of the same list.
       schema: {type: string}
+    DID:
+      name: did
+      in: path
+      required: true
+      description: The device's DID; anything else is 404 unknown-device.
+      schema: {$ref: "#/components/schemas/DID"}
   securitySchemes:
     bearer:
       type: http
@@ -493,6 +879,18 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    UnknownFleet:
+      description: No fleet has the name (error_type unknown-fleet).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    UnknownDevice:
+      description: No device has the DID, or the path segment is not a DID (error_type unknown-device).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     InUse:
       description: Something refers to the object (error_type in-use); the message names up to 10 references and their number, and nothing is deleted.
       content:
@@ -522,7 +920,7 @@ components:
             message: {type: string}
             error_type:
               type: string
-              examples: [invalid-request, unauthenticated, forbidden, not-found, conflict, too-large, rate-limited, unavailable, internal, unknown-device-type, unknown-release, already-exists, not-pinned, type-mismatch, in-use]
+              examples: [invalid-request, unauthenticated, forbidden, not-found, conflict, too-large, rate-limited, unavailable, internal, unknown-device-type, unknown-release, unknown-fleet, unknown-device, already-exists, not-pinned, type-mismatch, in-use]
     AuditEntry:
       type: object
       required: [id, time, user, credential, action, resource, request_id]
@@ -593,4 +991,78 @@ components:
                     content: {type: string}
               activation: {type: string, enum: [restart, reload, none]}
               min_os_version: {type: [string, "null"]}
+        created_at: {type: string, format: date-time}
+    Pairs:
+      type: object
+      description: Keys and values of 1 to 63 characters; {} for none.
+      propertyNames: {minLength: 1, maxLength: 63}
+      additionalProperties: {type: string, minLength: 1, maxLength: 63}
+    UpdateMode:
+      type: string
+      enum: [automatic, safe]
+    DID:
+      type: string
+      pattern: "^[0-9a-f]{32}$"
+    DeviceState:
+      type: string
+      enum: [Enrolled]
+    Fleet:
+      type: object
+      required: [name, device_type, selector, release, update_mode, config_values, change, created_at]
+      properties:
+        name: {$ref: "#/components/schemas/Name"}
+        device_type: {$ref: "#/components/schemas/Name"}
+        selector: {$ref: "#/components/schemas/Pairs"}
+        release:
+          oneOf:
+            - $ref: "#/components/schemas/Name"
+            - type: "null"
+        update_mode: {$ref: "#/components/schemas/UpdateMode"}
+        config_values: {$ref: "#/components/schemas/Pairs"}
+        change: {type: integer, format: int64, description: The number of the fleet's last change}
+        created_at: {type: string, format: date-time}
+    Device:
+      type: object
+      required: [did, device_type, labels, state, fleet, override, conditions, desired, change, created_at]
+      properties:
+        did: {$ref: "#/components/schemas/DID"}
+        device_type: {$ref: "#/components/schemas/Name"}
+        labels: {$ref: "#/components/schemas/Pairs"}
+        state: {$ref: "#/components/schemas/DeviceState"}
+        fleet:
+          description: The fleet the device belongs to, or null.
+          oneOf:
+            - $ref: "#/components/schemas/Name"
+            - type: "null"
+        override:
+          description: The release and update mode set for this device alone, or null.
+          oneOf:
+            - type: object
+              required: [release, update_mode]
+              properties:
+                release: {type: [string, "null"]}
+                update_mode: {type: [string, "null"], enum: [automatic, safe, null]}
+            - type: "null"
+        conditions:
+          type: array
+          items:
+            type: object
+            required: [type, message]
+            properties:
+              type: {type: string, enum: [fleet-conflict, type-mismatch, render-error]}
+              message: {type: string}
+        desired:
+          type: object
+          description: What the device should run (docs/desired-state.md).
+          required: [release, update_mode, apps, change]
+          properties:
+            release: {type: [string, "null"]}
+            update_mode: {$ref: "#/components/schemas/UpdateMode"}
+            apps:
+              type: array
+              description: The desired release's apps with their config files filled in; [] without a release.
+              items:
+                $ref: "#/components/schemas/Release/properties/apps/items"
+            change: {type: integer, format: int64, description: The number of the change this desired state was worked out by}
+        change: {type: integer, format: int64, description: The number of the device's last change}
         created_at: {type: string, format: date-time}

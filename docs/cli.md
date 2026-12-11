@@ -21,11 +21,24 @@ way.
 | `release list [--type <device type>] [--limit <n>] [--cursor <c>]` | `GET /api/v1/releases`: a page of releases, in the order of their names, only those of the device type with `--type` |
 | `release show <name>` | `GET /api/v1/releases/<name>` |
 | `release delete <name> --confirm` | `DELETE /api/v1/releases/<name>`; prints `{}` |
+| `fleet create <file>` | `POST /api/v1/fleets` with the JSON object of the file, or of stdin for `-` |
+| `fleet list [--limit <n>] [--cursor <c>]` | `GET /api/v1/fleets`: a page of fleets, in the order of their names |
+| `fleet show <name>` | `GET /api/v1/fleets/<name>` |
+| `fleet set <name> [--release <r>\|none] [--update-mode automatic\|safe] [--selector k=v …\|--no-selector] [--value k=v …\|--no-values] [--wait <seconds>]` | `PATCH /api/v1/fleets/<name>` with the parts the flags name; with `--wait` and `--release`, waits until every member has taken the change in |
+| `fleet delete <name> --confirm` | `DELETE /api/v1/fleets/<name>`; prints `{}` |
+| `device list [--fleet <name>] [--type <device type>] [--label k=v …] [--state <state>] [--limit <n>] [--cursor <c>]` | `GET /api/v1/devices`: a page of devices, in the order of their DIDs, that match every filter given |
+| `device show <did>` | `GET /api/v1/devices/<did>`: the device with its fleet, conditions and desired state |
+| `device label <did> k=v\|k- …` | `PATCH /api/v1/devices/<did>/labels`: `k=v` sets a label, `k-` removes it (sent as null) |
+| `device override set <did> [--release <r>] [--update-mode automatic\|safe]` | `PUT /api/v1/devices/<did>/override` with the parts given, which replace the override |
+| `device override clear <did>` | `DELETE /api/v1/devices/<did>/override` |
+| `device delete <did> --confirm` | `DELETE /api/v1/devices/<did>`; prints `{}` |
 
 There is no `orgs` command: organizations are unused. The device-type and
 release commands are described in [Device types and
-releases](#device-types-and-releases); the endpoints they call, in
-[api.md](api.md#device-types-and-releases).
+releases](#device-types-and-releases), the fleet and device commands in
+[Fleets and devices](#fleets-and-devices); the endpoints they call, in
+[api.md](api.md#device-types-and-releases) and
+[api.md](api.md#fleets-and-devices).
 
 ### Settings
 
@@ -51,7 +64,7 @@ prints the command's arguments, flags and subcommands as one JSON object;
 
 The error envelope is `{"error": {"code": N, "message": "…", "error_type":
 "…"}}`. For the fleet service's own commands (`ca show`, `audit list`,
-`device-type …`, `release …`) it carries the fleet service's
+`device-type …`, `release …`, `fleet …`, `device …`) it carries the fleet service's
 `error_type` (see [api.md](api.md#errors)); an error answer without one gets
 the one its status maps to there, and a success answer that is not JSON is
 `internal` with the answer's status as `code` (exit 1). A failure on the
@@ -66,6 +79,10 @@ client side carries one of these:
 | `confirm-required` | a `delete` without `--confirm` (`deleting release "r1" needs --confirm; nothing was deleted`); nothing was sent | 2 |
 
 Each request of the fleet service's own commands gives up after 30 s.
+`fleet set --wait <seconds>` that runs out before every member has taken the
+change in prints the envelope `{"error": {"code": 1, "message": "…",
+"error_type": "timeout"}, "devices": [ … ]}` and exits 1 (see [Fleets and
+devices](#fleets-and-devices)).
 
 apikit's own commands are unchanged ([ADR 02](adr/02-type-client-mistakes-before-a-command-runs.md)):
 a mistake found before they run is `usage` as above, but an error they meet
@@ -116,6 +133,71 @@ new release and make it the default. A refusal of the fleet service is
 printed as it came, with exit code 1: `unknown-device-type`,
 `unknown-release`, `already-exists`, `not-pinned`, `type-mismatch`,
 `in-use`, `invalid-request` (see [api.md](api.md#device-types-and-releases)).
+
+### Fleets and devices
+
+A fleet is created from a JSON file (`-` reads stdin) and changed with
+flags:
+
+```json
+{"name": "f1", "device_type": "demo-a", "selector": {"region": "eu"}, "config_values": {"interval": "5"}}
+```
+
+```
+fleetctl fleet create f1.json
+fleetctl fleet set f1 --release r1 --wait 60
+fleetctl device list --fleet f1 --label site=north --state Enrolled
+fleetctl device label 0123456789abcdef0123456789abcdef site=north role-
+fleetctl device override set 0123456789abcdef0123456789abcdef --release r2
+fleetctl device show 0123456789abcdef0123456789abcdef
+fleetctl device override clear 0123456789abcdef0123456789abcdef
+```
+
+`fleet set <name>` sends only the parts its flags name, each replacing that
+part alone:
+
+| Flag | Sends |
+|---|---|
+| `--release <r>`, `--release none` | `release`: the name, or null to clear it |
+| `--update-mode automatic\|safe` | `update_mode` |
+| `--selector k=v` (repeatable) | `selector`: the pairs given are the whole new selector |
+| `--no-selector` | `selector: {}`: every device of the fleet's type matches |
+| `--value k=v` (repeatable) | `config_values`: the pairs given are all the new values |
+| `--no-values` | `config_values: {}` |
+
+No flag that changes something, `--selector` with `--no-selector`, `--value`
+with `--no-values`, or a pair that is not `k=v` is `usage` (exit 2), and
+nothing is sent. `device label` takes `k=v` to set a label and `k-` to remove
+it; any other argument is `usage`. `device override set` needs `--release`,
+`--update-mode` or both, else `usage`. Each delete needs `--confirm`.
+
+**Waiting.** `fleet set` returns as soon as the fleet service has answered.
+With `--wait <seconds>` (a whole number from 1 to 3600, else `usage` naming
+`--wait`, and nothing sent) and `--release`, it reads the change's number
+from the answer and lists the fleet's devices (`GET
+/api/v1/devices?fleet=<name>`, every page) once a second until each shows a
+desired state worked out under that number or a later one ([Change
+numbers](desired-state.md#change-numbers)), then prints:
+
+```json
+{"fleet": { … }, "devices": [{"did": "…", "state": "Enrolled", "desired_release": "r1", "done": true}]}
+```
+
+A fleet without members returns at once with `"devices": []`. With `--wait`
+and flags that do not change the release, `fleet set` sends its one request
+and prints the fleet. The time starts when the change is answered, and every
+request of the wait ends when it runs out. When it runs out first,
+`fleet set` prints the devices of its last complete pass beside the
+error and exits 1; the change itself stays accepted:
+
+```json
+{"error": {"code": 1, "message": "1 of 2 members of fleet \"f1\", as last listed, had taken change 9 in when 60 s ran out; the change stays accepted", "error_type": "timeout"},
+ "devices": [{"did": "…", "state": "Enrolled", "desired_release": "r0", "done": false}, …]}
+```
+
+A device in `fleet-conflict` is no member and is not waited for; a member
+with a `render-error` keeps its earlier change number, so a wait for it runs
+out.
 
 ## fleetd
 

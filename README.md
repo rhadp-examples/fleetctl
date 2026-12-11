@@ -7,8 +7,9 @@ The repository builds two programs, both in Go (module
 v0.5.0:
 
 - `fleetd`, the fleet service: apikit's REST API under `/api/v1` with the
-  fleet's permissions, the CA endpoint and the audit log, plus the commands
-  that run it locally behind a TLS proxy.
+  fleet's permissions, the CA endpoint, the audit log, device types and
+  releases, and fleets and devices with each device's desired state, plus
+  the commands that run it locally behind a TLS proxy.
 - `fleetctl`, the CLI people and AI agents drive the fleet service with. It
   prints JSON only on stdout and never prompts.
 
@@ -63,4 +64,6 @@ put `endpoint_url`, `api_key` and `ca_file` in `~/.fleetctl/config.toml`.
 - [docs/api.md](docs/api.md): the REST API, its errors, permissions and the
   audit log; [api/openapi.yaml](api/openapi.yaml) describes the fleet
   service's own endpoints.
+- [docs/desired-state.md](docs/desired-state.md): fleet membership and how
+  each device's desired state is worked out.
 - [docs/adr/](docs/adr/): the decisions the code alone does not show.
