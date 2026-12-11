@@ -3,11 +3,195 @@
   "spec_id": "07",
   "spec_name": "device_components",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-11T16:56:47Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "./test/check:TestCheckRunsTheGoChecksThenTheRustChecks",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "tests": [
+            {
+              "test": "./test/check:TestRustChecksFailOnADefectAndPassWithoutIt",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "./test/check:TestBuildBuildsTheGoProgramsAndTheRustWorkspace",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "cargo:ticker:run:logs_its_line_at_start_and_once_per_interval",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "cargo:ticker:run:answers_its_health_check_while_it_runs",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "tests": [
+            {
+              "test": "cargo:ticker:run:health_reports_a_workload_that_does_not_answer",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "tests": [
+            {
+              "test": "cargo:ticker:bin:config::tests::names_only_a_message_and_gets_the_defaults",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.5",
+          "tests": [
+            {
+              "test": "cargo:ticker:run:refuses_a_config_it_cannot_use",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            },
+            {
+              "test": "cargo:ticker:bin:config::tests::refuses_what_it_cannot_use_and_names_the_key",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            },
+            {
+              "test": "cargo:ticker:bin:config::tests::accepts_the_shortest_and_the_longest_interval",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.6",
+          "tests": [
+            {
+              "test": "cargo:ticker:run:refuses_to_start_when_the_health_address_is_taken",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.7",
+          "tests": [
+            {
+              "test": "cargo:ticker:run:ends_on_a_signal",
+              "failed": {
+                "at": "2026-12-11T16:55:08Z",
+                "tree": "1cbae7f4eded477ccea39120773850c785c3c796"
+              },
+              "passed": {
+                "at": "2026-12-11T16:56:37Z",
+                "tree": "5ab1a872a5b4ac0c45ff223978bc6be81661ce62"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,
