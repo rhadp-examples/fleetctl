@@ -1153,7 +1153,10 @@ paths:
       security: []
       responses:
         "200":
-          description: The request's state; with the reason when Rejected, and the certificate and the CA certificates when Approved.
+          description: >-
+            The request's state; with the reason when Rejected, and the
+            certificate, the CA certificates and, when the fleet service has
+            one, the MQTT broker's address when Approved.
           content:
             application/json:
               schema:
@@ -1165,6 +1168,12 @@ paths:
                   reason: {type: string}
                   certificate: {type: string, description: PEM}
                   ca_certificates: {type: string, description: PEM, every certificate of FLEETD_CA_CERT_FILE}
+                  broker_url:
+                    type: string
+                    description: >-
+                      Where the device connects to the MQTT broker, the value
+                      of FLEETD_BROKER_PUBLIC_URL; left out when it is not set.
+                    examples: ["tls://broker.example:8883"]
         "401":
           description: >-
             Not signed in time by the key of an enrollment request for this

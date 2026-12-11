@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/txsvc/fleetctl/internal/bootstrap"
+	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/kube"
 	"github.com/txsvc/fleetctl/internal/kube/kubetest"
 	"github.com/txsvc/fleetctl/internal/pki"
@@ -563,5 +564,105 @@ func TestBrokerCommandServesWithItsCertificateUntilSIGTERMAndExitsZero(t *testin
 		if err := json.Unmarshal([]byte(line), &object); err != nil {
 			t.Errorf("stderr line %q is not one JSON object: %v", line, err)
 		}
+	}
+}
+
+// The settings of the fleet service's connection to the broker.
+const (
+	brokerURLSetting        = "FLEETD_BROKER_URL"
+	brokerClientCertSetting = "FLEETD_BROKER_CLIENT_CERT_FILE"
+	brokerClientKeySetting  = "FLEETD_BROKER_CLIENT_KEY_FILE"
+)
+
+// serveRun is a run of `fleetd serve` in a goroutine of the test.
+type serveRun struct {
+	stderr *lockedBuffer
+	exit   chan int
+}
+
+func startServeCommand(args ...string) *serveRun {
+	r := &serveRun{stderr: &lockedBuffer{}, exit: make(chan int, 1)}
+	go func() { r.exit <- run(append([]string{"serve"}, args...), io.Discard, r.stderr) }()
+	return r
+}
+
+func TestServeRefusesToStartWithABrokerAndAClientCertificateItCannotRead(t *testing.T) {
+	unset := func(*testing.T) string { return "" }
+	empty := func(t *testing.T) string {
+		file := filepath.Join(t.TempDir(), "empty")
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	missing := func(t *testing.T) string { return filepath.Join(t.TempDir(), "no-such-file") }
+
+	for _, tc := range []struct {
+		name    string
+		setting string
+		// value is what the setting names in place of the file it needs.
+		value func(*testing.T) string
+	}{
+		{"without the certificate file", brokerClientCertSetting, unset},
+		{"an empty certificate file", brokerClientCertSetting, empty},
+		{"a certificate file that is not there", brokerClientCertSetting, missing},
+		{"without the key file", brokerClientKeySetting, unset},
+		{"an empty key file", brokerClientKeySetting, empty},
+		{"a key file that is not there", brokerClientKeySetting, missing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A database after its first start, a CA and a client certificate
+			// under it: with them the fleet service would serve, whether the
+			// broker is there or not.
+			dir := t.TempDir()
+			t.Setenv("XDG_CONFIG_HOME", dir)
+			t.Setenv("FLEETD_DB", "")
+			t.Setenv("FLEETD_ADDR", "")
+			db := filepath.Join(dir, "fleetd.db")
+			if _, err := fleetd.Bootstrap(fleetd.Options{DBPath: db, AdminEmail: "admin@example.invalid"}); err != nil {
+				t.Fatalf("first start: %v", err)
+			}
+			ca, brokerAddr := brokerSettings(t)
+			client, err := pki.NewClientCert(ca, time.Now(), "fleet-service")
+			if err != nil {
+				t.Fatalf("NewClientCert: %v", err)
+			}
+			certFile, keyFile := filepath.Join(dir, "fleet-service.crt"), filepath.Join(dir, "fleet-service.key")
+			if err := client.Write(certFile, keyFile); err != nil {
+				t.Fatalf("write the client certificate: %v", err)
+			}
+			t.Setenv(brokerURLSetting, "tls://"+brokerAddr)
+			t.Setenv(brokerClientCertSetting, certFile)
+			t.Setenv(brokerClientKeySetting, keyFile)
+			t.Setenv(tc.setting, tc.value(t))
+
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("find a free port: %v", err)
+			}
+			addr := ln.Addr().String()
+			ln.Close()
+
+			r := startServeCommand("--addr", addr, "--db", db)
+			var exit int
+			select {
+			case exit = <-r.exit:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("fleetd serve is still running after 5s; listening on %s: %v; stderr: %s", addr, listensOn(addr), r.stderr)
+			}
+			stderr := r.stderr.String()
+			if exit != 1 {
+				t.Errorf("exit code = %d, want 1; stderr: %s", exit, stderr)
+			}
+			if !strings.HasPrefix(stderr, "fleetd serve: ") || !strings.Contains(stderr, tc.setting) {
+				t.Errorf("stderr %q does not name the command and %s", stderr, tc.setting)
+			}
+			if strings.Count(stderr, "\n") != 1 || !strings.HasSuffix(stderr, "\n") {
+				t.Errorf("stderr %q is not one line", stderr)
+			}
+			if listensOn(addr) {
+				t.Errorf("something listens on %s", addr)
+			}
+		})
 	}
 }

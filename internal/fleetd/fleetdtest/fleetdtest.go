@@ -4,6 +4,9 @@
 //
 // A test that starts the fleet service sets XDG_CONFIG_HOME, where apikit's
 // first start writes the admin token, so it cannot run in parallel.
+//
+// NewBroker and StartBroker give a test the MQTT broker beside the fleet
+// service, both under one CA, and CaptureLog what the fleet service logs.
 package fleetdtest
 
 import (
@@ -12,12 +15,15 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -26,6 +32,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
+
+	"github.com/txsvc/fleetctl/internal/broker"
 	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/pki"
@@ -86,6 +95,14 @@ type Config struct {
 	// Commands are the names of fleetctl's commands every MCP tool needs one
 	// of; fleetctl's own when nil.
 	Commands []string
+	// Broker is the broker the fleet service connects to, running or not,
+	// with the client certificate the broker made for it; none when nil. The
+	// fleet service then tells approved devices the broker's URL, unless
+	// FLEETD_BROKER_PUBLIC_URL names another.
+	Broker *Broker
+	// BrokerRetryCap is the longest the fleet service waits between two
+	// attempts to connect to the broker; 60 s when 0.
+	BrokerRetryCap time.Duration
 }
 
 // StartWith starts the fleet service as cfg says on a free loopback port: on
@@ -108,10 +125,18 @@ func StartWith(t testing.TB, cfg Config) *Service {
 			t.Fatalf("first start: %v", err)
 		}
 	}
-	srv, err := fleetd.New(fleetd.Options{
+	opts := fleetd.Options{
 		DBPath: dbPath, Addr: "127.0.0.1:0", Now: cfg.Now, Signer: cfg.Signer, SignTimeout: cfg.SignTimeout,
-		Extensions: cfg.Extensions, Commands: cfg.Commands,
-	})
+		Extensions: cfg.Extensions, Commands: cfg.Commands, BrokerRetryCap: cfg.BrokerRetryCap,
+	}
+	if b := cfg.Broker; b != nil {
+		opts.BrokerURL = b.URL
+		opts.BrokerClientCertFile, opts.BrokerClientKeyFile = b.ClientCertFile, b.ClientKeyFile
+		if os.Getenv(enrollment.BrokerPublicURLEnv) == "" {
+			t.Setenv(enrollment.BrokerPublicURLEnv, b.URL)
+		}
+	}
+	srv, err := fleetd.New(opts)
 	if err != nil {
 		t.Fatalf("fleetd.New: %v", err)
 	}
@@ -311,4 +336,242 @@ func (s *Service) RequestEnrollmentWith(t testing.TB, token, did, deviceType str
 	if status != http.StatusAccepted {
 		t.Fatalf("enrollment request of %s: status %d, want 202: %s", did, status, raw)
 	}
+}
+
+// Broker is an MQTT broker of internal/broker for one test, on a port of
+// 127.0.0.1 it keeps when it is stopped and started again, with the CA that
+// everything of the test is under: the broker's server certificate, the
+// fleet service's client certificate, and the certificates of the devices the
+// fleet service approves.
+type Broker struct {
+	// CA is the CA's certificate and key; CAFile and CAKeyFile hold them as
+	// PEM. FLEETD_CA_CERT_FILE and FLEETD_CA_KEY_FILE name them for the rest
+	// of the test.
+	CA        *pki.KeyPair
+	CAFile    string
+	CAKeyFile string
+	// Addr is where the broker listens while it runs, 127.0.0.1:<port>, and
+	// URL the same as tls://127.0.0.1:<port>.
+	Addr string
+	URL  string
+	// Log is what the broker logged, over every start.
+	Log *Log
+	// ClientCertFile and ClientKeyFile hold the fleet service's client
+	// certificate, common name fleet-service, and its key as PEM.
+	ClientCertFile string
+	ClientKeyFile  string
+
+	certFile, keyFile string
+
+	mu      sync.Mutex
+	running *broker.Broker
+}
+
+// NewBroker makes the CA, the broker's server certificate for 127.0.0.1 and
+// the fleet service's client certificate in a temporary directory, picks a
+// free port, and sets FLEETD_CA_CERT_FILE and FLEETD_CA_KEY_FILE to the CA
+// for the rest of the test, whatever they named before, so that the fleet
+// service signs device certificates the broker admits. The broker does not
+// run until Start.
+func NewBroker(t testing.TB) *Broker {
+	t.Helper()
+	now := time.Now()
+	ca, err := pki.NewCA(now)
+	if err != nil {
+		t.Fatalf("make CA: %v", err)
+	}
+	server, err := pki.NewServerCert(ca, now, []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatalf("make the broker's server certificate: %v", err)
+	}
+	client, err := pki.NewClientCert(ca, now, broker.FleetService)
+	if err != nil {
+		t.Fatalf("make the fleet service's client certificate: %v", err)
+	}
+	dir := t.TempDir()
+	b := &Broker{
+		CA: ca, CAFile: filepath.Join(dir, "ca.crt"), CAKeyFile: filepath.Join(dir, "ca.key"),
+		Log:            &Log{},
+		ClientCertFile: filepath.Join(dir, "fleet-service.crt"), ClientKeyFile: filepath.Join(dir, "fleet-service.key"),
+		certFile: filepath.Join(dir, "broker.crt"), keyFile: filepath.Join(dir, "broker.key"),
+	}
+	for _, f := range []struct {
+		pair      *pki.KeyPair
+		cert, key string
+	}{
+		{ca, b.CAFile, b.CAKeyFile},
+		{server, b.certFile, b.keyFile},
+		{client, b.ClientCertFile, b.ClientKeyFile},
+	} {
+		if err := f.pair.Write(f.cert, f.key); err != nil {
+			t.Fatalf("write %s: %v", f.cert, err)
+		}
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("find a free port for the broker: %v", err)
+	}
+	b.Addr = ln.Addr().String()
+	b.URL = "tls://" + b.Addr
+	ln.Close()
+
+	t.Setenv(enrollment.CACertFileEnv, b.CAFile)
+	t.Setenv(enrollment.CAKeyFileEnv, b.CAKeyFile)
+	t.Cleanup(func() { b.Stop(t) })
+	return b
+}
+
+// StartBroker is NewBroker with the broker started.
+func StartBroker(t testing.TB) *Broker {
+	t.Helper()
+	b := NewBroker(t)
+	b.Start(t)
+	return b
+}
+
+// Start starts the broker on Addr; it must not be running. A broker that is
+// started again knows no device list until the fleet service publishes one.
+// The broker is stopped when the test ends, unless the test stopped it before.
+func (b *Broker) Start(t testing.TB) {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.running != nil {
+		t.Fatalf("the broker on %s is running already", b.Addr)
+	}
+	running, err := broker.Start(broker.Options{
+		Addr: b.Addr, CertFile: b.certFile, KeyFile: b.keyFile, CAFile: b.CAFile, Log: b.Log,
+	})
+	if err != nil {
+		t.Fatalf("start the broker on %s: %v", b.Addr, err)
+	}
+	b.running = running
+}
+
+// Stop stops the broker, closing every connection; nothing listens on Addr
+// until Start. It does nothing when the broker does not run.
+func (b *Broker) Stop(t testing.TB) {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.running == nil {
+		return
+	}
+	if err := b.running.Close(); err != nil {
+		t.Errorf("stop the broker on %s: %v", b.Addr, err)
+	}
+	b.running = nil
+}
+
+// ClientCert issues a client certificate for commonName under the CA, as a
+// test's own client of the broker needs one.
+func (b *Broker) ClientCert(t testing.TB, commonName string) *pki.KeyPair {
+	t.Helper()
+	cert, err := pki.NewClientCert(b.CA, time.Now(), commonName)
+	if err != nil {
+		t.Fatalf("make a client certificate for %s: %v", commonName, err)
+	}
+	return cert
+}
+
+// ClientTLS is the TLS configuration of a client of the broker that shows
+// cert and trusts the CA alone.
+func (b *Broker) ClientTLS(cert *pki.KeyPair) *tls.Config {
+	roots := x509.NewCertPool()
+	roots.AddCert(b.CA.Cert)
+	return &tls.Config{
+		RootCAs:      roots,
+		ServerName:   "127.0.0.1",
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{cert.Cert.Raw}, PrivateKey: cert.Key}},
+	}
+}
+
+// Log collects a log of one JSON object per line: the broker's, or the fleet
+// service's.
+type Log struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *Log) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+// String is everything logged so far.
+func (l *Log) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// Lines returns the complete lines logged so far that are JSON objects, in
+// order.
+func (l *Log) Lines() []map[string]any {
+	text := l.String()
+	var lines []map[string]any
+	for {
+		raw, rest, complete := strings.Cut(text, "\n")
+		if !complete {
+			return lines
+		}
+		text = rest
+		var line map[string]any
+		if json.Unmarshal([]byte(raw), &line) == nil && line != nil {
+			lines = append(lines, line)
+		}
+	}
+}
+
+// With returns the logged lines that hold every field of want, in order.
+func (l *Log) With(want map[string]any) []map[string]any {
+	var found []map[string]any
+	for _, line := range l.Lines() {
+		holds := true
+		for key, value := range want {
+			if line[key] != value {
+				holds = false
+			}
+		}
+		if holds {
+			found = append(found, line)
+		}
+	}
+	return found
+}
+
+// Wait returns the first logged line that holds every field of want, and
+// fails the test when there is none within limit.
+func (l *Log) Wait(t testing.TB, limit time.Duration, want map[string]any) map[string]any {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for {
+		if found := l.With(want); len(found) > 0 {
+			return found[0]
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no log line with %s within %s; the log:\n%s", fmt.Sprint(want), limit, l)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// CaptureLog collects what the fleet service logs from now to the end of the
+// test, at the level info, in place of where the log went before. The fleet
+// service logs an event such as broker-connected as a line whose "event" is
+// its name.
+func CaptureLog(t testing.TB) *Log {
+	t.Helper()
+	log := &Log{}
+	out, level := logrus.StandardLogger().Out, logrus.GetLevel()
+	logrus.SetOutput(log)
+	logrus.SetLevel(logrus.InfoLevel)
+	t.Cleanup(func() {
+		logrus.SetOutput(out)
+		logrus.SetLevel(level)
+	})
+	return log
 }

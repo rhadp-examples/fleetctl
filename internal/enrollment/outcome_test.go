@@ -142,6 +142,7 @@ func signedOutcome(t *testing.T, svc *fleetdtest.Service, key *ecdsa.PrivateKey,
 
 func TestOutcomeAnswersEachStateWithTheCertificateOnceApproved(t *testing.T) {
 	did := didOf(1)
+	t.Setenv("FLEETD_BROKER_PUBLIC_URL", "tls://broker.example:8883")
 	svc, keys := pendingWithCA(t, nil, did)
 	key := keys[did]
 
@@ -157,8 +158,13 @@ func TestOutcomeAnswersEachStateWithTheCertificateOnceApproved(t *testing.T) {
 	mustDecide(t, svc, did, "reopen", nil)
 	mustDecide(t, svc, did, "approve", nil)
 	answer := signedOutcome(t, svc, key, did)
-	if len(answer) != 4 || answer["did"] != did || answer["state"] != "Approved" {
-		t.Fatalf("approved: answered %v, want did, state Approved, certificate and ca_certificates", answer)
+	if len(answer) != 5 || answer["did"] != did || answer["state"] != "Approved" {
+		t.Fatalf("approved: answered %v, want did, state Approved, certificate, ca_certificates and broker_url", answer)
+	}
+	// The broker's address is the setting's value as it is, and only an
+	// approved device is told it: the answers above hold none.
+	if got, want := answer["broker_url"], "tls://broker.example:8883"; got != want {
+		t.Errorf("approved: broker_url %v, want %s", got, want)
 	}
 	cert, _ := answer["certificate"].(string)
 	bundle, _ := answer["ca_certificates"].(string)
@@ -167,6 +173,24 @@ func TestOutcomeAnswersEachStateWithTheCertificateOnceApproved(t *testing.T) {
 		t.Fatalf("ca_certificates holds no PEM certificate: %q", bundle)
 	}
 	verifyCertificate(t, cert, key, did, roots)
+}
+
+func TestApprovedOutcomeTellsNoBrokerWhenTheFleetServiceHasNoneAndFollowsTheSetting(t *testing.T) {
+	did := didOf(1)
+	t.Setenv("FLEETD_BROKER_PUBLIC_URL", "")
+	svc, keys := pendingWithCA(t, nil, did)
+	mustDecide(t, svc, did, "approve", nil)
+
+	answer := signedOutcome(t, svc, keys[did], did)
+	if _, told := answer["broker_url"]; told || len(answer) != 4 {
+		t.Errorf("without a broker: answered %v, want did, state, certificate and ca_certificates alone", answer)
+	}
+
+	// The setting is read for each answer, as the CA certificates are.
+	t.Setenv("FLEETD_BROKER_PUBLIC_URL", "tls://10.0.2.2:8883")
+	if got := signedOutcome(t, svc, keys[did], did)["broker_url"]; got != "tls://10.0.2.2:8883" {
+		t.Errorf("after the setting changed: broker_url %v, want tls://10.0.2.2:8883", got)
+	}
 }
 
 func TestOutcomeOfAStoredSigningRequestThatCannotBeReadIsRefusedAndLogged(t *testing.T) {

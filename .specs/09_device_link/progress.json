@@ -3,7 +3,7 @@
   "spec_id": "09",
   "spec_name": "device_link",
   "schema_version": 3,
-  "updated_at": "2026-12-11T22:54:40Z",
+  "updated_at": "2026-12-11T23:07:10Z",
   "tasks": [
     {
       "id": 1,
@@ -109,7 +109,84 @@
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "./internal/enrollment:TestOutcomeAnswersEachStateWithTheCertificateOnceApproved",
+              "failed": {
+                "at": "2026-12-11T23:01:30Z",
+                "tree": "48822db67a97019c024bd09bc6d3d0f290660872"
+              },
+              "passed": {
+                "at": "2026-12-11T23:07:03Z",
+                "tree": "1f4e7c18f0c0d921b0b4f10525e28256833ed495"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestPublishesTheDevicesItHoldsRetainedOnConnectingAndAfterEachApprovalAndDeletion",
+              "failed": {
+                "at": "2026-12-11T23:01:30Z",
+                "tree": "48822db67a97019c024bd09bc6d3d0f290660872"
+              },
+              "passed": {
+                "at": "2026-12-11T23:07:03Z",
+                "tree": "1f4e7c18f0c0d921b0b4f10525e28256833ed495"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestPublishesTheListAgainToABrokerThatWasStartedAgain",
+              "failed": {
+                "at": "2026-12-11T23:01:30Z",
+                "tree": "48822db67a97019c024bd09bc6d3d0f290660872"
+              },
+              "passed": {
+                "at": "2026-12-11T23:07:03Z",
+                "tree": "1f4e7c18f0c0d921b0b4f10525e28256833ed495"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.4",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestKeepsAnsweringWhileTheBrokerCannotBeReachedAndPublishesTheListOnceItCan",
+              "failed": {
+                "at": "2026-12-11T23:01:30Z",
+                "tree": "48822db67a97019c024bd09bc6d3d0f290660872"
+              },
+              "passed": {
+                "at": "2026-12-11T23:07:03Z",
+                "tree": "1f4e7c18f0c0d921b0b4f10525e28256833ed495"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.5",
+          "tests": [
+            {
+              "test": "./cmd/fleetd:TestServeRefusesToStartWithABrokerAndAClientCertificateItCannotRead",
+              "failed": {
+                "at": "2026-12-11T23:01:30Z",
+                "tree": "48822db67a97019c024bd09bc6d3d0f290660872"
+              },
+              "passed": {
+                "at": "2026-12-11T23:07:03Z",
+                "tree": "1f4e7c18f0c0d921b0b4f10525e28256833ed495"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,

@@ -92,6 +92,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 // serve runs the fleet service until it is stopped. On the first start, which
 // makes the admin token, it names the token's file and exits 0 without
 // serving.
+//
+// With FLEETD_BROKER_URL, tls://host:port, the fleet service connects to that
+// MQTT broker with the client certificate of FLEETD_BROKER_CLIENT_CERT_FILE
+// and FLEETD_BROKER_CLIENT_KEY_FILE, and keeps it told of the devices it
+// holds; it serves whether the broker can be reached or not. A URL that is
+// none, or a certificate or key that is not set or cannot be read, is exit 1
+// with one line naming the setting, before anything listens.
+// FLEETD_BROKER_PUBLIC_URL is the broker's address as approved devices are
+// told it.
 func serve(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)

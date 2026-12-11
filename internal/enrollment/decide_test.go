@@ -17,6 +17,7 @@ import (
 
 	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/fleets"
 	"github.com/txsvc/fleetctl/internal/pki"
 )
 
@@ -247,6 +248,39 @@ func pendingWithCA(t *testing.T, signer enrollment.Signer, dids ...string) (*fle
 		mustEnroll(t, svc, enrollBody(t, createToken(t, svc, "").Token, did, keys[did]))
 	}
 	return svc, keys
+}
+
+func TestApprovalTellsThatTheDevicesChangedOnceTheDeviceIsStored(t *testing.T) {
+	did, denied := didOf(1), didOf(2)
+	svc, _ := pendingWithCA(t, nil, did, denied)
+	// What a reader of the device store finds each time it is told.
+	var mu sync.Mutex
+	var seen [][]string
+	svc.Server.Fleets().OnDevicesChanged(func() {
+		devices, err := svc.Server.Fleets().ListDevices(context.Background(), fleets.DeviceFilter{}, "", 10)
+		if err != nil {
+			t.Errorf("list the devices: %v", err)
+		}
+		dids := []string{}
+		for _, d := range devices {
+			dids = append(dids, d.DID)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		seen = append(seen, dids)
+	})
+
+	mustDecide(t, svc, denied, "deny", map[string]any{"reason": "unknown serial"})
+	mustDecide(t, svc, did, "approve", nil)
+	if status, raw := decide(t, svc, did, "approve", nil); status != http.StatusConflict {
+		t.Fatalf("approve again: status %d, want 409: %s", status, raw)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if want := [][]string{{did}}; !reflect.DeepEqual(seen, want) {
+		t.Errorf("told of the devices %v, want once, with the approved device stored: %v", seen, want)
+	}
 }
 
 func TestApprovalAddsTheDeviceWithItsLabelsAndACertificateUnderTheCA(t *testing.T) {
