@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eclipse/paho.golang/paho"
 	"github.com/txsvc/apikit"
 
+	"github.com/txsvc/fleetctl/internal/broker"
 	"github.com/txsvc/fleetctl/internal/catalog"
 	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
@@ -912,4 +914,89 @@ func TestGrantsRevokesAndListsEntitlements(t *testing.T) {
 			}
 		}
 	})
+}
+
+// askFeature has the client ask the fleet service for the feature as the
+// device did, as the device's QM agent does when the feature's signal turns
+// on, and returns the status and the payload of the response; the status is
+// "" for a response that did not fail. The client is subscribed to
+// fleet/<did>.
+func askFeature(t *testing.T, client *fleetdtest.Client, did, feature string) (status, payload string) {
+	t.Helper()
+	request, id := fleetdtest.FeatureRequest(did, feature)
+	return featureAnswer(t, answerTo(t, client, did, request, id, "//fleet/1/1/2"))
+}
+
+// featureAnswer reads the status and the payload of the response p to a
+// feature request, which is JSON when it has one.
+func featureAnswer(t *testing.T, p *paho.Publish) (status, payload string) {
+	t.Helper()
+	if len(p.Payload) > 0 && p.Properties.ContentType != "3" {
+		t.Errorf("the response's content type is %q, want 3, JSON", p.Properties.ContentType)
+	}
+	if status = fleetdtest.UserProperty(p, "8"); status == "0" {
+		status = ""
+	}
+	return status, string(p.Payload)
+}
+
+func TestAnswersAFeatureRequestGrantedForAFeatureOfTheDevicesDesiredStateAndElseNotEntitled(t *testing.T) {
+	t.Parallel()
+	b, svc, device := startWithDevice(t, fleetdtest.Config{NoNudges: true})
+	ctx := context.Background()
+	createReleaseWithFeatures(t, svc, "r1")
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{
+		"name": "all", "device_type": "demo-a", "release": "r1", "config_values": map[string]string{"level": "3"},
+	}, http.StatusCreated)
+	device.Subscribe(t, "fleet/"+firstApproved)
+	feats := svc.Server.Features()
+	const granted, refused = `{"state":"granted"}`, `{"message":"not-entitled"}`
+	// answered fails the test unless a request for the feature is answered
+	// with the status and the payload.
+	answered := func(when, feature, wantStatus, wantPayload string) {
+		t.Helper()
+		if status, payload := askFeature(t, device, firstApproved, feature); status != wantStatus || payload != wantPayload {
+			t.Errorf("%s a request for %s is answered with the status %q and the payload %s, want %q and %s", when, feature, status, payload, wantStatus, wantPayload)
+		}
+	}
+
+	// A feature the device could ask for, which nobody added and the device
+	// is not entitled to, and one its release does not list.
+	if state, _ := featuresOf(t, svc, firstApproved); len(state.Features) != 0 || len(state.AvailableFeatures) != 3 {
+		t.Fatalf("the desired state has the features %v and the available ones %v, want none and three", state.Features, state.AvailableFeatures)
+	}
+	answered("before anything was granted", "trailer", "7", refused)
+	answered("before anything was granted", "sunroof", "7", refused)
+
+	// An entitlement, and an operator's add without pre-staging, each put
+	// the feature into the desired state: that is what is granted.
+	if _, err := feats.Grant(ctx, firstApproved, "trailer", nil, "tester"); err != nil {
+		t.Fatalf("grant trailer: %v", err)
+	}
+	answered("with an entitlement", "trailer", "", granted)
+	answered("with an entitlement for another feature", "lane-assist", "7", refused)
+	if err := feats.AddToDevice(ctx, firstApproved, "lane-assist", false); err != nil {
+		t.Fatalf("add lane-assist to the device: %v", err)
+	}
+	answered("after an operator added it", "lane-assist", "", granted)
+	if err := feats.Revoke(ctx, firstApproved, "trailer"); err != nil {
+		t.Fatalf("revoke trailer: %v", err)
+	}
+	answered("after the entitlement was revoked", "trailer", "7", refused)
+
+	// A request that names no feature is answered that it cannot be read,
+	// and one of a DID no device has that there is none. Only the fleet
+	// service's name may publish for such a DID.
+	for _, payload := range []string{`{}`, `{"feature":7}`, `{"feature":"trailer","more":1}`, `trailer`, ``} {
+		request, id := fleetdtest.FeatureRequest(firstApproved, "")
+		request.Payload = []byte(payload)
+		if status, answer := featureAnswer(t, answerTo(t, device, firstApproved, request, id, "//fleet/1/1/2")); status != "3" || answer != "" {
+			t.Errorf("a request with the payload %q is answered with the status %q and the payload %q, want 3, INVALID_ARGUMENT, and none", payload, status, answer)
+		}
+	}
+	stranger := b.Connect(t, broker.FleetService)
+	stranger.Subscribe(t, "fleet/"+neverEnrolled)
+	if status, answer := askFeature(t, stranger, neverEnrolled, "trailer"); status != "5" || answer != "" {
+		t.Errorf("a request of no device is answered with the status %q and the payload %q, want 5, NOT_FOUND, and none", status, answer)
+	}
 }

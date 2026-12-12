@@ -540,6 +540,34 @@ func (s *Store) Delivered(ctx context.Context, did string) (Delivered, error) {
 	return out, nil
 }
 
+// DesiredFeature reports whether the desired state of the device did names
+// the feature among its features. Like DesiredChange it reads the desired
+// state alone. A device that does not exist is ErrUnknownDevice.
+func (s *Store) DesiredFeature(ctx context.Context, did, feature string) (bool, error) {
+	var stored string
+	err := s.db.SqlDB.QueryRowContext(ctx, `SELECT desired FROM devices WHERE did = ?`, did).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrUnknownDevice
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading the desired state of device %s: %w", did, err)
+	}
+	var desired struct {
+		Features []struct {
+			Name string `json:"name"`
+		} `json:"features"`
+	}
+	if err := json.Unmarshal([]byte(stored), &desired); err != nil {
+		return false, fmt.Errorf("decoding the desired state of device %s: %w", did, err)
+	}
+	for _, f := range desired.Features {
+		if f.Name == feature {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // DesiredChange returns the number of the change that made the desired state
 // of the device did. It reads the desired state alone, not the device's last
 // report, which can be large. A device that does not exist is

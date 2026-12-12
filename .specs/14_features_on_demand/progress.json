@@ -3,7 +3,7 @@
   "spec_id": "14",
   "spec_name": "features_on_demand",
   "schema_version": 3,
-  "updated_at": "2026-12-12T23:28:57Z",
+  "updated_at": "2026-12-12T23:56:10Z",
   "tasks": [
     {
       "id": 1,
@@ -439,7 +439,149 @@
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-5.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:features:starts_a_staged_feature_when_its_signal_turns_on_with_or_without_a_connection",
+              "failed": {
+                "at": "2026-12-12T23:41:09Z",
+                "tree": "6fc516daf1677b3de16ff568218f7e6fb221f7dc"
+              },
+              "passed": {
+                "at": "2026-12-12T23:55:56Z",
+                "tree": "637dc51f37e541adc2d4f6a0a20f9398dd9a885d"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:features:starts_a_feature_its_signal_calls_for_again_when_the_agent_started_again",
+              "failed": {
+                "at": "2026-12-12T23:41:09Z",
+                "tree": "6fc516daf1677b3de16ff568218f7e6fb221f7dc"
+              },
+              "passed": {
+                "at": "2026-12-12T23:55:56Z",
+                "tree": "637dc51f37e541adc2d4f6a0a20f9398dd9a885d"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:features:stops_a_feature_whose_signal_turns_off_and_keeps_it_staged_in_safe_mode_without_approval",
+              "failed": {
+                "at": "2026-12-12T23:41:09Z",
+                "tree": "6fc516daf1677b3de16ff568218f7e6fb221f7dc"
+              },
+              "passed": {
+                "at": "2026-12-12T23:55:56Z",
+                "tree": "637dc51f37e541adc2d4f6a0a20f9398dd9a885d"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.3",
+          "tests": [
+            {
+              "test": "./test/device:TestADeviceAsksForAFeatureAnOperatorAddedWhenItsSignalTurnsOnAndInstallsAndStartsIt",
+              "failed": {
+                "at": "2026-12-12T23:41:09Z",
+                "tree": "6fc516daf1677b3de16ff568218f7e6fb221f7dc"
+              },
+              "passed": {
+                "at": "2026-12-12T23:55:56Z",
+                "tree": "637dc51f37e541adc2d4f6a0a20f9398dd9a885d"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:features:asks_for_a_feature_that_is_not_installed_when_its_signal_turns_on_and_installs_and_starts_the_granted_one",
+              "failed": {
+                "at": "2026-12-12T23:41:09Z",
+                "tree": "6fc516daf1677b3de16ff568218f7e6fb221f7dc"
+              },
+              "passed": {
+                "at": "2026-12-12T23:55:56Z",
+                "tree": "637dc51f37e541adc2d4f6a0a20f9398dd9a885d"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.4",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestAnswersAFeatureRequestGrantedForAFeatureOfTheDevicesDesiredStateAndElseNotEntitled",
+              "failed": {
+                "at": "2026-12-12T23:41:09Z",
+                "tree": "6fc516daf1677b3de16ff568218f7e6fb221f7dc"
+              },
+              "passed": {
+                "at": "2026-12-12T23:55:56Z",
+                "tree": "637dc51f37e541adc2d4f6a0a20f9398dd9a885d"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:features:lists_a_refused_feature_as_not_entitled_while_its_signal_is_on_and_asks_once",
+              "failed": {
+                "at": "2026-12-12T23:41:09Z",
+                "tree": "6fc516daf1677b3de16ff568218f7e6fb221f7dc"
+              },
+              "passed": {
+                "at": "2026-12-12T23:55:56Z",
+                "tree": "637dc51f37e541adc2d4f6a0a20f9398dd9a885d"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.5",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:features:waits_for_the_connection_before_it_asks_for_a_feature_whose_signal_turned_on_offline",
+              "failed": {
+                "at": "2026-12-12T23:41:09Z",
+                "tree": "6fc516daf1677b3de16ff568218f7e6fb221f7dc"
+              },
+              "passed": {
+                "at": "2026-12-12T23:55:56Z",
+                "tree": "637dc51f37e541adc2d4f6a0a20f9398dd9a885d"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.6",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:bin:features::tests::a_signal_is_on_only_while_the_pairs_hold_its_name_with_its_value",
+              "failed": {
+                "at": "2026-12-12T23:41:09Z",
+                "tree": "6fc516daf1677b3de16ff568218f7e6fb221f7dc"
+              },
+              "passed": {
+                "at": "2026-12-12T23:55:56Z",
+                "tree": "637dc51f37e541adc2d4f6a0a20f9398dd9a885d"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:bin:features::tests::plans_what_a_granted_request_calls_for_only_while_the_signal_is_on",
+              "failed": {
+                "at": "2026-12-12T23:41:09Z",
+                "tree": "6fc516daf1677b3de16ff568218f7e6fb221f7dc"
+              },
+              "passed": {
+                "at": "2026-12-12T23:55:56Z",
+                "tree": "637dc51f37e541adc2d4f6a0a20f9398dd9a885d"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,

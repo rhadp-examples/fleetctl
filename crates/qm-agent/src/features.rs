@@ -28,34 +28,438 @@
 //! Nothing here, and nothing in the reconciler, knows a feature or a signal
 //! by its name: both are what the desired state says.
 //!
+//! # Signals
+//!
+//! A feature's signal is `<name>=<value>`, split at its first `=`, and it is
+//! on exactly while the pairs the device-state service holds have that name
+//! with that value ([`Signals::holds`]); nothing else decides
+//! ([`switch`]). Each reconcile takes the signals as the host agent last
+//! answered them and, before anything is pulled:
+//!
+//! - **starts** a feature that is in place and not started when its signal
+//!   is on, with `systemctl start`, and has it for started when that
+//!   succeeded. One that is put in place by the same reconcile is started
+//!   when that is done. Nothing waits for an approval, in either update
+//!   mode: nothing of it runs.
+//! - **stops** a feature that was started when its signal is off, with
+//!   `systemctl stop`, and keeps everything of it in place. That waits for
+//!   no approval either: the device's own signal asked for it.
+//!
+//! While the signals are unknown, because the host agent or the
+//! device-state service does not answer, nothing is started and nothing is
+//! stopped. A reconciler that has not reconciled on known signals yet, as
+//! in an agent that just started, starts every feature whose signal is on,
+//! also one it kept as started: QM may have started again with the agent,
+//! and nothing but the agent starts the unit of a feature with a signal.
+//!
+//! # Asking for a feature
+//!
+//! A feature whose signal is on and of which nothing is installed, because
+//! no operator pre-staged it and the device holds no entitlement for it, or
+//! because it is only one of the features the device could ask for
+//! (`available_features`), is called for ([`called_for`]). The agent asks
+//! the fleet service for each such feature once ([`Fleet::request`]), and
+//! what came of that is part of what the next reconcile is told
+//! ([`Demand`]):
+//!
+//! - **granted**: a feature of the desired state is installed and started.
+//!   The fleet service grants what the device's desired state names there,
+//!   so the agent fetches its desired state after the answer, and a feature
+//!   it could only ask for is installed once that names it.
+//! - **refused**: the feature is listed as `NotEntitled` while its signal
+//!   is on, and nothing of it is brought to the device. It is asked for
+//!   again when its signal turns on anew, or when the device takes in a
+//!   desired state of another change.
+//! - **no answer**, or no connection to ask over: the feature is listed as
+//!   `Pending` for [`OFFLINE`] while its signal is on, and asked for when
+//!   the next connection begins, or after a pause when the request failed
+//!   on a connection that is up.
+//!
+//! A signal that turns off takes the entry, and the question, with it.
+//!
 //! # What the inventory lists
 //!
 //! The reconciler says of each feature it has a plan for where it stands,
 //! an [`Entry`], in the order of the desired state: `Active` for one that
 //! is installed and started, `Staged` for one that is installed and not
 //! started, `Pending` for one that is not installed yet, with the reason
-//! `installing` while the reconciler is at it and an app's reason while the
-//! booted OS image is too old for it, and `Failed` for one that is not
-//! installed because its revision failed, with the reason an app's update
-//! has then. A feature that is installed says where its update stands as
+//! `installing` while the reconciler is at it, an app's reason while the
+//! booted OS image is too old for it and `offline` while the fleet service
+//! could not be asked for it, `NotEntitled` for one the fleet service
+//! refused, and `Failed` for one that is not installed because its revision
+//! failed, with the reason an app's update has then. A feature that is installed says where its update stands as
 //! an app does, also when a later revision of it failed or waits. The
 //! [`Observer`](crate::apps::Observer) adds what QM says of an installed
 //! one when an inventory is made ([`Listed`]).
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
 use serde::Serialize;
+use serde_json::Value;
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::apps::{Health, Update, UpdateState};
-use crate::desired::Feature;
+use crate::desired::{DesiredState, Feature};
 
 /// Why a feature is `Pending` while the reconciler installs it.
 pub const INSTALLING: &str = "installing";
+
+/// Why a feature is `Pending` while the fleet service could not be asked for
+/// it.
+pub const OFFLINE: &str = "offline";
+
+/// The pause before the fleet service is asked again for a feature after a
+/// request that was not answered, on a connection that is still up.
+pub const ASK_AGAIN: Duration = Duration::from_secs(5);
+
+/// The `state` of signals the host agent told.
+const KNOWN: &str = "Known";
+
+/// The signals of the device as a feature is decided by them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Signals {
+    /// The host agent, or the device-state service, did not tell them.
+    #[default]
+    Unknown,
+    /// The pairs the device-state service holds, each a name with its value.
+    Known(BTreeMap<String, String>),
+}
+
+impl Signals {
+    /// The signals in what the host agent last answered, as the inventory
+    /// holds them (`host::Reading`): known only while their `state` says
+    /// so, with every pair of `values` whose value is a text.
+    #[must_use]
+    pub fn read(signals: &Value) -> Signals {
+        if signals["state"] != KNOWN {
+            return Signals::Unknown;
+        }
+        let pairs = signals["values"].as_object().into_iter().flatten();
+        Signals::Known(
+            pairs
+                .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_string())))
+                .collect(),
+        )
+    }
+
+    /// Whether the pairs hold `signal`, a `<name>=<value>` split at its
+    /// first `=`: the name with exactly that value. A signal without a `=`
+    /// or without a name is held by no pairs. `None` while the signals are
+    /// unknown.
+    #[must_use]
+    pub fn holds(&self, signal: &str) -> Option<bool> {
+        let Signals::Known(pairs) = self else {
+            return None;
+        };
+        Some(signal.split_once('=').is_some_and(|(name, value)| {
+            !name.is_empty() && pairs.get(name).is_some_and(|held| held == value)
+        }))
+    }
+}
+
+/// What a feature's signal says of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switch {
+    /// The device holds the signal: the feature runs.
+    On,
+    /// The device does not hold it: the feature does not run.
+    Off,
+}
+
+/// What `signals` say of a feature with this signal, which is decided by
+/// comparing the two and by nothing else: `None` for a feature without a
+/// signal, which no signal switches, and while the signals are unknown.
+#[must_use]
+pub fn switch(signal: Option<&str>, signals: &Signals) -> Option<Switch> {
+    let on = signals.holds(signal?)?;
+    Some(if on { Switch::On } else { Switch::Off })
+}
+
+/// What each feature of `desired` is switched to by `signals`: those of its
+/// features, in their order, then those it could ask for.
+#[must_use]
+pub fn switches(desired: &DesiredState, signals: &Signals) -> Vec<Option<Switch>> {
+    let wanted = desired.features.iter().map(|feature| &feature.signal);
+    let available = desired.available_features.iter().map(|one| &one.signal);
+    wanted
+        .chain(available)
+        .map(|signal| switch(signal.as_deref(), signals))
+        .collect()
+}
+
+/// Where the request for a feature that is called for stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// The fleet service could not be asked, or did not answer.
+    Offline,
+    /// The fleet service granted the feature.
+    Granted,
+    /// The fleet service refused the feature.
+    Refused,
+}
+
+/// What calls for the features of a device beyond its desired state: the
+/// signals the device holds, and what came of asking the fleet service for
+/// the features that are called for and not installed, by their names. The
+/// default calls for nothing: the signals are unknown, and nothing was
+/// asked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Demand {
+    pub signals: Signals,
+    pub asked: BTreeMap<String, Asked>,
+}
+
+impl Demand {
+    /// Whether the fleet service granted the feature `name` for a signal
+    /// that is on.
+    fn grants(&self, name: &str, signal: Option<&str>) -> bool {
+        self.asked.get(name) == Some(&Asked::Granted)
+            && switch(signal, &self.signals) == Some(Switch::On)
+    }
+}
+
+/// The features of `desired` that are called for with `signals` and that
+/// the device has to ask the fleet service for, by their names: every
+/// feature whose signal is on and that is not installed for another reason,
+/// which is one of the desired state's features that no operator pre-staged,
+/// that the device holds no entitlement for and that `entries`, the features
+/// as the reconciler last reported them, do not show as installed, and one
+/// of the features the device could ask for.
+#[must_use]
+pub fn called_for(desired: &DesiredState, signals: &Signals, entries: &[Entry]) -> Vec<String> {
+    let on = |signal: &Option<String>| switch(signal.as_deref(), signals) == Some(Switch::On);
+    let installed = |name: &str| {
+        entries
+            .iter()
+            .any(|entry| entry.name == name && entry.update.is_some())
+    };
+    let named = |name: &str| desired.features.iter().any(|one| one.app.name == name);
+    let wanted = desired
+        .features
+        .iter()
+        .filter(|one| {
+            on(&one.signal) && !one.prestage && !one.entitled && !installed(&one.app.name)
+        })
+        .map(|one| one.app.name.clone());
+    let available = desired
+        .available_features
+        .iter()
+        .filter(|one| on(&one.signal) && !named(&one.name))
+        .map(|one| one.name.clone());
+    wanted.chain(available).collect()
+}
+
+/// The fleet service's answer to a request for a feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// The feature is in the device's desired state.
+    Granted,
+    /// The device holds no entitlement for the feature, and no operator
+    /// added it.
+    NotEntitled,
+}
+
+/// The fleet side as the features need it: whether it can be asked, and
+/// the question. The agent asks over its connection to the broker; a test
+/// stands in for the fleet service here.
+#[async_trait]
+pub trait Fleet: Send + Sync {
+    /// Whether there is a connection to the fleet service at this moment.
+    fn connected(&self) -> bool;
+
+    /// A number that changes whenever a connection begins.
+    fn connections(&self) -> watch::Receiver<u64>;
+
+    /// Asks the fleet service for the feature `feature`.
+    ///
+    /// # Errors
+    ///
+    /// Why the request brought no answer.
+    async fn request(&self, feature: &str) -> Result<Answer, String>;
+}
+
+/// A fleet side that is never there: for a reconciler nobody connects.
+pub struct NoFleet;
+
+#[async_trait]
+impl Fleet for NoFleet {
+    fn connected(&self) -> bool {
+        false
+    }
+
+    fn connections(&self) -> watch::Receiver<u64> {
+        watch::Sender::new(0).subscribe()
+    }
+
+    async fn request(&self, _feature: &str) -> Result<Answer, String> {
+        Err("not-connected".into())
+    }
+}
+
+/// The fleet side with the waits of whoever asks it.
+#[derive(Clone)]
+pub struct Link {
+    pub fleet: Arc<dyn Fleet>,
+    /// The pause before a request that was not answered is sent again while
+    /// the connection it was sent over is up.
+    pub ask_again: Duration,
+}
+
+impl Link {
+    /// The fleet side `fleet` with the waits of a device.
+    #[must_use]
+    pub fn new(fleet: Arc<dyn Fleet>) -> Link {
+        Link {
+            fleet,
+            ask_again: ASK_AGAIN,
+        }
+    }
+}
+
+/// The request for one feature that is called for.
+#[derive(Debug)]
+struct Ask {
+    /// What came of it; none before the first answer.
+    asked: Option<Asked>,
+    /// The change of the desired state the answer was given for.
+    change: u64,
+    /// The number of the request that is under way, if one is.
+    under_way: Option<u64>,
+    /// When the feature is asked for next, after a request that was not
+    /// answered; at once when there is no such time.
+    not_before: Option<Instant>,
+}
+
+/// The requests for the features that are called for: which of them the
+/// fleet service was asked for, and what it answered. It sends nothing
+/// itself: [`Asks::due`] says what to ask, and [`Asks::answered`] takes what
+/// came of it.
+#[derive(Debug, Default)]
+pub(crate) struct Asks {
+    asks: BTreeMap<String, Ask>,
+    /// The number of the last request.
+    sent: u64,
+}
+
+impl Asks {
+    /// What came of the requests so far, as a reconcile is told it.
+    pub(crate) fn told(&self) -> BTreeMap<String, Asked> {
+        self.asks
+            .iter()
+            .filter_map(|(name, ask)| Some((name.clone(), ask.asked?)))
+            .collect()
+    }
+
+    /// Forgets the refusals that were given for another desired state than
+    /// the one of `change`: what the fleet service refused then it may
+    /// grant now.
+    pub(crate) fn taken_in(&mut self, change: u64) {
+        self.asks
+            .retain(|_, ask| ask.asked != Some(Asked::Refused) || ask.change == change);
+    }
+
+    /// Forgets every request, as when the device holds no desired state.
+    pub(crate) fn forget(&mut self) {
+        self.asks.clear();
+    }
+
+    /// Keeps the requests for the features `called` alone, and returns the
+    /// requests to send now, each a feature's name with the number its
+    /// answer is told under: one for every feature of `called` that was not
+    /// asked for yet, or whose request was not answered and whose time has
+    /// come, while the fleet side is `connected`. Without a connection such
+    /// a feature waits as [`Asked::Offline`].
+    pub(crate) fn due(
+        &mut self,
+        called: &[String],
+        connected: bool,
+        change: u64,
+    ) -> Vec<(String, u64)> {
+        self.asks.retain(|name, _| called.contains(name));
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for name in called {
+            let ask = self.asks.entry(name.clone()).or_insert(Ask {
+                asked: None,
+                change,
+                under_way: None,
+                not_before: None,
+            });
+            let waits = matches!(ask.asked, None | Some(Asked::Offline));
+            if !waits || ask.under_way.is_some() {
+                continue;
+            }
+            if !connected {
+                ask.asked = Some(Asked::Offline);
+                ask.not_before = None;
+            } else if ask.not_before.is_none_or(|time| time <= now) {
+                self.sent += 1;
+                ask.under_way = Some(self.sent);
+                ask.change = change;
+                due.push((name.clone(), self.sent));
+            }
+        }
+        due
+    }
+
+    /// Takes the answer to the request number `number` for the feature
+    /// `name`: one that was not answered waits as [`Asked::Offline`] and is
+    /// not sent again before `again`. The answer to a request nobody waits
+    /// for any more, as when the signal turned off meanwhile, is dropped.
+    pub(crate) fn answered(
+        &mut self,
+        name: &str,
+        number: u64,
+        answer: &Result<Answer, String>,
+        again: Instant,
+    ) {
+        let Some(ask) = self.asks.get_mut(name) else {
+            return;
+        };
+        if ask.under_way != Some(number) {
+            return;
+        }
+        ask.under_way = None;
+        ask.not_before = None;
+        ask.asked = Some(match answer {
+            Ok(Answer::Granted) => Asked::Granted,
+            Ok(Answer::NotEntitled) => Asked::Refused,
+            Err(_) => {
+                ask.not_before = Some(again);
+                Asked::Offline
+            }
+        });
+    }
+
+    /// Lets every request that was not answered be sent again at once: a
+    /// connection began.
+    pub(crate) fn connected(&mut self) {
+        for ask in self.asks.values_mut() {
+            ask.not_before = None;
+        }
+    }
+
+    /// When the next request that was not answered may be sent again, if
+    /// one waits for its time.
+    pub(crate) fn next_try(&self) -> Option<Instant> {
+        self.asks
+            .values()
+            .filter(|ask| ask.under_way.is_none())
+            .filter_map(|ask| ask.not_before)
+            .min()
+    }
+}
 
 /// What the reconciler does for a feature of the desired state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plan {
     /// It is installed and started.
     Start,
-    /// It is installed, and started by nothing here.
+    /// It is installed, and started and stopped by its signal alone.
     Stage,
     /// Nothing of it is brought to the device.
     Nothing,
@@ -64,13 +468,25 @@ pub enum Plan {
 /// What the reconciler does for `feature`, of which a revision is in place
 /// on the device when it is `installed`: a feature without a signal runs
 /// whenever it is installed, and one with a signal is installed ahead only
-/// when an operator asked for that or the device is entitled to it, and is
-/// kept at the revision the desired state names once it is installed.
+/// when an operator asked for that or the device is entitled to it, is
+/// installed when the fleet service granted it for its signal, which
+/// `demand` says and which holds only while that signal is on, and is kept
+/// at the revision the desired state names once it is installed. Whether
+/// one that is installed is started is not part of the plan: its signal
+/// says that ([`switch`]).
 #[must_use]
-pub fn plan(feature: &Feature, installed: bool) -> Plan {
-    match feature.signal {
+pub fn plan(feature: &Feature, installed: bool, demand: &Demand) -> Plan {
+    let signal = feature.signal.as_deref();
+    match signal {
         None => Plan::Start,
-        Some(_) if feature.prestage || feature.entitled || installed => Plan::Stage,
+        Some(_)
+            if feature.prestage
+                || feature.entitled
+                || installed
+                || demand.grants(&feature.app.name, signal) =>
+        {
+            Plan::Stage
+        }
         Some(_) => Plan::Nothing,
     }
 }
@@ -110,7 +526,8 @@ pub struct Entry {
     pub signal: Option<String>,
     /// The revision in place; for a feature without one, the revision the
     /// desired state names, which is the one that failed for a feature that
-    /// is `Failed`.
+    /// is `Failed`, and none for a feature the desired state does not name
+    /// among its features.
     pub revision: Option<String>,
     /// Where its update stands, as an app's does: for a feature that is
     /// installed, and for no other.
@@ -148,6 +565,38 @@ impl Entry {
             revision,
             update,
         }
+    }
+
+    /// The entry of a feature that is called for and not installed, by its
+    /// name, its signal and, for a feature of the desired state, the
+    /// revision that names: `Pending` for [`OFFLINE`] while the fleet
+    /// service could not be asked for it, and `NotEntitled` once it refused.
+    /// None while the signal is not on, and for a feature nobody was asked
+    /// for yet or that was granted, which has no entry until it is being
+    /// installed.
+    #[must_use]
+    pub fn waiting(
+        name: &str,
+        signal: Option<&str>,
+        revision: Option<&str>,
+        demand: &Demand,
+    ) -> Option<Entry> {
+        if switch(signal, &demand.signals) != Some(Switch::On) {
+            return None;
+        }
+        let (state, reason) = match demand.asked.get(name)? {
+            Asked::Offline => (State::Pending, Some(OFFLINE.to_string())),
+            Asked::Refused => (State::NotEntitled, None),
+            Asked::Granted => return None,
+        };
+        Some(Entry {
+            name: name.into(),
+            state,
+            reason,
+            signal: signal.map(Into::into),
+            revision: revision.map(Into::into),
+            update: None,
+        })
     }
 
     /// Takes in a state the update of the feature passes, which shows only
@@ -267,11 +716,93 @@ mod tests {
             (Some("safe-to-update=true"), false, true, false, Plan::Stage),
         ] {
             assert_eq!(
-                plan(&feature(signal, prestage, entitled), installed),
+                plan(
+                    &feature(signal, prestage, entitled),
+                    installed,
+                    &Demand::default()
+                ),
                 planned,
                 "{signal:?}, pre-staged {prestage}, entitled {entitled}, installed {installed}"
             );
         }
+    }
+
+    /// The signals of a device whose device-state service holds `pairs`.
+    fn known(pairs: &[(&str, &str)]) -> Signals {
+        Signals::Known(
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_signal_is_on_only_while_the_pairs_hold_its_name_with_its_value() {
+        for (pairs, on) in [
+            (&[("a", "1")][..], true),
+            (&[("a", "10")], false),
+            (&[("a", "1 ")], false),
+            (&[("A", "1")], false),
+            (&[], false),
+            (&[("b", "1")], false),
+            (&[("b", "1"), ("a", "1")], true),
+            (&[("a=1", ""), ("", "a=1"), ("a", "=1")], false),
+        ] {
+            let signals = known(pairs);
+            assert_eq!(signals.holds("a=1"), Some(on), "{pairs:?}");
+            let switched = if on { Switch::On } else { Switch::Off };
+            assert_eq!(switch(Some("a=1"), &signals), Some(switched), "{pairs:?}");
+            // What the host agent answers says the same.
+            let values: BTreeMap<&str, &str> = pairs.iter().copied().collect();
+            let answered = json!({"state": "Known", "values": values});
+            assert_eq!(Signals::read(&answered), signals, "{pairs:?}");
+            // A feature without a signal is switched by none of them.
+            assert_eq!(switch(None, &signals), None, "{pairs:?}");
+        }
+        // A signal is split at its first `=`, and one without a name or
+        // without a `=` is held by no pairs.
+        assert_eq!(known(&[("a", "b=c")]).holds("a=b=c"), Some(true));
+        assert_eq!(known(&[("a=b", "c")]).holds("a=b=c"), Some(false));
+        assert_eq!(known(&[("a", "")]).holds("a="), Some(true));
+        assert_eq!(known(&[("a", "")]).holds("a"), Some(false));
+        assert_eq!(known(&[("", "1")]).holds("=1"), Some(false));
+        // Signals nobody told switch nothing, whatever they held before.
+        for unknown in [
+            json!({"state": "Unknown", "reason": "device-state-unavailable"}),
+            json!({"state": "Unknown", "reason": "host-agent-unreachable", "values": {"a": "1"}}),
+            json!(null),
+        ] {
+            let signals = Signals::read(&unknown);
+            assert_eq!(signals, Signals::Unknown, "{unknown}");
+            assert_eq!(signals.holds("a=1"), None, "{unknown}");
+            assert_eq!(switch(Some("a=1"), &signals), None, "{unknown}");
+            assert_eq!(switch(None, &signals), None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn plans_what_a_granted_request_calls_for_only_while_the_signal_is_on() {
+        let asked = |standing| Demand {
+            signals: known(&[("a", "1")]),
+            asked: [("f".to_string(), standing)].into(),
+        };
+        let wanted = feature(Some("a=1"), false, false);
+        assert_eq!(plan(&wanted, false, &asked(Asked::Granted)), Plan::Stage);
+        assert_eq!(plan(&wanted, false, &asked(Asked::Refused)), Plan::Nothing);
+        assert_eq!(plan(&wanted, false, &asked(Asked::Offline)), Plan::Nothing);
+        let off = Demand {
+            signals: known(&[("a", "0")]),
+            ..asked(Asked::Granted)
+        };
+        assert_eq!(plan(&wanted, false, &off), Plan::Nothing);
+        let unknown = Demand {
+            signals: Signals::Unknown,
+            ..asked(Asked::Granted)
+        };
+        assert_eq!(plan(&wanted, false, &unknown), Plan::Nothing);
+        // What is installed stays, whatever the signal says.
+        assert_eq!(plan(&wanted, true, &off), Plan::Stage);
     }
 
     #[test]

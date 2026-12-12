@@ -1,15 +1,24 @@
 //! The features of a desired state on the state directory and the units
 //! directory of one test, with stand-ins for `podman` and `systemctl`: which
 //! of them the reconciler installs, which of those it starts, and what the
-//! inventory says of each.
+//! inventory says of each. The tests of the signals run the agent's
+//! reconciling as the agent does, on the signals and the desired state the
+//! test hands it, with the test in the fleet service's place.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
 use qm_agent::approval;
-use qm_agent::apps::{Observer, Report, Update, UpdateState};
+use qm_agent::apps::{self, Observer, Reconciler, Report, Update, UpdateState};
 use qm_agent::desired::{self, DesiredState};
-use qm_agent::features::{Entry, State};
+use qm_agent::features::{Answer, Asked, Demand, Entry, Fleet, Link, Signals, State};
 use qm_agent::host::Reading;
 use qm_agent::inventory;
 use serde_json::{json, Value};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 mod common;
 use common::{health_check, image, read, sha256, Qm, BOOTED, CONFIG_PATH};
@@ -48,15 +57,32 @@ fn feature(
 /// The desired state with these apps and these features, as the agent takes
 /// one in.
 fn desired(update_mode: &str, apps: &[Value], features: &[Value]) -> DesiredState {
+    desired_of(1, update_mode, apps, features, &[])
+}
+
+/// The desired state of the change `change` with these apps and these
+/// features, and with `available` as the features the device could ask for,
+/// each a name with its signal.
+fn desired_of(
+    change: u64,
+    update_mode: &str,
+    apps: &[Value],
+    features: &[Value],
+    available: &[(&str, &str)],
+) -> DesiredState {
+    let available: Vec<Value> = available
+        .iter()
+        .map(|(name, signal)| json!({"name": name, "signal": signal}))
+        .collect();
     let answer = json!({
-        "change": 1,
+        "change": change,
         "release": "r",
         "update_mode": update_mode,
         "os_image": null,
         "apps": apps,
         "approvals": [],
         "features": features,
-        "available_features": [],
+        "available_features": available,
     });
     desired::parse(answer.to_string().as_bytes()).expect("a desired state")
 }
@@ -625,4 +651,645 @@ fn gives_a_feature_the_other_unit_when_the_desired_state_gives_or_takes_its_sign
         Some(UpdateState::AwaitingApproval)
     );
     assert_eq!(report.pending.len(), 1);
+}
+
+/// How long the agent has to act on a signal or on a connection.
+const SOON: Duration = Duration::from_secs(10);
+
+/// The pause before the agent of these tests asks again for a feature after
+/// a request that was not answered: a device waits seconds.
+const ASK_AGAIN: Duration = Duration::from_millis(50);
+
+/// How long a test watches for something that must not happen: several
+/// times [`ASK_AGAIN`], so that a request the agent repeated would show.
+const QUIET: Duration = Duration::from_millis(400);
+
+/// How often a wait looks again.
+const POLL: Duration = Duration::from_millis(10);
+
+/// The fleet side as a test plays it: connected or not, and with one answer
+/// to every request for a feature, each of which it records.
+struct FleetSide {
+    connected: AtomicBool,
+    connections: watch::Sender<u64>,
+    answer: Answer,
+    asked: Mutex<Vec<String>>,
+}
+
+impl FleetSide {
+    /// A fleet side that gives `answer`, with or without a connection.
+    fn new(connected: bool, answer: Answer) -> Arc<FleetSide> {
+        Arc::new(FleetSide {
+            connected: AtomicBool::new(connected),
+            connections: watch::Sender::new(u64::from(connected)),
+            answer,
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Begins a connection, as when the broker is reached.
+    fn connect(&self) {
+        self.connected.store(true, Ordering::SeqCst);
+        self.connections.send_modify(|count| *count += 1);
+    }
+
+    /// The features that were asked for so far, in the order of the
+    /// requests.
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().expect("the requests").clone()
+    }
+}
+
+#[async_trait]
+impl Fleet for FleetSide {
+    fn connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+
+    fn connections(&self) -> watch::Receiver<u64> {
+        self.connections.subscribe()
+    }
+
+    async fn request(&self, feature: &str) -> Result<Answer, String> {
+        if !self.connected() {
+            return Err("not-connected".into());
+        }
+        self.asked
+            .lock()
+            .expect("the requests")
+            .push(feature.into());
+        Ok(self.answer)
+    }
+}
+
+/// The agent's reconciling without its links: it runs as in the agent, on
+/// the desired state and the signals the test hands it, with stand-ins for
+/// `podman` and `systemctl` and a [`FleetSide`].
+struct Agent {
+    qm: Qm,
+    wanted: watch::Sender<Option<DesiredState>>,
+    reading: watch::Sender<Reading>,
+    reports: watch::Receiver<Report>,
+    fleet: Arc<FleetSide>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Agent {
+    /// Starts the reconciling of a device without a desired state, whose
+    /// host agent has not answered yet.
+    fn start(fleet: &Arc<FleetSide>) -> Agent {
+        let qm = Qm::quick();
+        let reconciler = Reconciler::new(qm.config.clone());
+        let reports = reconciler.reports();
+        let (wanted, desired) = watch::channel(None);
+        let (reading, host) = watch::channel(Reading::unreachable());
+        let link = Link {
+            fleet: fleet.clone(),
+            ask_again: ASK_AGAIN,
+        };
+        let task = tokio::spawn(apps::run(reconciler, desired, host, link));
+        Agent {
+            qm,
+            wanted,
+            reading,
+            reports,
+            fleet: fleet.clone(),
+            task,
+        }
+    }
+
+    /// Hands the agent a desired state, as when it takes one in.
+    fn take_in(&self, desired: DesiredState) {
+        self.wanted.send_replace(Some(desired));
+    }
+
+    /// Has the host agent answer these signals, each a name and its value.
+    fn signals(&self, pairs: &[(&str, &str)]) {
+        let values: std::collections::BTreeMap<&str, &str> = pairs.iter().copied().collect();
+        self.reading.send_replace(Reading {
+            signals: json!({"state": "Known", "values": values}),
+            ..Reading::unreachable()
+        });
+    }
+
+    /// Waits until the reconciler reports what `met` accepts, for at most
+    /// [`SOON`], and returns it.
+    async fn until(&mut self, what: &str, met: impl FnMut(&Report) -> bool) -> Report {
+        let reported = tokio::time::timeout(SOON, self.reports.wait_for(met))
+            .await
+            .map(|report| report.expect("a reconciler").clone());
+        match reported {
+            Ok(report) => report,
+            Err(_) => panic!(
+                "{what}: not after {SOON:?}; the report is {:?}, QM was told {:?}, and the fleet service was asked for {:?}",
+                self.reports.borrow().clone(),
+                self.qm.stand_ins.calls(),
+                self.fleet.asked()
+            ),
+        }
+    }
+
+    /// Waits until the feature `name` is reported in `state`, and returns
+    /// the report.
+    async fn until_in(&mut self, name: &str, state: State) -> Report {
+        let what = format!("{name} is {state:?}");
+        self.until(&what, |report| state_of(report, name) == Some(state))
+            .await
+    }
+
+    /// Waits until a stand-in of QM was called with `call`, for at most
+    /// [`SOON`].
+    async fn until_called(&self, call: &str) {
+        let began = Instant::now();
+        while self.qm.calls(call).is_empty() {
+            assert!(
+                began.elapsed() < SOON,
+                "no {call:?} after {SOON:?}; the report is {:?}, and QM was told {:?}",
+                self.reports.borrow().clone(),
+                self.qm.stand_ins.calls()
+            );
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Waits until the fleet service was asked `times` times, for at most
+    /// [`SOON`], and returns what it was asked for.
+    async fn until_asked(&self, times: usize) -> Vec<String> {
+        let began = Instant::now();
+        loop {
+            let asked = self.fleet.asked();
+            if asked.len() >= times {
+                return asked;
+            }
+            assert!(
+                began.elapsed() < SOON,
+                "the fleet service was asked for {asked:?} after {SOON:?}, want {times} requests; the report is {:?}",
+                self.reports.borrow().clone()
+            );
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Lets the agent be for [`QUIET`], in which it does what it would do
+    /// unasked.
+    async fn quiet(&self) {
+        tokio::time::sleep(QUIET).await;
+    }
+}
+
+/// The state the report names for the feature `name`, if it lists it.
+fn state_of(report: &Report, name: &str) -> Option<State> {
+    report
+        .features
+        .iter()
+        .find(|entry| entry.name == name)
+        .map(|entry| entry.state)
+}
+
+/// The entry of a feature that is not installed and waits in `state`.
+fn waiting(
+    name: &str,
+    state: State,
+    reason: Option<&str>,
+    signal: &str,
+    letter: Option<char>,
+) -> Entry {
+    Entry {
+        name: name.into(),
+        state,
+        reason: reason.map(Into::into),
+        signal: Some(signal.into()),
+        revision: letter.map(sha256),
+        update: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starts_a_staged_feature_when_its_signal_turns_on_with_or_without_a_connection() {
+    for connected in [false, true] {
+        let fleet = FleetSide::new(connected, Answer::NotEntitled);
+        let mut agent = Agent::start(&fleet);
+        let seats = image("seats", 'a');
+        agent.signals(&[("b", "1")]);
+        agent.take_in(desired(
+            "safe",
+            &[],
+            &[feature(
+                "heated-seats",
+                &seats,
+                '1',
+                Some("a=1"),
+                true,
+                false,
+            )],
+        ));
+        agent.until_in("heated-seats", State::Staged).await;
+        assert_eq!(
+            starts_and_stops(&agent.qm),
+            [""; 0],
+            "connected: {connected}"
+        );
+
+        let began = Instant::now();
+        agent.signals(&[("b", "1"), ("a", "1")]);
+        agent
+            .until_called("systemctl start heated-seats.service")
+            .await;
+        assert!(began.elapsed() < SOON, "connected: {connected}");
+        let report = agent.until_in("heated-seats", State::Active).await;
+
+        assert_eq!(
+            report.features,
+            [installed("heated-seats", State::Active, Some("a=1"), '1')],
+            "connected: {connected}"
+        );
+        // It is started, once, and nothing waits for an approval, though
+        // the device is in safe mode and says nothing of being safe.
+        assert_eq!(
+            starts_and_stops(&agent.qm),
+            ["systemctl start heated-seats.service"],
+            "connected: {connected}"
+        );
+        assert_eq!(report.pending, [], "connected: {connected}");
+        if !connected {
+            // The inventory of the next connection says so.
+            fleet.connect();
+        }
+        let inventory = inventory_of(&agent.qm, &report);
+        assert_eq!(inventory["features"][0]["state"], "Active");
+        assert_eq!(inventory["changes"], json!([]));
+        // Nobody is asked for a feature that is installed.
+        agent.quiet().await;
+        assert_eq!(fleet.asked(), [""; 0], "connected: {connected}");
+        assert_eq!(
+            agent.reports.borrow().features,
+            report.features,
+            "connected: {connected}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stops_a_feature_whose_signal_turns_off_and_keeps_it_staged_in_safe_mode_without_approval()
+{
+    for (case, off) in [
+        (
+            "another value",
+            &[("safe-to-update", "false"), ("a", "0")][..],
+        ),
+        ("the name gone", &[("safe-to-update", "false")]),
+    ] {
+        let fleet = FleetSide::new(true, Answer::NotEntitled);
+        let mut agent = Agent::start(&fleet);
+        let seats = image("seats", 'a');
+        agent.signals(&[("safe-to-update", "false"), ("a", "1")]);
+        agent.take_in(desired(
+            "safe",
+            &[],
+            &[feature(
+                "heated-seats",
+                &seats,
+                '1',
+                Some("a=1"),
+                true,
+                false,
+            )],
+        ));
+        agent.until_in("heated-seats", State::Active).await;
+        agent.qm.stand_ins.forget_calls();
+
+        let began = Instant::now();
+        agent.signals(off);
+        agent
+            .until_called("systemctl stop heated-seats.service")
+            .await;
+        assert!(began.elapsed() < SOON, "{case}");
+        let report = agent.until_in("heated-seats", State::Staged).await;
+
+        assert_eq!(
+            report.features,
+            [installed("heated-seats", State::Staged, Some("a=1"), '1')],
+            "{case}"
+        );
+        // It is stopped and nothing else: its unit, its config and its
+        // image stay, and no change waits for an approval.
+        let calls = agent.qm.stand_ins.calls();
+        assert_eq!(
+            starts_and_stops(&agent.qm),
+            ["systemctl stop heated-seats.service"],
+            "{case}: {calls:?}"
+        );
+        assert_eq!(agent.qm.calls("podman rmi"), [""; 0], "{case}: {calls:?}");
+        assert_eq!(
+            agent.qm.calls("podman volume"),
+            [""; 0],
+            "{case}: {calls:?}"
+        );
+        let unit = read(&agent.qm.unit("heated-seats"));
+        assert!(unit.contains(&format!("Image={seats}\n")), "{case}: {unit}");
+        assert!(
+            agent.qm.config_file("heated-seats", CONFIG_PATH).exists(),
+            "{case}"
+        );
+        assert_eq!(report.pending, [], "{case}");
+        let inventory = inventory_of(&agent.qm, &report);
+        assert_eq!(inventory["changes"], json!([]), "{case}");
+        assert_eq!(inventory["features"][0]["state"], "Staged", "{case}");
+
+        // The signal turns on again, and the feature runs again.
+        agent.signals(&[("safe-to-update", "false"), ("a", "1")]);
+        agent
+            .until_called("systemctl start heated-seats.service")
+            .await;
+        agent.until_in("heated-seats", State::Active).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asks_for_a_feature_that_is_not_installed_when_its_signal_turns_on_and_installs_and_starts_the_granted_one(
+) {
+    let fleet = FleetSide::new(true, Answer::Granted);
+    let mut agent = Agent::start(&fleet);
+    let (lights, radio) = (image("lights", 'b'), image("radio", 'c'));
+    // An operator added the one without pre-staging it, and the other is a
+    // feature of the release the device could ask for.
+    let added = feature("mood-lights", &lights, '2', Some("b=1"), false, false);
+    agent.signals(&[]);
+    agent.take_in(desired_of(
+        1,
+        "safe",
+        &[],
+        std::slice::from_ref(&added),
+        &[("web-radio", "c=1")],
+    ));
+    let report = agent.until("taken in", |report| report.change == 1).await;
+    assert_eq!(report.features, []);
+    agent.quiet().await;
+    assert_eq!(fleet.asked(), [""; 0]);
+    assert_eq!(agent.qm.stand_ins.calls(), [""; 0]);
+
+    agent.signals(&[("b", "1")]);
+    let report = agent.until_in("mood-lights", State::Active).await;
+    assert_eq!(fleet.asked(), ["mood-lights"]);
+    assert_eq!(
+        agent.qm.calls("podman pull"),
+        [format!("podman pull {lights}")]
+    );
+    assert_eq!(
+        starts_and_stops(&agent.qm),
+        ["systemctl start mood-lights.service"]
+    );
+    assert_eq!(
+        report.features,
+        [installed("mood-lights", State::Active, Some("b=1"), '2')]
+    );
+    assert_eq!(report.pending, []);
+
+    // The other is asked for when its signal turns on, and installed once
+    // the desired state the device fetches then names it.
+    agent.signals(&[("b", "1"), ("c", "1")]);
+    assert_eq!(agent.until_asked(2).await, ["mood-lights", "web-radio"]);
+    agent.take_in(desired_of(
+        2,
+        "safe",
+        &[],
+        &[
+            added,
+            feature("web-radio", &radio, '3', Some("c=1"), false, false),
+        ],
+        &[],
+    ));
+    let report = agent.until_in("web-radio", State::Active).await;
+    assert_eq!(
+        report.features,
+        [
+            installed("mood-lights", State::Active, Some("b=1"), '2'),
+            installed("web-radio", State::Active, Some("c=1"), '3'),
+        ]
+    );
+    assert_eq!(
+        starts_and_stops(&agent.qm),
+        [
+            "systemctl start mood-lights.service",
+            "systemctl start web-radio.service"
+        ]
+    );
+    // What was granted is not asked for again.
+    agent.quiet().await;
+    assert_eq!(fleet.asked(), ["mood-lights", "web-radio"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lists_a_refused_feature_as_not_entitled_while_its_signal_is_on_and_asks_once() {
+    let fleet = FleetSide::new(true, Answer::NotEntitled);
+    let mut agent = Agent::start(&fleet);
+    let wanted = |change: u64| desired_of(change, "automatic", &[], &[], &[("web-radio", "c=1")]);
+    agent.signals(&[]);
+    agent.take_in(wanted(1));
+    agent.until("taken in", |report| report.change == 1).await;
+
+    agent.signals(&[("c", "1")]);
+    let report = agent.until_in("web-radio", State::NotEntitled).await;
+
+    let refused = waiting("web-radio", State::NotEntitled, None, "c=1", None);
+    assert_eq!(report.features, std::slice::from_ref(&refused));
+    assert_eq!(
+        inventory_of(&agent.qm, &report)["features"],
+        json!([{
+            "name": "web-radio",
+            "state": "NotEntitled",
+            "reason": null,
+            "signal": "c=1",
+            "revision": null,
+        }])
+    );
+    // It is asked for once, whatever else the device's signals do, and
+    // nothing of it is brought to the device.
+    agent.signals(&[("c", "1"), ("door", "open")]);
+    agent.signals(&[("c", "1"), ("door", "closed")]);
+    agent.quiet().await;
+    assert_eq!(fleet.asked(), ["web-radio"]);
+    assert_eq!(agent.qm.calls("podman"), [""; 0]);
+    assert_eq!(starts_and_stops(&agent.qm), [""; 0]);
+    assert_eq!(
+        agent.reports.borrow().features,
+        std::slice::from_ref(&refused)
+    );
+
+    // The entry goes when the signal turns off, and the signal that turns
+    // on anew asks again.
+    agent.signals(&[("c", "0")]);
+    agent
+        .until("the entry is gone", |report| report.features.is_empty())
+        .await;
+    assert_eq!(fleet.asked(), ["web-radio"]);
+    agent.signals(&[("c", "1")]);
+    agent.until_in("web-radio", State::NotEntitled).await;
+    assert_eq!(fleet.asked(), ["web-radio"; 2]);
+
+    // So does another desired state, and not the same one taken in again.
+    agent.take_in(wanted(2));
+    assert_eq!(agent.until_asked(3).await, ["web-radio"; 3]);
+    agent
+        .until("refused again", |report| {
+            report.change == 2 && report.features == [refused.clone()]
+        })
+        .await;
+    agent.take_in(wanted(2));
+    agent.quiet().await;
+    assert_eq!(fleet.asked(), ["web-radio"; 3]);
+    assert_eq!(agent.qm.calls("podman"), [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waits_for_the_connection_before_it_asks_for_a_feature_whose_signal_turned_on_offline() {
+    let lights = image("lights", 'b');
+    let wanted = || {
+        desired_of(
+            1,
+            "automatic",
+            &[],
+            &[feature(
+                "mood-lights",
+                &lights,
+                '2',
+                Some("b=1"),
+                false,
+                false,
+            )],
+            &[("web-radio", "c=1")],
+        )
+    };
+    let offline = [
+        waiting(
+            "mood-lights",
+            State::Pending,
+            Some("offline"),
+            "b=1",
+            Some('2'),
+        ),
+        waiting("web-radio", State::Pending, Some("offline"), "c=1", None),
+    ];
+
+    let fleet = FleetSide::new(false, Answer::NotEntitled);
+    let mut agent = Agent::start(&fleet);
+    agent.signals(&[]);
+    agent.take_in(wanted());
+    agent.until("taken in", |report| report.change == 1).await;
+    agent.signals(&[("b", "1"), ("c", "1")]);
+    let report = agent
+        .until("both wait", |report| report.features.len() == 2)
+        .await;
+    assert_eq!(report.features, offline);
+    assert_eq!(
+        inventory_of(&agent.qm, &report)["features"][0],
+        json!({
+            "name": "mood-lights",
+            "state": "Pending",
+            "reason": "offline",
+            "signal": "b=1",
+            "revision": sha256('2'),
+        })
+    );
+    // Without a connection nobody is asked, however long it takes.
+    agent.quiet().await;
+    assert_eq!(fleet.asked(), [""; 0]);
+    assert_eq!(agent.reports.borrow().features, offline);
+
+    // The connection begins, and the device asks for what still waits.
+    let began = Instant::now();
+    fleet.connect();
+    let mut asked = agent.until_asked(2).await;
+    assert!(began.elapsed() < SOON);
+    asked.sort();
+    assert_eq!(asked, ["mood-lights", "web-radio"]);
+    agent
+        .until("both are refused", |report| {
+            state_of(report, "mood-lights") == Some(State::NotEntitled)
+                && state_of(report, "web-radio") == Some(State::NotEntitled)
+        })
+        .await;
+    assert_eq!(agent.qm.calls("podman"), [""; 0]);
+
+    // A signal that turned off before the connection began asks nothing.
+    let fleet = FleetSide::new(false, Answer::NotEntitled);
+    let mut agent = Agent::start(&fleet);
+    agent.signals(&[("b", "1"), ("c", "1")]);
+    agent.take_in(wanted());
+    agent
+        .until("both wait", |report| report.features == offline)
+        .await;
+    agent.signals(&[("b", "0")]);
+    agent
+        .until("neither waits", |report| report.features.is_empty())
+        .await;
+    fleet.connect();
+    agent.quiet().await;
+    assert_eq!(fleet.asked(), [""; 0]);
+    assert_eq!(agent.reports.borrow().features, []);
+}
+
+#[test]
+fn starts_a_feature_its_signal_calls_for_again_when_the_agent_started_again() {
+    let mut qm = Qm::quick();
+    let seats = image("seats", 'a');
+    let wanted = desired(
+        "safe",
+        &[],
+        &[feature(
+            "heated-seats",
+            &seats,
+            '1',
+            Some("a=1"),
+            true,
+            false,
+        )],
+    );
+    let on = Demand {
+        signals: Signals::Known([("a".to_string(), "1".to_string())].into()),
+        asked: [("unrelated".to_string(), Asked::Refused)].into(),
+    };
+    let start = "systemctl start heated-seats.service";
+    let reconcile = |qm: &mut Qm, demand: &Demand| {
+        qm.stand_ins.forget_calls();
+        qm.reconciler
+            .reconcile_with(&wanted, Some(BOOTED), &|| approval::Device::NotSafe, demand);
+        let report = qm.reconciler.reports().borrow().clone();
+        (state_of(&report, "heated-seats"), starts_and_stops(qm))
+    };
+
+    // A start that fails leaves the feature as it is, and the next
+    // reconcile tries again.
+    qm.stand_ins.answer(start, 1, "");
+    assert_eq!(
+        reconcile(&mut qm, &on),
+        (Some(State::Staged), vec![start.to_string()])
+    );
+    qm.stand_ins.answer(start, 0, "");
+    assert_eq!(
+        reconcile(&mut qm, &on),
+        (Some(State::Active), vec![start.to_string()])
+    );
+    // What runs is not started again,
+    assert_eq!(reconcile(&mut qm, &on), (Some(State::Active), vec![]));
+    // but for an agent that started again: QM may have started again with
+    // it, and nothing but the agent starts such a unit.
+    qm.restart();
+    assert_eq!(
+        reconcile(&mut qm, &on),
+        (Some(State::Active), vec![start.to_string()])
+    );
+    assert_eq!(reconcile(&mut qm, &on), (Some(State::Active), vec![]));
+    // Signals nobody told switch nothing.
+    qm.restart();
+    assert_eq!(
+        reconcile(&mut qm, &Demand::default()),
+        (Some(State::Active), vec![])
+    );
 }

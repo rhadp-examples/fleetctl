@@ -14,7 +14,8 @@
 //	    numbers in upper-case hex without padding
 //	5   the priority code, where the message has one
 //	6   the time-to-live in ms, where it is not whole seconds
-//	8   the status code of a failed response
+//	8   the status code of a failed response, which may carry a payload that
+//	    says why it failed
 //
 // The time-to-live is also the Message Expiry Interval, in seconds rounded
 // up; the id of the request a response answers is its Correlation Data, 16
@@ -91,6 +92,9 @@ const (
 	// MethodDesiredState is the method of the fleet service a device asks
 	// for its desired state.
 	MethodDesiredState uint16 = 1
+	// MethodFeature is the method of the fleet service a device asks for a
+	// feature it does not have, when the feature's signal turns on.
+	MethodFeature uint16 = 2
 	// MethodReconcile is the method of a device the fleet service nudges:
 	// the device answers at once and asks for its desired state.
 	MethodReconcile uint16 = 1
@@ -99,8 +103,13 @@ const (
 // The status codes of uProtocol the fleet service answers a request with
 // that failed.
 const (
+	// StatusInvalidArgument: the request cannot be read.
+	StatusInvalidArgument = 3
 	// StatusNotFound: what the request is about does not exist.
 	StatusNotFound = 5
+	// StatusPermissionDenied: who asks may not have what the request asks
+	// for.
+	StatusPermissionDenied = 7
 	// StatusInternal: the request could not be worked on.
 	StatusInternal = 13
 )
@@ -303,7 +312,15 @@ func (m Message) Respond(payload []byte) Message {
 // Fail returns the response to the request m that says it failed with the
 // status code status, such as 5 for NOT_FOUND.
 func (m Message) Fail(status int) Message {
-	r := m.Respond(nil)
+	return m.Refuse(status, nil)
+}
+
+// Refuse returns the response to the request m that says it failed with the
+// status code status and why: a JSON payload, nil for none. The device's
+// transport hands its agent the payload of a failed response beside the
+// status.
+func (m Message) Refuse(status int, payload []byte) Message {
+	r := m.Respond(payload)
 	r.Status = status
 	return r
 }

@@ -28,6 +28,15 @@
 //! service sends it, and tells the responses to its own requests from the
 //! nudges itself. The listener is registered again on every connection:
 //! each is a new transport.
+//!
+//! The same listener hears the answer to a request for a feature, so those
+//! requests are sent from here too: whoever decides of the features hands
+//! them in through an [`Asker`] (see [`crate::features`]). The fleet
+//! service's method [`FEATURE`] takes `{"feature": <name>}` and answers
+//! `{"state": "granted"}` for a feature of the device's desired state, and
+//! fails with the status PERMISSION_DENIED for any other. After a grant the
+//! agent asks for its desired state at once: that is where the feature is
+//! named.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -36,12 +45,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{timeout_at, Instant};
-use up_rust::{UCode, UListener, UMessage, UMessageBuilder, UUri, UUID};
+use up_rust::{UCode, UListener, UMessage, UMessageBuilder, UPayloadFormat, UUri, UUID};
 
 use crate::approval::Approval;
 use crate::broker::{self, Unsent, Uplink};
+use crate::features;
 use crate::inventory::{self, at, changed};
 use crate::state::State;
 
@@ -52,13 +62,17 @@ pub const DESIRED: &str = "desired.json";
 /// The fleet service's method that answers a device's desired state.
 pub const DESIRED_STATE: u16 = 1;
 
+/// The fleet service's method a device asks for a feature.
+pub const FEATURE: u16 = 2;
+
 /// The device's method the fleet service nudges.
 pub const RECONCILE: u16 = 1;
 
 /// The device's resource its requests come from and their responses go to.
 const REPLIES: u16 = 0;
 
-/// How long the fleet service has to answer a request for the desired state.
+/// How long the fleet service has to answer a request, for the desired state
+/// or for a feature.
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
 /// The pause before a connection the agent could not listen on is tried
@@ -298,6 +312,18 @@ pub fn held(state_dir: &Path) -> inventory::Desired {
     kept(state_dir).map_or_else(inventory::Desired::default, |state| state.named())
 }
 
+/// What the fleet service answered a request for a feature with, when the
+/// response did not fail: granted, for the payload `{"state": "granted"}`.
+fn granted(payload: &[u8]) -> Result<features::Answer, Unanswered> {
+    let answer: serde_json::Value = serde_json::from_slice(payload)
+        .map_err(|err| Unanswered::Unavailable(format!("invalid-answer: {err}")))?;
+    if answer["state"] == "granted" {
+        Ok(features::Answer::Granted)
+    } else {
+        Err(Unanswered::Unavailable(format!("invalid-answer: {answer}")))
+    }
+}
+
 /// Hands what the fleet service sends the device to [`run`]. It is called
 /// where the transport reads, and does nothing else there.
 struct Inbox(mpsc::UnboundedSender<UMessage>);
@@ -310,12 +336,69 @@ impl UListener for Inbox {
     }
 }
 
+/// A request for a feature, and where its answer goes.
+pub(crate) struct Ask {
+    feature: String,
+    answer: oneshot::Sender<Result<features::Answer, String>>,
+}
+
+/// The fleet side as the features ask it: over the agent's connection to
+/// the broker, through [`run`], which sends the requests and hears their
+/// answers.
+pub(crate) struct Asker {
+    uplink: Uplink,
+    asks: mpsc::UnboundedSender<Ask>,
+}
+
+/// The fleet side over `uplink`, and where [`run`] takes its requests.
+pub(crate) fn asker(uplink: &Uplink) -> (Asker, mpsc::UnboundedReceiver<Ask>) {
+    let (asks, taken) = mpsc::unbounded_channel();
+    let asker = Asker {
+        uplink: uplink.clone(),
+        asks,
+    };
+    (asker, taken)
+}
+
+#[async_trait]
+impl features::Fleet for Asker {
+    fn connected(&self) -> bool {
+        self.uplink.connected()
+    }
+
+    fn connections(&self) -> watch::Receiver<u64> {
+        self.uplink.connections()
+    }
+
+    async fn request(&self, feature: &str) -> Result<features::Answer, String> {
+        let (answer, answered) = oneshot::channel();
+        let ask = Ask {
+            feature: feature.into(),
+            answer,
+        };
+        // Nobody takes a request, or answers one, only while the agent ends.
+        let ended = || "the agent ends".to_string();
+        self.asks.send(ask).map_err(|_| ended())?;
+        answered.await.map_err(|_| ended())?
+    }
+}
+
 /// Why a request for the desired state brought none.
 enum Unanswered {
     /// The agent holds no connection: the next one begins with a request.
     NotConnected,
     /// The request failed or was not answered: the reason for the log.
     Unavailable(String),
+}
+
+impl Unanswered {
+    /// The reason as a line of the log, or whoever asked, takes it.
+    fn reason(self) -> String {
+        match self {
+            Unanswered::NotConnected => "not-connected".into(),
+            Unanswered::Unavailable(reason) => reason,
+        }
+    }
 }
 
 impl From<Unsent> for Unanswered {
@@ -345,14 +428,17 @@ struct Reconciler<'a> {
 /// sends, answers its nudges, and asks for the desired state when a
 /// connection begins, on a nudge, and when `interval` has passed since it
 /// last asked. What it takes in it keeps in `state_dir` and tells
-/// `taken_in` and, whole, `wanted`.
-pub async fn run(
+/// `taken_in` and, whole, `wanted`. It sends the requests for features that
+/// `asks` hands it, one after the other, tells each what the fleet service
+/// answered, and asks for the desired state after one that was granted.
+pub(crate) async fn run(
     did: &str,
     interval: Duration,
     state_dir: &Path,
     uplink: &Uplink,
     taken_in: &watch::Sender<inventory::Desired>,
     wanted: &watch::Sender<Option<DesiredState>>,
+    mut asks: mpsc::UnboundedReceiver<Ask>,
 ) {
     let (inbox, received) = mpsc::unbounded_channel();
     // One listener for every connection: a transport that is told of it
@@ -374,21 +460,29 @@ pub async fn run(
     // Why the device asks at `again` when that is a try it still owes.
     let mut owed: Option<&'static str> = None;
     loop {
-        let why = tokio::select! {
+        let (why, mut ask) = tokio::select! {
             () = changed(&mut connections) => {
                 listening = false;
-                "connected"
+                ("connected", None)
             }
             Some(message) = reconciler.received.recv() => {
                 if !reconciler.nudged(message) {
                     continue;
                 }
-                "nudge"
+                ("nudge", None)
             }
-            () = at(again) => owed.unwrap_or("interval"),
+            Some(ask) = asks.recv() => ("feature-request", Some(ask)),
+            () = at(again) => (owed.unwrap_or("interval"), None),
         };
-        owed = None;
+        // A request for a feature leaves the next try for the desired state
+        // where it was.
+        let unasked = again;
+        if ask.is_none() {
+            owed = None;
+        }
         let mut why = why;
+        // Whether this round is the first to see a connection that began.
+        let mut began = false;
         again = loop {
             // A connection that began while the agent was busy has no
             // listener either, whatever it is that asks now: the wait for
@@ -396,18 +490,48 @@ pub async fn run(
             if connections.has_changed().unwrap_or(false) {
                 connections.borrow_and_update();
                 listening = false;
+                began = true;
             }
             if !listening {
                 // Before anything is asked: the answer comes where the
                 // listener listens.
                 match reconciler.listen(&listener).await {
                     Ok(()) => listening = true,
-                    Err(Unanswered::NotConnected) => break None,
+                    Err(Unanswered::NotConnected) => {
+                        refuse(ask.take(), "not-connected");
+                        break None;
+                    }
                     Err(Unanswered::Unavailable(reason)) => {
                         reconciler.unavailable(why, &reason);
-                        owed = Some(why);
+                        // A request for a feature owes no try for the
+                        // desired state, but the connection it found does.
+                        if ask.is_none() {
+                            owed = Some(why);
+                        } else if began {
+                            owed = Some("connected");
+                        }
+                        refuse(ask.take(), &reason);
                         break Some(Instant::now() + LISTEN_AGAIN.min(interval));
                     }
+                }
+            }
+            if let Some(Ask { feature, answer }) = ask.take() {
+                let mut nudged = false;
+                let answered = reconciler.request(&feature, &mut nudged).await;
+                let granted = matches!(answered, Ok(features::Answer::Granted));
+                // Whoever asked may have ended.
+                let _ = answer.send(answered.map_err(Unanswered::reason));
+                // The desired state names what was granted; a nudge that
+                // arrived meanwhile asks for it as well, and so does a
+                // connection that this request was the first to use.
+                if granted {
+                    why = "feature-granted";
+                } else if nudged {
+                    why = "nudge";
+                } else if began {
+                    why = "connected";
+                } else {
+                    break unasked;
                 }
             }
             // A nudge that arrives while the device waits for an answer may
@@ -417,6 +541,15 @@ pub async fn run(
             }
             why = "nudge";
         };
+    }
+}
+
+/// Tells whoever asked for a feature, if `ask` is such a request, that it
+/// was not sent, for `reason`.
+fn refuse(ask: Option<Ask>, reason: &str) {
+    if let Some(ask) = ask {
+        // Whoever asked may have ended.
+        let _ = ask.answer.send(Err(reason.into()));
     }
 }
 
@@ -510,12 +643,65 @@ impl Reconciler<'_> {
     /// the payload of its answer. A nudge that arrives meanwhile is
     /// answered, and sets `nudged`.
     async fn ask(&mut self, nudged: &mut bool) -> Result<Vec<u8>, Unanswered> {
+        match self.call(DESIRED_STATE, None, nudged).await? {
+            (UCode::OK, payload) => Ok(payload),
+            (code, _) => Err(Unanswered::Unavailable(format!("status-{code:?}"))),
+        }
+    }
+
+    /// Asks the fleet service for the feature `feature` and returns its
+    /// answer: granted, or not entitled when the request failed with the
+    /// status PERMISSION_DENIED. A nudge that arrives meanwhile is
+    /// answered, and sets `nudged`.
+    async fn request(
+        &mut self,
+        feature: &str,
+        nudged: &mut bool,
+    ) -> Result<features::Answer, Unanswered> {
+        let asked = json!({"feature": feature}).to_string();
+        let answered = self.call(FEATURE, Some(asked), nudged).await;
+        let answer = match answered {
+            Ok((UCode::OK, payload)) => granted(&payload),
+            Ok((UCode::PERMISSION_DENIED, _)) => Ok(features::Answer::NotEntitled),
+            Ok((code, _)) => Err(Unanswered::Unavailable(format!("status-{code:?}"))),
+            Err(unanswered) => Err(unanswered),
+        };
+        let said = match &answer {
+            Ok(features::Answer::Granted) => "granted",
+            Ok(features::Answer::NotEntitled) => "not-entitled",
+            Err(Unanswered::NotConnected) => "not-connected",
+            Err(Unanswered::Unavailable(reason)) => reason.as_str(),
+        };
+        hostlink::log(
+            if answer.is_ok() { "info" } else { "warn" },
+            "feature-answered",
+            json!({"did": self.did, "feature": feature, "answer": said}),
+        );
+        answer
+    }
+
+    /// Sends a request to the fleet service's method `method`, with the
+    /// JSON `payload` if there is one, and returns the status and the
+    /// payload of its response, which it tells from everything else the
+    /// fleet service sends by the request's id. A nudge that arrives
+    /// meanwhile is answered, and sets `nudged`.
+    async fn call(
+        &mut self,
+        method: u16,
+        payload: Option<String>,
+        nudged: &mut bool,
+    ) -> Result<(UCode, Vec<u8>), Unanswered> {
         let unavailable = |err: &dyn std::fmt::Display| Unanswered::Unavailable(err.to_string());
         let reply_to = broker::device_uri(self.did, REPLIES).map_err(|err| unavailable(&err))?;
         let limit = u32::try_from(ANSWER_LIMIT.as_millis()).unwrap_or(u32::MAX);
-        let request = UMessageBuilder::request(broker::fleet_uri(DESIRED_STATE), reply_to, limit)
-            .build()
-            .map_err(|err| unavailable(&err))?;
+        let mut builder = UMessageBuilder::request(broker::fleet_uri(method), reply_to, limit);
+        let request = match payload {
+            Some(payload) => {
+                builder.build_with_payload(payload, UPayloadFormat::UPAYLOAD_FORMAT_JSON)
+            }
+            None => builder.build(),
+        }
+        .map_err(|err| unavailable(&err))?;
         let id: Option<UUID> = request.id().cloned();
         self.uplink.send(request).await?;
         // The limit is the fleet service's, from when the broker has the
@@ -529,13 +715,12 @@ impl Reconciler<'_> {
                 Err(_) => return Err(Unanswered::Unavailable("no-answer".into())),
             };
             if message.is_response() && message.request_id() == id.as_ref() {
-                return match message.commstatus() {
-                    None | Some(UCode::OK) => Ok(message
-                        .payload
-                        .map(|payload| payload.to_vec())
-                        .unwrap_or_default()),
-                    Some(code) => Err(Unanswered::Unavailable(format!("status-{code:?}"))),
-                };
+                let status = message.commstatus().unwrap_or(UCode::OK);
+                let payload = message
+                    .payload
+                    .map(|payload| payload.to_vec())
+                    .unwrap_or_default();
+                return Ok((status, payload));
             }
             *nudged |= self.nudged(message);
         }

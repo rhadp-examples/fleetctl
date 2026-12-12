@@ -12,8 +12,9 @@
 //! operator and the device approve it (see [`crate::approval`]), `apps`, which holds an entry for each app the agent brings to a
 //! revision and for each app of the OS image (see [`Listed`]), and
 //! `features`, which holds an entry for each feature of the desired state
-//! that is installed, is being installed or failed (see
-//! [`features::Listed`]). A feature is never among `apps`.
+//! that is installed, is being installed or failed, and for each feature
+//! whose signal is on while the fleet service could not be asked for it or
+//! refused it (see [`features::Listed`]). A feature is never among `apps`.
 //!
 //! `desired_change` never runs ahead of `apps` and `os_update`: it is the
 //! change of the desired state the device took in only once the apps listed

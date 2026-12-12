@@ -89,6 +89,84 @@ failed. A feature that is not installed is `Pending` with the reason
 installed feature whose later revision failed or waits stays `Active` or
 `Staged`, and its `update` says so.
 
+**A feature's signal is compared in one place, and a reconcile does what it
+says.** `features::Signals::holds` splits the signal at its first `=` and
+answers whether the pairs the device-state service holds have that name with
+exactly that value; a signal without a `=` or without a name is never on.
+`apps::run` reconciles when the signals the host agent tells switch a feature
+of the desired state another way than the last reconcile was told, and the
+reconcile starts and stops what is in place before anything is pulled, with
+`systemctl start` and `systemctl stop`, in either update mode and without an
+approval. Signals that are unknown, because the host agent or the device-state
+service does not answer, switch nothing: a feature that runs keeps running and
+one that is staged stays staged. `Reconciler::reconcile` is the reconcile on
+unknown signals; `reconcile_with` takes the signals and the fleet service's
+answers as a `features::Demand`.
+
+**A start by signal is not health-checked.** The feature is `Active` once
+`systemctl start` exited 0, and the inventory's `unit_state` and `health`
+beside it say what systemd and Podman answer when the inventory is made. A
+start, or a stop, that fails leaves the feature as it was kept, `Staged` or
+`Active`, is logged, and is tried again by the next reconcile. A feature that
+is installed because its signal turned on is put in place without a start, as
+a pre-staged one is, and then started the same way: nothing but
+`systemctl start` starts a unit without `[Install]`.
+
+**An agent that started starts the features whose signals are on again.** The
+first reconcile of a reconciler that knows the signals issues `systemctl start`
+for every feature that is in place with its signal on, also for one kept as
+started: QM may have started again with the agent, and a start of a unit that
+runs does nothing.
+
+**The device asks for a feature once, and keeps the answer in memory.** A
+feature is called for while its signal is on and nothing of it is installed:
+one of `features` that is neither pre-staged nor entitled, or one of
+`available_features`. `apps::run` asks for each after a reconcile, through
+`features::Fleet`, and tells the next reconcile what came of it. A grant holds
+while the signal stays on, across desired states, until the feature is
+installed, and is what lets the reconciler install a feature of `features`
+that is neither pre-staged nor entitled; a feature that was only available is
+installed once a desired state names it. A refusal holds while the signal
+stays on and the desired state keeps its change number. Neither is kept in the
+state directory: an agent that starts asks again. While the first request for
+a feature is under way it has no entry.
+
+**`Pending` with the reason `offline` also covers a request that was not
+answered.** Without a connection the feature waits for the next one. A request
+that fails or is not answered within 5 s on a connection that is up is sent
+again after 5 s (`features::ASK_AGAIN`), and the feature is listed the same
+way meanwhile. A `NotEntitled` entry has no reason, and the entry of a feature
+the desired state does not name among its `features` has the revision null:
+the device knows only its name and its signal.
+
+**The feature request travels through the listener of the desired state.** The
+agent has one listener per connection, read in `desired::run`, so that is
+where the request to `//fleet/1/1/2` is sent and its response matched by the
+request's id; `features` reaches it through `desired::Asker`, which is the
+agent's `features::Fleet`. After a grant the agent asks for its desired state
+at once (`why`: `feature-granted`). The agent takes the status
+PERMISSION_DENIED for the refusal whatever the payload says, and any other
+failed status, or a response without `{"state": "granted"}`, for no answer.
+
+**The fleet service refuses with a status and a payload.** A response may
+carry a JSON payload beside its status (`uplink.Message.Refuse`); the device's
+transport reads the two independently. The refusal is status 7 with
+`{"message": "not-entitled"}`, also for a feature no release lists; a request
+whose payload is not exactly `{"feature": <name>}` is answered with status 3,
+INVALID_ARGUMENT, and logged as dropped for `no-feature`; a DID no device has
+is answered with 5, as for the desired state. The answer is read from the
+stored desired state alone (`fleets.Store.DesiredFeature`), not from the
+device's last report.
+
+**Two checks of the package are asserted elsewhere or over a shorter time.**
+The QM agent's tests have no broker, so "an inventory is sent" after a start
+with the connection up is asserted there as the reconciler's report, the
+inventory's source, turning `Active`, and as a sent inventory by the device
+test (`test/device/features_test.go`), which reads it at the fleet service.
+"One request over 10 s" and "no request is sent" are asserted over 400 ms on
+an agent whose pause before a repeated request is 50 ms instead of 5 s:
+eight of its pauses, where 10 s hold two of a device's.
+
 ## Consequences
 
 - The audit log holds an entry for a remove of a feature that was not added.
@@ -100,3 +178,8 @@ installed feature whose later revision failed or waits stays `Active` or
 - A feature with a signal that was installed stays installed, and is kept at
   the revision the desired state names, also once it is neither pre-staged
   nor entitled, for as long as the desired state names it.
+- A start or a stop by signal happens in a reconcile, and reconciles run one
+  after the other: a feature is switched within the 10 s the package names
+  only while no image is being pulled for another app or feature.
+- A feature that was granted and never installed, because its signal turned
+  off first, is asked for again when the signal turns on anew.

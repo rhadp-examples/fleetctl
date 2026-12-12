@@ -6,7 +6,8 @@
 // service, both under one CA, CaptureLog what the fleet service logs and
 // Broker.FollowLog what it logs about one broker, ConnectMQTT a client of a
 // broker, and Broker.Connect one that publishes as a device does, such as an
-// InventoryPublication or a DesiredStateRequest, reads what the broker sends
+// InventoryPublication, a DesiredStateRequest or a FeatureRequest, reads what
+// the broker sends
 // it, and acknowledges the fleet service's nudges (AnswerNudges,
 // NudgeResponse).
 //
@@ -699,25 +700,45 @@ func UserProperty(p *paho.Publish, key string) string {
 // from //<did>/2/1/0 to the method //fleet/1/1/1 that lives 5 s, under a new
 // message id. Like InventoryPublication it is written out here.
 func DesiredStateRequest(did string) (*paho.Publish, uuid.UUID) {
+	return request(did, "//fleet/1/1/1", nil)
+}
+
+// FeatureRequest is the publication the QM agent of the device did asks the
+// fleet service for the feature with, and the id it carries: a request as
+// DesiredStateRequest writes one, to the method //fleet/1/1/2, with the JSON
+// payload {"feature": <feature>}.
+func FeatureRequest(did, feature string) (*paho.Publish, uuid.UUID) {
+	payload, err := json.Marshal(map[string]string{"feature": feature})
+	if err != nil {
+		panic(fmt.Sprintf("encode a feature request: %v", err))
+	}
+	return request(did, "//fleet/1/1/2", payload)
+}
+
+// request is the publication of a request of the device did to the method
+// sink of the fleet service that lives 5 s, under a new message id, which it
+// returns too. A payload that is not nil is JSON.
+func request(did, sink string, payload []byte) (*paho.Publish, uuid.UUID) {
 	id, err := uuid.NewV7()
 	if err != nil {
 		panic(fmt.Sprintf("make a message id: %v", err))
 	}
 	expiry := uint32(5)
-	return &paho.Publish{
-		QoS: 1, Topic: did + "/fleet",
-		Properties: &paho.PublishProperties{
-			MessageExpiry: &expiry,
-			User: paho.UserProperties{
-				{Key: "uP", Value: "1"},
-				{Key: "1", Value: id.String()},
-				{Key: "2", Value: "up-req.v1"},
-				{Key: "3", Value: "//" + did + "/2/1/0"},
-				{Key: "4", Value: "//fleet/1/1/1"},
-				{Key: "5", Value: "CS4"},
-			},
+	props := &paho.PublishProperties{
+		MessageExpiry: &expiry,
+		User: paho.UserProperties{
+			{Key: "uP", Value: "1"},
+			{Key: "1", Value: id.String()},
+			{Key: "2", Value: "up-req.v1"},
+			{Key: "3", Value: "//" + did + "/2/1/0"},
+			{Key: "4", Value: sink},
+			{Key: "5", Value: "CS4"},
 		},
-	}, id
+	}
+	if payload != nil {
+		props.ContentType = "3"
+	}
+	return &paho.Publish{QoS: 1, Topic: did + "/fleet", Properties: props, Payload: payload}, id
 }
 
 // IsNudge reports whether the publication p is a nudge for the device did: a

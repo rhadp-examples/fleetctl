@@ -59,6 +59,11 @@
 //! A reference that is not pinned by digest is not sent. The inventory
 //! names where that update stands as `os_update`.
 //!
+//! It installs the features the desired state names, starts and stops each
+//! that has a signal as the device holds that signal, also without a
+//! connection, and asks the fleet service over the connection for a feature
+//! whose signal turns on and that is not installed: see [`features`].
+//!
 //! In the update mode `safe` it holds back what would disturb the device, a
 //! restart or the removal of an app that runs and the reboot into an OS
 //! image, until the operator, whose decisions the desired state carries,
@@ -87,6 +92,7 @@ mod state;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hostlink::{PlatformApp, Status};
@@ -333,6 +339,9 @@ async fn fleet_side(
     } = fleet;
     // Where each of the apps stands.
     let reports = reconciler.reports();
+    // The fleet service as the features ask it, over the same connection.
+    let (asker, asks) = desired::asker(&uplink);
+    let asker: Arc<dyn features::Fleet> = Arc::new(asker);
     let connection = async {
         let mut enrollment = Enrollment::new(options, socket.into(), status, platform_apps);
         loop {
@@ -371,8 +380,9 @@ async fn fleet_side(
             &uplink,
             &taken_in,
             &wanted,
+            asks,
         ),
-        apps::run(reconciler, apps_wanted, host),
+        apps::run(reconciler, apps_wanted, host, features::Link::new(asker)),
     );
 }
 
