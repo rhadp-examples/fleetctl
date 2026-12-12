@@ -169,12 +169,16 @@ impl Qm {
         calls_of(&self.stand_ins, call)
     }
 
-    /// The calls of `systemctl` so far that change something.
+    /// The calls so far that change what runs: those of `systemctl` that
+    /// ask nothing, and a signal `podman` sends a container.
     fn changes(&self) -> Vec<String> {
         self.stand_ins
             .calls()
             .into_iter()
-            .filter(|made| made.starts_with("systemctl ") && !made.contains(" is-active "))
+            .filter(|made| {
+                made.starts_with("podman kill ")
+                    || made.starts_with("systemctl ") && !made.contains(" is-active ")
+            })
             .collect()
     }
 }
@@ -611,7 +615,7 @@ fn a_change_of_config_files_alone_is_activated_as_the_activation_mode_says() {
             let wanted = revision_of("new\n", '2');
             let entries = if activation == "reload" {
                 // The signal comes when every file is written.
-                let signal = format!("systemctl kill --signal=SIGHUP {name}.service");
+                let signal = format!("podman kill --signal=SIGHUP {name}");
                 qm.reconcile_and_check_during(&wanted, &signal, |_| {
                     assert_eq!(read(&config), "new\n", "{case}");
                     assert_eq!(read(&more), "new\n", "{case}");
@@ -632,7 +636,7 @@ fn a_change_of_config_files_alone_is_activated_as_the_activation_mode_says() {
             }
             let told: Vec<String> = match activation {
                 "restart" => vec![format!("systemctl restart {name}.service")],
-                "reload" => vec![format!("systemctl kill --signal=SIGHUP {name}.service")],
+                "reload" => vec![format!("podman kill --signal=SIGHUP {name}")],
                 _ => vec![],
             };
             assert_eq!(qm.changes(), told, "{case}");
@@ -876,10 +880,7 @@ fn returns_to_the_previous_revision_without_approval_in_safe_mode_after_a_reload
     assert_eq!(read(&qm.config_file("ticker-extra", CONFIG_PATH)), "one\n");
     assert_eq!(
         qm.changes(),
-        [
-            "systemctl kill --signal=SIGHUP ticker-extra.service",
-            restart
-        ]
+        ["podman kill --signal=SIGHUP ticker-extra", restart]
     );
     let extra_entry = entry(&entries, "ticker-extra");
     assert_eq!(extra_entry.update, unhealthy(UpdateState::RolledBack, '2'));
@@ -1876,6 +1877,55 @@ fn the_first_config_file_of_an_app_of_the_os_image_is_a_restart_in_any_activatio
         );
         assert_eq!(read(&qm.unit("ticker")), BAKED_UNIT, "{activation}");
     }
+}
+
+#[test]
+fn the_drop_in_takes_over_a_mount_the_baked_unit_has_at_a_config_files_path_and_keeps_its_others() {
+    let mut qm = Qm::quick();
+    // A unit as a device image holds it, with its own config at the path
+    // the fleet gives a file for: a container with two mounts at one path
+    // is refused.
+    let baked = format!(
+        "[Unit]\nDescription=ticker\n\n[Container]\nContainerName=ticker\n\
+         Image=localhost/fleet-ticker:latest\nVolume=ticker-data:/var/lib/ticker\n\
+         Volume={CONFIG_PATH}:{CONFIG_PATH}:ro\n Volume = /etc/ticker/keys:/etc/ticker/keys \n\
+         HealthCmd=ticker health\n\n[Service]\nRestart=always\n"
+    );
+    std::fs::write(qm.unit("ticker"), &baked).expect("the baked unit");
+
+    let entries = qm.reconcile(&automatic(&[app("ticker", None, "fleet\n", '1')]));
+
+    assert_eq!(entry(&entries, "ticker").update, updated('1'));
+    let drop_in = read(&qm.drop_in("ticker"));
+    let (_, container) = drop_in
+        .split_once("[Container]\n")
+        .unwrap_or_else(|| panic!("no [Container] in {drop_in}"));
+    // An empty assignment clears the list of the unit; what the unit had
+    // beside the path follows, and then the fleet's file.
+    assert_eq!(
+        container.lines().collect::<Vec<_>>(),
+        [
+            "Volume=",
+            "Volume=ticker-data:/var/lib/ticker",
+            "Volume=/etc/ticker/keys:/etc/ticker/keys",
+            &format!(
+                "Volume={}:{CONFIG_PATH}:ro",
+                qm.config_file("ticker", CONFIG_PATH).display()
+            ),
+        ],
+        "{drop_in}"
+    );
+    assert_eq!(read(&qm.unit("ticker")), baked);
+
+    // A file at a path the unit mounts nothing at clears nothing.
+    let mut other = Qm::quick();
+    std::fs::write(other.unit("ticker"), &baked).expect("the baked unit");
+    let mut elsewhere = app("ticker", None, "fleet\n", '1');
+    elsewhere["config_files"][0]["path"] = "/etc/ticker/more.toml".into();
+    other.reconcile(&automatic(&[elsewhere]));
+    let drop_in = read(&other.drop_in("ticker"));
+    assert!(!drop_in.contains("Volume=\n"), "{drop_in}");
+    assert!(!drop_in.contains("ticker-data"), "{drop_in}");
 }
 
 #[test]

@@ -368,17 +368,68 @@ func TestManifestSharesOnlyTheHostLinkDirectoryOfRunIntoQM(t *testing.T) {
 	}
 	slices.Sort(hostPaths)
 	// Besides the socket's directory and the seed, the agent has one
-	// directory of QM's own /var, where its key outlives the container.
-	if want := []string{"/etc/fleet/seed", "/run/hostlink", "/var/lib/qm-agent"}; !slices.Equal(hostPaths, want) {
+	// directory of QM's own /var, where its key outlives the container, and
+	// what it acts on QM's apps with: the directories of the sockets of QM's
+	// Podman and systemd, and the one of QM's quadlet units.
+	want := []string{"/etc/containers/systemd", "/etc/fleet/seed", "/run/hostlink", "/run/podman", "/run/systemd", "/var/lib/qm-agent"}
+	if !slices.Equal(hostPaths, want) {
 		t.Errorf("qm-agent.container mounts %q, want %q and nothing else", hostPaths, want)
+	}
+	for _, v := range values(agent, "Container", "Volume") {
+		if parts := strings.Split(v, ":"); len(parts) < 2 || parts[0] != parts[1] {
+			t.Errorf("qm-agent.container mounts %q, want every path where QM has it: a unit the agent writes names files by QM's paths", v)
+		}
 	}
 	if got := values(agent, "Service", "StateDirectory"); !slices.Equal(got, []string{"qm-agent"}) {
 		t.Errorf("qm-agent.container sets StateDirectory=%q, want qm-agent: nothing else makes /var/lib/qm-agent before the container mounts it", got)
 	}
-	for _, key := range []string{"Mount", "AddDevice", "PodmanArgs"} {
+	for _, key := range []string{"Mount", "AddDevice"} {
 		if got := values(agent, "Container", key); len(got) != 0 {
 			t.Errorf("qm-agent.container sets %s=%q, which could show it more of QM", key, got)
 		}
+	}
+	// QM's systemd answers only a caller of its own PID namespace.
+	if got := values(agent, "Container", "PodmanArgs"); !slices.Equal(got, []string{"--pid=host"}) {
+		t.Errorf("qm-agent.container sets PodmanArgs=%q, want --pid=host and nothing else", got)
+	}
+}
+
+// programsContainerfile builds the device programs and QM's two images.
+const programsContainerfile = "device/Containerfile"
+
+func TestTheQMAgentsUnitAndImageGiveItQMsPodmanAndSystemd(t *testing.T) {
+	m, _ := loadManifest(t)
+	agent := read(t, m.QM.Content, qmQuadletDir+"qm-agent.container")
+	// The client finds QM's Podman at the socket, which exists only once
+	// the socket's unit runs.
+	if got := values(agent, "Container", "Environment"); !slices.Equal(got, []string{"CONTAINER_HOST=unix:///run/podman/podman.sock"}) {
+		t.Errorf("qm-agent.container sets Environment=%q, want CONTAINER_HOST=unix:///run/podman/podman.sock", got)
+	}
+	for _, key := range []string{"Requires", "After"} {
+		if got := values(agent, "Unit", key); !slices.Equal(got, []string{"podman.socket"}) {
+			t.Errorf("qm-agent.container sets %s=%q in [Unit], want podman.socket", key, got)
+		}
+	}
+
+	// The image holds the two programs the agent runs, by the names it
+	// runs them by.
+	raw, err := os.ReadFile(filepath.Join(testutil.RepoRoot(t), filepath.FromSlash(programsContainerfile)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, stage, found := strings.Cut(string(raw), " AS qm-agent-files\n")
+	if !found {
+		t.Fatalf("%s has no stage qm-agent-files", programsContainerfile)
+	}
+	for _, want := range []string{"podman-remote", "systemd", "ln -s podman-remote /usr/bin/podman"} {
+		if !strings.Contains(stage, want) {
+			t.Errorf("the stage qm-agent-files of %s does not hold `%s`:\n%s", programsContainerfile, want, stage)
+		}
+	}
+	// The image itself is one layer of those files: the image builder
+	// cannot copy a layer that marks files of the base image as removed.
+	if !strings.Contains(stage, "FROM scratch AS qm-agent\nCOPY --from=qm-agent-files / /\n") {
+		t.Errorf("%s does not make the image qm-agent one layer of the files of qm-agent-files:\n%s", programsContainerfile, stage)
 	}
 }
 

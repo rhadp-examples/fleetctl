@@ -26,7 +26,8 @@
 //!   writes the app's unit when it differs from the one there, and
 //!   then tells systemd: `daemon-reload` and `restart` when the unit
 //!   changed, and otherwise what the app's activation mode says, `restart`,
-//!   `reload` (SIGHUP, after every file is written) or `none`. A device in
+//!   `reload` (SIGHUP to the container, after every file is written) or
+//!   `none`. A device in
 //!   the update mode `safe` activates what restarts nothing and holds every
 //!   other staged revision in `AwaitingApproval` until its mode is
 //!   `automatic`. A revision that changes neither the unit nor a file in
@@ -109,7 +110,9 @@
 //!   its image by digest.
 //! - `<units-dir>/<name>.container.d/10-fleet.conf`: the drop-in for the
 //!   unit of an app that comes with the OS image. The unit itself is never
-//!   written.
+//!   written. Where the unit mounts something at the path of a config file,
+//!   the drop-in clears the unit's volumes and names the others again: see
+//!   `Reconciler::taken_over`.
 //!
 //! # The programs
 //!
@@ -271,9 +274,11 @@ mod call {
         args(&["restart", unit])
     }
 
-    /// Tells a unit's processes to read their config again.
-    pub fn reload(unit: &str) -> Vec<String> {
-        args(&["kill", "--signal=SIGHUP", unit])
+    /// Tells a container's first process to read its config again. A
+    /// signal to the unit would reach conmon too, which ends on it, and
+    /// systemd would start the unit again.
+    pub fn reload(container: &str) -> Vec<String> {
+        args(&["kill", "--signal=SIGHUP", container])
     }
 
     /// Stops a unit.
@@ -843,6 +848,34 @@ impl Unit {
             },
         }
     }
+}
+
+/// The values of `Volume=` in the section `[Container]` of a quadlet unit,
+/// in their order. An empty one clears those before it, as quadlet reads it.
+fn unit_volumes(unit: &str) -> Vec<String> {
+    let mut volumes = Vec::new();
+    let mut in_container = false;
+    for line in unit.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_container = line == "[Container]";
+        } else if let Some((key, value)) = line.split_once('=') {
+            if in_container && key.trim() == "Volume" {
+                match value.trim() {
+                    "" => volumes.clear(),
+                    value => volumes.push(value.to_string()),
+                }
+            }
+        }
+    }
+    volumes
+}
+
+/// The path in the container that a `Volume=` value mounts at: the second
+/// of its parts between colons, or the only one.
+fn mounted_at(volume: &str) -> &str {
+    let mut parts = volume.split(':');
+    let first = parts.next().unwrap_or_default();
+    parts.next().unwrap_or(first)
 }
 
 /// Whether the file at `path` is one the agent wrote: a unit or a drop-in
@@ -1887,11 +1920,37 @@ impl Reconciler {
                     )),
                 }
             }
-            Class::PlatformBound => Unit {
-                path,
-                content: (!volumes.is_empty()).then(|| format!("{WRITER}\n[Container]\n{volumes}")),
-            },
+            Class::PlatformBound => {
+                let taken_over = self.taken_over(name, &revision.paths);
+                Unit {
+                    path,
+                    content: (!volumes.is_empty())
+                        .then(|| format!("{WRITER}\n[Container]\n{taken_over}{volumes}")),
+                }
+            }
         })
+    }
+
+    /// What the drop-in of the app `name` says before its own volumes when
+    /// the baked unit mounts something at one of `paths`, the paths of the
+    /// revision's config files: an empty `Volume=`, which clears the unit's
+    /// list, and then the unit's volumes at other paths. Podman refuses a
+    /// container with two mounts at one path. It is nothing when the unit
+    /// mounts nothing there, or cannot be read.
+    fn taken_over(&self, name: &str, paths: &[String]) -> String {
+        let baked = self.config.units_dir.join(format!("{name}.container"));
+        let volumes = fs::read_to_string(baked)
+            .map(|unit| unit_volumes(&unit))
+            .unwrap_or_default();
+        let at_a_path = |volume: &&String| paths.iter().any(|path| mounted_at(volume) == path);
+        if !volumes.iter().any(|volume| at_a_path(&volume)) {
+            return String::new();
+        }
+        let mut lines = String::from("Volume=\n");
+        for volume in volumes.iter().filter(|volume| !at_a_path(volume)) {
+            lines.push_str(&format!("Volume={volume}\n"));
+        }
+        lines
     }
 
     /// Whether the config files in place for the app `name` are not those
@@ -1959,7 +2018,7 @@ impl Reconciler {
                 self.config.systemctl(&call::restart(&service(name)));
             }
             Activation::Reload => {
-                self.config.systemctl(&call::reload(&service(name)));
+                self.config.podman(&call::reload(name));
             }
             Activation::Nothing => {}
         }

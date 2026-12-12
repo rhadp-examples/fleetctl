@@ -421,10 +421,10 @@ func TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigAndSeesItUpdatedThenA
 	}
 	calls := d.StandInCalls(t)[before:]
 	for call, want := range map[string]int{
-		"podman pull " + good:                           1,
-		"systemctl restart " + app + ".service":         1,
-		"systemctl kill --signal=SIGHUP ticker.service": 1,
-		"systemctl restart ticker.service":              0,
+		"podman pull " + good:                   1,
+		"systemctl restart " + app + ".service": 1,
+		"podman kill --signal=SIGHUP ticker":    1,
+		"systemctl restart ticker.service":      0,
 	} {
 		if got := count(calls, call); got != want {
 			t.Errorf("the stand-ins' record holds %q %d times since r1 was set, want %d: %v", call, got, want, calls)

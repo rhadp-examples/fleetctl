@@ -6,7 +6,8 @@
 #                  build copies them out, and the manifest adds them to the
 #                  host of the device image
 #   ticker         the image of the demo workload, which QM runs
-#   qm-agent       the image of the QM agent, which QM runs
+#   qm-agent       the image of the QM agent, which QM runs, with the
+#                  clients of QM's Podman and systemd
 #
 # Every stage is on the C library of RHEL 10, the one AutoSD 10 has, so that
 # a program built here runs on the device's host as it runs in its image.
@@ -43,6 +44,17 @@ FROM registry.access.redhat.com/ubi10/ubi-minimal:latest AS ticker
 COPY --from=build /out/ticker /usr/bin/ticker
 ENTRYPOINT ["/usr/bin/ticker"]
 
-FROM registry.access.redhat.com/ubi10/ubi-minimal:latest AS qm-agent
+# The QM agent acts on QM with `podman` and `systemctl`. QM's Podman is
+# reached over its API socket, by the client; systemctl comes with systemd.
+FROM registry.access.redhat.com/ubi10/ubi-minimal:latest AS qm-agent-files
+RUN microdnf install -y podman-remote systemd && microdnf clean all && \
+    ln -s podman-remote /usr/bin/podman
 COPY --from=build /out/qm-agent /usr/bin/qm-agent
+
+# The installation replaces files of the base image, which leaves the layer
+# marks for the files that went. The image builder copies QM's images into
+# the device image file by file and fails on such a mark, so the agent's
+# image is one layer that holds files only.
+FROM scratch AS qm-agent
+COPY --from=qm-agent-files / /
 ENTRYPOINT ["/usr/bin/qm-agent"]

@@ -169,16 +169,30 @@ func TestOperatorBuildsTheImageAndStartsTwoDevicesThatBootWithTheirSeed(t *testi
 
 	buildDeviceImage(t, env, root, deviceType)
 	stateDir, token := startFleetService(t, env, fleetd)
-	// The credential is the admin's; devkit names the endpoint and the CA.
-	started := startTwoDevices(t, append(env, "FLEETCTL_API_KEY="+token), vmDir, deviceType, stateDir)
+	devices, started := bootTwoDevices(t, env, root, vmDir, deviceType, stateDir, token)
 
-	// Within the boot time: both run, each names a machine id of its own on
-	// its console, and each holds its seed where the host and QM read it.
-	var devices []listedDevice
-	var pending string
+	awaitEnrollmentRequests(t, fleetctl, stateDir, token, deviceType, devices, started)
+
+	for _, d := range devices {
+		checkSeedToken(t, vmDir, d)
+		checkHostStatus(t, d)
+		checkStoredKey(t, d)
+	}
+}
+
+// bootTwoDevices starts two devices of deviceType against the fleet service
+// of stateDir, with the admin's token as the credential devkit creates their
+// enrollment tokens with, and returns them once both run, each names a
+// machine id of its own on its console, and each holds its seed where the
+// host and QM read it, which they have deviceBootTimeout for after `make
+// vm-up` returned, the time it returns too.
+func bootTwoDevices(t *testing.T, env []string, root, vmDir, deviceType, stateDir, token string) (devices []listedDevice, started time.Time) {
+	t.Helper()
+	// The credential is the admin's; devkit names the endpoint and the CA.
+	started = startTwoDevices(t, append(env, "FLEETCTL_API_KEY="+token), vmDir, deviceType, stateDir)
 	for {
 		devices = vmList(t, env)
-		pending = bootedWithSeed(devices)
+		pending := bootedWithSeed(devices)
 		if pending == "" {
 			break
 		}
@@ -191,29 +205,35 @@ func TestOperatorBuildsTheImageAndStartsTwoDevicesThatBootWithTheirSeed(t *testi
 		time.Sleep(5 * time.Second)
 	}
 	t.Logf("two devices booted with their seed %s after make vm-up returned", time.Since(started).Round(time.Second))
+	return devices, started
+}
 
-	// Within the same time, each device has asked to enroll by itself, as a
-	// device of the type the image was built for.
+// awaitEnrollmentRequests returns once each of the devices has asked to enroll
+// by itself, as a device of deviceType, which it has deviceBootTimeout for
+// after started, when `make vm-up` returned.
+func awaitEnrollmentRequests(t *testing.T, fleetctl, stateDir, token, deviceType string, devices []listedDevice, started time.Time) {
+	t.Helper()
 	for {
-		pending = notPending(t, fleetctl, stateDir, token, deviceType, devices)
+		pending := notPending(t, fleetctl, stateDir, token, deviceType, devices)
 		if pending == "" {
 			break
 		}
 		if time.Since(started) > deviceBootTimeout {
-			for _, d := range devices {
-				journal, _, _ := onDevice(d.SSHPort, "qmc exec -- journalctl -b --no-pager -o cat -u qm-agent | tail -n 20")
-				t.Logf("device %d: the end of the QM agent's journal:\n%s", d.Index, journal)
-			}
+			logAgentJournals(t, devices, 20)
 			t.Fatalf("%s after make vm-up returned: %s", deviceBootTimeout, pending)
 		}
 		time.Sleep(5 * time.Second)
 	}
 	t.Logf("both enrollment requests were Pending %s after make vm-up returned", time.Since(started).Round(time.Second))
+}
 
+// logAgentJournals logs the last lines of the QM agent's journal of each of
+// the devices.
+func logAgentJournals(t *testing.T, devices []listedDevice, lines int) {
+	t.Helper()
 	for _, d := range devices {
-		checkSeedToken(t, vmDir, d)
-		checkHostStatus(t, d)
-		checkStoredKey(t, d)
+		journal, _, _ := onDevice(d.SSHPort, fmt.Sprintf("qmc exec -- journalctl -b --no-pager -o cat -u qm-agent | grep '^{' | tail -n %d", lines))
+		t.Logf("device %d: the end of the QM agent's journal:\n%s", d.Index, journal)
 	}
 }
 
