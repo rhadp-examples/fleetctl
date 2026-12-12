@@ -6,24 +6,18 @@ package device_test
 // inventory, with the operator's changes made by the built fleetctl.
 
 import (
-	"bufio"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/txsvc/fleetctl/internal/broker"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
-	"github.com/txsvc/fleetctl/internal/pki"
 	"github.com/txsvc/fleetctl/internal/uplink"
 )
 
@@ -363,6 +357,21 @@ func (s *fleetStandIn) send(t *testing.T, m uplink.Message) {
 // a second, and to ask with a limit of 5 s.
 func (s *fleetStandIn) Nudge(t *testing.T) uplink.Message {
 	t.Helper()
+	s.NudgeAlone(t)
+	request := s.await(t, 5*time.Second, "request for its desired state", func(m uplink.Message) bool {
+		return m.Type == uplink.Request && m.Sink == uplink.Fleet(1)
+	})
+	if request.Source != uplink.Device(s.did, uplink.ResourceResponse) || request.TTL != 5*time.Second {
+		t.Errorf("the request is from %s and lives %s, want from the device's resource 0 with 5 s", request.Source, request.TTL)
+	}
+	return request
+}
+
+// NudgeAlone sends the device a nudge and returns once the device has
+// acknowledged it, which it has to within a second. A request of the device
+// that follows waits for await.
+func (s *fleetStandIn) NudgeAlone(t *testing.T) {
+	t.Helper()
 	nudge := uplink.NewRequest(uplink.Fleet(uplink.ResourceResponse), uplink.Device(s.did, 1), 300*time.Second, nil)
 	s.send(t, nudge)
 	sent := time.Now()
@@ -375,13 +384,6 @@ func (s *fleetStandIn) Nudge(t *testing.T) uplink.Message {
 	if ack.Source != uplink.Device(s.did, 1) || ack.Sink != nudge.Source || ack.Status != 0 {
 		t.Errorf("the nudge's response is from %s to %s with the status %d, want from the device's method 1 to the fleet service with none", ack.Source, ack.Sink, ack.Status)
 	}
-	request := s.await(t, 5*time.Second, "request for its desired state", func(m uplink.Message) bool {
-		return m.Type == uplink.Request && m.Sink == uplink.Fleet(1)
-	})
-	if request.Source != uplink.Device(s.did, uplink.ResourceResponse) || request.TTL != 5*time.Second {
-		t.Errorf("the request is from %s and lives %s, want from the device's resource 0 with 5 s", request.Source, request.TTL)
-	}
-	return request
 }
 
 // desiredStatePayload is a desired state as the fleet service answers one,
@@ -605,121 +607,6 @@ func TestAnOperatorChangesAFleetsReleaseAndSeesTheDeviceTakeTheChangeIn(t *testi
 	noneDropped(t, c, qm)
 }
 
-// deafBroker stands between a device and the cloud's broker and keeps the
-// first SUBSCRIBE the device sends to itself: the broker never has it, and
-// the device never has an acknowledgement. Everything else passes, in both
-// directions, as it was sent.
-type deafBroker struct {
-	// Addr is where it listens, 127.0.0.1:<port>.
-	Addr string
-
-	mu         sync.Mutex
-	kept       bool
-	subscribes int
-}
-
-// Subscribes is how many SUBSCRIBE packets the device has sent, the one that
-// was kept included.
-func (b *deafBroker) Subscribes() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.subscribes
-}
-
-// keep counts a SUBSCRIBE of the device and says whether it is the one to
-// keep: the first.
-func (b *deafBroker) keep() bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.subscribes++
-	if b.kept {
-		return false
-	}
-	b.kept = true
-	return true
-}
-
-// startDeafBroker starts a deafBroker for the device did before the cloud's
-// broker. It ends a device's TLS session with a server certificate under the
-// cloud's CA and begins one of its own with the broker, as the device: with
-// a client certificate for did that the test issues under the same CA.
-func startDeafBroker(t *testing.T, c *cloud, did string) *deafBroker {
-	t.Helper()
-	server, err := pki.NewServerCert(c.Broker.CA, time.Now(), nil, []net.IP{net.ParseIP("127.0.0.1")})
-	if err != nil {
-		t.Fatalf("make the server certificate of the broker in between: %v", err)
-	}
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{{Certificate: [][]byte{server.Cert.Raw}, PrivateKey: server.Key}},
-	})
-	if err != nil {
-		t.Fatalf("listen as the broker in between: %v", err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	asDevice := c.Broker.ClientTLS(c.Broker.ClientCert(t, did))
-	b := &deafBroker{Addr: ln.Addr().String()}
-	go func() {
-		for {
-			device, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go b.pass(device, c.Broker.Addr, asDevice)
-		}
-	}()
-	return b
-}
-
-// pass carries one connection of the device to the broker at addr and back
-// until either side ends it.
-func (b *deafBroker) pass(device net.Conn, addr string, asDevice *tls.Config) {
-	defer device.Close()
-	upstream, err := tls.Dial("tcp", addr, asDevice)
-	if err != nil {
-		return
-	}
-	defer upstream.Close()
-	go func() {
-		_, _ = io.Copy(device, upstream)
-		_ = device.Close()
-	}()
-	const subscribe = 8
-	from := bufio.NewReader(device)
-	for {
-		// An MQTT packet: its type in the upper half of the first byte, the
-		// length of the rest in up to four bytes of seven bits each, then
-		// the rest.
-		first, err := from.ReadByte()
-		if err != nil {
-			return
-		}
-		packet := []byte{first}
-		length := 0
-		for shift := 0; ; shift += 7 {
-			digit, err := from.ReadByte()
-			if err != nil || shift > 21 {
-				return
-			}
-			packet = append(packet, digit)
-			length |= int(digit&0x7f) << shift
-			if digit&0x80 == 0 {
-				break
-			}
-		}
-		rest := make([]byte, length)
-		if _, err := io.ReadFull(from, rest); err != nil {
-			return
-		}
-		if first>>4 == subscribe && b.keep() {
-			continue
-		}
-		if _, err := upstream.Write(append(packet, rest...)); err != nil {
-			return
-		}
-	}
-}
-
 // A subscription the broker never acknowledges must not leave the device
 // deaf on a connection it counts as good: every answer to its requests and
 // every nudge would be lost there until something else ended the connection.
@@ -727,22 +614,12 @@ func TestADeviceWhoseSubscriptionWasNeverAcknowledgedSubscribesAgainAndTakesItsD
 	c := startCloud(t)
 	c.CreateRelease(t, "r1", "a")
 	c.CreateFleet(t, "r1")
-	d, qm, _ := connectedDevice(t, c)
-	takenIn(t, c, d.DID, reconcileLimit)
-	if code := qm.Stop(t); code != 0 {
-		t.Fatalf("the QM agent ended on SIGTERM with the exit code %d, want 0", code)
-	}
-
-	deaf := startDeafBroker(t, c, d.DID)
-	if err := os.WriteFile(filepath.Join(d.StateDir, "broker"), []byte("tls://"+deaf.Addr+"\n"), 0o600); err != nil {
-		t.Fatalf("replace the stored address of the broker: %v", err)
-	}
-	again := d.StartQM(t)
-	connected := again.Wait(t, restartLimit, "connected", map[string]any{"did": d.DID})
+	d, again, deaf := deviceBehind(t, c, func(b *brokerBetween) { b.Keep(aSubscribe) })
+	connected := again.Events("connected", nil)[0]
 	// The 5 s the broker has to take the subscription.
 	unheard := again.Wait(t, 10*time.Second, "desired-state-unavailable", map[string]any{"did": d.DID})
-	if deaf.Subscribes() != 1 {
-		t.Fatalf("the device sent %d SUBSCRIBE packets before it gave the first up, want 1", deaf.Subscribes())
+	if len(deaf.Sent(aSubscribe)) != 1 {
+		t.Fatalf("the device sent %d SUBSCRIBE packets before it gave the first up, want 1", len(deaf.Sent(aSubscribe)))
 	}
 
 	// With the next try the broker has the subscription, and the device its
@@ -751,7 +628,7 @@ func TestADeviceWhoseSubscriptionWasNeverAcknowledgedSubscribesAgainAndTakesItsD
 	if took := taken.At.Sub(unheard.At); took > 15*time.Second {
 		t.Errorf("the device took its desired state in %s after it gave the subscription up, want within 15 s", took)
 	}
-	if n := deaf.Subscribes(); n < 2 {
+	if n := len(deaf.Sent(aSubscribe)); n < 2 {
 		t.Errorf("the device sent %d SUBSCRIBE packets, want a second one after the first was not acknowledged; connected at %s, its log:\n%s",
 			n, connected.At.Format(time.RFC3339), again.Log())
 	}
@@ -762,5 +639,170 @@ func TestADeviceWhoseSubscriptionWasNeverAcknowledgedSubscribesAgainAndTakesItsD
 	// One connection replaced the one it could not listen on, and holds.
 	if n := len(again.Events("connected", nil)); n != 2 {
 		t.Errorf("the device logged connected %d times, want 2: the connection it gave up and the one after it; its log:\n%s", n, again.Log())
+	}
+}
+
+// takenInBehind waits until the QM agent that started behind a stand-in
+// broker has taken its desired state in, and returns the change it names.
+func takenInBehind(t *testing.T, d *device, qm *process) int64 {
+	t.Helper()
+	taken := qm.Wait(t, reconcileLimit, "desired-state-taken", map[string]any{"did": d.DID})
+	change, _ := taken.Fields["change"].(float64)
+	if change == 0 {
+		t.Fatalf("the line %s names no change", taken.Text)
+	}
+	return int64(change)
+}
+
+// A subscription the broker refuses leaves the connection as it is, and the
+// device without its listener: it must not stay so until its next interval.
+func TestADeviceWhoseSubscriptionTheBrokerRefusedSubscribesAgainAfter5sOnTheSameConnection(t *testing.T) {
+	c := startCloud(t)
+	c.CreateRelease(t, "r1", "a")
+	c.CreateFleet(t, "r1")
+	// The reconcile interval is its default, 15 min.
+	d, qm, between := deviceBehind(t, c, func(b *brokerBetween) { b.Refuse(aSubscribe) })
+
+	refused := qm.Wait(t, 3*time.Second, "desired-state-unavailable", map[string]any{"did": d.DID, "why": "connected"})
+	if refused.Fields["level"] != "warn" || refused.Fields["reason"] == nil {
+		t.Errorf("the line %s, want the level warn and a reason", refused.Text)
+	}
+	taken := qm.Wait(t, 10*time.Second, "desired-state-taken", map[string]any{"did": d.DID})
+	if waited := taken.At.Sub(refused.At); waited < 4*time.Second || waited > 8*time.Second {
+		t.Errorf("the device took its desired state in %s after its subscription was refused, want after the 5 s it waits to subscribe again", waited)
+	}
+	// The try it owed is the one it makes.
+	if taken.Fields["why"] != "connected" {
+		t.Errorf("the device took its desired state in because of %v, want connected: the request it could not make", taken.Fields["why"])
+	}
+	subscribes := between.Sent(aSubscribe)
+	if len(subscribes) != 2 || subscribes[1].Connection != subscribes[0].Connection {
+		t.Errorf("the device sent the SUBSCRIBE packets %+v, want two on one connection", subscribes)
+	}
+	if n := len(qm.Events("connected", nil)); n != 1 {
+		t.Errorf("the device logged connected %d times, want once: a refused subscription does not end the connection; its log:\n%s", n, qm.Log())
+	}
+	if said := qm.Events("desired-state-unavailable", nil); len(said) != 1 {
+		t.Errorf("the device logged desired-state-unavailable %d times, want once; its log:\n%s", len(said), qm.Log())
+	}
+}
+
+// A request the broker is slow to take must not cost the fleet service the
+// time it has to answer.
+func TestADeviceWaits5sForItsDesiredStateFromWhenTheBrokerHasItsRequest(t *testing.T) {
+	c := startCloud(t)
+	c.CreateRelease(t, "r1", "a")
+	c.CreateFleet(t, "r1")
+	d, qm, between := deviceBehind(t, c, nil)
+	held := takenInBehind(t, d, qm)
+
+	// From here on the test answers the device in the fleet service's place.
+	fleet := playFleetService(t, c, d.DID)
+	c.Service.Stop(t)
+
+	const slow, answerAfter = 3 * time.Second, 3500 * time.Millisecond
+	between.Hold(aDesiredStateRequest, slow)
+	request := fleet.Nudge(t)
+	asked := between.Sent(aDesiredStateRequest)
+	sent := asked[len(asked)-1].At
+	if had := time.Since(sent); had < slow {
+		t.Fatalf("the broker had the request %s after the device sent it, want it held back for %s", had, slow)
+	}
+	time.Sleep(answerAfter)
+	fleet.send(t, request.Respond(encoded(t, desiredStatePayload(held+1, "safe"))))
+	if total := time.Since(sent); total < 6*time.Second {
+		t.Fatalf("the answer was sent %s after the device sent its request, want more than the 5 s an answer has", total)
+	}
+
+	qm.Wait(t, 3*time.Second, "desired-state-taken", map[string]any{"did": d.DID, "change": float64(held + 1)})
+	if said := qm.Events("desired-state-unavailable", nil); len(said) != 0 {
+		t.Errorf("the device gave up a request that was answered %s after the broker had it: %v", answerAfter, said)
+	}
+}
+
+// A device that is nudged while it waits for an answer asks again when the
+// wait is over. Should its connection have been replaced meanwhile, the new
+// one has no listener yet: the answer to a request made there first would
+// find nobody.
+func TestADeviceWhoseConnectionWasReplacedWhileItWaitedSubscribesBeforeItAsksAgain(t *testing.T) {
+	c := startCloud(t)
+	c.CreateRelease(t, "r1", "a")
+	c.CreateFleet(t, "r1")
+	d, qm, between := deviceBehind(t, c, nil, "--retry-cap-seconds", "2")
+	held := takenInBehind(t, d, qm)
+
+	fleet := playFleetService(t, c, d.DID)
+	c.Service.Stop(t)
+
+	// The device waits 5 s for an answer that does not come. A second nudge
+	// meanwhile has it ask again afterwards, and by then it has another
+	// connection.
+	fleet.Nudge(t)
+	fleet.NudgeAlone(t)
+	between.Cut()
+	qm.WaitCount(t, restartLimit, 2, "connected", map[string]any{"did": d.DID})
+
+	again := fleet.await(t, 10*time.Second, "second request for its desired state", func(m uplink.Message) bool {
+		return m.Type == uplink.Request && m.Sink == uplink.Fleet(1)
+	})
+	fleet.send(t, again.Respond(encoded(t, desiredStatePayload(held+1, "safe"))))
+
+	// The request the test answered, and what the device sent on its
+	// connection before it.
+	requests := between.Sent(aDesiredStateRequest)
+	last := requests[len(requests)-1]
+	if first := requests[0]; last.Connection == first.Connection {
+		t.Fatalf("the device asked again on the connection %d, which the test cut", last.Connection)
+	}
+	subscribed := between.Sent(func(p devicePacket) bool {
+		return p.Subscribe && p.Connection == last.Connection && p.At.Before(last.At)
+	})
+	if len(subscribed) == 0 {
+		t.Errorf("the device asked for its desired state on its new connection before it subscribed there")
+	}
+	qm.Wait(t, 3*time.Second, "desired-state-taken", map[string]any{"did": d.DID, "change": float64(held + 1)})
+	// The one request that was given up is the one the test did not answer.
+	said := qm.Events("desired-state-unavailable", nil)
+	if len(said) != 1 || said[0].Fields["reason"] != "no-answer" {
+		t.Errorf("the device logged desired-state-unavailable %d times, want once, for the request nobody answered; its log:\n%s", len(said), qm.Log())
+	}
+}
+
+// What a device took in before it enrolled anew was the desired state of
+// the device it was then.
+func TestADeviceThatEnrollsAnewNamesNoDesiredStateUntilItHasTakenOneIn(t *testing.T) {
+	c := startCloud(t)
+	c.CreateRelease(t, "r1", "a")
+	c.CreateFleet(t, "r1")
+	d, qm, _ := connectedDevice(t, c, "--retry-cap-seconds", "2")
+	before := takenIn(t, c, d.DID, reconcileLimit)
+	deleteDevice(t, c, d, qm)
+
+	// The agent keeps running, and finds the new token in its seed.
+	d.WriteSeed(t, c.Endpoint, c.CAFile, c.Token(t).Token)
+	qm.WaitCount(t, 15*time.Second, 2, "enrollment-requested", map[string]any{"did": d.DID})
+	if d.HasState("desired.json") {
+		t.Errorf("the device kept the desired state of the enrollment it discarded")
+	}
+
+	// A second reader of what the device sends the fleet service, which
+	// answers nothing: the fleet service keeps the last inventory only.
+	reader := playFleetService(t, c, d.DID)
+	c.Fleetctl(t, "enrollment", "approve", d.DID)
+	qm.WaitCount(t, connectLimit, 2, "connected", map[string]any{"did": d.DID})
+	first := reader.Inventory(t, inventoryLimit, "after it enrolled anew", func(map[string]any) bool { return true })
+	if first["desired_change"] != float64(0) || first["update_mode"] != "automatic" {
+		t.Errorf("the first inventory of the device that enrolled anew names the desired change %v and the update mode %v, want 0 and automatic: it has taken none in yet, and held the change %d before",
+			first["desired_change"], first["update_mode"], before.Desired.Change)
+	}
+
+	// Then it takes its own in, and names that.
+	after := takenIn(t, c, d.DID, reconcileLimit)
+	var kept struct {
+		Change int64 `json:"change"`
+	}
+	fleetdtest.Decode(t, d.State(t, "desired.json"), &kept)
+	if kept.Change != after.Desired.Change {
+		t.Errorf("the device keeps the change %d as its desired state, want %d, the one it enrolled anew to", kept.Change, after.Desired.Change)
 	}
 }

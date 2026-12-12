@@ -259,36 +259,35 @@ pub async fn run(
             () = at(again) => owed.unwrap_or("interval"),
         };
         owed = None;
-        // A connection that began while the agent was busy has no listener
-        // either, whatever it is that asks now.
-        if connections.has_changed().unwrap_or(false) {
-            connections.borrow_and_update();
-            listening = false;
-        }
-        if !listening {
-            // Before anything is asked: the answer comes where the
-            // listener listens.
-            match reconciler.listen(&listener).await {
-                Ok(()) => listening = true,
-                Err(Unanswered::NotConnected) => {
-                    again = None;
-                    continue;
-                }
-                Err(Unanswered::Unavailable(reason)) => {
-                    reconciler.unavailable(why, &reason);
-                    owed = Some(why);
-                    again = Some(Instant::now() + LISTEN_AGAIN.min(interval));
-                    continue;
+        let mut why = why;
+        again = loop {
+            // A connection that began while the agent was busy has no
+            // listener either, whatever it is that asks now: the wait for
+            // an answer outlasts the connection it began on.
+            if connections.has_changed().unwrap_or(false) {
+                connections.borrow_and_update();
+                listening = false;
+            }
+            if !listening {
+                // Before anything is asked: the answer comes where the
+                // listener listens.
+                match reconciler.listen(&listener).await {
+                    Ok(()) => listening = true,
+                    Err(Unanswered::NotConnected) => break None,
+                    Err(Unanswered::Unavailable(reason)) => {
+                        reconciler.unavailable(why, &reason);
+                        owed = Some(why);
+                        break Some(Instant::now() + LISTEN_AGAIN.min(interval));
+                    }
                 }
             }
-        }
-        // A nudge that arrives while the device waits for an answer may be
-        // for a change the answer does not hold yet.
-        let mut why = why;
-        while reconciler.reconcile(why).await {
+            // A nudge that arrives while the device waits for an answer may
+            // be for a change the answer does not hold yet: another round.
+            if !reconciler.reconcile(why).await {
+                break Some(Instant::now() + interval);
+            }
             why = "nudge";
-        }
-        again = Some(Instant::now() + interval);
+        };
     }
 }
 
