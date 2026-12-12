@@ -11,6 +11,7 @@ publish.workspace = true
 async-trait.workspace = true
 device-state = { path = "../device-state" }
 hostlink = { path = "../hostlink" }
+serde.workspace = true
 serde_json.workspace = true
 # The host agent runs bootc, systemctl and skopeo, and waits for none longer
 # than its limit.

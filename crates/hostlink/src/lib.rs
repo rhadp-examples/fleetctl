@@ -4,8 +4,9 @@
 //!
 //! Both agents take everything about the link from here: who is who
 //! ([`HOST_AUTHORITY`], [`QM_AUTHORITY`]), what can be asked
-//! ([`Operation`]), what the answers hold ([`Status`] with its [`Os`], [`Qm`]
-//! and [`OsUpdate`], [`Signals`]), where
+//! ([`Operation`]), what a read status request may carry ([`ReadStatus`]),
+//! what the answers hold ([`Status`] with its [`Os`], [`Qm`] and
+//! [`OsUpdate`], [`Signals`]), where
 //! the socket is ([`socket_path`]) and how each side opens its Zenoh session
 //! ([`config`]). [`Link`] is the asking side.
 
@@ -42,10 +43,6 @@ pub const DEFAULT_SOCKET: &str = "/run/hostlink/hostlink.sock";
 /// The environment variable that names the socket.
 pub const SOCKET_ENV: &str = "HOSTLINK_SOCKET";
 
-/// The message of the answer to an operation that is accepted and not
-/// implemented yet.
-pub const NOT_IMPLEMENTED: &str = "not-implemented";
-
 /// The message of the refusal of anything that is not an [`Operation`].
 pub const OPERATION_NOT_ALLOWED: &str = "operation-not-allowed";
 
@@ -77,6 +74,40 @@ pub const TYPE_MISMATCH: &str = "type-mismatch";
 /// image could not be staged, after every attempt.
 pub const PULL_FAILED: &str = "pull-failed";
 
+/// The message of the refusal of an activate request that names no digest,
+/// or one that is not ready to activate.
+pub const NOT_STAGED: &str = "not-staged";
+
+/// The message of the refusal of a request for the image the host left
+/// again, which it tells in every status as `rolled_back_digest`.
+pub const ROLLED_BACK: &str = "rolled-back";
+
+/// The message of the refusal of a roll back request on a host that has no
+/// rollback image.
+pub const NO_ROLLBACK_IMAGE: &str = "no-rollback-image";
+
+/// Why an OS update failed when the rollback image could not be queued.
+pub const ROLLBACK_FAILED: &str = "rollback-failed";
+
+/// Why the host left an image again that it had booted: the check after the
+/// reboot had not passed when its time ended.
+pub const HEALTH_CHECK_FAILED: &str = "health-check-failed";
+
+/// Why the host is not on the image it was about to boot: the image from
+/// before is the booted one.
+pub const BOOT_FAILED: &str = "boot-failed";
+
+/// The failed check of an image under which QM did not run.
+pub const QM_NOT_RUNNING: &str = "qm-not-running";
+
+/// The failed check of an image under which the QM agent asked the host
+/// agent nothing.
+pub const QM_AGENT_NOT_CONNECTED: &str = "qm-agent-not-connected";
+
+/// What the failed check of an image under which a platform-bound app was
+/// not healthy begins with; the app's name follows.
+pub const APP_UNHEALTHY: &str = "app-unhealthy:";
+
 /// The `state` of a part of the device that could not be read.
 pub const UNKNOWN: &str = "Unknown";
 
@@ -85,13 +116,14 @@ pub const UNKNOWN: &str = "Unknown";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
     /// The device's DID, architecture and device type, its OS images and
-    /// whether QM runs.
+    /// whether QM runs. Its payload, when it has one, is a [`ReadStatus`].
     ReadStatus,
-    /// Stage an OS image.
+    /// Stage an OS image: the payload is `{"image": "<reference>"}`.
     Stage,
-    /// Activate the staged OS image.
+    /// Reboot into the OS image that is ready to activate: the payload is
+    /// `{"digest": "<digest>"}`.
     Activate,
-    /// Return to the previous OS image.
+    /// Queue the rollback image, to be booted by an activate request.
     RollBack,
     /// Every signal the device-state service holds.
     ReadSignals,
@@ -160,6 +192,12 @@ pub struct Status {
     /// `None`, which is `null` on the link, when it was asked for none.
     #[serde(default)]
     pub os_update: Option<OsUpdate>,
+    /// The digest of the image the host left again, after its check or
+    /// because it did not boot, until another image is the updated one: a
+    /// stage request for it is refused with [`ROLLED_BACK`]. `None`, which
+    /// is `null` on the link, when there is none.
+    #[serde(default)]
+    pub rolled_back_digest: Option<String>,
 }
 
 /// An OS update: the image the host agent was asked to stage, by its digest,
@@ -170,10 +208,14 @@ pub struct OsUpdate {
     pub state: OsUpdateState,
     /// The image's digest, `sha256:` and 64 hexadecimal characters.
     pub digest: String,
-    /// Why, for an update that failed: [`TYPE_MISMATCH`], [`PULL_FAILED`].
+    /// Why, for an update that failed, [`TYPE_MISMATCH`], [`PULL_FAILED`] or
+    /// [`ROLLBACK_FAILED`], and for one that was rolled back,
+    /// [`HEALTH_CHECK_FAILED`] or [`BOOT_FAILED`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The checks that failed, for an update that failed one.
+    /// The checks that failed, for an update that was rolled back after the
+    /// check that follows the reboot: [`QM_NOT_RUNNING`],
+    /// [`QM_AGENT_NOT_CONNECTED`], [`APP_UNHEALTHY`] with the app's name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_checks: Vec<String>,
 }
@@ -198,6 +240,38 @@ impl OsUpdate {
             ..OsUpdate::new(OsUpdateState::Failed, digest)
         }
     }
+
+    /// The update to the image of `digest` that the host left again for
+    /// `reason`, [`HEALTH_CHECK_FAILED`] with the checks that failed or
+    /// [`BOOT_FAILED`] with none.
+    #[must_use]
+    pub fn rolled_back(digest: &str, reason: &str, failed_checks: &[String]) -> OsUpdate {
+        OsUpdate {
+            reason: Some(reason.into()),
+            failed_checks: failed_checks.to_vec(),
+            ..OsUpdate::new(OsUpdateState::RolledBack, digest)
+        }
+    }
+}
+
+/// What a read status request may carry: what the QM agent tells the host
+/// agent about itself. The host agent reads it for the check after a reboot
+/// into a new OS image and for nothing else.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReadStatus {
+    /// Every platform-bound app of QM with its health. A request without the
+    /// list is one of an agent that has no such app.
+    #[serde(default)]
+    pub platform_apps: Vec<PlatformApp>,
+}
+
+/// A platform-bound app of QM, as the QM agent tells it to the host agent.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlatformApp {
+    /// The app's name.
+    pub name: String,
+    /// Whether the app is healthy.
+    pub healthy: bool,
 }
 
 /// How far an OS update got.
@@ -368,7 +442,7 @@ mod tests {
         let text = r#"{"did": "d", "architecture": "aarch64", "device_type": "demo-a",
             "os": {"booted": {"image": "quay.io/ns/os:1", "digest": "sha256:ab", "version": "1"},
                    "staged": null, "rollback": null},
-            "qm": "Running", "os_update": null}"#;
+            "qm": "Running", "os_update": null, "rolled_back_digest": null}"#;
         let new: Status = serde_json::from_str(text).expect("a status");
         let booted = Image {
             image: "quay.io/ns/os:1".into(),
@@ -386,6 +460,7 @@ mod tests {
         assert_eq!(new.qm, Qm::Running);
         assert_eq!(new.os_update, None);
         assert_eq!(old.os_update, None);
+        assert_eq!(old.rolled_back_digest, None);
         let again: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&new).expect("JSON")).expect("JSON");
         assert_eq!(
@@ -429,6 +504,22 @@ mod tests {
         assert_eq!(read.failed_checks, ["qm-not-running"]);
         assert_eq!(serde_json::to_value(&read).expect("JSON"), checked);
 
+        assert_eq!(
+            read,
+            OsUpdate::rolled_back(
+                "sha256:ab",
+                HEALTH_CHECK_FAILED,
+                &[QM_NOT_RUNNING.to_string()]
+            )
+        );
+        let fell_back = OsUpdate::rolled_back("sha256:ab", BOOT_FAILED, &[]);
+        assert_eq!(
+            serde_json::to_value(&fell_back).expect("JSON"),
+            serde_json::json!(
+                {"state": "RolledBack", "digest": "sha256:ab", "reason": "boot-failed"}
+            )
+        );
+
         // In a status it is null until the host agent was asked for one.
         let status: Status = serde_json::from_value(serde_json::json!({
             "did": "d", "architecture": "aarch64",
@@ -438,6 +529,27 @@ mod tests {
         assert_eq!(
             status.os_update,
             Some(OsUpdate::new(OsUpdateState::ReadyToActivate, "sha256:ab"))
+        );
+    }
+
+    #[test]
+    fn a_read_status_request_tells_the_platform_apps_or_none() {
+        let told = ReadStatus {
+            platform_apps: vec![PlatformApp {
+                name: "ticker".into(),
+                healthy: true,
+            }],
+        };
+        let text = serde_json::json!({"platform_apps": [{"name": "ticker", "healthy": true}]});
+        assert_eq!(serde_json::to_value(&told).expect("JSON"), text);
+        assert_eq!(
+            serde_json::from_value::<ReadStatus>(text).expect("a request"),
+            told
+        );
+        // A request without the list is one of an agent without such apps.
+        assert_eq!(
+            serde_json::from_str::<ReadStatus>("{}").expect("a request"),
+            ReadStatus::default()
         );
     }
 

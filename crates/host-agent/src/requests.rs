@@ -4,15 +4,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hostlink::{
-    Operation, Signals, Status, DEVICE_STATE_UNAVAILABLE, NOT_IMPLEMENTED, OPERATION_NOT_ALLOWED,
-};
+use hostlink::{Operation, Signals, Status, DEVICE_STATE_UNAVAILABLE, OPERATION_NOT_ALLOWED};
 use serde_json::json;
 use up_rust::communication::ServiceInvocationError;
 use up_rust::{UListener, UMessage, UMessageBuilder, UPayloadFormat, UStatus, UTransport};
 
 use crate::os::Host;
-use crate::update::Updates;
+use crate::update::{Reboot, Updates};
 
 /// What the host agent knows of its device when it starts.
 pub struct Device {
@@ -24,8 +22,9 @@ pub struct Device {
     pub device_state: PathBuf,
     /// The host's `bootc` and `systemctl`, which tell the OS images and
     /// whether QM runs.
-    pub host: Host,
-    /// The OS update the host agent was asked for, and what stages one.
+    pub host: Arc<Host>,
+    /// The OS update the host agent was asked for, and what stages,
+    /// activates and rolls back one.
     pub updates: Updates,
     /// The directory the host agent keeps its state in.
     pub state_dir: PathBuf,
@@ -46,19 +45,23 @@ impl Requests {
     }
 
     /// The answer to a request for the resource `resource_id` with this
-    /// payload: a JSON payload, or the status the caller gets instead.
+    /// payload: a JSON payload, or the status the caller gets instead. With
+    /// the answer to an activate request comes the reboot to ask for once
+    /// the answer was sent.
     ///
-    /// Whatever the request's payload says, nothing here writes a file, and
-    /// the only processes started are the device's own `bootc` and
-    /// `systemctl`, for a status, with arguments that are fixed, and its
-    /// `skopeo` and `bootc` for a stage request, with the one image the
-    /// request names, and only once the host agent's own check found it
-    /// pinned by digest: see [`crate::update`].
+    /// Whatever the request's payload says, the only file written is the
+    /// host agent's own state file, before a reboot, and the only processes
+    /// started are the device's own `bootc`, `systemctl` and `skopeo`, each
+    /// with arguments the host agent built: fixed ones for a status, a roll
+    /// back and a reboot, and for a stage request the one image the request
+    /// names, and only once the host agent's own check found it pinned by
+    /// digest. What a read status request tells is read for the check after
+    /// a reboot and for nothing else: see [`crate::update`].
     async fn answer(
         &self,
         resource_id: u16,
         payload: Option<&[u8]>,
-    ) -> Result<serde_json::Value, ServiceInvocationError> {
+    ) -> Result<(serde_json::Value, Option<Reboot>), ServiceInvocationError> {
         let Some(operation) = Operation::from_resource_id(resource_id) else {
             hostlink::log(
                 "warn",
@@ -69,52 +72,50 @@ impl Requests {
                 OPERATION_NOT_ALLOWED.into(),
             ));
         };
-        match operation {
+        let updates = &self.device.updates;
+        if operation != Operation::ReadStatus {
+            updates.asked();
+        }
+        let answer = match operation {
             Operation::ReadStatus => {
+                let (os_update, rolled_back_digest) = updates.told(payload);
                 let (os, qm) = self.device.host.read().await;
-                Ok(json!(Status {
+                json!(Status {
                     did: self.device.did.clone(),
                     architecture: std::env::consts::ARCH.into(),
                     device_type: self.device.device_type.clone(),
                     os,
                     qm,
-                    os_update: self.device.updates.current(),
-                }))
+                    os_update,
+                    rolled_back_digest,
+                })
             }
             Operation::ReadSignals => {
                 let socket = self.device.device_state.clone();
                 // The client blocks for up to two seconds.
                 let asked = tokio::task::spawn_blocking(move || device_state::client::get(&socket));
                 match asked.await {
-                    Ok(Ok(signals)) => Ok(json!(Signals { signals })),
+                    Ok(Ok(signals)) => json!(Signals { signals }),
                     Ok(Err(_)) | Err(_) => {
                         hostlink::log(
                             "warn",
                             DEVICE_STATE_UNAVAILABLE,
                             json!({"socket": self.device.device_state}),
                         );
-                        Err(ServiceInvocationError::Unavailable(
+                        return Err(ServiceInvocationError::Unavailable(
                             DEVICE_STATE_UNAVAILABLE.into(),
-                        ))
+                        ));
                     }
                 }
             }
-            Operation::Stage => self
-                .device
-                .updates
-                .stage(payload)
-                .map(|update| json!(update)),
-            Operation::Activate | Operation::RollBack => {
-                hostlink::log(
-                    "info",
-                    NOT_IMPLEMENTED,
-                    json!({"operation": operation.name()}),
-                );
-                Err(ServiceInvocationError::Unimplemented(
-                    NOT_IMPLEMENTED.into(),
-                ))
+            Operation::Stage => json!(updates.stage(payload)?),
+            Operation::Activate => {
+                let (update, reboot) = updates.activate(payload).await?;
+                return Ok((json!(update), reboot));
             }
-        }
+            Operation::RollBack => json!(updates.roll_back().await?),
+        };
+        Ok((answer, None))
     }
 }
 
@@ -131,9 +132,12 @@ impl UListener for Requests {
             return;
         };
         let mut response = UMessageBuilder::response_for_request(attributes);
-        let message = match self.answer(resource_id, msg.payload.as_deref()).await {
-            Ok(payload) => response
-                .build_with_payload(payload.to_string(), UPayloadFormat::UPAYLOAD_FORMAT_JSON),
+        let (message, reboot) = match self.answer(resource_id, msg.payload.as_deref()).await {
+            Ok((payload, reboot)) => (
+                response
+                    .build_with_payload(payload.to_string(), UPayloadFormat::UPAYLOAD_FORMAT_JSON),
+                reboot,
+            ),
             Err(refusal) => {
                 let status = match refusal {
                     // A refusal with a code of its own, such as ABORTED,
@@ -141,9 +145,10 @@ impl UListener for Requests {
                     ServiceInvocationError::RpcError(status) => status,
                     other => UStatus::from(other),
                 };
-                response
+                let refused = response
                     .with_comm_status(status.get_code())
-                    .build_with_protobuf_payload(&status)
+                    .build_with_protobuf_payload(&status);
+                (refused, None)
             }
         };
         match message {
@@ -161,6 +166,12 @@ impl UListener for Requests {
                 "answer-not-built",
                 json!({"resource_id": resource_id, "reason": err.to_string()}),
             ),
+        }
+        // Only now, with the answer sent: the reboot ends the host agent.
+        // An answer that could not be sent does not hold the reboot back,
+        // since what the host agent is about to boot is already recorded.
+        if let Some(reboot) = reboot {
+            tokio::spawn(reboot.ask());
         }
     }
 }

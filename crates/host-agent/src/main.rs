@@ -4,6 +4,7 @@
 //! host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>]
 //!            [--device-type-file <path>] [--bootc <program>] [--systemctl <program>]
 //!            [--skopeo <program>] [--state-dir <path>] [--pull-retry-seconds <n>]
+//!            [--post-boot-timeout-seconds <n>]
 //! ```
 //!
 //! With every status it tells the OS images of the host, the booted, the
@@ -26,8 +27,19 @@
 //! [`update`]. `--skopeo` names the program (default `skopeo`), and
 //! `--pull-retry-seconds` (default 5) the wait before a label or an image
 //! that could not be read is tried again, twice that before the third and
-//! last attempt. `--state-dir` names the directory the host agent keeps its
-//! state in (default `/var/lib/host-agent`).
+//! last attempt.
+//!
+//! Asked to activate the image that is ready, it writes what it is about to
+//! boot to the file `os-update.json` of the directory `--state-dir` names
+//! (default `/var/lib/host-agent`, made when it is first written to),
+//! answers, and reboots the host with `systemctl reboot`. When it starts
+//! again on that image it checks, for `--post-boot-timeout-seconds` (default
+//! 300) from its start, that QM runs, that the QM agent asks it something,
+//! and that the QM agent names no platform-bound app that is not healthy;
+//! an image that does not pass in that time is left again, with
+//! `bootc rollback` and another reboot, and is not staged a second time.
+//! Asked to roll back, it queues the rollback image with `bootc rollback`,
+//! for an activate request to boot. See [`update`] and [`state`].
 //!
 //! It listens on the socket shared with QM (`--socket`, else
 //! `$HOSTLINK_SOCKET`, else `/run/hostlink/hostlink.sock`) and on nothing
@@ -37,6 +49,7 @@
 
 mod os;
 mod requests;
+mod state;
 mod update;
 
 use std::path::{Path, PathBuf};
@@ -76,10 +89,15 @@ const STATE_DIR: &str = "/var/lib/host-agent";
 /// otherwise.
 const PULL_RETRY_SECONDS: u64 = 5;
 
+/// How many seconds, from its start, the host agent gives an image it was
+/// about to boot to pass the check after the reboot, unless
+/// `--post-boot-timeout-seconds` says otherwise.
+const POST_BOOT_TIMEOUT_SECONDS: u64 = 300;
+
 const USAGE: &str = "usage: host-agent [--socket <path>] [--device-state-socket <path>] \
 [--machine-id-file <path>] [--device-type-file <path>] [--bootc <program>] \
 [--systemctl <program>] [--skopeo <program>] [--state-dir <path>] \
-[--pull-retry-seconds <n>]";
+[--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]";
 
 /// What the command line names.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -93,6 +111,7 @@ struct Call {
     skopeo: Option<String>,
     state_dir: Option<String>,
     pull_retry_seconds: Option<String>,
+    post_boot_timeout_seconds: Option<String>,
 }
 
 impl Call {
@@ -100,13 +119,36 @@ impl Call {
     /// what `--pull-retry-seconds` names, a whole number of seconds, at
     /// least 1.
     fn pull_retry(&self) -> Result<Duration, String> {
-        let Some(named) = self.pull_retry_seconds.as_deref() else {
-            return Ok(Duration::from_secs(PULL_RETRY_SECONDS));
-        };
-        match named.parse::<u64>() {
-            Ok(seconds) if seconds >= 1 => Ok(Duration::from_secs(seconds)),
-            _ => Err("--pull-retry-seconds needs a whole number of seconds, at least 1".into()),
-        }
+        seconds(
+            self.pull_retry_seconds.as_deref(),
+            PULL_RETRY_SECONDS,
+            "--pull-retry-seconds",
+        )
+    }
+
+    /// The time an image has to pass the check after its reboot: what
+    /// `--post-boot-timeout-seconds` names, a whole number of seconds, at
+    /// least 1.
+    fn post_boot_timeout(&self) -> Result<Duration, String> {
+        seconds(
+            self.post_boot_timeout_seconds.as_deref(),
+            POST_BOOT_TIMEOUT_SECONDS,
+            "--post-boot-timeout-seconds",
+        )
+    }
+}
+
+/// The time the option `flag` names, a whole number of seconds, at least 1,
+/// or `default` seconds when the option was not given.
+fn seconds(named: Option<&str>, default: u64, flag: &str) -> Result<Duration, String> {
+    let Some(named) = named else {
+        return Ok(Duration::from_secs(default));
+    };
+    match named.parse::<u64>() {
+        Ok(seconds) if seconds >= 1 => Ok(Duration::from_secs(seconds)),
+        _ => Err(format!(
+            "{flag} needs a whole number of seconds, at least 1"
+        )),
     }
 }
 
@@ -125,6 +167,7 @@ fn parse_args(args: &[String]) -> Result<Call, String> {
             "--skopeo" => &mut call.skopeo,
             "--state-dir" => &mut call.state_dir,
             "--pull-retry-seconds" => &mut call.pull_retry_seconds,
+            "--post-boot-timeout-seconds" => &mut call.post_boot_timeout_seconds,
             other => return Err(format!("unexpected argument {other:?}")),
         };
         *slot = Some(args.next().ok_or(format!("{arg} needs a value"))?.clone());
@@ -177,8 +220,9 @@ fn read_device_type(file: &Path) -> Result<Option<String>, String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let parsed = parse_args(&args).and_then(|call| Ok((call.pull_retry()?, call)));
-    let (pull_retry, call) = match parsed {
+    let parsed = parse_args(&args)
+        .and_then(|call| Ok((call.pull_retry()?, call.post_boot_timeout()?, call)));
+    let (pull_retry, post_boot, call) = match parsed {
         Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("host-agent: {err}; {USAGE}");
@@ -209,22 +253,31 @@ async fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let bootc = PathBuf::from(call.bootc.as_deref().unwrap_or(BOOTC));
+    let host = Arc::new(os::Host::new(
+        PathBuf::from(call.bootc.as_deref().unwrap_or(BOOTC)),
+        PathBuf::from(call.systemctl.as_deref().unwrap_or(SYSTEMCTL)),
+    ));
+    let state_dir = PathBuf::from(call.state_dir.as_deref().unwrap_or(STATE_DIR));
+    let updates = update::Updates::new(
+        host.clone(),
+        update::Settings {
+            skopeo: PathBuf::from(call.skopeo.as_deref().unwrap_or(SKOPEO)),
+            device_type: device_type.clone(),
+            pull_retry,
+            post_boot,
+            state_dir: state_dir.clone(),
+        },
+    );
+    // Before the first request is answered: what the host agent was about
+    // to boot when it last ran decides what it tells and does now.
+    updates.resume().await;
     let device = Device {
         did,
-        updates: update::Updates::new(
-            bootc.clone(),
-            PathBuf::from(call.skopeo.as_deref().unwrap_or(SKOPEO)),
-            device_type.clone(),
-            pull_retry,
-        ),
         device_type,
         device_state,
-        host: os::Host::new(
-            bootc,
-            PathBuf::from(call.systemctl.as_deref().unwrap_or(SYSTEMCTL)),
-        ),
-        state_dir: PathBuf::from(call.state_dir.as_deref().unwrap_or(STATE_DIR)),
+        host,
+        updates,
+        state_dir,
     };
     match serve(&socket, device).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -325,8 +378,15 @@ mod tests {
             "/v",
             "--pull-retry-seconds",
             "7",
+            "--post-boot-timeout-seconds",
+            "9",
         ]))
-        .expect("five paths, three programs and a wait");
+        .expect("five paths, three programs, a wait and a time");
+        assert_eq!(call.post_boot_timeout(), Ok(Duration::from_secs(9)));
+        assert_eq!(
+            Call::default().post_boot_timeout(),
+            Ok(Duration::from_secs(300))
+        );
         assert_eq!(call.skopeo.as_deref(), Some("/k"));
         assert_eq!(call.state_dir.as_deref(), Some("/v"));
         assert_eq!(call.pull_retry(), Ok(Duration::from_secs(7)));
@@ -334,6 +394,8 @@ mod tests {
         for bad in ["0", "-1", "1.5", "soon", ""] {
             let call = parse_args(&args(&["--pull-retry-seconds", bad])).expect("a value");
             assert!(call.pull_retry().is_err(), "{bad:?}");
+            let call = parse_args(&args(&["--post-boot-timeout-seconds", bad])).expect("a value");
+            assert!(call.post_boot_timeout().is_err(), "{bad:?}");
         }
         assert_eq!(call.bootc.as_deref(), Some("/b"));
         assert_eq!(call.systemctl.as_deref(), Some("/c"));
@@ -348,6 +410,7 @@ mod tests {
             &["--bootc"],
             &["--skopeo"],
             &["--pull-retry-seconds"],
+            &["--post-boot-timeout-seconds"],
         ] {
             assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
         }

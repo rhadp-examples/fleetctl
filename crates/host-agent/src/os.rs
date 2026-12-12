@@ -1,13 +1,17 @@
-//! What the host agent reads from the host's own programs for a status: the
-//! OS images from `bootc status --json`, and whether QM runs from
-//! `systemctl is-active qm.service`.
+//! What the host agent asks of the host's own programs, and what it has
+//! them do.
 //!
-//! Both programs are run for every status, with these arguments and no
-//! others, and each has [`LIMIT`] to answer. [`run`] is how the host agent
-//! runs every program of the host, those of an OS update included. A `bootc` that cannot be run,
-//! fails, or prints something that is not its status leaves the OS images
-//! unknown, which is logged when it begins and when it ends, not with every
-//! status.
+//! For a status it reads the OS images from `bootc status --json`, and
+//! whether QM runs from `systemctl is-active qm.service`. Both programs are
+//! run for every status, with these arguments and no others, and each has
+//! [`LIMIT`] to answer. A `bootc` that cannot be run, fails, or prints
+//! something that is not its status leaves the OS images unknown, which is
+//! logged when it begins and when it ends, not with every status.
+//!
+//! For an OS update it stages an image with `bootc switch <image>`, queues
+//! the rollback image with `bootc rollback`, and reboots with
+//! `systemctl reboot`: see [`crate::update`], which decides when. [`run`] is
+//! how the host agent runs every program of the host.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -21,6 +25,13 @@ use tokio::time::timeout;
 
 /// How long each program has to answer a question for a status.
 const LIMIT: Duration = Duration::from_secs(3);
+
+/// How long `bootc` has to pull and stage an image.
+const SWITCH_LIMIT: Duration = Duration::from_secs(1800);
+
+/// How long `bootc` has to queue the rollback image, and `systemctl` to take
+/// the request for a reboot.
+const CHANGE_LIMIT: Duration = Duration::from_secs(60);
 
 /// The unit whose state is QM's.
 const QM_UNIT: &str = "qm.service";
@@ -54,7 +65,7 @@ impl Host {
 
     /// The OS images as `bootc` tells them, or unknown with the reason
     /// [`BOOTC_UNAVAILABLE`].
-    async fn os(&self) -> Os {
+    pub async fn os(&self) -> Os {
         let told = match run(&self.bootc, &["status", "--json"], LIMIT).await {
             Ok((true, printed)) => images(&printed).ok_or("no-status"),
             Ok((false, _)) => Err("failed"),
@@ -83,13 +94,40 @@ impl Host {
     }
 
     /// Whether QM runs: only a `systemctl` that prints `active` says so.
-    async fn qm(&self) -> Qm {
+    pub async fn qm(&self) -> Qm {
         match run(&self.systemctl, &["is-active", QM_UNIT], LIMIT).await {
             // systemctl exits 0 exactly when it prints `active`; what it
             // prints is what counts.
             Ok((_, printed)) if printed.trim_ascii() == ACTIVE.as_bytes() => Qm::Running,
             _ => Qm::Stopped,
         }
+    }
+
+    /// Pulls `image` and stages it for the next boot, with `bootc switch`.
+    /// The caller has checked that the reference is pinned by digest.
+    pub async fn switch(&self, image: &str) -> Result<(), &'static str> {
+        done(run(&self.bootc, &["switch", image], SWITCH_LIMIT).await)
+    }
+
+    /// Queues the rollback image for the next boot, with `bootc rollback`.
+    /// Run a second time it would queue the booted image again.
+    pub async fn rollback(&self) -> Result<(), &'static str> {
+        done(run(&self.bootc, &["rollback"], CHANGE_LIMIT).await)
+    }
+
+    /// Asks for the reboot of the host, with `systemctl reboot`.
+    pub async fn reboot(&self) -> Result<(), &'static str> {
+        done(run(&self.systemctl, &["reboot"], CHANGE_LIMIT).await)
+    }
+}
+
+/// Whether a program that was run did what it was asked: it exited 0. Else
+/// why not.
+fn done(ran: Result<(bool, Vec<u8>), &'static str>) -> Result<(), &'static str> {
+    match ran {
+        Ok((true, _)) => Ok(()),
+        Ok((false, _)) => Err("failed"),
+        Err(why) => Err(why),
     }
 }
 

@@ -3,7 +3,7 @@
   "spec_id": "12",
   "spec_name": "os_image_updates",
   "schema_version": 3,
-  "updated_at": "2026-12-12T07:17:53Z",
+  "updated_at": "2026-12-12T07:35:17Z",
   "tasks": [
     {
       "id": 1,
@@ -104,7 +104,148 @@
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:records_the_digest_it_is_about_to_boot_answers_and_then_asks_for_the_reboot",
+              "failed": {
+                "at": "2026-12-12T07:26:35Z",
+                "tree": "62676b2ec377674791f56c9cef5dd1f14bc923d9"
+              },
+              "passed": {
+                "at": "2026-12-12T07:34:58Z",
+                "tree": "75640298ecd45c088733dfc62d042312f0d5c0c1"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:refuses_to_activate_a_digest_that_is_not_ready_and_neither_reboots_nor_writes",
+              "failed": {
+                "at": "2026-12-12T07:26:35Z",
+                "tree": "62676b2ec377674791f56c9cef5dd1f14bc923d9"
+              },
+              "passed": {
+                "at": "2026-12-12T07:34:58Z",
+                "tree": "75640298ecd45c088733dfc62d042312f0d5c0c1"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:reports_updated_once_qm_runs_its_agent_asked_and_every_platform_app_is_healthy",
+              "failed": {
+                "at": "2026-12-12T07:26:35Z",
+                "tree": "62676b2ec377674791f56c9cef5dd1f14bc923d9"
+              },
+              "passed": {
+                "at": "2026-12-12T07:34:58Z",
+                "tree": "75640298ecd45c088733dfc62d042312f0d5c0c1"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:answers_every_read_status_alike_whatever_its_payload_and_writes_nothing",
+              "failed": {
+                "at": "2026-12-12T07:26:35Z",
+                "tree": "62676b2ec377674791f56c9cef5dd1f14bc923d9"
+              },
+              "passed": {
+                "at": "2026-12-12T07:34:58Z",
+                "tree": "75640298ecd45c088733dfc62d042312f0d5c0c1"
+              }
+            },
+            {
+              "test": "cargo:host-agent:boundary:answers_the_five_operations_refuses_any_other_resource_and_changes_nothing_by_a_refusal",
+              "failed": {
+                "at": "2026-12-12T07:26:35Z",
+                "tree": "62676b2ec377674791f56c9cef5dd1f14bc923d9"
+              },
+              "passed": {
+                "at": "2026-12-12T07:34:58Z",
+                "tree": "75640298ecd45c088733dfc62d042312f0d5c0c1"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:rolls_back_and_reboots_when_the_check_after_the_reboot_has_not_passed_in_time",
+              "failed": {
+                "at": "2026-12-12T07:26:35Z",
+                "tree": "62676b2ec377674791f56c9cef5dd1f14bc923d9"
+              },
+              "passed": {
+                "at": "2026-12-12T07:34:58Z",
+                "tree": "75640298ecd45c088733dfc62d042312f0d5c0c1"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:reports_an_image_it_was_about_to_boot_and_did_not_as_rolled_back",
+              "failed": {
+                "at": "2026-12-12T07:26:35Z",
+                "tree": "62676b2ec377674791f56c9cef5dd1f14bc923d9"
+              },
+              "passed": {
+                "at": "2026-12-12T07:34:58Z",
+                "tree": "75640298ecd45c088733dfc62d042312f0d5c0c1"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.4",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:tells_the_digest_it_rolled_back_and_refuses_to_stage_it_until_another_is_updated",
+              "failed": {
+                "at": "2026-12-12T07:26:35Z",
+                "tree": "62676b2ec377674791f56c9cef5dd1f14bc923d9"
+              },
+              "passed": {
+                "at": "2026-12-12T07:34:58Z",
+                "tree": "75640298ecd45c088733dfc62d042312f0d5c0c1"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.5",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:queues_the_rollback_image_when_asked_to_roll_back_and_boots_it_when_activated",
+              "failed": {
+                "at": "2026-12-12T07:26:35Z",
+                "tree": "62676b2ec377674791f56c9cef5dd1f14bc923d9"
+              },
+              "passed": {
+                "at": "2026-12-12T07:34:58Z",
+                "tree": "75640298ecd45c088733dfc62d042312f0d5c0c1"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,

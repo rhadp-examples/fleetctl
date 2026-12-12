@@ -1204,6 +1204,7 @@ dependencies = [
  "async-trait",
  "device-state",
  "hostlink",
+ "serde",
  "serde_json",
  "testkit",
  "tokio",

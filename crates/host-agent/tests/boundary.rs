@@ -314,19 +314,57 @@ async fn answers_unavailable_while_the_device_state_service_is_silent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn accepts_activate_and_roll_back_without_doing_them() {
+async fn answers_the_five_operations_refuses_any_other_resource_and_changes_nothing_by_a_refusal() {
+    // A host with nothing to roll back to, nothing staged, and no
+    // device-state service.
     let host = Device::new();
+    let booted = bootc_slot(BOOTED_IMAGE, BOOTED_DIGEST, BOOTED_VERSION);
+    host.host_stand_ins().answer(
+        "bootc status",
+        0,
+        &bootc_status(&booted, &json!(null), &json!(null)).to_string(),
+    );
     let _agent = host.host_agent();
     let link = link(&host).await;
     let before = host.files();
 
-    for op in [Operation::Activate, Operation::RollBack] {
-        match link.request(op.resource_id(), None, 5_000).await {
-            Err(ServiceInvocationError::Unimplemented(message)) => {
-                assert_eq!(message, "not-implemented", "{}", op.name());
+    assert_eq!(link.read_status().await.expect("a status").did, DID);
+    for op in Operation::ALL {
+        let answer = link.request(op.resource_id(), None, 5_000).await;
+        let refusal = match (op, answer) {
+            (Operation::ReadStatus, Ok(Some(_))) => continue,
+            (Operation::ReadSignals, Err(ServiceInvocationError::Unavailable(message))) => {
+                (message, "device-state-unavailable")
             }
-            other => panic!("{}: {other:?}", op.name()),
+            (Operation::Stage, Err(ServiceInvocationError::InvalidArgument(message))) => {
+                (message, "not-pinned")
+            }
+            (Operation::Activate, Err(ServiceInvocationError::FailedPrecondition(message))) => {
+                (message, "not-staged")
+            }
+            (Operation::RollBack, Err(ServiceInvocationError::FailedPrecondition(message))) => {
+                (message, "no-rollback-image")
+            }
+            (_, other) => panic!("{}: {other:?}", op.name()),
+        };
+        assert_eq!(refusal.0, refusal.1, "{}", op.name());
+    }
+    // A sixth resource is none of the host agent's, whatever it carries.
+    let payload = json!({"digest": BOOTED_DIGEST, "image": BOOTED_IMAGE});
+    match link.request(0x0006, Some(&payload), 5_000).await {
+        Err(ServiceInvocationError::PermissionDenied(message)) => {
+            assert_eq!(message, "operation-not-allowed");
         }
+        other => panic!("a sixth resource: {other:?}"),
+    }
+
+    // The refusals ran nothing but the questions of a status, and wrote
+    // nothing.
+    for call in host.host_stand_ins().calls() {
+        assert!(
+            call == "bootc status --json" || call == "systemctl is-active qm.service",
+            "the agent ran {call:?}"
+        );
     }
     assert_eq!(host.files(), before, "the agent changed its directory");
 }
