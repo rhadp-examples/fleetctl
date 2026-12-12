@@ -1,6 +1,8 @@
 # 14. Report and reconcile over the device's one topic pair
 
-Status: accepted (2026-12-12, package `10_device_reconcile`)
+Status: accepted (2026-12-12, package `10_device_reconcile`); what it says of
+a connection the QM agent could not listen on is narrowed by
+[ADR 15](15-replace-a-connection-the-qm-agent-could-not-listen-on-in-time.md)
 
 ## Context
 
