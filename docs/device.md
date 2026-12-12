@@ -140,7 +140,8 @@ link.
 
 ```sh
 host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>] [--device-type-file <path>]
-           [--bootc <program>] [--systemctl <program>]
+           [--bootc <program>] [--systemctl <program>] [--skopeo <program>] [--state-dir <path>]
+           [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]
 ```
 
 The host agent answers these requests, the resources 1 to 5 of its entity,
@@ -148,16 +149,18 @@ and nothing else. Answers carry JSON.
 
 | Resource | Operation | Answer |
 |---|---|---|
-| 1 | read status | `{"did":"<machine id>","architecture":"aarch64","device_type":"demo-a","os":{...},"qm":"Running"}` (or `x86_64`; `device_type` is `null` without a device-type file; `os` and `qm` are described below) |
-| 2 | stage | status `UNIMPLEMENTED`, message `not-implemented` |
-| 3 | activate | status `UNIMPLEMENTED`, message `not-implemented` |
-| 4 | roll back | status `UNIMPLEMENTED`, message `not-implemented` |
+| 1 | read status | `{"did":"<machine id>","architecture":"aarch64","device_type":"demo-a","os":{...},"qm":"Running","os_update":null,"rolled_back_digest":null}` (or `x86_64`; `device_type` is `null` without a device-type file; `os` and `qm` are described below, `os_update` and `rolled_back_digest` under [The OS update](#the-os-update)) |
+| 2 | stage, with `{"image":"<repository>@sha256:<64 hex>"}` | the update, `{"state":"Staging","digest":"sha256:…"}` |
+| 3 | activate, with `{"digest":"sha256:…"}` | the update, `{"state":"Activating","digest":"sha256:…"}` |
+| 4 | roll back | the update to the rollback image, `{"state":"ReadyToActivate","digest":"sha256:…"}` |
 | 5 | read signals | `{"signals":{...}}`, what the device-state service holds |
 | any other | | status `PERMISSION_DENIED`, message `operation-not-allowed`, and a log line with the event `refused` and the `resource_id` |
 
-Stage, activate and roll back are on the list from the first version and
-change nothing yet; whatever a request's payload says, the host agent
-starts no process and writes no file.
+Stage, activate and roll back change the host's OS image, each after checks
+of the host agent's own: see [The OS update](#the-os-update). Whatever a
+request's payload says, the host agent runs only its own programs, with
+arguments it has checked, and writes one file, `os-update.json` in its state
+directory.
 
 The DID is the content of the machine-id file (`--machine-id-file`, default
 `/etc/machine-id`): 32 lowercase hexadecimal characters. A file that is
@@ -210,6 +213,130 @@ anything else, a `systemctl` that cannot be run included.
 
 At its end the host agent removes the socket file.
 
+### The OS update
+
+The host agent changes the OS image at the QM agent's request, with three
+more calls of the host's programs:
+
+| Program | Flag (default) | When | Limit |
+|---|---|---|---|
+| `skopeo inspect docker://<image>` | `--skopeo` (`skopeo`) | before an image is staged, to read its label `device.type` | 60 s |
+| `bootc switch <image>` | `--bootc` | to stage an image beside the booted one | 1800 s |
+| `bootc rollback` | `--bootc` | to queue the rollback image for the next boot | 60 s |
+| `systemctl reboot` | `--systemctl` | to boot what is staged or queued | 60 s |
+
+Where the update stands is `os_update` of every status, null while there is
+none:
+
+```json
+{"state": "RolledBack", "digest": "sha256:33…", "reason": "health-check-failed", "failed_checks": ["app-unhealthy:ticker"]}
+```
+
+`reason` and `failed_checks` are left out when there is none.
+
+| State | Meaning | Reasons |
+|---|---|---|
+| `Staging` | the label is being read or the image pulled | |
+| `ReadyToActivate` | `bootc switch` or `bootc rollback` has queued the image for the next boot | |
+| `Activating` | the reboot was asked for, or the image is booted and the check after the reboot runs | |
+| `Updated` | the image is booted and passed the check | |
+| `Failed` | nothing was staged | `type-mismatch`, `pull-failed`, `rollback-failed` |
+| `RolledBack` | the host left the image again | `health-check-failed` with `failed_checks`, `boot-failed` |
+
+**Stage.** The image has to be `<repository>@sha256:<64 lowercase
+hexadecimal characters>`, the repository beginning with a letter or a digit
+and holding only letters, digits and `.`, `_`, `-`, `/`, `:`. Anything else,
+a payload without an `image` included, is refused with `INVALID_ARGUMENT`,
+message `not-pinned`, and neither program is run. A pinned image is answered
+`Staging` at once; the rest follows in the background. The host agent reads
+the image's label `device.type` and stages only an image whose label is the
+device type of its device-type file: a label that is missing or another, or
+a host without a device type, ends as `Failed`, reason `type-mismatch`, and
+`bootc` is not run. A label that cannot be read, or a `bootc switch` that
+fails, is tried 3 times in all, after `--pull-retry-seconds` (default 5) and
+then twice that, and ends as `Failed`, reason `pull-failed`. The booted
+image is untouched by all of it.
+
+A stage request for the digest of the update that is there is answered with
+that update, and starts anew only after `pull-failed` or `rollback-failed`.
+One for another digest replaces the update, unless the first is `Staging` or
+`Activating`: then it is refused with `ABORTED`, message `busy`.
+
+**Activate.** For the digest that is `ReadyToActivate`, the host agent
+writes the digest and the booted digest to `os-update.json`, answers
+`Activating`, and then runs `systemctl reboot`. Any other request is refused
+with `FAILED_PRECONDITION`, message `not-staged`: no digest, another digest,
+nothing staged, an image still `Staging`. A repeated request for the digest
+that is `Activating` is answered again and reboots no second time.
+
+**After the reboot.** A host agent that starts with a digest it was about to
+boot looks at what is booted:
+
+- Another image is booted: the bootloader did not get the new image up and
+  returned to the one before. The update is `RolledBack`, reason
+  `boot-failed`, and no program is run.
+- The image is booted: for `--post-boot-timeout-seconds` (default 300) from
+  its start, at once and then every 2 s, the host agent checks that
+  `systemctl is-active qm.service` prints `active`, that the QM agent has
+  sent it a request since the start, and that the QM agent's last read
+  status named no platform-bound app that is not healthy. When all three
+  hold, the update is `Updated`. When the time ends first, it runs `bootc
+  rollback`, writes the digest as rolled back with the reason
+  `health-check-failed` and the checks that failed (`qm-not-running`,
+  `qm-agent-not-connected`, `app-unhealthy:<name>`), and runs `systemctl
+  reboot`; after that reboot the update is `RolledBack` with them. Nothing
+  of this asks QM, the fleet service or a person.
+
+The device image's bootloader gives a new image 7 tries to boot before it
+returns to the one before.
+
+**The apps' health.** A read status request may carry
+`{"platform_apps":[{"name":"ticker","healthy":true}]}`. The host agent
+keeps the list of the last read status for the check after a reboot and
+uses it for nothing else; a request without the list names no apps, and the
+status is answered the same either way.
+
+**The image the host left.** While a digest is recorded as rolled back,
+every status names it as `rolled_back_digest`, and a stage request for it,
+and a roll back request that would boot it, is refused with
+`FAILED_PRECONDITION`, message `rolled-back`. The record goes when another
+digest is `Updated`.
+
+**Roll back.** With a rollback image and nothing `Staging` or `Activating`,
+the host agent runs `bootc rollback` and answers `ReadyToActivate` with the
+rollback image's digest; an activate request for that digest boots it.
+Without a rollback image the request is refused with `FAILED_PRECONDITION`,
+message `no-rollback-image`; while an update is `Staging` or `Activating`,
+with `ABORTED`, `busy`.
+
+While `bootc` does not tell its status, activate and roll back are refused
+with `UNAVAILABLE`, message `bootc-unavailable`.
+
+**The state file.** `os-update.json` in `--state-dir` (default
+`/var/lib/host-agent`, made when the file is first written) is written
+whole, by a rename:
+
+```json
+{"pending": {"digest": "sha256:33…", "booted_digest": "sha256:22…"},
+ "rolled_back": {"digest": "sha256:44…", "reason": "boot-failed", "failed_checks": []}}
+```
+
+`pending` is the digest the host agent was about to boot and the one that
+was booted then, null once that is settled; `rolled_back` is the image it
+left, or null. `Updated` is not kept: a host agent that starts on an image
+that passed its check tells no update.
+
+| Event | Level | When |
+|---|---|---|
+| `refused` | warn | a request was refused; with `operation` and `reason`, and for `type-mismatch` both device types |
+| `staging`, `staged` | info | an image's staging began, and `bootc switch` succeeded |
+| `stage-retry`, `stage-failed` | warn | an attempt failed, and the last one |
+| `activating`, `rebooting` | info | the state file is written, and the reboot is asked for |
+| `post-boot-check`, `updated` | info | the check after a reboot began, and passed |
+| `post-boot-check-failed`, `rolled-back` | warn | the check's time ended, and an image was left |
+| `rollback-queued` | info | `bootc rollback` succeeded |
+| `rollback-failed`, `reboot-failed`, `state-not-read`, `state-not-written` | warn or error | a program or the state file failed |
+
 ## The QM agent
 
 ```sh
@@ -224,7 +351,8 @@ The QM agent reads the host agent's status and signals, enrolls the device
 with the seed it was given, and from the approval on holds the device's one
 connection to the cloud, to the MQTT broker. Over that connection it sends
 the device's inventory and asks for the device's desired state, and it
-brings the apps in QM to the revisions that desired state names. It listens
+brings the apps in QM to the revisions that desired state names and asks
+the host agent for the OS image it names. It listens
 on nothing, and opens no network connection but to the seed's endpoint and
 to the broker.
 
@@ -250,6 +378,42 @@ The three waits are options, whole seconds of at least 1:
 `--answer-limit-seconds` (default 5), `--ask-again-seconds` (default 10) and
 `--poll-interval-seconds` (default 2). The agent's own tests shorten them; a
 device keeps the defaults.
+
+With every read status it sends the platform-bound apps and whether each is
+healthy, `{"platform_apps":[{"name":"ticker","healthy":true}]}`, which the
+host agent needs after a reboot into a new OS image.
+
+### The OS image
+
+In every round of its questions the agent compares the OS image of its
+desired state (`os_image`, `<repository>@sha256:<digest>`) with the host
+agent's status, and sends one request at most:
+
+- Nothing, when the desired state names no OS image, or the digest is the
+  booted one, the one being staged, or the one the host left again
+  (`rolled_back_digest`).
+- Nothing, for a reference that is not pinned by digest: it is reported as
+  `Failed`, reason `not-pinned`, and never reaches the host agent.
+- Roll back, when the digest is the rollback image's.
+- Stage, for any other digest.
+- Activate, once the host agent tells the digest as `ReadyToActivate` and
+  the device's update mode is `automatic`. In update mode `safe` the image
+  stays staged and is reported as `AwaitingApproval`; the activation follows
+  when the mode is `automatic`.
+
+A request the host agent refuses is reported as `Failed` with the refusal's
+message as the reason (`busy`, `rolled-back`, `not-staged`,
+`no-rollback-image`, `bootc-unavailable`). The agent does not ask again for
+an image that failed or that the host left until it takes a desired state
+in again. An image the host has staged without telling an update of it, as
+after the host agent restarted, is asked for again.
+
+| Event | Level | When |
+|---|---|---|
+| `os-stage`, `os-roll-back`, `os-activate` | info | the request was sent |
+| `os-request-refused` | warn | the host agent refused it; with the reason |
+| `os-request-unanswered` | warn | it was not answered; it is sent again |
+| `os-update` | info | what the inventory says of the update changed |
 
 ### Enrolling
 
@@ -348,6 +512,7 @@ keeps the last one whole and shows it as the device's `actual`
  "desired_change": 7,
  "update_mode": "automatic",
  "os": {"booted": {"image": "quay.io/ns/demo-a-os:2", "digest": "sha256:22…", "version": "2.0"}, "staged": null, "rollback": null},
+ "os_update": {"state": "Updated", "digest": "sha256:22…", "reason": null, "failed_checks": []},
  "qm": "Running",
  "signals": {"state": "Known", "values": {"safe-to-update": "true"}},
  "apps": [{"name": "ticker-extra", "class": "independent", "revision": "sha256:5c…",
@@ -362,8 +527,9 @@ keeps the last one whole and shows it as the device's `actual`
 |---|---|
 | `did` | the device's DID |
 | `sent_at` | when it was sent, RFC 3339 in UTC |
-| `desired_change`, `update_mode` | the change number and the update mode of the desired state the device last took in; `0` and `automatic` before the first. `desired_change` is never later than the change `apps` was worked out for: a desired state the device took in is named once its reconcile has reported, so an inventory that names change N lists the apps of N |
+| `desired_change`, `update_mode` | the change number and the update mode of the desired state the device last took in; `0` and `automatic` before the first. `desired_change` is never later than the change `apps` and `os_update` were worked out for: a desired state the device took in is named once its reconcile has reported and a round with the host agent has looked at its OS image, so an inventory that names change N lists the apps and the OS update of N |
 | `os` | the host agent's `os`, as it answered it |
+| `os_update` | null, or where the update to the desired state's OS image stands: `state` (`Staging`, `ReadyToActivate`, `Activating`, `Updated`, `Failed`, `RolledBack` as the host agent tells them, or `AwaitingApproval` for a staged image the device holds in update mode `safe`), `digest` (null for a reference that names none), `reason` and `failed_checks`: see [The OS image](#the-os-image) |
 | `qm` | `Running`, `Stopped`, or `Unknown` |
 | `signals` | `{"state":"Known","values":{...}}` with every signal the device-state service holds, by name, or `{"state":"Unknown","reason":"device-state-unavailable"}` |
 | `changes` | empty, or the one entry `{"kind":"desired-state","state":"Failed","reason":"invalid-desired-state"}` while the fleet service's last answer was no desired state the device could take in |
@@ -384,7 +550,7 @@ with an inventory.
 | Event | Level | When | Fields |
 |---|---|---|---|
 | `inventory-sent` | info | the broker took an inventory | `did`, `why` (`connected`, `changed` or `interval`) |
-| `inventory-not-sent` | warn | an inventory could not be sent over a connection that is up; it is sent again after 5 s, or with the next change | `did`, `reason` |
+| `inventory-not-sent` | warn | an inventory could not be sent over a connection that is up; it is sent again after 5 s, and a change in between waits for that | `did`, `reason` |
 
 ### The desired state
 
@@ -848,8 +1014,9 @@ new certificate, under the same CA, at the next `make cloud-up`.
 `make e2e-device DEVICE_TYPE=<type>` runs `make build` and then the tests of
 `./test/e2e/` with `FLEETD_E2E_DEVICE_TYPE="<type>"`, `go test ./test/e2e/
 -count=1 -v -timeout 120m`. Of these, the check that builds the image and
-boots two devices (`test/e2e/device_test.go`) and the check of the apps on
-booted devices (`test/e2e/apps_test.go`) run with that variable. The
+boots two devices (`test/e2e/device_test.go`), the check of the apps on
+booted devices (`test/e2e/apps_test.go`) and the check of an OS image that
+does not boot (`test/e2e/os_test.go`) run with that variable. The
 OpenShift checks of the same directory that need a cluster read
 `FLEETD_E2E_NAMESPACE` and are skipped without it
 ([docs/openshift.md](openshift.md)); the tests there that need neither run
@@ -882,6 +1049,18 @@ the check allows in QM of each device with a file in
    image again.
 
 It takes about six minutes beside the build of the image.
+
+The check of the OS image boots two devices of its own, builds a second OS
+image with the image's builder from the device's manifest and one unit
+more, which fails and reboots the host before it reaches its default
+target, and pushes it to a registry of its own, which the host of each
+device is told speaks no TLS. The operator sets a release with that image
+for the fleet. The device reports the OS update, reboots into the image, and
+the bootloader returns to the first image after its 7 tries; the check
+passes when the device is back `Online` with its first image booted and the
+OS update `RolledBack`, reason `boot-failed`, within 15 minutes. An OS image
+has to come from the builder: `bootc switch` refuses one layered with
+`podman build` on this image. The check takes about ten minutes.
 
 Two more checks of that file run `make device-images` against a registry,
 and only when `FLEETD_E2E_REGISTRY` and `FLEETD_E2E_REGISTRY_NAMESPACE` name

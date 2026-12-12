@@ -193,19 +193,24 @@ it shows a desired state worked out under that number or a later one
 ([Change numbers](desired-state.md#change-numbers)), and it rests. A device
 rests when its state is `Offline` or `Enrolled` (it never reported), or when
 its last report names the change of its desired state or a later one
-(`actual.desired_change`) and every app's `update` in it is null, `Updated`,
+(`actual.desired_change`), every app's `update` in it is null, `Updated`,
 `RolledBack`, `Failed`, `Blocked` or `AwaitingApproval`
-([device.md](device.md#the-apps)). An app in `Staging` or `Activating`, and
-a report that is no inventory, keep the wait going. It then prints:
+([device.md](device.md#the-apps)), and its OS update (`actual.os_update`) is
+null, `Updated`, `RolledBack`, `Failed` or `AwaitingApproval`
+([device.md](device.md#the-os-image)). An app or an OS image in `Staging` or
+`Activating`, an OS image in `ReadyToActivate`, and a report that is no
+inventory, keep the wait going. It then prints:
 
 ```json
 {"fleet": { … }, "devices": [{"did": "…", "state": "Online", "desired_release": "r1", "done": true,
-  "updates": [{"target": "ticker-extra", "state": "Updated", "reason": null}]}]}
+  "updates": [{"target": "os", "state": "Updated", "reason": null},
+              {"target": "ticker-extra", "state": "Updated", "reason": null}]}]}
 ```
 
-`updates` holds one entry for each app of the device's last report that has
-an update, with the app's name as `target`, and is `[]` for a device without
-one. A wait that ends says that nothing more will happen by itself, not that
+`updates` holds the OS update first, when the report has one, with the
+`target` `os`, then one entry for each app of the device's last report that
+has an update, with the app's name as `target`, and is `[]` for a device
+without any. A wait that ends says that nothing more will happen by itself, not that
 every update succeeded: read the states.
 
 A fleet without members returns at once with `"devices": []`. With `--wait`

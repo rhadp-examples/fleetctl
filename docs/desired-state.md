@@ -205,5 +205,6 @@ default release set or cleared. A refused change takes none.
 reads `change` from the answer and lists the fleet's devices until each shows
 `desired.change` at or above it and rests: it is `Offline` or never
 reported, or its report names that desired state's change
-(`actual.desired_change`) and none of its apps is still on its way
+(`actual.desired_change`) and neither its OS image nor any of its apps is
+still on its way
 ([cli.md](cli.md#fleets-and-devices)).
