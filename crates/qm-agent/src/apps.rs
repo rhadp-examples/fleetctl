@@ -21,8 +21,9 @@
 //!   whose unit, or drop-in, is a file the agent did not write is `Failed`
 //!   for `unit-not-ours`: the agent overwrites, stops and deletes only what
 //!   begins as its own files do. Nothing is pulled or written for either.
-//! - **Activating** puts the config files in place, each replaced in one
-//!   step, writes the app's unit when it differs from the one there, and
+//! - **Activating** puts the config files in place, each written into the
+//!   file that is there, which is the one a running container is shown,
+//!   writes the app's unit when it differs from the one there, and
 //!   then tells systemd: `daemon-reload` and `restart` when the unit
 //!   changed, and otherwise what the app's activation mode says, `restart`,
 //!   `reload` (SIGHUP, after every file is written) or `none`. A device in
@@ -118,7 +119,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -1063,6 +1064,32 @@ fn write_file(path: &Path, content: &[u8]) -> Result<(), String> {
     state::write_whole(path, content, 0o644, 0o777)
 }
 
+/// Writes a config file where an app's unit shows it to the container.
+/// The unit mounts the file itself, so a running container holds the file
+/// that was there when it was created, and one put at the name by a rename
+/// never reaches it. A file that is there is therefore written into: the
+/// new content, then cut to its length, so that it is never empty. An app
+/// that reads it meanwhile can read some of each content. A file that is
+/// not there yet is no container's, and appears whole as [`write_file`]
+/// writes it.
+fn write_shown_file(path: &Path, content: &[u8]) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(there) if there.is_file() => {}
+        _ => return write_file(path, content),
+    }
+    if fs::read(path).is_ok_and(|placed| placed == content) {
+        return Ok(());
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    file.write_all(content)
+        .and_then(|()| file.set_len(content.len() as u64))
+        .and_then(|()| file.sync_all())
+        .map_err(|err| format!("{}: {err}", path.display()))
+}
+
 /// The files below `dir`, each by its path from there.
 fn files_below(dir: &Path) -> Vec<PathBuf> {
     fn walk(dir: &Path, from: &Path, found: &mut Vec<PathBuf>) {
@@ -1831,7 +1858,8 @@ impl Reconciler {
     }
 
     /// Puts a revision in place for the app `name`: its config files, each
-    /// in one step, with no other file beside them, and then `unit` where
+    /// written into the file a running container is shown, with no other
+    /// file beside them, and then `unit` where
     /// the file there is not what the revision needs. systemd is told
     /// nothing.
     fn place(&self, name: &str, revision: &Revision, unit: &Unit) -> Result<(), String> {
@@ -1841,7 +1869,7 @@ impl Reconciler {
             let relative = below(path)?;
             let from = staged.join(&relative);
             let content = fs::read(&from).map_err(|err| format!("{}: {err}", from.display()))?;
-            write_file(&self.in_place(name, path)?, &content)?;
+            write_shown_file(&self.in_place(name, path)?, &content)?;
             placed.insert(relative);
         }
         let config = self.app_dir(name).join(CONFIG);
