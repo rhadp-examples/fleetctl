@@ -1108,8 +1108,9 @@ new certificate, under the same CA, at the next `make cloud-up`.
 `./test/e2e/` with `FLEETD_E2E_DEVICE_TYPE="<type>"`, `go test ./test/e2e/
 -count=1 -v -timeout 120m`. Of these, the check that builds the image and
 boots two devices (`test/e2e/device_test.go`), the check of the apps on
-booted devices (`test/e2e/apps_test.go`) and the check of an OS image that
-does not boot (`test/e2e/os_test.go`) run with that variable. The
+booted devices (`test/e2e/apps_test.go`) and the two checks of the OS image,
+one of images that boot and one of an image that does not
+(`test/e2e/os_test.go`), run with that variable. The
 OpenShift checks of the same directory that need a cluster read
 `FLEETD_E2E_NAMESPACE` and are skipped without it
 ([docs/openshift.md](openshift.md)); the tests there that need neither run
@@ -1143,7 +1144,32 @@ the check allows in QM of each device with a file in
 
 It takes about six minutes beside the build of the image.
 
-The check of the OS image boots two devices of its own, builds a second OS
+The check of OS images that boot boots two devices of its own and builds
+two more OS images with the image's builder from the device's manifest:
+`second`, which differs from the device image in the file
+`/usr/lib/fleet/e2e-os` alone, and `unhealthy`, in which the health check of
+`ticker`'s unit always fails. It pushes both to a registry of its own, which
+the host of one device is told speaks no TLS; the host's `/etc` is the
+image's again after every boot, so the check tells it again before a release
+whose image is pulled. Then, as the operator:
+
+1. `fleetctl fleet set --release ... --wait` of a release with `second`
+   prints the device's OS `Updated`. The fleet service shows `second` booted
+   and the first image as the rollback; on the host, bootc names `second`
+   booted, the boot id is another one, and the host agent logged one
+   `post-boot-check` and one `updated`.
+2. The same for a release that names the first image's digest again. No
+   registry holds that image: the host agent queues it with one `bootc
+   rollback` (one `rollback-queued` and no `staging` in its log), and the
+   device ends `Updated` on its first image with `second` as the rollback.
+3. A release with `unhealthy` ends, without a wait and within 20 minutes,
+   with the device `Online` on its first image and the OS update
+   `RolledBack`, reason `health-check-failed`, failed check
+   `app-unhealthy:ticker`, after the host agent's 300 s.
+
+It takes about sixteen minutes beside the build of the device image.
+
+The check of an OS image that does not boot boots two devices of its own, builds a second OS
 image with the image's builder from the device's manifest and one unit
 more, which fails and reboots the host before it reaches its default
 target, and pushes it to a registry of its own, which the host of each
