@@ -30,6 +30,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY third_party ./third_party
 RUN cargo build --release --workspace --locked && \
     mkdir /out && \
     cp target/release/device-state target/release/host-agent \

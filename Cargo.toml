@@ -3,6 +3,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.1.0"
@@ -40,3 +41,10 @@ up-transport-zenoh = "0.9.1"
 # CA of the seed.
 ureq = { version = "3.6", default-features = false, features = ["json", "rustls-no-provider"] }
 zenoh = "1.10"
+
+# The MQTT transport as published, 0.4.0, with one change: it has the MQTT
+# client compare the names of the broker's certificate with the broker's
+# address (`verify`, in src/mqtt_client.rs), which the published crate gives
+# no way to ask for. It goes when a release of the crate does the same.
+[patch.crates-io]
+up-transport-mqtt5 = { path = "third_party/up-transport-mqtt5" }

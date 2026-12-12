@@ -4262,8 +4262,6 @@ dependencies = [
 [[package]]
 name = "up-transport-mqtt5"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c73806c4dfe6f3fbbcfa8bde8df9a751a8d48059643034dc34dda103242c915"
 dependencies = [
  "async-channel",
  "async-trait",

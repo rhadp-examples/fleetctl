@@ -4,7 +4,8 @@
 //! The connection is a uProtocol MQTT 5 transport in its off-vehicle mode,
 //! with the DID as the device's authority and as its MQTT client id. The
 //! agent shows the stored certificate with the stored key, and trusts the
-//! broker by the stored CA certificates and by nothing else. Nothing is sent
+//! broker by the stored CA certificates and by nothing else, and only when
+//! its certificate names the address the agent connects to. Nothing is sent
 //! and nothing is subscribed to here.
 //!
 //! [`hold`] connects, and connects again whenever the broker cannot be
@@ -117,10 +118,11 @@ impl Connection {
                     key_store_path: Some(state_dir.join(CERTIFICATE)),
                     private_key_path: Some(state_dir.join(KEY)),
                     private_key_pwd: None,
-                    // Whatever its name says, this has the client verify
-                    // the broker's certificate under the trust store; the
-                    // transport gives no way to have the client compare
-                    // the certificate's names with the address.
+                    // The client verifies the broker's certificate under
+                    // the trust store and compares its names with the
+                    // address. The transport as published does the first
+                    // only: the workspace builds its own copy, which does
+                    // both.
                     enable_hostname_verification: true,
                 }),
                 ..MqttClientOptions::default()
@@ -208,9 +210,20 @@ fn failure(message: &str) -> Failure {
 /// The broker's address as the MQTT client takes it. The fleet service
 /// names the broker as `tls://host:port`, which the client calls `ssl://`.
 /// An address without TLS is no broker of a fleet: `None`.
+///
+/// An IPv6 address before a port is named without its brackets: the client
+/// takes what follows the last colon for the port either way, and compares
+/// the certificate's names with what stands before it, brackets included.
 fn client_uri(address: &str) -> Option<String> {
     let host = reach::host(address, &["tls://", "ssl://", "mqtts://"])?;
-    Some(format!("ssl://{host}"))
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("]:"))
+        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    Some(match bare {
+        Some((ip, port)) => format!("ssl://{ip}:{port}"),
+        None => format!("ssl://{host}"),
+    })
 }
 
 /// Holds the connection of the enrolled device `did` to the broker the state
@@ -314,6 +327,10 @@ mod tests {
         assert_eq!(
             client_uri("mqtts://broker:8883").as_deref(),
             Some("ssl://broker:8883")
+        );
+        assert_eq!(
+            client_uri("tls://[fd00::2]:8883").as_deref(),
+            Some("ssl://fd00::2:8883")
         );
         for bad in [
             "tcp://broker:1883",
