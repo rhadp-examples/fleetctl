@@ -3,7 +3,7 @@
   "spec_id": "13",
   "spec_name": "safe_mode_approval",
   "schema_version": 3,
-  "updated_at": "2026-12-12T21:29:57Z",
+  "updated_at": "2026-12-12T21:42:14Z",
   "tasks": [
     {
       "id": 1,
@@ -403,7 +403,134 @@
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "./cmd/fleetctl:TestApprovalCommandsListTheChangesADeviceHoldsAndStoreTheDecisionsOnThem",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestUpdateNowWithForceForcesTheDevicesHeldChangesAndIsRefusedWithoutThePermissionToForce",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestApprovalCommandsSendOneRequestAndPrintTheAnswer",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestGroupHelpJSONListsTheGroupsCommands/approval",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "tests": [
+            {
+              "test": "./internal/mcpserver:TestTheApprovalToolsListAndDecideHeldChangesAndAForcedUpdateNeedsThePermissionToForce",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestToolListNamesEveryTool",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.4",
+          "tests": [
+            {
+              "test": "./cmd/fleetctl:TestFleetSetWaitEndsOnceEveryDeviceRestsAndPrintsEachAppsUpdate",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetSetWaitEndsOnAnOSUpdateThatRestsAndPrintsItAsTheTargetOS/Denied",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestFleetSetWithWaitSecondsReturnsEachMembersUpdatesOnceEveryMemberRests",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestFleetSetWithWaitSecondsEndsOnAnOSUpdateThatRestsAndReturnsItAsTheTargetOS/Denied",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,

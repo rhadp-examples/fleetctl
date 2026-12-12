@@ -68,19 +68,27 @@ func updateDescription(whom, permission string) string {
 	return "Nudge " + whom + " to reconcile now: to fetch the desired state and take it in. Returns nudges, " +
 		"each with a device's did and what became of its nudge: Acknowledged when the device answered within the " +
 		"nudge's time-to-live, Expired when the time-to-live ended without an answer or the fleet service is not " +
-		"connected to the broker, Sent when wait_seconds ended first. The devices' desired state stays as it is. Needs " + permission + "."
+		"connected to the broker, Sent when wait_seconds ended first. The devices' desired state stays as it is. With " +
+		"force true, every device nudged activates the changes of its desired state that it holds back in safe mode, or " +
+		"would hold back, without the operator's and without its own approval, and each forced change is recorded in the " +
+		"audit log; a change an operator denied stays denied. Needs " + permission + ", and approvals:force with force true."
 }
+
+// forceArg is the argument force of an update on demand.
+var forceArg = Arg{Name: "force", Kind: KindBoolean,
+	Description: "true to activate the changes held back in safe mode without either approval; needs approvals:force, and the call is refused whole without it. false or left out for an update that forces nothing."}
 
 // writeActions are the actions that change something: create, set, update
 // and delete of device types, releases and fleets; label, override set,
 // override clear, update and delete of devices; create and revoke of
-// enrollment tokens; and
-// approve, deny and reopen of enrollment requests. The create actions take
+// enrollment tokens;
+// approve, deny and reopen of enrollment requests; and approve and deny of
+// the changes devices hold back. The create actions take
 // the object itself as their arguments, as the JSON file of fleetctl's create
 // commands holds it.
 func writeActions() []Action {
 	return slices.Concat(deviceTypeWriteActions(), releaseWriteActions(), fleetWriteActions(),
-		deviceWriteActions(), enrollmentWriteActions())
+		deviceWriteActions(), enrollmentWriteActions(), approvalWriteActions())
 }
 
 // deviceTypeWriteActions create, set the default release of and delete
@@ -181,7 +189,7 @@ func fleetWriteActions() []Action {
 			Description: updateDescription("every member of a fleet", "fleets:write"),
 			Method:      http.MethodPost,
 			Path:        "/fleets/:name/update",
-			Args:        []Arg{nameArg("fleet"), nudgeTTLArg, nudgeWaitArg},
+			Args:        []Arg{nameArg("fleet"), forceArg, nudgeTTLArg, nudgeWaitArg},
 			sendsNow:    true,
 		},
 		{
@@ -232,7 +240,7 @@ func deviceWriteActions() []Action {
 			Description: updateDescription("a device", "devices:write"),
 			Method:      http.MethodPost,
 			Path:        "/devices/:did/update",
-			Args:        []Arg{didArg, nudgeTTLArg, nudgeWaitArg},
+			Args:        []Arg{didArg, forceArg, nudgeTTLArg, nudgeWaitArg},
 			sendsNow:    true,
 		},
 		{
@@ -295,6 +303,32 @@ func enrollmentWriteActions() []Action {
 			Method:      http.MethodPost,
 			Path:        "/enrollments/:did/reopen",
 			Args:        []Arg{didArg},
+		},
+	}
+}
+
+// approvalWriteActions approve and deny the changes devices hold back.
+func approvalWriteActions() []Action {
+	return []Action{
+		{
+			Name: "approval_approve",
+			Description: "Approve a change a device in safe mode holds back: the operator's approval is stored with who gave it " +
+				"and when, and the device is nudged; it activates the change once the device approves too (its signal " +
+				"safe-to-update is true). The approval holds until the device's report no longer lists the change. Returns " +
+				"the change as approval_list lists it. Needs approvals:write.",
+			Method: http.MethodPost,
+			Path:   "/approvals/:did/:change/approve",
+			Args:   []Arg{didArg, changeArg},
+		},
+		{
+			Name: "approval_deny",
+			Description: "Deny a change a device in safe mode holds back: the denial is stored with who gave it and when, and " +
+				"the device is nudged; the change stays staged in Denied until it is approved or leaves the desired state, " +
+				"and an update with force does not activate it. Returns the change as approval_list lists it. Needs " +
+				"approvals:write.",
+			Method: http.MethodPost,
+			Path:   "/approvals/:did/:change/deny",
+			Args:   []Arg{didArg, changeArg},
 		},
 	}
 }

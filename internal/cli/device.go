@@ -164,12 +164,13 @@ const (
 	defaultUpdateWaitSeconds = 10
 )
 
-// newUpdateNowCmd returns `<noun> update <arg> --now [--ttl n] [--wait n]`:
-// POST <collection>/:<arg>/update with the time-to-live of the nudges and the
-// longest wait for their responses, each sent only when given. It is the
-// update on demand of a device and of a fleet, which differ in what they
-// name. Without --now, and with a --ttl or a --wait outside its bounds, it
-// is a usage error, and nothing is sent.
+// newUpdateNowCmd returns `<noun> update <arg> --now [--force] [--ttl n]
+// [--wait n]`: POST <collection>/:<arg>/update with the time-to-live of the
+// nudges and the longest wait for their responses, each sent only when
+// given, and with force true only with --force. It is the update on demand
+// of a device and of a fleet, which differ in what they name. Without --now,
+// and with a --ttl or a --wait outside its bounds, it is a usage error, and
+// nothing is sent.
 func newUpdateNowCmd(noun, arg, collection, short string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "update <" + arg + "> --now",
@@ -178,7 +179,11 @@ func newUpdateNowCmd(noun, arg, collection, short string) *cobra.Command {
 			"The fleet service sends each device a nudge that lives --ttl seconds, and answers once every\n" +
 			"device has acknowledged its nudge or the nudge has expired, after --wait seconds at the\n" +
 			"latest. Each device is printed as Acknowledged, as Expired, or as Sent when it had not\n" +
-			"answered a nudge that still lives when the wait ended.",
+			"answered a nudge that still lives when the wait ended.\n\n" +
+			"With --force every device nudged activates the changes of its desired state that it holds\n" +
+			"back in safe mode, or would hold back, without the operator's and without its own approval;\n" +
+			"a change an operator denied stays denied. --force needs the permission approvals:force, and\n" +
+			"every forced change is recorded in the audit log.",
 		Args: cobra.ExactArgs(1),
 		Annotations: map[string]string{
 			"auth":   "api_key",
@@ -192,6 +197,9 @@ func newUpdateNowCmd(noun, arg, collection, short string) *cobra.Command {
 					noun+" update needs --now: an update is sent at once or not at all", nil))
 			}
 			body := map[string]any{}
+			if force, _ := flags.GetBool("force"); force {
+				body["force"] = true
+			}
 			wait := defaultUpdateWaitSeconds
 			for _, f := range []struct {
 				flag, field string
@@ -230,6 +238,7 @@ func newUpdateNowCmd(noun, arg, collection, short string) *cobra.Command {
 		},
 	}
 	cmd.Flags().Bool("now", false, "Send the nudges now; the command does nothing without it")
+	cmd.Flags().Bool("force", false, "Activate the changes held back in safe mode without either approval; needs approvals:force")
 	cmd.Flags().Int("ttl", 0, "How many seconds each nudge lives (1-86400; 300 when left out)")
 	cmd.Flags().Int("wait", 0, "Wait up to this many seconds (1-300; 10 when left out) for the devices to acknowledge")
 	return cmd

@@ -33,7 +33,7 @@ var waitSecondsArg = Arg{
 		"shows a desired state that has taken the change in and rests: the member never reported, or is Offline and was "+
 		"not Activating an OS image when it last reported (such a member is away for the reboot), or its "+
 		"report names the change of its desired state, every app's update in it is Updated, RolledBack, Failed, "+
-		"Blocked or AwaitingApproval, and its OS update is one of these but Blocked. Returns the fleet with each "+
+		"Blocked, AwaitingApproval or Denied, and its OS update is one of these but Blocked. Returns the fleet with each "+
 		"member's did, state, desired_release, done and updates, the updates of its OS image, as the target os, and "+
 		"of its apps as {target, state, reason}; when the seconds run out first, the timeout error with "+
 		"the members as reached so far, the change staying accepted. Not sent to the fleet service; without release, or "+
@@ -90,15 +90,17 @@ const (
 
 // restingStates are the states of an app's update in which nothing more
 // happens to the app until the desired state changes or somebody acts.
+// AwaitingApproval and Denied are the two of a change held back in safe
+// mode: it waits for an approval, or the operator denied it.
 var restingStates = map[string]bool{
-	"Updated": true, "RolledBack": true, "Failed": true, "Blocked": true, "AwaitingApproval": true,
+	"Updated": true, "RolledBack": true, "Failed": true, "Blocked": true, "AwaitingApproval": true, "Denied": true,
 }
 
 // restingOSStates are the states of the OS update in which nothing more
 // happens to the OS image until the desired state changes or somebody acts.
 // Blocked is not one of them: only an app waits for a newer OS image.
 var restingOSStates = map[string]bool{
-	"Updated": true, "RolledBack": true, "Failed": true, "AwaitingApproval": true,
+	"Updated": true, "RolledBack": true, "Failed": true, "AwaitingApproval": true, "Denied": true,
 }
 
 // activatingState is the state of an OS update whose device reboots into the

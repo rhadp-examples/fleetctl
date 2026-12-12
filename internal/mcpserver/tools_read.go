@@ -20,12 +20,16 @@ func nameArg(noun string) Arg {
 // didArg is the required DID of the device an action is on.
 var didArg = Arg{Name: "did", Kind: KindString, Required: true, Description: "The device's DID, 32 hexadecimal characters."}
 
+// changeArg is the required id of the held change an action decides.
+var changeArg = Arg{Name: "change", Kind: KindString, Required: true,
+	Description: "The id of the held change, as approval_list gives it, such as app-web-0123456789ab or os-0123456789ab."}
+
 // readActions are the actions that only read: the CA, the status, the audit log, and
 // the list and show of device types, releases, fleets, devices, enrollment
-// tokens and enrollment requests.
+// tokens and enrollment requests, and the list of the held changes.
 func readActions() []Action {
 	return slices.Concat(serviceReadActions(), deviceTypeReadActions(), releaseReadActions(),
-		fleetReadActions(), deviceReadActions(), enrollmentReadActions())
+		fleetReadActions(), deviceReadActions(), enrollmentReadActions(), approvalReadActions())
 }
 
 // serviceReadActions read the fleet service's own: its CA, its status and
@@ -165,6 +169,27 @@ func enrollmentReadActions() []Action {
 			Path:        "/enrollments",
 			Args: []Arg{
 				{Name: "state", Kind: KindString, Description: "Only requests in this state: Pending, Approved or Rejected."},
+				limitArg, cursorArg,
+			},
+		},
+	}
+}
+
+// approvalReadActions list the changes devices hold back.
+func approvalReadActions() []Action {
+	return []Action{
+		{
+			Name: "approval_list",
+			Description: "List the changes devices in safe mode hold back, in the order of their DIDs and then the changes' ids: " +
+				"each an app restart, an app removal or a reboot into an OS image that waits for the operator's approval and " +
+				"the device's own. Returns approvals, each with did, id, kind (app or os), target, summary, state " +
+				"(AwaitingApproval or Denied), reason (why it waits: device-state-unavailable, device-not-safe, " +
+				"operator-approval-missing or operator-denied), and the operator's decision (approved, denied or null) with " +
+				"decided_by and decided_at; and next_cursor when more remain. Needs approvals:read.",
+			Method: http.MethodGet,
+			Path:   "/approvals",
+			Args: []Arg{
+				{Name: "did", Kind: KindString, Description: "Only the changes of the device with this DID."},
 				limitArg, cursorArg,
 			},
 		},
