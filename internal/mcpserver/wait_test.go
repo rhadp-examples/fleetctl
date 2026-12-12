@@ -358,7 +358,8 @@ func TestFleetSetWithWaitSecondsReturnsEachMembersUpdatesOnceEveryMemberRests(t 
 		testutil.InventoryApp("gateway", "RolledBack", "health-check-failed"),
 		testutil.InventoryApp("logger", "Failed", "pull-failed"),
 		testutil.InventoryApp("maps", "Blocked", "os-too-old"),
-		testutil.InventoryApp("radio", "AwaitingApproval", "")))
+		testutil.InventoryApp("radio", "AwaitingApproval", ""),
+		testutil.InventoryApp("nav", "Denied", "")))
 	session := connect(t, svc, svc.AdminToken)
 
 	start := time.Now()
@@ -385,6 +386,7 @@ func TestFleetSetWithWaitSecondsReturnsEachMembersUpdatesOnceEveryMemberRests(t 
 		{Target: "logger", State: "Failed", Reason: why("pull-failed")},
 		{Target: "maps", State: "Blocked", Reason: why("os-too-old")},
 		{Target: "radio", State: "AwaitingApproval"},
+		{Target: "nav", State: "Denied"},
 	}}
 	if got := members[did(1)]; !reflect.DeepEqual(got, want) || nameOf(got.DesiredRelease) != "r2" {
 		t.Errorf("the member that reports is %+v with the release %s, want %+v with r2", got, nameOf(got.DesiredRelease), want)
@@ -407,6 +409,7 @@ func TestFleetSetWithWaitSecondsEndsOnAnOSUpdateThatRestsAndReturnsItAsTheTarget
 		{"RolledBack", "RolledBack", "boot-failed", []waitedUpdate{{Target: "os", State: "RolledBack", Reason: why("boot-failed")}, updated}},
 		{"Failed", "Failed", "type-mismatch", []waitedUpdate{{Target: "os", State: "Failed", Reason: why("type-mismatch")}, updated}},
 		{"AwaitingApproval", "AwaitingApproval", "", []waitedUpdate{{Target: "os", State: "AwaitingApproval"}, updated}},
+		{"Denied", "Denied", "", []waitedUpdate{{Target: "os", State: "Denied"}, updated}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

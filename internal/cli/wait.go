@@ -61,15 +61,17 @@ const (
 
 // restingStates are the states of an app's update in which nothing more
 // happens to the app until the desired state changes or somebody acts.
+// AwaitingApproval and Denied are the two of a change held back in safe
+// mode: it waits for an approval, or the operator denied it.
 var restingStates = map[string]bool{
-	"Updated": true, "RolledBack": true, "Failed": true, "Blocked": true, "AwaitingApproval": true,
+	"Updated": true, "RolledBack": true, "Failed": true, "Blocked": true, "AwaitingApproval": true, "Denied": true,
 }
 
 // restingOSStates are the states of the OS update in which nothing more
 // happens to the OS image until the desired state changes or somebody acts.
 // Blocked is not one of them: only an app waits for a newer OS image.
 var restingOSStates = map[string]bool{
-	"Updated": true, "RolledBack": true, "Failed": true, "AwaitingApproval": true,
+	"Updated": true, "RolledBack": true, "Failed": true, "AwaitingApproval": true, "Denied": true,
 }
 
 // activatingState is the state of an OS update whose device reboots into the

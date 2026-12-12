@@ -39,6 +39,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{timeout_at, Instant};
 use up_rust::{UCode, UListener, UMessage, UMessageBuilder, UUri, UUID};
 
+use crate::approval::Approval;
 use crate::broker::{self, Unsent, Uplink};
 use crate::inventory::{self, at, changed};
 use crate::state::State;
@@ -93,6 +94,13 @@ pub struct DesiredState {
     /// The apps the device should run, in the order the fleet service names
     /// them.
     pub apps: Vec<App>,
+    /// What an operator decided of the changes the device holds back; none
+    /// in an answer without the key.
+    pub approvals: Vec<Approval>,
+    /// Whether an operator forced this desired state: every change of it
+    /// that disturbs the device is activated without an approval, except
+    /// one an operator denied. False in an answer without the key.
+    pub force: bool,
 }
 
 impl DesiredState {
@@ -121,6 +129,14 @@ struct Answer {
     #[serde(deserialize_with = "nullable")]
     os_image: Option<String>,
     apps: Vec<App>,
+    /// A fleet service that knows of no decisions leaves the key out, as
+    /// does a desired state the device kept from one.
+    #[serde(default)]
+    approvals: Vec<Approval>,
+    /// The fleet service names the key only while it is true, for the
+    /// change number an operator forced.
+    #[serde(default)]
+    force: bool,
 }
 
 /// An app of the desired state.
@@ -176,6 +192,8 @@ pub fn parse(payload: &[u8]) -> Result<DesiredState, String> {
         update_mode: answer.update_mode,
         os_image: answer.os_image,
         apps: answer.apps,
+        approvals: answer.approvals,
+        force: answer.force,
     })
 }
 
@@ -483,6 +501,7 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::*;
+    use crate::approval::Decision;
 
     /// A desired state as the fleet service answers one.
     fn answered() -> Value {
@@ -572,7 +591,45 @@ mod tests {
                     revision: format!("sha256:{}", "c".repeat(64)),
                     config_digest: format!("sha256:{}", "d".repeat(64)),
                 }],
+                approvals: vec![],
+                force: false,
             })
+        );
+        // An operator's decisions come as a list, each for the id of a
+        // change; without the key, and with an empty list, there are none.
+        let decided = with(
+            &["approvals"],
+            Some(json!([
+                {"id": "app-gateway-cccccccccccc", "decision": "approved"},
+                {"id": "os-aaaaaaaaaaaa", "decision": "denied"},
+            ])),
+        );
+        assert_eq!(
+            read(&decided).map(|state| state.approvals),
+            Ok(vec![
+                Approval {
+                    id: "app-gateway-cccccccccccc".into(),
+                    decision: Decision::Approved,
+                },
+                Approval {
+                    id: "os-aaaaaaaaaaaa".into(),
+                    decision: Decision::Denied,
+                },
+            ])
+        );
+        assert_eq!(
+            read(&with(&["approvals"], Some(json!([])))),
+            read(&answered())
+        );
+        // An operator's force is a key that is there while it holds; an
+        // answer that says false says what one without the key does.
+        assert_eq!(
+            read(&with(&["force"], Some(json!(true)))).map(|state| state.force),
+            Ok(true)
+        );
+        assert_eq!(
+            read(&with(&["force"], Some(json!(false)))),
+            read(&answered())
         );
         // A device without a release has no OS image and no apps, and an
         // app that comes with the OS image has no image of its own.
@@ -617,7 +674,61 @@ mod tests {
             ),
             ("no apps", with(&["apps"], None)),
             ("apps that are null", with(&["apps"], Some(Value::Null))),
-            ("a key nobody knows", with(&["force"], Some(json!(true)))),
+            ("a key nobody knows", with(&["forced"], Some(json!(true)))),
+            (
+                "a force that is a text",
+                with(&["force"], Some("true".into())),
+            ),
+            ("a force that is a number", with(&["force"], Some(json!(1)))),
+            ("a force that is null", with(&["force"], Some(Value::Null))),
+            (
+                "approvals that are null",
+                with(&["approvals"], Some(Value::Null)),
+            ),
+            (
+                "approvals that are an object",
+                with(&["approvals"], Some(json!({"os-a": "approved"}))),
+            ),
+            (
+                "an approval that is a text",
+                with(&["approvals"], Some(json!(["os-a"]))),
+            ),
+            (
+                "an approval without an id",
+                with(&["approvals"], Some(json!([{"decision": "approved"}]))),
+            ),
+            (
+                "an approval without a decision",
+                with(&["approvals"], Some(json!([{"id": "os-a"}]))),
+            ),
+            (
+                "an approval whose id is a number",
+                with(
+                    &["approvals"],
+                    Some(json!([{"id": 7, "decision": "approved"}])),
+                ),
+            ),
+            (
+                "a decision nobody knows",
+                with(
+                    &["approvals"],
+                    Some(json!([{"id": "os-a", "decision": "forced"}])),
+                ),
+            ),
+            (
+                "a decision in capitals",
+                with(
+                    &["approvals"],
+                    Some(json!([{"id": "os-a", "decision": "Approved"}])),
+                ),
+            ),
+            (
+                "an approval with a key nobody knows",
+                with(
+                    &["approvals"],
+                    Some(json!([{"id": "os-a", "decision": "denied", "by": "me"}])),
+                ),
+            ),
             (
                 "an app that is a text",
                 with(&["apps"], Some(json!(["gateway"]))),

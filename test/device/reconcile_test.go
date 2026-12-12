@@ -471,8 +471,21 @@ func TestADeviceKeepsItsDesiredStateAndSaysSoWhenTheAnswerIsNoneItCanTakeIn(t *t
 	taken := fleet.Inventory(t, reconcileLimit, "that names the new desired state", func(inventory map[string]any) bool {
 		return inventory["desired_change"] == float64(held+7)
 	})
-	if !reflect.DeepEqual(taken["changes"], []any{}) || taken["update_mode"] != "safe" {
-		t.Errorf("the inventory after a good answer has the changes %v and the update mode %v, want none and safe", taken["changes"], taken["update_mode"])
+	if taken["update_mode"] != "safe" {
+		t.Errorf("the inventory after a good answer has the update mode %v, want safe", taken["update_mode"])
+	}
+	// What the device lists from here on is what it holds back in safe mode,
+	// once that is staged: the gateway's restart and the reboot into the OS
+	// image, which nobody approved.
+	changes, isList := taken["changes"].([]any)
+	if !isList {
+		t.Errorf("the inventory after a good answer has the changes %v, want a list", taken["changes"])
+	}
+	for _, entry := range changes {
+		change, _ := entry.(map[string]any)
+		if change["kind"] == "desired-state" || change["state"] != "AwaitingApproval" {
+			t.Errorf("the inventory after a good answer has the change %v, want none but what waits for approval", entry)
+		}
 	}
 	var kept map[string]any
 	fleetdtest.Decode(t, d.State(t, "desired.json"), &kept)
@@ -535,7 +548,7 @@ func answersThatAreNoDesiredState(t *testing.T, change int64) []noDesiredState {
 	extraInApp := desiredStatePayload(change, "safe")
 	extraInApp["apps"].([]any)[0].(map[string]any)["priority"] = "high"
 	unknownKey := desiredStatePayload(change, "safe")
-	unknownKey["force"] = true
+	unknownKey["forced"] = true
 	return []noDesiredState{
 		{"no JSON", []byte(`{"change": 1`)},
 		{"no payload", nil},

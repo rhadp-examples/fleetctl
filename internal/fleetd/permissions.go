@@ -17,5 +17,8 @@ func Permissions() []apikit.Permission {
 		{Resource: "enrollments", Action: "read"},
 		{Resource: "enrollments", Action: "write"},
 		{Resource: "audit", Action: "read"},
+		{Resource: "approvals", Action: "read"},
+		{Resource: "approvals", Action: "write"},
+		{Resource: "approvals", Action: "force"},
 	}
 }

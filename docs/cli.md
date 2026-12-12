@@ -26,14 +26,14 @@ way.
 | `fleet list [--limit <n>] [--cursor <c>]` | `GET /api/v1/fleets`: a page of fleets, in the order of their names |
 | `fleet show <name>` | `GET /api/v1/fleets/<name>` |
 | `fleet set <name> [--release <r>\|none] [--update-mode automatic\|safe] [--selector k=v …\|--no-selector] [--value k=v …\|--no-values] [--wait <seconds>]` | `PATCH /api/v1/fleets/<name>` with the parts the flags name; with `--wait` and `--release`, waits until every member has taken the change in and rests |
-| `fleet update <name> --now [--ttl <seconds>] [--wait <seconds>]` | `POST /api/v1/fleets/<name>/update`: nudges every member of the fleet and prints what became of each nudge |
+| `fleet update <name> --now [--force] [--ttl <seconds>] [--wait <seconds>]` | `POST /api/v1/fleets/<name>/update`: nudges every member of the fleet and prints what became of each nudge; with `--force` each also activates the changes it holds back in safe mode |
 | `fleet delete <name> --confirm` | `DELETE /api/v1/fleets/<name>`; prints `{}` |
 | `device list [--fleet <name>] [--type <device type>] [--label k=v …] [--state <state>] [--limit <n>] [--cursor <c>]` | `GET /api/v1/devices`: a page of devices, in the order of their DIDs, that match every filter given |
 | `device show <did>` | `GET /api/v1/devices/<did>`: the device with its fleet, conditions and desired state, and beside it `actual`, its last inventory, and `last_seen`, when that arrived (both null before its first report) |
 | `device label <did> k=v\|k- …` | `PATCH /api/v1/devices/<did>/labels`: `k=v` sets a label, `k-` removes it (sent as null) |
 | `device override set <did> [--release <r>] [--update-mode automatic\|safe]` | `PUT /api/v1/devices/<did>/override` with the parts given, which replace the override |
 | `device override clear <did>` | `DELETE /api/v1/devices/<did>/override` |
-| `device update <did> --now [--ttl <seconds>] [--wait <seconds>]` | `POST /api/v1/devices/<did>/update`: nudges the device and prints what became of the nudge |
+| `device update <did> --now [--force] [--ttl <seconds>] [--wait <seconds>]` | `POST /api/v1/devices/<did>/update`: nudges the device and prints what became of the nudge |
 | `device delete <did> --confirm` | `DELETE /api/v1/devices/<did>`; prints `{}` |
 | `enrollment token create [--count <n>] [--ttl <duration>]` | `POST /api/v1/enrollment-tokens` with the flags given; prints the tokens with their plaintexts, which no later command prints |
 | `enrollment token list [--limit <n>] [--cursor <c>]` | `GET /api/v1/enrollment-tokens`: a page of tokens with their states, newest first |
@@ -42,11 +42,15 @@ way.
 | `enrollment approve <did> [--label k=v …]` | `POST /api/v1/enrollments/<did>/approve` with the labels given: the device gets its certificate and is added |
 | `enrollment deny <did> --reason <text>` | `POST /api/v1/enrollments/<did>/deny` |
 | `enrollment reopen <did>` | `POST /api/v1/enrollments/<did>/reopen`: a rejected request is pending again |
+| `approval list [--did <did>] [--limit <n>] [--cursor <c>]` | `GET /api/v1/approvals`: the changes devices in safe mode hold back, with the decision stored for each |
+| `approval approve <did> <change>` | `POST /api/v1/approvals/<did>/<change>/approve`: the operator's approval of a held change |
+| `approval deny <did> <change>` | `POST /api/v1/approvals/<did>/<change>/deny`: the change stays staged until it is approved or leaves the desired state |
 
 There is no `orgs` command: organizations are unused. The device-type and
 release commands are described in [Device types and
 releases](#device-types-and-releases), the fleet and device commands in
-[Fleets and devices](#fleets-and-devices), the enrollment commands in
+[Fleets and devices](#fleets-and-devices), where the approval commands are
+too, the enrollment commands in
 [Enrollment](#enrollment); the endpoints they call, in
 [api.md](api.md#device-types-and-releases),
 [api.md](api.md#fleets-and-devices) and [api.md](api.md#enrollment).
@@ -195,9 +199,9 @@ rests when its state is `Enrolled` (it never reported), when its state is
 `Offline` and its last report does not name an OS update that is
 `Activating`, or when its last report names the change of its desired state or a later one
 (`actual.desired_change`), every app's `update` in it is null, `Updated`,
-`RolledBack`, `Failed`, `Blocked` or `AwaitingApproval`
+`RolledBack`, `Failed`, `Blocked`, `AwaitingApproval` or `Denied`
 ([device.md](device.md#the-apps)), and its OS update (`actual.os_update`) is
-null, `Updated`, `RolledBack`, `Failed` or `AwaitingApproval`
+null, `Updated`, `RolledBack`, `Failed`, `AwaitingApproval` or `Denied`
 ([device.md](device.md#the-os-image)). An app or an OS image in `Staging` or
 `Activating`, an OS image in `ReadyToActivate`, and a report that is no
 inventory, keep the wait going. So does a device that went `Offline` while
@@ -257,6 +261,36 @@ most; each is sent only when given. Without `--now`, or with a `--ttl` or a
 `--wait` outside its range, the command is `usage` (exit 2) and nothing is
 sent. The exit code is 0 whatever the states are. The request is given the
 wait and 30 s more.
+
+With `--force` the update also tells each device to activate the changes it
+holds back in safe mode without either approval
+([api.md](api.md#forcing)); `"force": true` is sent only when the flag is
+given. It needs `approvals:force`; without it the fleet service refuses the
+whole update with 403 `forbidden` (exit 1) and nothing is sent to a device.
+
+**Approving.** A device in update mode `safe` holds back an app's restart,
+the removal of a running app and a reboot until the operator and the device
+have both approved ([device.md](device.md#approvals)). The commands of
+`fleetctl approval` are the operator's part ([api.md](api.md#approvals)):
+
+```
+fleetctl approval list --did 0123456789abcdef0123456789abcdef
+fleetctl approval approve 0123456789abcdef0123456789abcdef app-ticker-extra-5c0f1e2d3a4b
+fleetctl approval deny 0123456789abcdef0123456789abcdef os-22aa33bb44cc
+```
+
+| Command | Request | Permission |
+|---|---|---|
+| `approval list [--did <did>] [--limit n] [--cursor c]` | `GET /api/v1/approvals` | `approvals:read` |
+| `approval approve <did> <change>` | `POST /api/v1/approvals/<did>/<change>/approve` | `approvals:write` |
+| `approval deny <did> <change>` | `POST /api/v1/approvals/<did>/<change>/deny` | `approvals:write` |
+
+Each prints the fleet service's answer: `list` the pending changes as
+`{"approvals": [...]}`, `approve` and `deny` the change with its decision.
+`<change>` is the `id` the list prints. A refusal is printed as the error
+envelope with exit 1: 404 `unknown-device` or `unknown-change`, 409
+`wrong-state` for a change that is over, 403 `forbidden`. Another number of
+arguments than two is `usage` (exit 2), and nothing is sent.
 
 `device list --state` takes `Enrolled`, `Online` or `Offline`
 ([api.md](api.md#devices)). `fleetctl status` prints:

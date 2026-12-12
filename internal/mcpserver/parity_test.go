@@ -112,6 +112,9 @@ func TestToolsRequireTheirArguments(t *testing.T) {
 		{"fleet_create", []string{"device_type", "name"}},
 		{"device_label", []string{"did", "labels"}},
 		{"enrollment_deny", []string{"did", "reason"}},
+		{"approval_list", nil},
+		{"approval_approve", []string{"change", "did"}},
+		{"approval_deny", []string{"change", "did"}},
 		{"enrollment_token_create", nil},
 		{"enrollment_token_revoke", []string{"id"}},
 		{"device_override_clear", []string{"did"}},
@@ -323,6 +326,12 @@ func normalised(t *testing.T, raw []byte, names ...string) string {
 	return string(out)
 }
 
+// The changes the devices 1 and 2 of the parity table hold back.
+const (
+	parityWebChange = "app-web-0123456789ab"
+	parityOSChange  = "os-aaaaaaaaaaaa"
+)
+
 // parityFleet is the fleet service the parity table runs on, seeded once,
 // and the personal access token of an agent that holds every permission.
 type parityFleet struct {
@@ -339,7 +348,9 @@ type parityFleet struct {
 // demo-a, its releases r1 and r2, the fleet prod, the devices 1, labelled
 // env=prod and so a member of prod, and 2, two unused enrollment tokens, and enrollment requests in every state:
 // Approved for devices 1 and 2, Pending for 3 to 6, and Rejected for 7 and
-// 8.
+// 8. Devices 1 and 2 each hold back the changes parityWebChange and
+// parityOSChange; the fleet service has no broker, so the held changes are
+// given to its store as a report's would be.
 func seedParityFleet(t *testing.T) parityFleet {
 	t.Helper()
 	svc := fleetdtest.Start(t)
@@ -357,6 +368,11 @@ func seedParityFleet(t *testing.T) parityFleet {
 	}
 	for n := 7; n <= 8; n++ {
 		mustDo(t, svc, http.MethodPost, "/api/v1/enrollments/"+did(n)+"/deny", map[string]any{"reason": "unknown site"}, http.StatusOK)
+	}
+	for n := 1; n <= 2; n++ {
+		if _, err := svc.Server.Approvals().Observe(t.Context(), did(n), []byte(holdingReport(did(n), parityWebChange, parityOSChange))); err != nil {
+			t.Fatalf("keeping the held changes of device %d: %v", n, err)
+		}
 	}
 	var issued struct {
 		Items []struct {
@@ -446,6 +462,8 @@ func parityRows(f parityFleet) []parityRow {
 			refused: map[string]any{"cursor": "nope"}, refusedREST: get("/enrollment-tokens?cursor=nope")},
 		{tool: "enrollment_list", arguments: map[string]any{"state": "Pending"}, rest: get("/enrollments?state=Pending"),
 			refused: map[string]any{"state": "Gone"}, refusedREST: get("/enrollments?state=Gone")},
+		{tool: "approval_list", arguments: map[string]any{"did": did(1), "limit": 1}, rest: get("/approvals?did=" + did(1) + "&limit=1"),
+			refused: map[string]any{"cursor": "nope"}, refusedREST: get("/approvals?cursor=nope")},
 
 		{tool: "device_type_create", arguments: deviceType("t-mcp"), rest: post("/device-types", deviceType("t-rest")),
 			names:   []string{"t-mcp", "t-rest"},
@@ -493,6 +511,16 @@ func parityRows(f parityFleet) []parityRow {
 		{tool: "enrollment_reopen", arguments: map[string]any{"did": did(7)}, rest: post("/enrollments/"+did(8)+"/reopen", nil),
 			names:   []string{did(7), did(8)},
 			refused: map[string]any{"did": did(1)}, refusedREST: post("/enrollments/"+did(1)+"/reopen", nil)},
+		// Devices 1 and 2 hold the same two changes: the tool decides the
+		// one of device 1, the REST request the one of device 2.
+		{tool: "approval_approve", arguments: map[string]any{"did": did(1), "change": parityWebChange},
+			rest:    post("/approvals/"+did(2)+"/"+parityWebChange+"/approve", nil),
+			names:   []string{did(1), did(2)},
+			refused: map[string]any{"did": did(1), "change": "app-web-ffffffffffff"}, refusedREST: post("/approvals/"+did(1)+"/app-web-ffffffffffff/approve", nil)},
+		{tool: "approval_deny", arguments: map[string]any{"did": did(1), "change": parityOSChange},
+			rest:    post("/approvals/"+did(2)+"/"+parityOSChange+"/deny", nil),
+			names:   []string{did(1), did(2)},
+			refused: map[string]any{"did": did(99), "change": parityOSChange}, refusedREST: post("/approvals/"+did(99)+"/"+parityOSChange+"/deny", nil)},
 
 		{tool: "device_type_delete", arguments: map[string]any{"name": "t-mcp", "confirm": true}, rest: del("/device-types/t-rest"),
 			refused: map[string]any{"name": "nope", "confirm": true}, refusedREST: del("/device-types/nope")},

@@ -273,7 +273,7 @@ func TestRootHelpJSONListsApikitCommandsAndOwnWithoutOrgs(t *testing.T) {
 			top[words[1]] = true
 		}
 	}
-	for _, want := range []string{"login", "user", "keys", "tokens", "admin", "version", "ca", "status", "audit", "device-type", "release", "fleet", "device", "enrollment"} {
+	for _, want := range []string{"login", "user", "keys", "tokens", "admin", "version", "ca", "status", "audit", "device-type", "release", "fleet", "device", "enrollment", "approval"} {
 		if !top[want] {
 			t.Errorf("command %q missing; commands: %v", want, keys(top))
 		}
@@ -301,6 +301,7 @@ func TestGroupHelpJSONListsTheGroupsCommands(t *testing.T) {
 		"fleet":       {"create", "list", "show", "set", "update", "delete"},
 		"device":      {"list", "show", "label", "override set", "override clear", "update", "delete"},
 		"enrollment":  {"token create", "token list", "token revoke", "list", "approve", "deny", "reopen"},
+		"approval":    {"list", "approve", "deny"},
 	}
 	for group, commands := range groups {
 		t.Run(group, func(t *testing.T) {
@@ -357,6 +358,9 @@ func TestHelpJSONDescribesOneCommandWithItsFlags(t *testing.T) {
 		{[]string{"enrollment", "list"}, "fleetctl enrollment list", []string{"--state", "--limit", "--cursor"}},
 		{[]string{"enrollment", "approve"}, "fleetctl enrollment approve", []string{"--label"}},
 		{[]string{"enrollment", "deny"}, "fleetctl enrollment deny", []string{"--reason"}},
+		{[]string{"approval", "list"}, "fleetctl approval list", []string{"--did", "--limit", "--cursor"}},
+		{[]string{"device", "update"}, "fleetctl device update", []string{"--now", "--force", "--ttl", "--wait"}},
+		{[]string{"fleet", "update"}, "fleetctl fleet update", []string{"--now", "--force", "--ttl", "--wait"}},
 		{[]string{"admin", "tokens", "create"}, "fleetctl admin tokens create", []string{"--name", "--permissions", "--expires"}},
 	}
 	for _, tt := range tests {

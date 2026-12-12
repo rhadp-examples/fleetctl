@@ -27,7 +27,8 @@ everything; a PAT only what its permissions say.
 The fleet service registers these permissions for PATs:
 `device_types:read`, `device_types:write`, `fleets:read`, `fleets:write`,
 `releases:read`, `releases:write`, `devices:read`, `devices:write`,
-`enrollments:read`, `enrollments:write`, `audit:read`. A PAT requested with
+`enrollments:read`, `enrollments:write`, `audit:read`, `approvals:read`,
+`approvals:write`, `approvals:force`. A PAT requested with
 any other permission is refused with 400 `invalid-request`
 (`unknown permission: <p>`) and no token is made.
 
@@ -119,6 +120,13 @@ not recorded, nor are the requests to `/mcp` themselves. An entry:
   and `device-types/demo-a`; otherwise the method and the route, and the
   request's path below `/api/v1`.
 - `request_id`: the answer's `X-Request-ID` header.
+
+Two kinds of entry are written beside these. A forced update on demand
+writes one `approval.force` for each device it tells, with the request's
+user, credential and request id, and a device's report that shows a change
+as forced writes one `approval.forced`, with the user `device`, the
+credential `{"kind": "device", "id": "<did>"}` and no request id
+([Approvals](#approvals)).
 
 A failed write of an entry is logged and counted and never changes the
 answer. Entries are kept in the table `audit_entries` of the fleet service's
@@ -453,12 +461,13 @@ key=value`), or a `state` that is not a device state (`invalid state:
 Each sends its devices a nudge, the message that tells a device to fetch its
 desired state now ([desired-state.md](desired-state.md#delivering-it-to-the-device)),
 and says what became of each. The body may be left out; with one, it is
-`{"ttl_seconds": n, "wait_seconds": m}`, each optional:
+`{"ttl_seconds": n, "wait_seconds": m, "force": b}`, each optional:
 
 | Field | Range | Default | Meaning |
 |---|---|---|---|
 | `ttl_seconds` | 1 to 86400 | 300 | how long each nudge lives |
 | `wait_seconds` | 1 to 300 | 10 | how long the answer waits at most |
+| `force` | `true` or `false` | `false` | with `true`, each device activates the changes it holds back in safe mode without either approval ([Forcing](#forcing)); needs `approvals:force` too |
 
 | `state` | Meaning |
 |---|---|
@@ -473,12 +482,120 @@ the broker, or has none, every device is `Expired` at once. A response that
 arrives after its nudge expired changes nothing. An update changes neither a
 device's desired state nor its stored report.
 
-The permission is checked first, then the body, then the name. A time that
+The permission is checked first, then the body, then, for an update that
+forces, `approvals:force`, then the name. A time that
 is not an integer in its range (`0`, `86401`, `1.5`, `300.0`, `"x"`) is 400
 `invalid-request` naming the field (`invalid ttl_seconds: 0, want a whole
-number of seconds from 1 to 86400`), and so is any other key of the body. A
+number of seconds from 1 to 86400`), and so is a `force` that is not the
+literal `true` or `false` (`invalid force: "yes", want true or false`; `1`,
+`null` and `"true"` are refused alike) and any other key of the body. A
 DID no device has is 404 `unknown-device`, a name no fleet has 404
 `unknown-fleet`. A refusal sends no nudge and is not in the audit log.
+
+## Approvals
+
+A device in update mode `safe` holds back every change that restarts an
+app, removes a running app or reboots the device, and lists each in its
+inventory's `changes` ([device.md](device.md#approvals)). Such a change is
+activated once the operator has approved it here and the device's signal
+`safe-to-update` is `true`, in either order. The fleet service keeps the
+changes of each device's last report, with the decision stored for each.
+
+| Request | Permission | Answer |
+|---|---|---|
+| `GET /api/v1/approvals` | `approvals:read` | 200 with the pending changes |
+| `POST /api/v1/approvals/<did>/<change>/approve` | `approvals:write` | 200 with the change, its `decision` `approved` |
+| `POST /api/v1/approvals/<did>/<change>/deny` | `approvals:write` | 200 with the change, its `decision` `denied` |
+
+```json
+{"approvals": [{"did": "0123456789abcdef0123456789abcdef",
+                "id": "app-ticker-extra-5c0f1e2d3a4b",
+                "kind": "app", "target": "ticker-extra",
+                "summary": "restart ticker-extra for revision 5c0f1e2d3a4b",
+                "state": "AwaitingApproval", "reason": "device-not-safe",
+                "decision": "approved", "decided_by": "3f2c…",
+                "decided_at": "2026-12-12T09:30:00Z"}]}
+```
+
+The list holds every change that the last report of its device lists, in
+the order of the DIDs and then of the ids; a device that is `Offline` is
+listed with what its last report held. `did` narrows it to one device, and
+`limit` and `cursor` page it as the other [lists](#lists) do, with
+`next_cursor` beside `approvals` when there is a further page. `kind`,
+`target`, `summary`, `state` (`AwaitingApproval` or `Denied`) and `reason`
+are the device's, as last reported. `decision` is `approved`, `denied` or
+null, `decided_by` the user's id, or `admin-token`, and `decided_at` when,
+RFC 3339 in UTC; both are null without a decision.
+
+An id is `app-<name>-<the first 12 hexadecimal digits of the revision>` for
+an app's restart, `app-<name>-removal` for the removal of a running app, and
+`os-<the first 12 hexadecimal digits of the image's digest>` for a reboot
+into an OS image. A new revision or image is a new change, with no
+decision.
+
+A decision replaces the one before it, is recorded in the audit log as
+`approval.approve` or `approval.deny` on `approvals/<did>/<change>`, and
+nudges the device, whose desired state carries every stored decision of the
+device from then on
+([desired-state.md](desired-state.md#delivering-it-to-the-device)). While
+the fleet service is not connected to the broker the decision is stored all
+the same, and the device finds it when it connects. The body is left out or
+`{}`; any other is 400 `invalid-request`.
+
+A decision holds until a report of the device no longer lists the change:
+it was activated, or the desired state asks for it no more. Nothing else
+ends it, neither time nor a restart of the fleet service, and neither does
+the report an agent sends when it starts, which names `desired_change` 0
+and lists nothing yet. A change listed again later is pending without a
+decision.
+
+| Refusal | When |
+|---|---|
+| 403 `forbidden` | the credential lacks the permission; checked before anything is read |
+| 404 `unknown-device` | no device has the DID |
+| 404 `unknown-change` | the device never listed a change of that id |
+| 409 `wrong-state` | the device listed the change once, and its last report does not: the change is over |
+| 503 `unavailable` | the decision could not be stored |
+
+A refusal stores nothing, records nothing and sends nothing. What a device
+lists is taken with limits: an entry of `changes` counts when its `id` is 1
+to 300 characters of letters, digits, `.`, `_` and `-` and its state is
+`AwaitingApproval` or `Denied`, the first 256 such entries of a report are
+kept, and each text is cut to 256 characters. The ids of a device are
+known until the device is deleted, but past 1024 of them the ones whose
+change is over are forgotten, and then answer 404 `unknown-change`.
+
+### Forcing
+
+An update on demand with `"force": true`
+([Updating on demand](#updating-on-demand)), from a credential that carries
+`approvals:force` beside `devices:write` or `fleets:write`, tells each
+device concerned to activate every change of its current desired state that
+it holds back, and every one it stages later under that desired state,
+without the operator's approval and whatever `safe-to-update` says. A
+change the operator denied stays denied. The answer is the nudges list of
+the update without force.
+
+The force belongs to the desired state's change number
+([Change numbers](desired-state.md#change-numbers)): the desired state the
+device fetches carries `"force": true` while it has that number, and a
+later one comes without it. It is stored also when no nudge leaves, and a
+`force` of `false` does not take it back. When the force cannot be stored
+the answer is 500 `internal`, and no nudge is sent.
+
+Without `approvals:force` the whole update is refused with 403 `forbidden`:
+no nudge is sent, with or without force, nothing is stored and nothing is
+recorded. That permission is checked before the device or the fleet is
+read, so the answer is 403 for a name that does not exist as well.
+
+The audit log holds, beside the update's own `device.update` or
+`fleet.update`, one `approval.force` for each device, on
+`approvals/<did>/<id>,<id>,…`: the ids of the changes that waited in
+`AwaitingApproval` in the device's last report, in their order, and
+`approvals/<did>` when there was none. A change a device later reports as
+forced (`"forced": true` in an app's `update` or in `os_update`) that was
+not named there is recorded once as `approval.forced` on
+`approvals/<did>/<change>`, by the user `device`.
 
 ### Status
 

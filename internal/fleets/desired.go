@@ -235,16 +235,37 @@ type DeliveredApp struct {
 	ConfigDigest string `json:"config_digest"`
 }
 
+// DeliveredApproval is an operator's decision on a change the device holds
+// back, as the device is given it: the id the device gave the change, and
+// approved or denied.
+type DeliveredApproval struct {
+	ID       string `json:"id"`
+	Decision string `json:"decision"`
+}
+
 // Delivered is the desired state as a device is given it: the stored one,
 // with the OS image of its release as one reference, nil without a release,
 // and each app with its revision and its config digest. Nothing of it is
 // stored: it is worked out when a device asks.
+//
+// Approvals are the operator's decisions on the changes the device holds
+// back, in the order of their ids. They are no part of the stored desired
+// state and Deliver leaves them empty: whoever answers the device adds the
+// decisions kept for it.
+//
+// Force tells the device to activate every change of this desired state
+// that disturbs it without waiting for an approval, except a change an
+// operator denied. The key is there only while it is true. It is no part of
+// the stored desired state either: whoever answers the device sets it while
+// an operator's forced update is for this change number.
 type Delivered struct {
-	Change     int64          `json:"change"`
-	Release    *string        `json:"release"`
-	UpdateMode string         `json:"update_mode"`
-	OSImage    *string        `json:"os_image"`
-	Apps       []DeliveredApp `json:"apps"`
+	Change     int64               `json:"change"`
+	Release    *string             `json:"release"`
+	UpdateMode string              `json:"update_mode"`
+	OSImage    *string             `json:"os_image"`
+	Apps       []DeliveredApp      `json:"apps"`
+	Approvals  []DeliveredApproval `json:"approvals"`
+	Force      bool                `json:"force,omitempty"`
 }
 
 // revised is what an app's revision is the digest of: its image, nil for an
@@ -304,6 +325,7 @@ func Deliver(d Desired, repository, osImageDigest string) Delivered {
 		Release:    d.Release,
 		UpdateMode: d.UpdateMode,
 		Apps:       make([]DeliveredApp, 0, len(d.Apps)),
+		Approvals:  []DeliveredApproval{},
 	}
 	if d.Release != nil {
 		image := repository + "@" + osImageDigest
@@ -347,4 +369,26 @@ func (s *Store) Delivered(ctx context.Context, did string) (Delivered, error) {
 		return Delivered{}, err
 	}
 	return out, nil
+}
+
+// DesiredChange returns the number of the change that made the desired state
+// of the device did. It reads the desired state alone, not the device's last
+// report, which can be large. A device that does not exist is
+// ErrUnknownDevice.
+func (s *Store) DesiredChange(ctx context.Context, did string) (int64, error) {
+	var stored string
+	err := s.db.SqlDB.QueryRowContext(ctx, `SELECT desired FROM devices WHERE did = ?`, did).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrUnknownDevice
+	}
+	if err != nil {
+		return 0, fmt.Errorf("reading the desired state of device %s: %w", did, err)
+	}
+	var desired struct {
+		Change int64 `json:"change"`
+	}
+	if err := json.Unmarshal([]byte(stored), &desired); err != nil {
+		return 0, fmt.Errorf("decoding the desired state of device %s: %w", did, err)
+	}
+	return desired.Change, nil
 }

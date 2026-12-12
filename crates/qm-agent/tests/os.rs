@@ -17,6 +17,7 @@ use hostlink::{
     Dropped, Image, Link, Operation, Os, OsUpdate, OsUpdateState, Qm, Signals, Status,
     HOST_AUTHORITY,
 };
+use qm_agent::approval;
 use qm_agent::desired::{self, DesiredState};
 use qm_agent::os::{Driver, Report};
 use serde_json::{json, Value};
@@ -313,7 +314,9 @@ impl RecordingHost {
 /// state, as the agent does with every round of its questions.
 async fn round(driver: &mut Driver, link: &Link, desired: Option<&DesiredState>) -> Report {
     let status = link.read_status_with(&[]).await.expect("a status");
-    driver.drive(link, &status, desired).await
+    driver
+        .drive(link, &status, desired, approval::Device::Unavailable)
+        .await
 }
 
 /// Looks again and again until the OS update is in `state`, for at most
@@ -359,7 +362,8 @@ async fn asks_once_to_stage_a_pinned_image_that_is_not_booted_and_for_nothing_it
             report,
             Report {
                 change,
-                os_update: None
+                os_update: None,
+                pending: None,
             }
         );
     }
@@ -443,7 +447,8 @@ async fn asks_to_drop_what_the_host_has_queued_once_the_desired_state_names_it_n
         report,
         Report {
             change: 2,
-            os_update: None
+            os_update: None,
+            pending: None,
         }
     );
     for _ in 0..2 {
@@ -844,6 +849,235 @@ async fn holds_a_staged_image_in_safe_mode_and_activates_it_once_the_mode_is_aut
     }
     assert_eq!(calls(&host, "systemctl reboot"), ["systemctl reboot"]);
     assert_eq!(calls(&host, "bootc switch").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_which_image_a_forced_desired_state_rebooted_into_for_the_driver_that_starts_after_it(
+) {
+    let host = demo_a_device();
+    let _agent = host.host_agent();
+    let link = Link::connect(&host.socket())
+        .await
+        .expect("the link connects");
+    let state_dir = tempfile::tempdir().expect("a directory");
+    let mut forcing = kept(8, "safe", Some(&pinned('b')), &[]);
+    forcing["force"] = true.into();
+    let forcing = desired::parse(forcing.to_string().as_bytes()).expect("a desired state");
+
+    // Nobody approves the reboot, and the desired state carries force.
+    let mut driver = Driver::keeping(state_dir.path());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let activating = loop {
+        let report = look(&mut driver, &link, &forcing, approval::Device::NotSafe).await;
+        if shown(&report)["state"] == "Activating" {
+            break report;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the image is not activated: {report:?}"
+        );
+        assert_eq!(report.pending, None);
+        tokio::time::sleep(POLL).await;
+    };
+    assert_eq!(shown(&activating)["forced"], true);
+    assert_eq!(calls(&host, "systemctl reboot"), ["systemctl reboot"]);
+    let kept_file = state_dir.path().join(qm_agent::os::FORCED);
+    assert_eq!(
+        std::fs::read_to_string(&kept_file)
+            .expect("the kept digest")
+            .trim(),
+        digest('b')
+    );
+
+    // The driver of the agent that starts after the reboot says the same,
+    // and one that keeps nothing does not.
+    let mut after = Driver::keeping(state_dir.path());
+    let report = look(&mut after, &link, &forcing, approval::Device::NotSafe).await;
+    assert_eq!(shown(&report)["digest"], digest('b'));
+    assert_eq!(shown(&report)["forced"], true);
+    let report = look(
+        &mut Driver::new(),
+        &link,
+        &forcing,
+        approval::Device::NotSafe,
+    )
+    .await;
+    assert_eq!(shown(&report)["forced"], Value::Null);
+
+    // A desired state that names another image ends it.
+    let other = desired(9, "safe", Some(&pinned('c')));
+    let report = look(&mut after, &link, &other, approval::Device::NotSafe).await;
+    assert_eq!(shown(&report)["forced"], Value::Null);
+    assert!(!kept_file.exists());
+    let report = look(&mut after, &link, &forcing, approval::Device::NotSafe).await;
+    assert_eq!(shown(&report)["forced"], Value::Null);
+}
+
+/// One look of the driver with what the device says of itself: `device`.
+async fn look(
+    driver: &mut Driver,
+    link: &Link,
+    desired: &DesiredState,
+    device: approval::Device,
+) -> Report {
+    let status = link.read_status_with(&[]).await.expect("a status");
+    driver.drive(link, &status, Some(desired), device).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn holds_a_reboot_on_each_looks_approvals_and_keeps_it_held_while_the_host_agent_is_silent() {
+    let host = RecordingHost::start().await;
+    let link = host.link().await;
+    let mut driver = Driver::new();
+    host.tell_update(Some(OsUpdate::new(
+        OsUpdateState::ReadyToActivate,
+        &digest('b'),
+    )));
+    let decided = |decisions: Value| {
+        let mut answer = kept(50, "safe", Some(&pinned('b')), &[]);
+        answer["approvals"] = decisions;
+        desired::parse(answer.to_string().as_bytes()).expect("a desired state")
+    };
+    let reboot = format!("os-{}", "b".repeat(12));
+    let held = |state: &str, reason: &str, operator: &str, device: &str| {
+        json!({
+            "id": reboot,
+            "kind": "os",
+            "target": "os",
+            "summary": format!("reboot into {}", "b".repeat(12)),
+            "state": state,
+            "reason": reason,
+            "operator": operator,
+            "device": device,
+        })
+    };
+    let pending = |report: &Report| serde_json::to_value(&report.pending).expect("JSON");
+    let approved = json!([{"id": reboot, "decision": "approved"}]);
+    let denied = json!([{"id": reboot, "decision": "denied"}]);
+
+    // The device approves, and no operator decided.
+    let report = look(
+        &mut driver,
+        &link,
+        &decided(json!([])),
+        approval::Device::Approved,
+    )
+    .await;
+    assert_eq!(shown(&report), update("AwaitingApproval", &digest('b')));
+    assert_eq!(
+        pending(&report),
+        held(
+            "AwaitingApproval",
+            "operator-approval-missing",
+            "none",
+            "approved"
+        )
+    );
+    // The operator approved, and the device does not.
+    let report = look(
+        &mut driver,
+        &link,
+        &decided(approved.clone()),
+        approval::Device::NotSafe,
+    )
+    .await;
+    assert_eq!(
+        pending(&report),
+        held(
+            "AwaitingApproval",
+            "device-not-safe",
+            "approved",
+            "not-safe"
+        )
+    );
+    // The operator denied.
+    let report = look(
+        &mut driver,
+        &link,
+        &decided(denied.clone()),
+        approval::Device::Approved,
+    )
+    .await;
+    assert_eq!(shown(&report), update("Denied", &digest('b')));
+    assert_eq!(
+        pending(&report),
+        held("Denied", "operator-denied", "denied", "approved")
+    );
+    assert_eq!(host.asked(), []);
+
+    // A silent host agent tells no signals: the reboot stays held, also
+    // with the operator's approval, and a denied one stays denied.
+    let silent = driver.silent(Some(&decided(approved.clone())));
+    assert_eq!(silent.change, 50);
+    assert_eq!(shown(&silent), update("AwaitingApproval", &digest('b')));
+    assert_eq!(
+        pending(&silent),
+        held(
+            "AwaitingApproval",
+            "device-state-unavailable",
+            "approved",
+            "unavailable"
+        )
+    );
+    let silent = driver.silent(Some(&decided(denied)));
+    assert_eq!(shown(&silent), update("Denied", &digest('b')));
+    assert_eq!(
+        pending(&silent),
+        held(
+            "Denied",
+            "device-state-unavailable",
+            "denied",
+            "unavailable"
+        )
+    );
+    assert_eq!(host.asked(), []);
+
+    // A desired state that carries force lets the reboot go, but nothing
+    // can be asked of a silent host agent: the reboot stays listed as it
+    // was, and is not told as awaiting approval without its change.
+    let forced = {
+        let mut answer = kept(50, "safe", Some(&pinned('b')), &[]);
+        answer["approvals"] = json!([]);
+        answer["force"] = true.into();
+        desired::parse(answer.to_string().as_bytes()).expect("a desired state")
+    };
+    let waiting = look(
+        &mut driver,
+        &link,
+        &decided(json!([])),
+        approval::Device::NotSafe,
+    )
+    .await;
+    let silent = driver.silent(Some(&forced));
+    assert_eq!(shown(&silent), update("AwaitingApproval", &digest('b')));
+    assert_eq!(pending(&silent), pending(&waiting));
+    assert_ne!(pending(&silent), Value::Null);
+    assert_eq!(host.asked(), []);
+
+    // Both approved: the look asks for the reboot, and holds nothing.
+    let report = look(
+        &mut driver,
+        &link,
+        &decided(approved),
+        approval::Device::Approved,
+    )
+    .await;
+    assert_eq!(pending(&report), Value::Null);
+    assert_eq!(shown(&report), update("ReadyToActivate", &digest('b')));
+    assert_eq!(
+        host.asked(),
+        [(Operation::Activate, json!({"digest": digest('b')}))]
+    );
+    // An image that is not staged yet is no change that waits.
+    let other = {
+        let mut answer = kept(51, "safe", Some(&pinned('c')), &[]);
+        answer["approvals"] = json!([]);
+        desired::parse(answer.to_string().as_bytes()).expect("a desired state")
+    };
+    host.tell_update(None);
+    let staging = look(&mut driver, &link, &other, approval::Device::Approved).await;
+    assert_eq!(shown(&staging), update("Staging", &digest('c')));
+    assert_eq!(pending(&staging), Value::Null);
 }
 
 /// Starts the QM agent of `device` with a second between its rounds of

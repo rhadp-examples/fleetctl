@@ -568,8 +568,8 @@ func TestStatusAndTheTwoUpdatesAreToolsOfTheirCommandsAndAnUpdateReturnsTheNudge
 	commands := mcpserver.FleetctlCommands()
 	for name, arguments := range map[string][]string{
 		"status":        {},
-		"device_update": {"did", "now", "ttl_seconds", "wait_seconds"},
-		"fleet_update":  {"name", "now", "ttl_seconds", "wait_seconds"},
+		"device_update": {"did", "force", "now", "ttl_seconds", "wait_seconds"},
+		"fleet_update":  {"force", "name", "now", "ttl_seconds", "wait_seconds"},
 	} {
 		tool, ok := tools[name]
 		if !ok {
@@ -671,7 +671,10 @@ func TestAnUpdateToolSendsNothingWithoutNowOrWithATimeTheEndpointDoesNotTake(t *
 		{"device_update", map[string]any{"did": did(1), "now": true, "ttl_seconds": 1.5}, "ttl_seconds"},
 		{"fleet_update", map[string]any{"name": "prod", "now": true, "wait_seconds": 0}, "wait_seconds"},
 		{"fleet_update", map[string]any{"name": "prod", "now": true, "wait_seconds": 301}, "wait_seconds"},
-		{"fleet_update", map[string]any{"name": "prod", "now": true, "force": true}, "force"},
+		{"fleet_update", map[string]any{"name": "prod", "now": true, "force": "yes"}, "force"},
+		{"device_update", map[string]any{"did": did(1), "now": true, "force": 1}, "force"},
+		{"device_update", map[string]any{"did": did(1), "now": true, "force": nil}, "force"},
+		{"device_update", map[string]any{"did": did(1), "force": true}, "now"},
 	} {
 		e := toolError(t, callTool(t, session, refused.tool, refused.arguments))
 		if e.Error.Code != http.StatusBadRequest || e.Error.ErrorType != "invalid-request" || !strings.Contains(e.Error.Message, refused.named) {
@@ -681,5 +684,211 @@ func TestAnUpdateToolSendsNothingWithoutNowOrWithATimeTheEndpointDoesNotTake(t *
 	time.Sleep(300 * time.Millisecond)
 	if after := len(auditEntries(t, svc)); after != before || nudged() != sent {
 		t.Errorf("after the refused calls the audit log holds %d entries and the device got %d nudges, want %d and %d as before", after, nudged(), before, sent)
+	}
+}
+
+// holdingReport is a report of the device did that holds back the changes
+// ids, each waiting for the operator, as a QM agent in safe mode lists them.
+func holdingReport(did string, ids ...string) string {
+	changes := []map[string]string{}
+	for _, id := range ids {
+		kind, target, summary := "app", "web", "restart web for revision 0123456789ab"
+		if strings.HasPrefix(id, "os-") {
+			kind, target, summary = "os", "os", "reboot into aaaaaaaaaaaa"
+		}
+		changes = append(changes, map[string]string{
+			"id": id, "kind": kind, "target": target, "summary": summary,
+			"state": "AwaitingApproval", "reason": "operator-approval-missing", "operator": "none", "device": "approved",
+		})
+	}
+	raw, err := json.Marshal(map[string]any{"did": did, "changes": changes})
+	if err != nil {
+		panic(err)
+	}
+	return string(raw)
+}
+
+// heldChange is a held change as approval_list lists it and as a decision's
+// tool returns it.
+type heldChange struct {
+	DID       string  `json:"did"`
+	ID        string  `json:"id"`
+	Decision  *string `json:"decision"`
+	DecidedBy *string `json:"decided_by"`
+	DecidedAt *string `json:"decided_at"`
+}
+
+func TestTheApprovalToolsListAndDecideHeldChangesAndAForcedUpdateNeedsThePermissionToForce(t *testing.T) {
+	const web, os = "app-web-0123456789ab", "os-aaaaaaaaaaaa"
+	b := fleetdtest.StartBroker(t)
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b})
+	createDeviceType(t, svc, "demo-a")
+	enrollDevice(t, svc, did(1), "demo-a")
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{"name": "prod", "device_type": "demo-a"}, http.StatusCreated)
+	device := b.Connect(t, did(1))
+	nudged := device.AnswerNudges(t, 0)
+	device.Publish(t, fleetdtest.InventoryPublication(did(1), []byte(holdingReport(did(1), web, os))))
+	listed := func() []heldChange {
+		t.Helper()
+		var page struct {
+			Approvals []heldChange `json:"approvals"`
+		}
+		fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/approvals", nil, http.StatusOK), &page)
+		return page.Approvals
+	}
+	for deadline := time.Now().Add(10 * time.Second); len(listed()) != 2; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the fleet service lists %+v 10 s after the report, want the two held changes", listed())
+		}
+	}
+
+	// The agent holds every permission but the one to force.
+	agent := svc.CreateLocalUser(t, "agent")
+	session := connect(t, svc, svc.CreateToken(t, agent, everyPermissionBut("approvals:force")...))
+
+	// Each of the three commands is a tool of its name, and the two updates
+	// take force, which no call needs.
+	tools := toolsOf(t, session)
+	commands := mcpserver.FleetctlCommands()
+	for name, want := range map[string]struct{ arguments, required []string }{
+		"approval_list":    {[]string{"cursor", "did", "limit"}, nil},
+		"approval_approve": {[]string{"change", "did"}, []string{"change", "did"}},
+		"approval_deny":    {[]string{"change", "did"}, []string{"change", "did"}},
+	} {
+		tool, ok := tools[name]
+		if !ok {
+			t.Fatalf("no tool %s", name)
+		}
+		if !slices.Contains(commands, name) {
+			t.Errorf("the tool %s has no fleetctl command among %v", name, commands)
+		}
+		if got := slices.Sorted(maps.Keys(tool.InputSchema.Properties)); !slices.Equal(got, want.arguments) {
+			t.Errorf("the tool %s takes %v, want %v", name, got, want.arguments)
+		}
+		if got := slices.Sorted(slices.Values(tool.InputSchema.Required)); !slices.Equal(got, want.required) {
+			t.Errorf("the tool %s requires %v, want %v", name, got, want.required)
+		}
+		for _, text := range []string{"did", "change", "cursor"} {
+			if prop, ok := tool.InputSchema.Properties[text]; ok && prop["type"] != "string" {
+				t.Errorf("%s: %s is %v, want a string", name, text, prop["type"])
+			}
+		}
+	}
+	for _, name := range []string{"device_update", "fleet_update"} {
+		tool := tools[name]
+		if prop := tool.InputSchema.Properties["force"]; prop == nil || prop["type"] != "boolean" || slices.Contains(tool.InputSchema.Required, "force") {
+			t.Errorf("%s: force is %v and required are %v, want an optional boolean", name, prop, tool.InputSchema.Required)
+		}
+	}
+
+	// The list is the REST API's, whole and of one device.
+	for _, list := range []struct {
+		arguments map[string]any
+		path      string
+	}{
+		{map[string]any{}, "/api/v1/approvals"},
+		{map[string]any{"did": did(1)}, "/api/v1/approvals?did=" + did(1)},
+		{map[string]any{"did": did(2)}, "/api/v1/approvals?did=" + did(2)},
+		{map[string]any{"did": did(1), "limit": 1}, "/api/v1/approvals?did=" + did(1) + "&limit=1"},
+	} {
+		got := resultJSON(t, callTool(t, session, "approval_list", list.arguments))
+		if want := mustDo(t, svc, http.MethodGet, list.path, nil, http.StatusOK); !jsonEqual(t, got, want) {
+			t.Errorf("approval_list with %v returned %s, want what GET %s answers, %s", list.arguments, got, list.path, want)
+		}
+	}
+
+	// A decision is stored with the caller as who made it, and recorded
+	// with the caller's credential.
+	for _, decision := range []struct{ tool, change, want, action string }{
+		{"approval_approve", web, "approved", "approval.approve"},
+		{"approval_deny", os, "denied", "approval.deny"},
+	} {
+		var decided heldChange
+		fleetdtest.Decode(t, resultJSON(t, callTool(t, session, decision.tool, map[string]any{"did": did(1), "change": decision.change})), &decided)
+		if decided.DID != did(1) || decided.ID != decision.change || decided.Decision == nil || *decided.Decision != decision.want ||
+			decided.DecidedBy == nil || *decided.DecidedBy != agent || decided.DecidedAt == nil {
+			t.Errorf("%s returned %+v, want the change %s %s by %s at a time", decision.tool, decided, decision.change, decision.want, agent)
+		}
+		entries := entriesOn(t, svc, "approvals/"+did(1)+"/"+decision.change)
+		if len(entries) != 1 || entries[0].Action != decision.action || entries[0].User != agent ||
+			entries[0].Credential.Kind != "pat" || entries[0].Credential.ID == "" || entries[0].RequestID == "" {
+			t.Errorf("the audit log holds %+v on the change %s, want one %s by %s with a pat and a request id", entries, decision.change, decision.action, agent)
+		}
+	}
+	for i, want := range []string{"approved", "denied"} {
+		if stored := listed(); len(stored) != 2 || stored[i].Decision == nil || *stored[i].Decision != want ||
+			stored[i].DecidedBy == nil || *stored[i].DecidedBy != agent {
+			t.Fatalf("the fleet service lists %+v after the decisions, want the first change approved and the second denied, each by %s", stored, agent)
+		}
+	}
+
+	// A decision the endpoint refuses is the REST API's refusal.
+	e := toolError(t, callTool(t, session, "approval_approve", map[string]any{"did": did(1), "change": "app-web-ffffffffffff"}))
+	if e.Error.Code != http.StatusNotFound || e.Error.ErrorType != "unknown-change" {
+		t.Errorf("approval_approve of a change never listed: error %+v, want 404 unknown-change", e.Error)
+	}
+	reader := connect(t, svc, svc.CreateToken(t, svc.CreateLocalUser(t, "reader"), everyPermissionBut("approvals:write")...))
+	e = toolError(t, callTool(t, reader, "approval_deny", map[string]any{"did": did(1), "change": web}))
+	if e.Error.Code != http.StatusForbidden || e.Error.ErrorType != "forbidden" {
+		t.Errorf("approval_deny without approvals:write: error %+v, want 403 forbidden", e.Error)
+	}
+	if stored := listed(); stored[0].Decision == nil || *stored[0].Decision != "approved" {
+		t.Errorf("the refused approval_deny changed the decision on %s to %v", web, stored[0].Decision)
+	}
+
+	// forces returns the audit entries that record a force of the device.
+	forces := func() []string {
+		t.Helper()
+		recorded := []string{}
+		for _, e := range auditEntries(t, svc) {
+			if e.Action == "approval.force" && strings.HasPrefix(e.Resource, "approvals/"+did(1)) {
+				recorded = append(recorded, e.User+" on "+e.Resource)
+			}
+		}
+		return recorded
+	}
+
+	// force needs approvals:force: without it the update is refused whole.
+	time.Sleep(300 * time.Millisecond)
+	before, sent := len(auditEntries(t, svc)), nudged()
+	for _, refused := range []struct {
+		tool      string
+		arguments map[string]any
+	}{
+		{"device_update", map[string]any{"did": did(1), "now": true, "force": true}},
+		{"fleet_update", map[string]any{"name": "prod", "now": true, "force": true, "wait_seconds": 1}},
+	} {
+		e := toolError(t, callTool(t, session, refused.tool, refused.arguments))
+		if e.Error.Code != http.StatusForbidden || e.Error.ErrorType != "forbidden" {
+			t.Errorf("%s with force and without approvals:force: error %+v, want 403 forbidden", refused.tool, e.Error)
+		}
+	}
+	time.Sleep(300 * time.Millisecond)
+	if after := len(auditEntries(t, svc)); after != before || nudged() != sent {
+		t.Errorf("after the refused updates the audit log holds %d entries and the device got %d nudges, want %d and %d as before", after, nudged(), before, sent)
+	}
+
+	// force false asks for nothing more than an update does.
+	resultJSON(t, callTool(t, session, "device_update", map[string]any{"did": did(1), "now": true, "force": false}))
+	if got := forces(); len(got) != 0 {
+		t.Errorf("the audit log records the forces %v after an update with force false, want none", got)
+	}
+
+	// With the permission the update forces what the device holds.
+	forcer := svc.CreateLocalUser(t, "forcer")
+	forcing := connect(t, svc, svc.CreateToken(t, forcer, everyPermissionBut("")...))
+	raw := resultJSON(t, callTool(t, forcing, "device_update", map[string]any{"did": did(1), "now": true, "force": true}))
+	var updated struct {
+		Nudges []struct {
+			DID   string `json:"did"`
+			State string `json:"state"`
+		} `json:"nudges"`
+	}
+	fleetdtest.Decode(t, raw, &updated)
+	if len(updated.Nudges) != 1 || updated.Nudges[0].DID != did(1) || updated.Nudges[0].State != "Acknowledged" {
+		t.Errorf("device_update with force returned %s, want the acknowledged nudge of %s", raw, did(1))
+	}
+	if got := forces(); len(got) != 1 || !strings.HasPrefix(got[0], forcer+" on approvals/"+did(1)+"/") {
+		t.Errorf("the audit log records the forces %v after device_update with force, want one by %s on the device's held changes", got, forcer)
 	}
 }

@@ -142,11 +142,18 @@ vouches for. A device cannot ask for another's.
  "apps": [{"name": "radio", "class": "independent", "image": "quay.io/ns/radio@sha256:…",
            "config_files": [{"path": "/etc/radio.conf", "content": "…"}],
            "activation": "…", "min_os_version": null,
-           "revision": "sha256:…", "config_digest": "sha256:…"}]}
+           "revision": "sha256:…", "config_digest": "sha256:…"}],
+ "approvals": [{"id": "app-radio-5c0f1e2d3a4b", "decision": "approved"}]}
 ```
 
 It is the stored desired state, worked out for the answer and stored
-nowhere, with two additions. `os_image` is the OS image of the release as
+nowhere, with four additions. `approvals` holds the operator's decision,
+`approved` or `denied`, for each change of the device that has one, in the
+order of the ids, and is `[]` for none ([api.md](api.md#approvals)).
+`"force": true` is there, and only then, while an operator's forced update
+applies to this change number ([api.md](api.md#forcing)). Neither is part
+of the stored desired state, and neither changes the change number: a
+decision and a forced update reach the device with a nudge of their own. `os_image` is the OS image of the release as
 one reference, `<the device type's OS image repository>@<digest>`, and null
 without a release. Each app carries `revision` and `config_digest`, each
 `sha256:` and the SHA-256, in lowercase hexadecimal, of these bytes:
@@ -180,7 +187,16 @@ device that was just added. A nudge is not waited for by the change: the
 change is answered as before, and a device that is not connected asks when
 it connects, and every 900 s by itself. `fleetctl device update --now` and
 `fleet update --now` send the same nudge on demand and say what became of it
-([api.md](api.md#updating-on-demand)).
+([api.md](api.md#updating-on-demand)). A decision on a change a device
+holds back sends the device one too ([api.md](api.md#approvals)).
+
+**Update modes.** In update mode `automatic` a device activates a change as
+soon as it is staged. In `safe` it holds back whatever restarts an app,
+removes a running app or reboots the device until the operator has approved
+the change and the device's signal `safe-to-update` is `true`, in either
+order; a change that disturbs nothing, and a return the device makes by
+itself after a failed check, are not held
+([device.md](device.md#approvals)).
 
 What a device reports back, with the change number of the desired state it
 took in as `desired_change`, is its inventory, shown as the device's

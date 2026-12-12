@@ -15,6 +15,7 @@ import (
 
 	"github.com/labstack/echo/v4"
 	"github.com/txsvc/apikit"
+	"github.com/txsvc/fleetctl/internal/approvals"
 	"github.com/txsvc/fleetctl/internal/audit"
 	"github.com/txsvc/fleetctl/internal/catalog"
 	"github.com/txsvc/fleetctl/internal/enrollment"
@@ -44,7 +45,8 @@ type Options struct {
 	// Now is the clock enrollment reads, for the creation and the expiry of
 	// enrollment tokens and the validity of device certificates, and the
 	// clock of the fleets and the devices: their creation times, the time a
-	// device's report arrived, and so whether a device is Online. time.Now
+	// device's report arrived, and so whether a device is Online, and the
+	// clock an operator's decision on a held change is timed by. time.Now
 	// when nil.
 	Now func() time.Time
 	// Signer issues the certificates of approved devices; else the signer
@@ -124,6 +126,7 @@ type Server struct {
 	catalog    *catalog.Store
 	fleets     *fleets.Store
 	enrollment *enrollment.Store
+	approvals  *approvals.Store
 	// broker is the connection to the MQTT broker; nil without one.
 	broker *brokerClient
 }
@@ -141,13 +144,16 @@ type Server struct {
 // audit log: every change an operator makes is recorded, and GET /api/v1/audit
 // lists the entries; the catalog of device types and releases under /api/v1;
 // the fleets under /api/v1; the enrollment tokens and the operator's
-// decisions on enrollment requests under /api/v1; the device's
+// decisions on enrollment requests under /api/v1; the changes devices hold
+// back in the update mode safe and the operator's decisions on them under
+// /api/v1/approvals; the device's
 // enrollment endpoints under /enroll; the routes of opts.Extensions; and the
 // MCP server at /mcp, with a tool for each action. With a broker, the
 // started fleet service keeps it told of the devices it holds and keeps the
-// inventory each device sends as the device's last report, answers a device
-// that asks for its desired state, and nudges a device whose desired state
-// changed; GET
+// inventory each device sends as the device's last report, with the changes
+// it holds back, answers a device that asks for its desired state, with the
+// operator's decisions on those changes, and nudges a device whose desired
+// state changed or for which a decision was stored; GET
 // /api/v1/status says whether the broker is connected and counts the devices
 // of each state, and POST /api/v1/devices/<did>/update and POST
 // /api/v1/fleets/<name>/update nudge a device or a fleet's members on demand
@@ -226,9 +232,21 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	if err != nil {
 		return nil, err
 	}
+	appr, err := approvals.NewStore(db, now)
+	if err != nil {
+		return nil, err
+	}
+	// The changes kept of a device's reports go with the device, in the
+	// transaction that deletes it.
+	fl.OnDeviceDelete(appr.DeviceDeleted)
 	var broker *brokerClient
+	// decided is told the device a decision was stored for; without a
+	// broker nothing reaches a device, which finds the decision when it
+	// asks for its desired state.
+	var decided func(did string)
 	if brokerCfg != nil {
-		broker = newBrokerClient(brokerCfg, fl)
+		broker = newBrokerClient(brokerCfg, fl, appr, recorder)
+		decided = broker.approvalDecided
 		// The store tells of a device added or deleted once the change is
 		// committed, so the list published then holds it.
 		fl.OnDevicesChanged(broker.devicesChanged)
@@ -259,12 +277,13 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	// Routes added after MountHandlers run behind apikit's auth middleware.
 	registerCA(api.APIGroup(), settings)
 	registerStatus(api.APIGroup(), fl, broker)
-	registerUpdates(api.APIGroup(), fl, broker)
+	registerUpdates(api.APIGroup(), fl, broker, appr, recorder)
 	registerAudit(api.APIGroup(), store)
 	catalog.Register(api.APIGroup(), cat)
 	fleets.Register(api.APIGroup(), fl)
 	enrollment.Register(api.APIGroup(), enroll)
 	enrollment.RegisterDecisions(api.APIGroup(), enroll)
+	approvals.Register(api.APIGroup(), appr, decided)
 	// The device's endpoints are outside /api/v1: a device has no operator
 	// credential.
 	if err := enrollment.RegisterDevice(api.Echo(), enroll, settings); err != nil {
@@ -286,7 +305,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	api.Echo().Any("/mcp", echo.WrapHandler(mcpHandler))
 	srv := &Server{
 		api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store, purgeInterval),
-		catalog: cat, fleets: fl, enrollment: enroll, broker: broker,
+		catalog: cat, fleets: fl, enrollment: enroll, approvals: appr, broker: broker,
 	}
 	return srv, nil
 }
@@ -375,6 +394,10 @@ func (s *Server) Fleets() *fleets.Store { return s.fleets }
 // Enrollment is the fleet service's enrollment: the enrollment tokens and
 // requests.
 func (s *Server) Enrollment() *enrollment.Store { return s.enrollment }
+
+// Approvals is the changes the devices hold back and the operator's
+// decisions on them.
+func (s *Server) Approvals() *approvals.Store { return s.approvals }
 
 // DB is the fleet service's database.
 func (s *Server) DB() *apikit.DB { return s.db }

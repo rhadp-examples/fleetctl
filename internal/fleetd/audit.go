@@ -66,6 +66,22 @@ func (r *auditRecorder) middleware() echo.MiddlewareFunc {
 
 // record writes the audit entry of the answered request c.
 func (r *auditRecorder) record(c echo.Context, info *apikit.AuthInfo) {
+	entry := requestEntry(c, info)
+	if action, resource, ok := audit.Named(c); ok {
+		entry.Action, entry.Resource = action, resource
+	} else {
+		entry.Action = c.Request().Method + " " + c.Path()
+		entry.Resource = strings.Trim(strings.TrimPrefix(c.Request().URL.Path, apiPrefix), "/")
+	}
+	// The answer is sent: a caller that hangs up does not cancel the write.
+	r.write(c.Request().Context(), entry)
+}
+
+// requestEntry returns an audit entry of the request c, made with the
+// credential info: its user, admin-token for the admin token, its
+// credential and the request's id. What was done to what is for the caller
+// to say.
+func requestEntry(c echo.Context, info *apikit.AuthInfo) audit.Entry {
 	entry := audit.Entry{
 		User:       info.UserID,
 		Credential: audit.Credential{Kind: info.CredentialType, ID: firstOf(info.KeyID, info.TokenID)},
@@ -74,15 +90,48 @@ func (r *auditRecorder) record(c echo.Context, info *apikit.AuthInfo) {
 	if entry.User == "" {
 		entry.User = adminTokenUser
 	}
-	if action, resource, ok := audit.Named(c); ok {
-		entry.Action, entry.Resource = action, resource
-	} else {
-		entry.Action = c.Request().Method + " " + c.Path()
-		entry.Resource = strings.Trim(strings.TrimPrefix(c.Request().URL.Path, apiPrefix), "/")
-	}
+	return entry
+}
 
-	// The answer is sent: a caller that hangs up does not cancel the write.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request().Context()), auditWriteTimeout)
+// recordBeside writes an audit entry of action on resource for the request
+// c while it is served, beside the entry the middleware writes of the
+// request itself once it is answered: with the same user, credential and
+// request id. A handler calls it only for what it has done already, after
+// everything that can refuse the request.
+func (r *auditRecorder) recordBeside(c echo.Context, action, resource string) {
+	info := apikit.GetAuthInfo(c)
+	if info == nil {
+		return
+	}
+	entry := requestEntry(c, info)
+	entry.Action, entry.Resource = action, resource
+	r.write(c.Request().Context(), entry)
+}
+
+// The user and the kind of credential of an audit entry that records what a
+// device reported: no operator has either, so the entry cannot be taken for
+// one an operator's request made.
+const (
+	deviceUser       = "device"
+	deviceCredential = "device"
+)
+
+// recordReported writes an audit entry of action on resource that the
+// report of the device did gave rise to: by the user device, with the
+// device as the credential, and under no request id.
+func (r *auditRecorder) recordReported(ctx context.Context, did, action, resource string) {
+	r.write(ctx, audit.Entry{
+		User:       deviceUser,
+		Credential: audit.Credential{Kind: deviceCredential, ID: did},
+		Action:     action,
+		Resource:   resource,
+	})
+}
+
+// write writes entry, within auditWriteTimeout and whatever becomes of ctx.
+// A failure is logged and counted.
+func (r *auditRecorder) write(ctx context.Context, entry audit.Entry) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditWriteTimeout)
 	defer cancel()
 	if _, err := r.store.Record(ctx, entry); err != nil {
 		r.failures.Add(1)

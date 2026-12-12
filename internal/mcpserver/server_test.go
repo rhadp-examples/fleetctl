@@ -32,6 +32,9 @@ func TestMain(m *testing.M) {
 // everyTool is every tool the MCP server offers, one for each action of the
 // fleet service, sorted by name.
 var everyTool = []string{
+	"approval_approve",
+	"approval_deny",
+	"approval_list",
 	"audit_list",
 	"ca_show",
 	"device_delete",

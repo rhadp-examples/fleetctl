@@ -615,7 +615,8 @@ func TestFleetSetWaitEndsOnceEveryDeviceRestsAndPrintsEachAppsUpdate(t *testing.
 				testutil.InventoryApp("ticker-extra", "RolledBack", "health-check-failed"),
 				testutil.InventoryApp("logger", "Failed", "pull-failed"),
 				testutil.InventoryApp("maps", "Blocked", "os-too-old"),
-				testutil.InventoryApp("radio", "AwaitingApproval", "")))
+				testutil.InventoryApp("radio", "AwaitingApproval", ""),
+				testutil.InventoryApp("nav", "Denied", "")))
 		}
 		return devicePage("", first,
 			// Away: its last report, of an earlier change, is all there is.
@@ -640,6 +641,7 @@ func TestFleetSetWaitEndsOnceEveryDeviceRestsAndPrintsEachAppsUpdate(t *testing.
 			{Target: "logger", State: "Failed", Reason: ptr("pull-failed")},
 			{Target: "maps", State: "Blocked", Reason: ptr("os-too-old")},
 			{Target: "radio", State: "AwaitingApproval"},
+			{Target: "nav", State: "Denied"},
 		}},
 		{DID: did2, State: "Offline", DesiredRelease: ptr("r2"), Done: true, Updates: []waitUpdate{{Target: "gateway", State: "Activating"}}},
 		{DID: did3, State: "Enrolled", DesiredRelease: ptr("r2"), Done: true, Updates: []waitUpdate{}},
@@ -668,6 +670,7 @@ func TestFleetSetWaitEndsOnAnOSUpdateThatRestsAndPrintsItAsTheTargetOS(t *testin
 		{"RolledBack", "RolledBack", "boot-failed", []waitUpdate{{Target: "os", State: "RolledBack", Reason: ptr("boot-failed")}, updated}},
 		{"Failed", "Failed", "type-mismatch", []waitUpdate{{Target: "os", State: "Failed", Reason: ptr("type-mismatch")}, updated}},
 		{"AwaitingApproval", "AwaitingApproval", "", []waitUpdate{{Target: "os", State: "AwaitingApproval"}, updated}},
+		{"Denied", "Denied", "", []waitUpdate{{Target: "os", State: "Denied"}, updated}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

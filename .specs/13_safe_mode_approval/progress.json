@@ -3,27 +3,552 @@
   "spec_id": "13",
   "spec_name": "safe_mode_approval",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-12T21:47:00Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:approval:lists_a_held_restart_and_a_held_reboot_with_what_each_would_do_and_why_it_waits",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:approval:lists_the_held_removal_of_a_running_app_and_removes_it_once_both_approved",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:lib:approval::tests::a_change_is_named_by_what_it_disturbs_and_the_first_twelve_digits_of_what_it_brings",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:approval:takes_the_devices_approval_from_safe_to_update_being_true_and_from_no_other_signal",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:lib:approval::tests::the_device_approves_only_while_the_signals_are_known_and_safe_to_update_is_true",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:approval:keeps_a_change_waiting_while_the_signals_are_unknown_or_safe_to_update_was_never_set",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.4",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:approval:activates_a_change_within_ten_seconds_of_the_second_approval_whichever_came_first",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.5",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:lib:approval::tests::a_change_waits_for_the_device_first_then_for_the_operator_and_is_denied_once_the_operator_denied",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.6",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:approval:a_denied_change_stays_staged_until_it_is_approved_or_leaves_the_desired_state",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.7",
+          "no_red": "The code before this task already asks for no approval in these three cases (automatic mode, a reload of config files in safe mode, the return after a failed health check) and lists no pending change; the task keeps that behaviour, and the test passes before and after it.",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:approval:asks_for_no_approval_in_automatic_mode_for_what_restarts_nothing_and_for_a_return",
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestListsTheHeldChangesOfTheDevicesLastReportsInTheOrderOfDeviceAndChange",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestTakesAsHeldOnlyTheWellFormedChangesOfAReportAndNoMoreThanItsLimit",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestADecisionIsStoredWithWhoMadeItAndWhenRecordedNudgedAndDeliveredToTheDevice",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestADecisionIsStoredAndAnsweredWithoutABrokerConnection",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestADecisionHoldsThroughTimeAndARestartUntilAReportNoLongerListsTheChange",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestRefusesADecisionOnAChangeTheDevicesLastReportNoLongerLists",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.5",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestRefusesADecisionOnAChangeNeverListedAndOnNoDeviceAndForgetsADeletedDevicesChanges",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.6",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestRefusesTheListAndADecisionWithoutTheirPermissionAndTakesTheAdminTokenAndAnAPIKeyForAll",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.3",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestPermissionsNameReadingDecidingAndForcingApprovals",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestATokenCanCarryEachOfTheApprovalPermissions",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestAForcedUpdateOnDemandHasEachDeviceActivateWithoutApprovalUntilItsDesiredStateChangesAndRecordsWhatItForces",
+              "failed": {
+                "at": "2026-12-12T21:16:19Z",
+                "tree": "ccd83b44e405ab0725f5840df257e7de03772dd8"
+              },
+              "passed": {
+                "at": "2026-12-12T21:29:21Z",
+                "tree": "b1441fc31e5e3fa308e53563a2dda873754884d6"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:approval:activates_every_held_and_later_change_of_a_desired_state_that_carries_force_and_marks_each_as_forced",
+              "failed": {
+                "at": "2026-12-12T21:16:19Z",
+                "tree": "ccd83b44e405ab0725f5840df257e7de03772dd8"
+              },
+              "passed": {
+                "at": "2026-12-12T21:29:21Z",
+                "tree": "b1441fc31e5e3fa308e53563a2dda873754884d6"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:approval:a_forced_desired_state_reboots_into_a_held_image_marks_the_os_update_and_leaves_a_denied_change_denied",
+              "failed": {
+                "at": "2026-12-12T21:16:19Z",
+                "tree": "ccd83b44e405ab0725f5840df257e7de03772dd8"
+              },
+              "passed": {
+                "at": "2026-12-12T21:29:21Z",
+                "tree": "b1441fc31e5e3fa308e53563a2dda873754884d6"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestAChangeAReportShowsAsForcedIsRecordedOnceForItsDeviceUnlessTheCommandNamedIt",
+              "failed": {
+                "at": "2026-12-12T21:16:19Z",
+                "tree": "ccd83b44e405ab0725f5840df257e7de03772dd8"
+              },
+              "passed": {
+                "at": "2026-12-12T21:29:21Z",
+                "tree": "b1441fc31e5e3fa308e53563a2dda873754884d6"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.4",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestRefusesAForcedUpdateOnDemandWholeWithoutThePermissionToForce",
+              "failed": {
+                "at": "2026-12-12T21:16:19Z",
+                "tree": "ccd83b44e405ab0725f5840df257e7de03772dd8"
+              },
+              "passed": {
+                "at": "2026-12-12T21:29:21Z",
+                "tree": "b1441fc31e5e3fa308e53563a2dda873754884d6"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.5",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestRefusesAnUpdateOnDemandWhoseForceIsNoBooleanAndTakesTrueAndFalse",
+              "failed": {
+                "at": "2026-12-12T21:16:19Z",
+                "tree": "ccd83b44e405ab0725f5840df257e7de03772dd8"
+              },
+              "passed": {
+                "at": "2026-12-12T21:29:21Z",
+                "tree": "b1441fc31e5e3fa308e53563a2dda873754884d6"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "./cmd/fleetctl:TestApprovalCommandsListTheChangesADeviceHoldsAndStoreTheDecisionsOnThem",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestUpdateNowWithForceForcesTheDevicesHeldChangesAndIsRefusedWithoutThePermissionToForce",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestApprovalCommandsSendOneRequestAndPrintTheAnswer",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestGroupHelpJSONListsTheGroupsCommands/approval",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "tests": [
+            {
+              "test": "./internal/mcpserver:TestTheApprovalToolsListAndDecideHeldChangesAndAForcedUpdateNeedsThePermissionToForce",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestToolListNamesEveryTool",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.4",
+          "tests": [
+            {
+              "test": "./cmd/fleetctl:TestFleetSetWaitEndsOnceEveryDeviceRestsAndPrintsEachAppsUpdate",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetSetWaitEndsOnAnOSUpdateThatRestsAndPrintsItAsTheTargetOS/Denied",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestFleetSetWithWaitSecondsReturnsEachMembersUpdatesOnceEveryMemberRests",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestFleetSetWithWaitSecondsEndsOnAnOSUpdateThatRestsAndReturnsItAsTheTargetOS/Denied",
+              "failed": {
+                "at": "2026-12-12T21:34:46Z",
+                "tree": "c4772f1e596e63e0d6c5dc6efb7b8ef4e4e0521c"
+              },
+              "passed": {
+                "at": "2026-12-12T21:42:00Z",
+                "tree": "5a996508b3418ac0a4194935a18680641ea1281a"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "tests": [
+            {
+              "test": "./test/device:TestADeviceInSafeModeRestartsAnAppOnlyOnceTheOperatorAndTheDeviceHaveBothApproved",
+              "passed": {
+                "at": "2026-12-12T21:46:47Z",
+                "tree": "9e9785db8bf7fac99932f3f3652296ddcae5124d"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

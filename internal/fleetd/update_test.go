@@ -545,7 +545,7 @@ func TestAnUpdateOnDemandWithTimesOutOfRangeOrAnotherKeyIsRefusedAndNudgesNobody
 		{"a wait with a fraction", `{"wait_seconds": 2.5}`, "wait_seconds"},
 		{"a wait that is a string", `{"wait_seconds": "10"}`, "wait_seconds"},
 		{"a wait out of range beside a time-to-live in it", `{"ttl_seconds": 5, "wait_seconds": 301}`, "wait_seconds"},
-		{"another key", `{"force": true}`, "force"},
+		{"another key", `{"forced": true}`, "forced"},
 		{"another key beside the two", `{"ttl_seconds": 5, "wait_seconds": 1, "now": true}`, "now"},
 		{"a body that is no object", `[1]`, "body"},
 	}
