@@ -194,6 +194,33 @@ func (s *Store) OnDefaultReleaseChange(fn DefaultReleaseHook) {
 	s.defaultHooks = append(s.defaultHooks, fn)
 }
 
+// DefaultReleaseDoneHook is told how the transaction tx of a change of a
+// default release ended, once it has: committed, or undone. It is told of
+// every transaction a DefaultReleaseHook was called in, so that a hook that
+// kept something for the time after the commit learns when that is. tx only
+// names the transaction by then: nothing can be read or written through it.
+// The hook must not block.
+type DefaultReleaseDoneHook func(tx *sql.Tx, committed bool)
+
+// OnDefaultReleaseDone adds fn to what SetDefaultRelease tells once the
+// transaction of a change has ended.
+func (s *Store) OnDefaultReleaseDone(fn DefaultReleaseDoneHook) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.doneHooks = append(s.doneHooks, fn)
+}
+
+// defaultReleaseDone tells every hook registered with OnDefaultReleaseDone
+// how the transaction tx ended.
+func (s *Store) defaultReleaseDone(tx *sql.Tx, committed bool) {
+	s.mu.RLock()
+	hooks := slices.Clone(s.doneHooks)
+	s.mu.RUnlock()
+	for _, fn := range hooks {
+		fn(tx, committed)
+	}
+}
+
 // defaultReleaseChanged tells every hook registered with
 // OnDefaultReleaseChange, inside tx, that the default release of deviceType
 // changed, and returns the first error one returns.

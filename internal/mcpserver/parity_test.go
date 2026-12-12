@@ -105,6 +105,7 @@ func TestToolsRequireTheirArguments(t *testing.T) {
 		{"fleet_show", []string{"name"}},
 		{"device_list", nil},
 		{"ca_show", nil},
+		{"status", nil},
 		{"device_type_create", []string{"architecture", "name", "os_image_repository"}},
 		{"device_type_set", []string{"default_release", "name"}},
 		{"release_create", []string{"apps", "device_type", "name", "os_image_digest"}},
@@ -114,6 +115,8 @@ func TestToolsRequireTheirArguments(t *testing.T) {
 		{"enrollment_token_create", nil},
 		{"enrollment_token_revoke", []string{"id"}},
 		{"device_override_clear", []string{"did"}},
+		{"device_update", []string{"did", "now"}},
+		{"fleet_update", []string{"name", "now"}},
 		{"device_type_delete", []string{"confirm", "name"}},
 		{"release_delete", []string{"confirm", "name"}},
 		{"fleet_delete", []string{"confirm", "name"}},
@@ -325,6 +328,9 @@ func normalised(t *testing.T, raw []byte, names ...string) string {
 type parityFleet struct {
 	svc   *fleetdtest.Service
 	token string
+	// noDevicesToken is the token of an agent that holds every permission
+	// but devices:read.
+	noDevicesToken string
 	// tokens are the ids of two unused enrollment tokens.
 	tokens [2]string
 }
@@ -362,9 +368,10 @@ func seedParityFleet(t *testing.T) parityFleet {
 		t.Fatalf("issued %d enrollment tokens, want 2", len(issued.Items))
 	}
 	return parityFleet{
-		svc:    svc,
-		token:  svc.CreateToken(t, svc.CreateLocalUser(t, "agent"), everyPermissionBut("")...),
-		tokens: [2]string{issued.Items[0].ID, issued.Items[1].ID},
+		svc:            svc,
+		token:          svc.CreateToken(t, svc.CreateLocalUser(t, "agent"), everyPermissionBut("")...),
+		noDevicesToken: svc.CreateToken(t, svc.CreateLocalUser(t, "agent-without-devices"), everyPermissionBut("devices:read")...),
+		tokens:         [2]string{issued.Items[0].ID, issued.Items[1].ID},
 	}
 }
 
@@ -383,6 +390,10 @@ type parityRow struct {
 	// whileRefused, when set, makes the fleet service refuse the call for a
 	// reason other than its arguments.
 	whileRefused func(t *testing.T)
+	// refusedToken, when set, is the credential the refused call is made
+	// with, for an endpoint that refuses nothing but a credential without
+	// its permission.
+	refusedToken string
 }
 
 // parityRows are the rows of the parity table on the fleet f, one for each
@@ -410,6 +421,8 @@ func parityRows(f parityFleet) []parityRow {
 			whileRefused: func(t *testing.T) {
 				t.Setenv(enrollment.CACertFileEnv, filepath.Join(t.TempDir(), "missing.crt"))
 			}},
+		{tool: "status", arguments: map[string]any{}, rest: get("/status"),
+			refused: map[string]any{}, refusedREST: get("/status"), refusedToken: f.noDevicesToken},
 		{tool: "audit_list", arguments: map[string]any{"limit": json.RawMessage("1e1")}, rest: get("/audit?limit=10"),
 			refused: map[string]any{"since": "yesterday"}, refusedREST: get("/audit?since=yesterday")},
 		{tool: "device_type_list", arguments: map[string]any{"limit": 1}, rest: get("/device-types?limit=1"),
@@ -457,6 +470,14 @@ func parityRows(f parityFleet) []parityRow {
 			refused: map[string]any{"did": did(99), "release": "r2"}, refusedREST: put("/devices/"+did(99)+"/override", map[string]any{"release": "r2"})},
 		{tool: "device_override_clear", arguments: map[string]any{"did": did(1)}, rest: del("/devices/" + did(1) + "/override"),
 			refused: map[string]any{"did": did(99)}, refusedREST: del("/devices/" + did(99) + "/override")},
+		// The fleet service of the table has no broker, so every nudge is
+		// expired at once: the answers hold the devices, each Expired.
+		{tool: "device_update", arguments: map[string]any{"did": did(1), "now": true, "ttl_seconds": 60, "wait_seconds": json.RawMessage("5.0")},
+			rest:    post("/devices/"+did(1)+"/update", map[string]any{"ttl_seconds": 60, "wait_seconds": 5}),
+			refused: map[string]any{"did": did(99), "now": true}, refusedREST: post("/devices/"+did(99)+"/update", map[string]any{})},
+		{tool: "fleet_update", arguments: map[string]any{"name": "prod", "now": true},
+			rest:    post("/fleets/prod/update", map[string]any{}),
+			refused: map[string]any{"name": "nope", "now": true, "wait_seconds": 1}, refusedREST: post("/fleets/nope/update", map[string]any{"wait_seconds": 1})},
 		{tool: "enrollment_token_create", arguments: map[string]any{"count": json.RawMessage("1.0"), "ttl": "1h"},
 			rest:    post("/enrollment-tokens", map[string]any{"count": 1, "ttl": "1h"}),
 			refused: map[string]any{"ttl": "soon"}, refusedREST: post("/enrollment-tokens", map[string]any{"ttl": "soon"})},
@@ -522,8 +543,13 @@ func checkParity(t *testing.T, f parityFleet, session *mcp.ClientSession, row pa
 	if row.whileRefused != nil {
 		row.whileRefused(t)
 	}
+	token := f.token
+	if row.refusedToken != "" {
+		token = row.refusedToken
+		session = connect(t, f.svc, token)
+	}
 	res := callTool(t, session, row.tool, row.refused)
-	status, raw := f.svc.Do(t, row.refusedREST.method, row.refusedREST.path, f.token, row.refusedREST.body)
+	status, raw := f.svc.Do(t, row.refusedREST.method, row.refusedREST.path, token, row.refusedREST.body)
 	if status < 400 {
 		t.Fatalf("%s %s: status %d, want a refusal: %s", row.refusedREST.method, row.refusedREST.path, status, raw)
 	}

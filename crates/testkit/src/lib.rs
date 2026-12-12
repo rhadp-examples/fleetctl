@@ -19,7 +19,11 @@ pub use libc::{SIGINT, SIGKILL, SIGTERM};
 
 mod device;
 
-pub use device::{event, network_sockets, wait_started, Device, DID};
+pub use device::{
+    bootc_slot, bootc_status, event, network_sockets, printing, wait_started, Device,
+    BOOTED_DIGEST, BOOTED_IMAGE, BOOTED_VERSION, DID, ROLLBACK_DIGEST, ROLLBACK_IMAGE,
+    ROLLBACK_VERSION,
+};
 
 /// How often a wait looks again.
 const POLL: Duration = Duration::from_millis(20);

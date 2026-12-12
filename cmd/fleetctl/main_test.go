@@ -273,7 +273,7 @@ func TestRootHelpJSONListsApikitCommandsAndOwnWithoutOrgs(t *testing.T) {
 			top[words[1]] = true
 		}
 	}
-	for _, want := range []string{"login", "user", "keys", "tokens", "admin", "version", "ca", "audit", "device-type", "release", "fleet", "device", "enrollment"} {
+	for _, want := range []string{"login", "user", "keys", "tokens", "admin", "version", "ca", "status", "audit", "device-type", "release", "fleet", "device", "enrollment"} {
 		if !top[want] {
 			t.Errorf("command %q missing; commands: %v", want, keys(top))
 		}
@@ -282,7 +282,7 @@ func TestRootHelpJSONListsApikitCommandsAndOwnWithoutOrgs(t *testing.T) {
 		t.Errorf("command orgs is offered; commands: %v", keys(top))
 	}
 	for _, want := range []string{
-		"fleetctl ca show", "fleetctl audit list",
+		"fleetctl ca show", "fleetctl status", "fleetctl audit list",
 		"fleetctl device-type create", "fleetctl device-type list", "fleetctl device-type show",
 		"fleetctl device-type set", "fleetctl device-type delete",
 		"fleetctl release create", "fleetctl release list", "fleetctl release show", "fleetctl release delete",
@@ -298,8 +298,8 @@ func TestGroupHelpJSONListsTheGroupsCommands(t *testing.T) {
 	groups := map[string][]string{
 		"device-type": {"create", "list", "show", "set", "delete"},
 		"release":     {"create", "list", "show", "delete"},
-		"fleet":       {"create", "list", "show", "set", "delete"},
-		"device":      {"list", "show", "label", "override set", "override clear", "delete"},
+		"fleet":       {"create", "list", "show", "set", "update", "delete"},
+		"device":      {"list", "show", "label", "override set", "override clear", "update", "delete"},
 		"enrollment":  {"token create", "token list", "token revoke", "list", "approve", "deny", "reopen"},
 	}
 	for group, commands := range groups {
@@ -617,6 +617,7 @@ func TestClientMistakeIsAUsageErrorAndCallsNoService(t *testing.T) {
 		{"no credential anywhere", []string{"ca", "show"}},
 		{"unknown flag", append([]string{"audit", "list", "--nosuchflag"}, connFlags(srv, ca)...)},
 		{"unexpected argument", append([]string{"ca", "show", "extra"}, connFlags(srv, ca)...)},
+		{"an argument of status, which takes none", append([]string{"status", "now"}, connFlags(srv, ca)...)},
 		{"unknown command", append([]string{"nosuchcommand"}, connFlags(srv, ca)...)},
 	}
 	for _, tt := range tests {

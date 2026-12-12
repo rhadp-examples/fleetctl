@@ -5,8 +5,15 @@
 //! with the DID as the device's authority and as its MQTT client id. The
 //! agent shows the stored certificate with the stored key, and trusts the
 //! broker by the stored CA certificates and by nothing else, and only when
-//! its certificate names the address the agent connects to. Nothing is sent
-//! and nothing is subscribed to here.
+//! its certificate names the address the agent connects to.
+//!
+//! What the agent sends the fleet service, and what it hears from it, goes
+//! through an [`Uplink`], which [`hold`] gives the connection of the moment
+//! and takes it from again: neither a sender nor a listener holds a
+//! connection of its own, and each learns from [`Uplink::connections`] that
+//! there is a new one, which knows no listener of the one before. The broker
+//! lets a device subscribe to `fleet/<its DID>` alone, so that is the one
+//! thing a listener can be registered for: see [`Uplink::listen`].
 //!
 //! [`hold`] connects, and connects again whenever the broker cannot be
 //! reached or the connection is lost, after 1 s, 2 s, 4 s and so on, up to
@@ -25,12 +32,16 @@
 //! own may still end, so a transport that is done is kept for a while: see
 //! [`Connection::retire`].
 
+use std::future::Future;
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::json;
-use tokio::runtime::{Builder, Runtime};
-use tokio::time::{sleep, sleep_until, Instant};
+use tokio::runtime::{Builder, Handle, Runtime};
+use tokio::sync::watch;
+use tokio::time::{sleep, sleep_until, timeout, Instant};
+use up_rust::{UListener, UMessage, UStatus, UTransport, UUri, UUriError};
 use up_transport_mqtt5::{
     Mqtt5Transport, Mqtt5TransportOptions, MqttClientOptions, SslOptions, TransportMode,
 };
@@ -47,6 +58,162 @@ const LOOK_AGAIN: Duration = Duration::from_millis(250);
 /// How long a transport that is done is kept before it is freed: longer
 /// than the 10 s the transport gives an attempt to connect.
 const RETIRED: Duration = Duration::from_secs(30);
+
+/// How long the broker has to take a message.
+const SEND_LIMIT: Duration = Duration::from_secs(5);
+
+/// The fleet service's uProtocol authority, its entity id and its major
+/// version.
+pub const FLEET_AUTHORITY: &str = "fleet";
+const FLEET_ENTITY: u32 = 1;
+const FLEET_VERSION: u8 = 1;
+
+/// The URI of a resource of the fleet service.
+///
+/// # Panics
+///
+/// Never: the fleet service's authority is a valid one.
+pub fn fleet_uri(resource_id: u16) -> UUri {
+    UUri::try_from_parts(FLEET_AUTHORITY, FLEET_ENTITY, FLEET_VERSION, resource_id)
+        .expect("the fleet service's authority is valid")
+}
+
+/// The URI of a resource of the QM agent of the device `did`, which is the
+/// entity it is on the link to the host agent, under the device's DID as
+/// its authority.
+///
+/// # Errors
+///
+/// A DID that is no authority.
+pub fn device_uri(did: &str, resource_id: u16) -> Result<UUri, UUriError> {
+    UUri::try_from_parts(did, hostlink::QM_ENTITY, hostlink::VERSION, resource_id)
+}
+
+/// Why a message was not sent.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unsent {
+    /// The agent holds no connection to the broker.
+    NotConnected,
+    /// The connection did not take the message: what it said.
+    Failed(String),
+}
+
+/// The device's way to the fleet service: the connection to the broker that
+/// [`hold`] holds at the moment, if it holds one.
+///
+/// Every connection is a new transport, so nothing that sends or listens
+/// keeps one: it sends and registers its listener through here, and takes
+/// [`Uplink::connections`] to learn that a connection began. A message is
+/// sent, and a listener registered, on the runtime of its connection, and
+/// the work ends with it.
+#[derive(Clone)]
+pub struct Uplink {
+    live: Arc<Mutex<Option<Live>>>,
+    connections: watch::Sender<u64>,
+}
+
+/// The connection of the moment: its transport, and the runtime the
+/// transport's work runs on.
+struct Live {
+    transport: Arc<Mqtt5Transport>,
+    runtime: Handle,
+}
+
+impl Uplink {
+    /// A way to the fleet service that has no connection yet.
+    pub fn new() -> Uplink {
+        Uplink {
+            live: Arc::new(Mutex::new(None)),
+            connections: watch::Sender::new(0),
+        }
+    }
+
+    /// The number of connections there have been: it changes whenever a
+    /// connection to the broker begins.
+    pub fn connections(&self) -> watch::Receiver<u64> {
+        self.connections.subscribe()
+    }
+
+    /// Sends a message over the connection of the moment and returns when
+    /// the broker has taken it.
+    ///
+    /// # Errors
+    ///
+    /// [`Unsent::NotConnected`] without a connection, and [`Unsent::Failed`]
+    /// when the connection did not take the message within [`SEND_LIMIT`]
+    /// or ended first.
+    pub async fn send(&self, message: UMessage) -> Result<(), Unsent> {
+        self.over(|transport| async move { transport.send(message).await })
+            .await
+    }
+
+    /// Registers `listener` on the connection of the moment for the
+    /// messages from `source` to `sink`, and returns when the broker has
+    /// taken the subscription. A listener is registered for one connection:
+    /// the next one knows nothing of it.
+    ///
+    /// # Errors
+    ///
+    /// [`Unsent::NotConnected`] without a connection, and [`Unsent::Failed`]
+    /// when the broker did not take the subscription within [`SEND_LIMIT`],
+    /// refused it, or the connection ended first.
+    pub async fn listen(
+        &self,
+        source: UUri,
+        sink: UUri,
+        listener: Arc<dyn UListener>,
+    ) -> Result<(), Unsent> {
+        self.over(|transport| async move {
+            transport
+                .register_listener(&source, Some(&sink), listener)
+                .await
+        })
+        .await
+    }
+
+    /// Runs `work` with the transport of the connection of the moment, and
+    /// returns what it did within [`SEND_LIMIT`].
+    async fn over<W, F>(&self, work: W) -> Result<(), Unsent>
+    where
+        W: FnOnce(Arc<Mqtt5Transport>) -> F,
+        F: Future<Output = Result<(), UStatus>> + Send + 'static,
+    {
+        let mut working = {
+            let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(live) = live.as_ref() else {
+                return Err(Unsent::NotConnected);
+            };
+            // On the connection's own runtime: work that is under way when
+            // the connection is retired ends with that runtime, and with
+            // it the work's hold on the transport.
+            live.runtime.spawn(work(live.transport.clone()))
+        };
+        match timeout(SEND_LIMIT, &mut working).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(status))) => Err(Unsent::Failed(status.get_message())),
+            Ok(Err(_)) => Err(Unsent::Failed("the connection ended".into())),
+            Err(_) => {
+                working.abort();
+                Err(Unsent::Failed("the broker did not take it in time".into()))
+            }
+        }
+    }
+
+    /// Makes `connection` the connection of the moment, and tells who
+    /// follows [`Uplink::connections`].
+    fn open(&self, connection: &Connection) {
+        *self.live.lock().unwrap_or_else(PoisonError::into_inner) = Some(Live {
+            transport: connection.transport.clone(),
+            runtime: connection.handle.clone(),
+        });
+        self.connections.send_modify(|count| *count += 1);
+    }
+
+    /// Lets go of the connection of the moment, before it is retired.
+    fn close(&self) {
+        *self.live.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
 
 /// What the transport says before the client's own error when a connection
 /// could not be made.
@@ -74,9 +241,14 @@ enum Failure {
 /// A connection to the broker, or what an attempt at one left, with the
 /// runtime everything of it runs on.
 struct Connection {
-    /// Ended first, and with it the tasks the transport started.
+    /// Ended first, and with it the tasks the transport started and every
+    /// send that is under way.
     _runtime: Own,
-    transport: Mqtt5Transport,
+    /// Where a send over this connection runs.
+    handle: Handle,
+    /// Shared with the [`Uplink`] and its sends, all of which let go of it
+    /// before it is freed: see [`Connection::retire`].
+    transport: Arc<Mqtt5Transport>,
 }
 
 /// A runtime that ends, without waiting, when it is dropped: a runtime must
@@ -108,7 +280,8 @@ impl Connection {
                 client_id: Some(did.to_string()),
                 broker_uri: uri,
                 // Nothing of an earlier connection is worth keeping: the
-                // agent subscribes to nothing.
+                // agent subscribes again on every connection, and what it
+                // sends it sends again.
                 clean_start: true,
                 ssl_options: Some(SslOptions {
                     ca_path: None,
@@ -141,6 +314,7 @@ impl Connection {
                 .map_err(|status| failure(&status.get_message()));
             Ok((transport, connected))
         });
+        let handle = runtime.handle().clone();
         let runtime = Own(Some(runtime));
         let (transport, connected) = match attempt.await {
             Ok(made) => made?,
@@ -148,7 +322,8 @@ impl Connection {
         };
         let connection = Connection {
             _runtime: runtime,
-            transport,
+            handle,
+            transport: Arc::new(transport),
         };
         match connected {
             Ok(()) => Ok(connection),
@@ -182,9 +357,15 @@ impl Connection {
     /// instead. Should the transport's own attempt connect, the broker has
     /// two connections of the device until then, and closes the older one
     /// whenever the other connects.
+    ///
+    /// The transport is shared with the [`Uplink`], which let go of it
+    /// before, and with the sends over it, which run on the connection's
+    /// runtime and end with it, long before the transport is freed: the
+    /// reference that is dropped here is the last.
     fn retire(self) {
         let Connection {
             _runtime: runtime,
+            handle: _,
             transport,
         } = self;
         drop(runtime);
@@ -231,7 +412,9 @@ fn client_uri(address: &str) -> Option<String> {
 /// seed holds another token than the one the device enrolled with: the
 /// device has to enroll anew. A device that was told no broker says so and
 /// connects to nothing; it returns when the seed holds another token as well.
-pub async fn hold(options: &Options, did: &str) {
+///
+/// While it holds a connection, `uplink` sends over it.
+pub async fn hold(options: &Options, did: &str, uplink: &Uplink) {
     let state = State::new(&options.state_dir);
     let Some(address) = state.read(BROKER) else {
         hostlink::log("warn", "broker-unknown", json!({"did": did}));
@@ -255,7 +438,9 @@ pub async fn hold(options: &Options, did: &str) {
                 back_off.reset();
                 look_at_seed = None;
                 hostlink::log("info", "connected", json!({"did": did, "broker": address}));
+                uplink.open(&connection);
                 connection.lost().await;
+                uplink.close();
                 connection.retire();
                 unreachable(&mut back_off, "connection-lost", "")
             }
@@ -382,11 +567,14 @@ mod tests {
             socket: None,
             answer_limit: Duration::from_secs(5),
             ask_again: Duration::from_secs(10),
+            poll_interval: Duration::from_secs(2),
             seed_dir: dir.path().join("seed"),
             state_dir: dir.path().join("state"),
             outcome_interval: Duration::from_secs(10),
             rejected_interval: Duration::from_secs(300),
             retry_cap: Duration::from_secs(300),
+            inventory_interval: Duration::from_secs(60),
+            reconcile_interval: Duration::from_secs(900),
         };
         std::fs::create_dir(&options.seed_dir).expect("the seed's directory");
         for (name, content) in [
@@ -400,7 +588,8 @@ mod tests {
             .write(TOKEN_HASH, &sha256_hex("first"))
             .expect("the token's hash");
 
-        let held = hold(&options, "0123456789abcdef0123456789abcdef");
+        let uplink = Uplink::new();
+        let held = hold(&options, "0123456789abcdef0123456789abcdef", &uplink);
         tokio::pin!(held);
         let with_its_token = tokio::time::timeout(Duration::from_secs(25), &mut held).await;
         assert!(

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/labstack/echo/v4"
 	"github.com/txsvc/apikit"
@@ -22,7 +23,7 @@ const (
 
 // deviceStates are the states a device can be in, which a device list may
 // filter by.
-var deviceStates = []string{StateEnrolled}
+var deviceStates = []string{StateEnrolled, StateOnline, StateOffline}
 
 // Label is one pair of a device's labels: its key and its value.
 type Label struct {
@@ -31,7 +32,8 @@ type Label struct {
 
 // DeviceFilter chooses the devices of a list: those that are members of the
 // fleet Fleet, of the device type DeviceType, have every pair of Labels and
-// are in the state State. A part that is empty chooses every device.
+// are in the state State at the time of the list. A part that is empty
+// chooses every device.
 type DeviceFilter struct {
 	Fleet      string
 	DeviceType string
@@ -64,10 +66,69 @@ func (s *Store) ListFleets(ctx context.Context, after string, limit int) ([]Flee
 
 // ListDevices returns at most limit devices that filter chooses and whose
 // DIDs come after after, in the order of their DIDs; an empty after starts
-// at the first.
+// at the first. The devices' states, and those a state filter chooses by,
+// are the ones at the clock's time when the list is read.
 func (s *Store) ListDevices(ctx context.Context, filter DeviceFilter, after string, limit int) ([]Device, error) {
+	now := s.now()
+	where, args, some := devicesWhere(filter, after, now)
+	if !some {
+		return []Device{}, nil
+	}
+	rows, err := s.db.SqlDB.QueryContext(ctx,
+		`SELECT `+deviceColumns+` FROM devices WHERE `+where+` ORDER BY did LIMIT ?`, append(args, limit)...)
+	if err != nil {
+		return nil, fmt.Errorf("listing devices: %w", err)
+	}
+	defer rows.Close()
+	devices := []Device{}
+	for rows.Next() {
+		d, err := scanDevice(rows, now)
+		if err != nil {
+			return nil, fmt.Errorf("reading device: %w", err)
+		}
+		devices = append(devices, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("listing devices: %w", err)
+	}
+	return devices, nil
+}
+
+// ListDIDs returns the DIDs of the devices ListDevices returns for the same
+// arguments, in their order. It reads nothing else of a device: a caller
+// that needs the DIDs alone does not read every device's last report for
+// them.
+func (s *Store) ListDIDs(ctx context.Context, filter DeviceFilter, after string, limit int) ([]string, error) {
+	where, args, some := devicesWhere(filter, after, s.now())
+	if !some {
+		return []string{}, nil
+	}
+	rows, err := s.db.SqlDB.QueryContext(ctx,
+		`SELECT did FROM devices WHERE `+where+` ORDER BY did LIMIT ?`, append(args, limit)...)
+	if err != nil {
+		return nil, fmt.Errorf("listing devices: %w", err)
+	}
+	defer rows.Close()
+	dids := []string{}
+	for rows.Next() {
+		var did string
+		if err := rows.Scan(&did); err != nil {
+			return nil, fmt.Errorf("reading device: %w", err)
+		}
+		dids = append(dids, did)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("listing devices: %w", err)
+	}
+	return dids, nil
+}
+
+// devicesWhere is the condition, with its arguments, that chooses the
+// devices of filter whose DIDs come after after, at the time now. some is
+// false for a filter no device passes.
+func devicesWhere(filter DeviceFilter, after string, now time.Time) (condition string, args []any, some bool) {
 	where := []string{"did > ?"}
-	args := []any{after}
+	args = []any{after}
 	if filter.Fleet != "" {
 		where = append(where, "fleet = ?")
 		args = append(args, filter.Fleet)
@@ -80,29 +141,22 @@ func (s *Store) ListDevices(ctx context.Context, filter DeviceFilter, after stri
 		where = append(where, "EXISTS (SELECT 1 FROM json_each(devices.labels) WHERE json_each.key = ? AND json_each.value = ?)")
 		args = append(args, l.Key, l.Value)
 	}
-	if filter.State != "" {
-		where = append(where, "state = ?")
-		args = append(args, filter.State)
+	// The state is not stored: it follows from when the last report
+	// arrived, so the filter is on that, and chooses before the page is cut.
+	switch filter.State {
+	case "":
+	case StateEnrolled:
+		where = append(where, "last_seen_ns IS NULL")
+	case StateOnline:
+		where = append(where, "last_seen_ns > ?")
+		args = append(args, onlineSince(now).UnixNano())
+	case StateOffline:
+		where = append(where, "last_seen_ns <= ?")
+		args = append(args, onlineSince(now).UnixNano())
+	default:
+		return "", nil, false
 	}
-	args = append(args, limit)
-	rows, err := s.db.SqlDB.QueryContext(ctx,
-		`SELECT `+deviceColumns+` FROM devices WHERE `+strings.Join(where, " AND ")+` ORDER BY did LIMIT ?`, args...)
-	if err != nil {
-		return nil, fmt.Errorf("listing devices: %w", err)
-	}
-	defer rows.Close()
-	devices := []Device{}
-	for rows.Next() {
-		d, err := scanDevice(rows)
-		if err != nil {
-			return nil, fmt.Errorf("reading device: %w", err)
-		}
-		devices = append(devices, d)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("listing devices: %w", err)
-	}
-	return devices, nil
+	return strings.Join(where, " AND "), args, true
 }
 
 // listFleets serves GET /fleets for credentials with fleets:read: a page of

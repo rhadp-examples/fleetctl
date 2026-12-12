@@ -11,6 +11,7 @@ way.
 |---|---|
 | `login`, `user`, `keys`, `tokens`, `admin`, `version` | apikit's commands, unchanged (`admin users create`, `admin tokens create <user> --name <n> --permissions <list> [--expires 0\|30\|60\|90]`, …) |
 | `ca show` | `GET /api/v1/ca`: the CA certificates the fleet service trusts |
+| `status` | `GET /api/v1/status`: whether the fleet service is connected to the broker, and how many devices are `Online`, `Offline` and `Enrolled` |
 | `audit list [--since <time>] [--user <id>] [--resource <kind>/<name>] [--limit <n>] [--cursor <c>]` | `GET /api/v1/audit`: audit entries, newest first, with the filters given |
 | `device-type create <file>` | `POST /api/v1/device-types` with the JSON object of the file, or of stdin for `-` |
 | `device-type list [--limit <n>] [--cursor <c>]` | `GET /api/v1/device-types`: a page of device types, in the order of their names |
@@ -25,12 +26,14 @@ way.
 | `fleet list [--limit <n>] [--cursor <c>]` | `GET /api/v1/fleets`: a page of fleets, in the order of their names |
 | `fleet show <name>` | `GET /api/v1/fleets/<name>` |
 | `fleet set <name> [--release <r>\|none] [--update-mode automatic\|safe] [--selector k=v …\|--no-selector] [--value k=v …\|--no-values] [--wait <seconds>]` | `PATCH /api/v1/fleets/<name>` with the parts the flags name; with `--wait` and `--release`, waits until every member has taken the change in |
+| `fleet update <name> --now [--ttl <seconds>] [--wait <seconds>]` | `POST /api/v1/fleets/<name>/update`: nudges every member of the fleet and prints what became of each nudge |
 | `fleet delete <name> --confirm` | `DELETE /api/v1/fleets/<name>`; prints `{}` |
 | `device list [--fleet <name>] [--type <device type>] [--label k=v …] [--state <state>] [--limit <n>] [--cursor <c>]` | `GET /api/v1/devices`: a page of devices, in the order of their DIDs, that match every filter given |
-| `device show <did>` | `GET /api/v1/devices/<did>`: the device with its fleet, conditions and desired state |
+| `device show <did>` | `GET /api/v1/devices/<did>`: the device with its fleet, conditions and desired state, and beside it `actual`, its last inventory, and `last_seen`, when that arrived (both null before its first report) |
 | `device label <did> k=v\|k- …` | `PATCH /api/v1/devices/<did>/labels`: `k=v` sets a label, `k-` removes it (sent as null) |
 | `device override set <did> [--release <r>] [--update-mode automatic\|safe]` | `PUT /api/v1/devices/<did>/override` with the parts given, which replace the override |
 | `device override clear <did>` | `DELETE /api/v1/devices/<did>/override` |
+| `device update <did> --now [--ttl <seconds>] [--wait <seconds>]` | `POST /api/v1/devices/<did>/update`: nudges the device and prints what became of the nudge |
 | `device delete <did> --confirm` | `DELETE /api/v1/devices/<did>`; prints `{}` |
 | `enrollment token create [--count <n>] [--ttl <duration>]` | `POST /api/v1/enrollment-tokens` with the flags given; prints the tokens with their plaintexts, which no later command prints |
 | `enrollment token list [--limit <n>] [--cursor <c>]` | `GET /api/v1/enrollment-tokens`: a page of tokens with their states, newest first |
@@ -208,6 +211,35 @@ error and exits 1; the change itself stays accepted:
 A device in `fleet-conflict` is no member and is not waited for; a member
 with a `render-error` keeps its earlier change number, so a wait for it runs
 out.
+
+**Updating now.** A change of a device's desired state reaches a connected
+device by itself. `device update <did> --now` and `fleet update <name> --now`
+tell the device, or every member of the fleet, to fetch its desired state at
+once, and print what became of each nudge
+([api.md](api.md#updating-on-demand)):
+
+```
+fleetctl device update 0123456789abcdef0123456789abcdef --now
+fleetctl fleet update f1 --now --ttl 60 --wait 60
+```
+
+```json
+{"nudges": [{"did": "0123456789abcdef0123456789abcdef", "state": "Acknowledged"}]}
+```
+
+`--ttl` (1 to 86400, 300 when left out) is how many seconds each nudge
+lives, `--wait` (1 to 300, 10 when left out) how many the command waits at
+most; each is sent only when given. Without `--now`, or with a `--ttl` or a
+`--wait` outside its range, the command is `usage` (exit 2) and nothing is
+sent. The exit code is 0 whatever the states are. The request is given the
+wait and 30 s more.
+
+`device list --state` takes `Enrolled`, `Online` or `Offline`
+([api.md](api.md#devices)). `fleetctl status` prints:
+
+```json
+{"broker": "connected", "devices": {"online": 2, "offline": 1, "enrolled": 0}}
+```
 
 ### Enrollment
 

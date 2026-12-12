@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/txsvc/apikit"
 	"github.com/txsvc/fleetctl/internal/catalog"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/txsvc/fleetctl/internal/fleets"
@@ -112,7 +114,7 @@ func TestAddedDeviceIsShownWithEveryFieldOfTheDeviceObject(t *testing.T) {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
-	want := []string{"change", "conditions", "created_at", "desired", "device_type", "did", "fleet", "labels", "override", "state"}
+	want := []string{"actual", "change", "conditions", "created_at", "desired", "device_type", "did", "fleet", "labels", "last_seen", "override", "state"}
 	if !slices.Equal(keys, want) {
 		t.Errorf("show answered the fields %v, want %v: %s", keys, want, raw)
 	}
@@ -128,6 +130,9 @@ func TestAddedDeviceIsShownWithEveryFieldOfTheDeviceObject(t *testing.T) {
 	}
 	if override, ok := shown["override"]; !ok || override != nil {
 		t.Errorf("override %v, want null", override)
+	}
+	if shown["actual"] != nil || shown["last_seen"] != nil {
+		t.Errorf("actual %v seen at %v, want null for both: the device never reported", shown["actual"], shown["last_seen"])
 	}
 	if conditions, ok := shown["conditions"].([]any); !ok || len(conditions) != 0 {
 		t.Errorf("conditions %#v, want []", shown["conditions"])
@@ -515,5 +520,121 @@ func TestDeletedDeviceIsGone(t *testing.T) {
 	again := mustAddDevice(t, svc, didOf(1), "demo-b", nil)
 	if again.DeviceType != "demo-b" || len(again.Labels) != 0 {
 		t.Errorf("added again as %+v, want a new device of demo-b without labels", again)
+	}
+}
+
+func TestADeviceTableMadeBeforeDevicesReportedTakesReportsAfterAStart(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "fleetd.db")
+	now := time.Now()
+
+	// open opens the database at path with the catalog and the fleets in it.
+	open := func() (*apikit.DB, *catalog.Store, *fleets.Store) {
+		t.Helper()
+		db, err := apikit.OpenDatabase(path)
+		if err != nil {
+			t.Fatalf("open database: %v", err)
+		}
+		cat, err := catalog.NewStore(db, nil)
+		if err != nil {
+			t.Fatalf("catalog.NewStore: %v", err)
+		}
+		s, err := fleets.NewStore(db, cat, func() time.Time { return now })
+		if err != nil {
+			t.Fatalf("fleets.NewStore: %v", err)
+		}
+		return db, cat, s
+	}
+
+	db, cat, s := open()
+	if _, err := cat.CreateDeviceType(ctx, catalog.DeviceType{Name: "demo-a", OSImageRepository: "quay.io/ns/os", Architecture: "aarch64"}); err != nil {
+		t.Fatalf("create device type: %v", err)
+	}
+	added, err := s.AddDevice(ctx, fleets.Device{DID: didOf(1), DeviceType: "demo-a"})
+	if err != nil {
+		t.Fatalf("add device: %v", err)
+	}
+	// The table as it was before a device's report had a place in it.
+	for _, column := range []string{"actual", "last_seen_ns"} {
+		if _, err := db.SqlDB.Exec(`ALTER TABLE devices DROP COLUMN ` + column); err != nil {
+			t.Fatalf("drop the column %s: %v", column, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close database: %v", err)
+	}
+
+	db, _, s = open()
+	d, err := s.Device(ctx, didOf(1))
+	if err != nil || d.State != fleets.StateEnrolled || d.Actual != nil || d.LastSeen != nil {
+		t.Fatalf("the device of the older table is read as %+v, %v; want it Enrolled without a report", d, err)
+	}
+	seen, err := s.KeepReport(ctx, didOf(1), json.RawMessage(`{"did":"`+didOf(1)+`"}`))
+	if err != nil || !seen.Equal(now) {
+		t.Fatalf("KeepReport: arrived at %s, %v; want the clock's time %s", seen, err, now)
+	}
+	if _, err := s.KeepReport(ctx, didOf(2), json.RawMessage(`{}`)); !errors.Is(err, fleets.ErrUnknownDevice) {
+		t.Errorf("KeepReport for a DID of no device: %v, want ErrUnknownDevice", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close database: %v", err)
+	}
+
+	// A start on the table with the columns adds nothing and keeps the report.
+	db, _, s = open()
+	defer db.Close()
+	d, err = s.Device(ctx, didOf(1))
+	if err != nil || d.State != fleets.StateOnline || string(d.Actual) != `{"did":"`+didOf(1)+`"}` || d.LastSeen == nil || !d.LastSeen.Equal(now) {
+		t.Errorf("the device is read as %+v, %v; want it Online with its report of %s", d, err, now)
+	}
+	if d.Change != added.Change || !reflect.DeepEqual(d.Desired, added.Desired) {
+		t.Errorf("the report changed the device: change %d and desired %+v, want %d and %+v as added",
+			d.Change, d.Desired, added.Change, added.Desired)
+	}
+	now = now.Add(fleets.OnlineFor)
+	counts, err := s.CountDevices(ctx)
+	if d, _ := s.Device(ctx, didOf(1)); err != nil || d.State != fleets.StateOffline || counts != (fleets.DeviceCounts{Offline: 1}) {
+		t.Errorf("%s later the device is %s and the counts are %+v, %v; want it Offline and counted so", fleets.OnlineFor, d.State, counts, err)
+	}
+}
+
+func TestListsTheDIDsOfTheDevicesAFilterChoosesInTheirOrderAndInPages(t *testing.T) {
+	svc := startWithCatalog(t)
+	store := svc.Server.Fleets()
+	ctx := context.Background()
+	for _, n := range []int{3, 1, 2} {
+		mustAddDevice(t, svc, didOf(n), "demo-a", nil)
+	}
+	for _, tt := range []struct {
+		name   string
+		filter fleets.DeviceFilter
+		after  string
+		limit  int
+		want   []string
+	}{
+		{"every device", fleets.DeviceFilter{}, "", 10, []string{didOf(1), didOf(2), didOf(3)}},
+		{"a first page", fleets.DeviceFilter{}, "", 2, []string{didOf(1), didOf(2)}},
+		{"the page after it", fleets.DeviceFilter{}, didOf(2), 2, []string{didOf(3)}},
+		{"a state every device is in", fleets.DeviceFilter{State: fleets.StateEnrolled}, "", 10, []string{didOf(1), didOf(2), didOf(3)}},
+		{"a state none is in", fleets.DeviceFilter{State: fleets.StateOnline}, "", 10, []string{}},
+		{"a state that is none", fleets.DeviceFilter{State: "Sleeping"}, "", 10, []string{}},
+		{"a fleet without members", fleets.DeviceFilter{Fleet: "none"}, "", 10, []string{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := store.ListDIDs(ctx, tt.filter, tt.after, tt.limit)
+			if err != nil {
+				t.Fatalf("list the DIDs: %v", err)
+			}
+			if got == nil || !slices.Equal(got, tt.want) {
+				t.Errorf("the DIDs are %v, want %v", got, tt.want)
+			}
+			devices, err := store.ListDevices(ctx, tt.filter, tt.after, tt.limit)
+			if err != nil {
+				t.Fatalf("list the devices: %v", err)
+			}
+			if len(devices) != len(got) {
+				t.Errorf("%d devices are listed for %d DIDs, want as many", len(devices), len(got))
+			}
+		})
 	}
 }

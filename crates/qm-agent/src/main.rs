@@ -2,17 +2,20 @@
 //!
 //! ```text
 //! qm-agent [--socket <path>] [--answer-limit-seconds <n>]
-//!          [--ask-again-seconds <n>] [--seed-dir <path>] [--state-dir <path>]
+//!          [--ask-again-seconds <n>] [--poll-interval-seconds <n>]
+//!          [--seed-dir <path>] [--state-dir <path>]
 //!          [--outcome-interval-seconds <n>] [--rejected-interval-seconds <n>]
-//!          [--retry-cap-seconds <n>]
+//!          [--retry-cap-seconds <n>] [--inventory-interval-seconds <n>]
+//!          [--reconcile-interval-seconds <n>]
 //! ```
 //!
 //! It connects to the socket shared with the host agent (`--socket`, else
 //! `$HOSTLINK_SOCKET`, else `/run/hostlink/hostlink.sock`), asks the host
-//! agent for its status and its signals, and logs both. While the host agent
-//! is silent it says so and asks again: it waits `--answer-limit-seconds`
-//! (default 5) for an answer and `--ask-again-seconds` (default 10) before
-//! the next request.
+//! agent for its status and its signals every `--poll-interval-seconds`
+//! (default 2), and logs what is new in them: see [`host`]. While the host
+//! agent is silent it says so and asks again: it waits
+//! `--answer-limit-seconds` (default 5) for an answer and
+//! `--ask-again-seconds` (default 10) before the next request.
 //!
 //! With a seed in `--seed-dir` (default `/etc/fleet/seed`) and a device type
 //! in the host agent's status, it enrolls the device with the fleet service
@@ -28,6 +31,17 @@
 //! whenever the broker cannot be reached: see [`broker`]. A device the broker
 //! refuses enrolls anew when its seed holds a new token.
 //!
+//! Over that connection it sends the fleet service the device's inventory:
+//! when the connection begins, whenever the inventory's content changes, and
+//! every `--inventory-interval-seconds` (default 60) while it does not: see
+//! [`inventory`]. What the host agent does not answer is unknown in it.
+//!
+//! Over the same connection it asks the fleet service for the device's
+//! desired state and takes it in: when the connection begins, when the fleet
+//! service nudges it, and every `--reconcile-interval-seconds` (default 900)
+//! all the same: see [`desired`]. The inventory names the change number and
+//! the update mode of what it took in.
+//!
 //! Without a seed or a device type it connects to nothing but the shared
 //! socket. It never listens.
 //!
@@ -35,9 +49,11 @@
 //! SIGINT.
 
 mod broker;
+mod desired;
 mod enroll;
 mod fleet;
 mod host;
+mod inventory;
 mod reach;
 mod seed;
 mod state;
@@ -50,9 +66,12 @@ use std::time::Duration;
 use hostlink::Status;
 use serde_json::json;
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
+use broker::Uplink;
 use enroll::Enrollment;
+use host::Reading;
+use inventory::Desired;
 
 /// How long the host agent has to answer before it counts as unreachable,
 /// unless `--answer-limit-seconds` says otherwise.
@@ -61,6 +80,18 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 /// The pause before the host agent is asked again, unless
 /// `--ask-again-seconds` says otherwise.
 const ASK_AGAIN: Duration = Duration::from_secs(10);
+
+/// The pause between two rounds of questions to a host agent that answers,
+/// unless `--poll-interval-seconds` says otherwise.
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How long an inventory that did not change stands before it is sent again,
+/// unless `--inventory-interval-seconds` says otherwise.
+const INVENTORY_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long the device goes without asking for its desired state, unless
+/// `--reconcile-interval-seconds` says otherwise.
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(900);
 
 /// Where the seed is unless `--seed-dir` says otherwise.
 const SEED_DIR: &str = "/etc/fleet/seed";
@@ -82,16 +113,20 @@ const REJECTED_INTERVAL: Duration = Duration::from_secs(300);
 const RETRY_CAP: Duration = Duration::from_secs(300);
 
 const USAGE: &str = "usage: qm-agent [--socket <path>] [--answer-limit-seconds <n>] \
-[--ask-again-seconds <n>] [--seed-dir <path>] [--state-dir <path>] \
-[--outcome-interval-seconds <n>] [--rejected-interval-seconds <n>] [--retry-cap-seconds <n>]";
+[--ask-again-seconds <n>] [--poll-interval-seconds <n>] [--seed-dir <path>] [--state-dir <path>] \
+[--outcome-interval-seconds <n>] [--rejected-interval-seconds <n>] [--retry-cap-seconds <n>] \
+[--inventory-interval-seconds <n>] [--reconcile-interval-seconds <n>]";
 
 /// The flags that take a path.
 const PATH_FLAGS: [&str; 3] = ["--socket", "--seed-dir", "--state-dir"];
 
 /// The flags that take a wait in whole seconds.
-const WAIT_FLAGS: [&str; 5] = [
+const WAIT_FLAGS: [&str; 8] = [
     "--answer-limit-seconds",
     "--ask-again-seconds",
+    "--poll-interval-seconds",
+    "--inventory-interval-seconds",
+    "--reconcile-interval-seconds",
     "--outcome-interval-seconds",
     "--rejected-interval-seconds",
     "--retry-cap-seconds",
@@ -104,11 +139,14 @@ pub struct Options {
     socket: Option<String>,
     pub answer_limit: Duration,
     pub ask_again: Duration,
+    pub poll_interval: Duration,
     pub seed_dir: PathBuf,
     pub state_dir: PathBuf,
     pub outcome_interval: Duration,
     pub rejected_interval: Duration,
     pub retry_cap: Duration,
+    pub inventory_interval: Duration,
+    pub reconcile_interval: Duration,
 }
 
 /// Reads the command line, without the program's name. Each flag is given
@@ -154,11 +192,14 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         socket: paths.get("--socket").map(ToString::to_string),
         answer_limit: wait("--answer-limit-seconds", ANSWER_LIMIT),
         ask_again: wait("--ask-again-seconds", ASK_AGAIN),
+        poll_interval: wait("--poll-interval-seconds", POLL_INTERVAL),
         seed_dir: path("--seed-dir", SEED_DIR),
         state_dir: path("--state-dir", STATE_DIR),
         outcome_interval: wait("--outcome-interval-seconds", OUTCOME_INTERVAL),
         rejected_interval: wait("--rejected-interval-seconds", REJECTED_INTERVAL),
         retry_cap: wait("--retry-cap-seconds", RETRY_CAP),
+        inventory_interval: wait("--inventory-interval-seconds", INVENTORY_INTERVAL),
+        reconcile_interval: wait("--reconcile-interval-seconds", RECONCILE_INTERVAL),
     })
 }
 
@@ -197,26 +238,61 @@ async fn main() -> ExitCode {
 /// which starts when the host agent has said what the device is.
 async fn run(socket: &Path, options: &Options) {
     let (told, status) = oneshot::channel();
+    let (reading, host) = watch::channel(Reading::unreachable());
     tokio::join!(
-        host::run(socket, options.answer_limit, options.ask_again, told),
-        fleet_side(socket, options, status),
+        host::run(socket, options, told, &reading),
+        fleet_side(socket, options, status, host),
     );
 }
 
 /// Enrolls the device once the host agent's status is known, and then
-/// holds its connection to the broker. A device the broker refuses, whose
-/// seed holds a new token, enrolls anew.
-async fn fleet_side(socket: &Path, options: &Options, status: oneshot::Receiver<Status>) {
+/// holds its connection to the broker, over which the inventory goes, with
+/// what the host agent last answered from `host`, and over which the device
+/// asks for its desired state. A device the broker
+/// refuses, whose seed holds a new token, enrolls anew.
+async fn fleet_side(
+    socket: &Path,
+    options: &Options,
+    status: oneshot::Receiver<Status>,
+    host: watch::Receiver<Reading>,
+) {
     let Ok(status) = status.await else {
         // Nobody tells the status only while the agent ends.
         return std::future::pending().await;
     };
     let did = status.did.clone();
-    let mut enrollment = Enrollment::new(options, socket.into(), status);
-    loop {
-        enrollment.until_enrolled().await;
-        broker::hold(options, &did).await;
-    }
+    let uplink = Uplink::new();
+    // The desired state the device last took in, which the inventory names:
+    // the one it kept, until the fleet service answers the next.
+    let (taken_in, held): (watch::Sender<Desired>, _) =
+        watch::channel(desired::held(&options.state_dir));
+    let connection = async {
+        let mut enrollment = Enrollment::new(options, socket.into(), status);
+        loop {
+            enrollment.until_enrolled().await;
+            // A device that enrolled anew discarded the desired state it
+            // kept: what the device before it took in is not this one's.
+            if desired::held(&options.state_dir) == Desired::default() {
+                taken_in.send_if_modified(|held| {
+                    let other = *held != Desired::default();
+                    *held = Desired::default();
+                    other
+                });
+            }
+            broker::hold(options, &did, &uplink).await;
+        }
+    };
+    tokio::join!(
+        connection,
+        inventory::run(&did, options.inventory_interval, &uplink, host, held),
+        desired::run(
+            &did,
+            options.reconcile_interval,
+            &options.state_dir,
+            &uplink,
+            &taken_in,
+        ),
+    );
 }
 
 #[cfg(test)]
@@ -232,11 +308,14 @@ mod tests {
             socket: socket.map(Into::into),
             answer_limit: Duration::from_secs(answer_limit),
             ask_again: Duration::from_secs(ask_again),
+            poll_interval: Duration::from_secs(2),
             seed_dir: "/etc/fleet/seed".into(),
             state_dir: "/var/lib/qm-agent".into(),
             outcome_interval: Duration::from_secs(10),
             rejected_interval: Duration::from_secs(300),
             retry_cap: Duration::from_secs(300),
+            inventory_interval: Duration::from_secs(60),
+            reconcile_interval: Duration::from_secs(900),
         }
     }
 
@@ -277,6 +356,12 @@ mod tests {
             "2",
             "--retry-cap-seconds",
             "4",
+            "--poll-interval-seconds",
+            "5",
+            "--inventory-interval-seconds",
+            "6",
+            "--reconcile-interval-seconds",
+            "7",
         ]));
         assert_eq!(
             read,
@@ -286,6 +371,9 @@ mod tests {
                 outcome_interval: Duration::from_secs(1),
                 rejected_interval: Duration::from_secs(2),
                 retry_cap: Duration::from_secs(4),
+                poll_interval: Duration::from_secs(5),
+                inventory_interval: Duration::from_secs(6),
+                reconcile_interval: Duration::from_secs(7),
                 ..options(None, 5, 10)
             })
         );
@@ -310,6 +398,17 @@ mod tests {
             &["--rejected-interval-seconds", "often"],
             &["--retry-cap-seconds"],
             &["--retry-cap-seconds", "4", "--retry-cap-seconds", "4"],
+            &["--poll-interval-seconds", "0"],
+            &["--poll-interval-seconds"],
+            &["--inventory-interval-seconds", "0.5"],
+            &["--reconcile-interval-seconds", "0"],
+            &["--reconcile-interval-seconds"],
+            &[
+                "--inventory-interval-seconds",
+                "1",
+                "--inventory-interval-seconds",
+                "1",
+            ],
         ] {
             assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
         }

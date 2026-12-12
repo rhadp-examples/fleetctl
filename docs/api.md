@@ -327,6 +327,8 @@ out desired states records nothing:
 | `PUT /api/v1/devices/<did>/override` | `device.override-set` | `devices/<did>` |
 | `DELETE /api/v1/devices/<did>/override` | `device.override-clear` | `devices/<did>` |
 | `DELETE /api/v1/devices/<did>` | `device.delete` | `devices/<did>` |
+| `POST /api/v1/devices/<did>/update` | `device.update` | `devices/<did>` |
+| `POST /api/v1/fleets/<name>/update` | `fleet.update` | `fleets/<name>` |
 
 `change` on a fleet and on a device is the number of its own last change,
 and the answer of every change carries it; see [Change
@@ -379,6 +381,8 @@ change and a delete.
   "override": null,
   "conditions": [],
   "desired": {"release": "r1", "update_mode": "automatic", "apps": [ … ], "change": 7},
+  "actual": {"did": "0123456789abcdef0123456789abcdef", "sent_at": "2026-12-11T09:40:00.123Z", "desired_change": 7, … },
+  "last_seen": "2026-12-11T09:40:00.2Z",
   "change": 3,
   "created_at": "2026-12-11T09:35:00Z"
 }
@@ -388,10 +392,26 @@ A device is added when its enrollment is approved ([Enrollment](#enrollment));
 no other request of this API adds one. Deleting a device also removes the
 enrollment request of its DID, so the device can enroll again with a new
 token. Its DID is 32 lowercase hexadecimal
-characters. `state` is `Enrolled`, the one device state so far. `fleet` is
+characters. `fleet` is
 null for a device in no fleet; `override` is null, or `{"release",
 "update_mode"}` with the part it does not set null. `conditions` and
 `desired` are described in [desired-state.md](desired-state.md).
+
+`actual` is the device's last inventory, the report of what it runs
+([device.md](device.md#the-inventory)), as the device sent it: the fleet
+service keeps the JSON object whole, keys it does not know included, and
+replaces it with the next one. `last_seen` is when it arrived. Both are null
+for a device that never reported. A report is not a change: it takes no
+change number and makes no audit entry.
+
+`state` is worked out when the device is read, from `last_seen` and the fleet
+service's clock:
+
+| `state` | When |
+|---|---|
+| `Enrolled` | the device has never reported |
+| `Online` | its last report arrived less than 180 s ago |
+| `Offline` | its last report arrived 180 s ago or earlier |
 
 | Request | Answer |
 |---|---|
@@ -411,7 +431,59 @@ device type, each `label` (repeatable, `key=value`) the devices that have
 that label, and `state` the devices in that state. A `label` that is not
 `key=value` with both sides non-empty (`invalid label: "region" is not
 key=value`), or a `state` that is not a device state (`invalid state:
-"Sleeping" is not a device state (Enrolled)`), is 400 `invalid-request`.
+"Sleeping" is not a device state (Enrolled, Online, Offline)`), is 400
+`invalid-request`.
+
+### Updating on demand
+
+| Request | Answer |
+|---|---|
+| `POST /api/v1/devices/<did>/update` (`devices:write`) | 200 with `{"nudges": [{"did": "<did>", "state": "<state>"}]}` |
+| `POST /api/v1/fleets/<name>/update` (`fleets:write`) | 200 with one entry per member of the fleet, in the order of the DIDs; `{"nudges": []}` for a fleet without members |
+
+Each sends its devices a nudge, the message that tells a device to fetch its
+desired state now ([desired-state.md](desired-state.md#delivering-it-to-the-device)),
+and says what became of each. The body may be left out; with one, it is
+`{"ttl_seconds": n, "wait_seconds": m}`, each optional:
+
+| Field | Range | Default | Meaning |
+|---|---|---|---|
+| `ttl_seconds` | 1 to 86400 | 300 | how long each nudge lives |
+| `wait_seconds` | 1 to 300 | 10 | how long the answer waits at most |
+
+| `state` | Meaning |
+|---|---|
+| `Acknowledged` | the device's response arrived within the time-to-live |
+| `Expired` | the time-to-live ended without a response, the broker did not take the nudge, or the fleet service is not connected to the broker |
+| `Sent` | `wait_seconds` ended while the nudge was neither acknowledged nor expired |
+
+The answer is given as soon as every nudge is settled, and after
+`wait_seconds` at the latest; with a wait that is no shorter than the
+time-to-live it holds no `Sent`. While the fleet service is not connected to
+the broker, or has none, every device is `Expired` at once. A response that
+arrives after its nudge expired changes nothing. An update changes neither a
+device's desired state nor its stored report.
+
+The permission is checked first, then the body, then the name. A time that
+is not an integer in its range (`0`, `86401`, `1.5`, `300.0`, `"x"`) is 400
+`invalid-request` naming the field (`invalid ttl_seconds: 0, want a whole
+number of seconds from 1 to 86400`), and so is any other key of the body. A
+DID no device has is 404 `unknown-device`, a name no fleet has 404
+`unknown-fleet`. A refusal sends no nudge and is not in the audit log.
+
+### Status
+
+`GET /api/v1/status` (`devices:read`) answers 200 with whether the fleet
+service is connected to the broker and how many devices are in each state:
+
+```json
+{"broker": "connected", "devices": {"online": 2, "offline": 1, "enrolled": 0}}
+```
+
+`broker` is `connected` or `unreachable`; a fleet service that was given no
+broker says `unreachable`. Without `devices:read` the answer is 403
+`forbidden` and holds nothing of the broker or the devices. `/readyz` does
+not depend on the broker.
 
 ## Enrollment
 

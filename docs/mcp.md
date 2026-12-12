@@ -73,6 +73,7 @@ Every tool has `openWorldHint: false`: it acts on the fleet service alone.
 | Tool | REST request | Arguments (required in **bold**) | Permission |
 |---|---|---|---|
 | `ca_show` | `GET /api/v1/ca` | none | any credential |
+| `status` | `GET /api/v1/status` | none | `devices:read` |
 | `audit_list` | `GET /api/v1/audit` | `since`, `user`, `resource`, `limit`, `cursor` | `audit:read` |
 | `device_type_create` | `POST /api/v1/device-types` | **`name`**, **`os_image_repository`**, **`architecture`** | `device_types:write` |
 | `device_type_list` | `GET /api/v1/device-types` | `limit`, `cursor` | `device_types:read` |
@@ -87,12 +88,14 @@ Every tool has `openWorldHint: false`: it acts on the fleet service alone.
 | `fleet_list` | `GET /api/v1/fleets` | `limit`, `cursor` | `fleets:read` |
 | `fleet_show` | `GET /api/v1/fleets/<name>` | **`name`** | `fleets:read` |
 | `fleet_set` | `PATCH /api/v1/fleets/<name>` | **`name`**, `release` (string or null), `selector`, `update_mode`, `config_values`, at least one of them; `wait_seconds` | `fleets:write` (and `fleets:read` and `devices:read` to wait) |
+| `fleet_update` | `POST /api/v1/fleets/<name>/update` | **`name`**, **`now`**, `ttl_seconds`, `wait_seconds` | `fleets:write` |
 | `fleet_delete` | `DELETE /api/v1/fleets/<name>` | **`name`**, **`confirm`** | `fleets:write` |
 | `device_list` | `GET /api/v1/devices` | `fleet`, `type`, `label` (array of `k=v`), `state`, `limit`, `cursor` | `devices:read` |
 | `device_show` | `GET /api/v1/devices/<did>` | **`did`** | `devices:read` |
 | `device_label` | `PATCH /api/v1/devices/<did>/labels` | **`did`**, **`labels`** (key to a value, or null to remove) | `devices:write` |
 | `device_override_set` | `PUT /api/v1/devices/<did>/override` | **`did`**, `release`, `update_mode` (each string or null) | `devices:write` |
 | `device_override_clear` | `DELETE /api/v1/devices/<did>/override` | **`did`** | `devices:write` |
+| `device_update` | `POST /api/v1/devices/<did>/update` | **`did`**, **`now`**, `ttl_seconds`, `wait_seconds` | `devices:write` |
 | `device_delete` | `DELETE /api/v1/devices/<did>` | **`did`**, **`confirm`** | `devices:write` |
 | `enrollment_token_create` | `POST /api/v1/enrollment-tokens` | `count`, `ttl` | `enrollments:write` |
 | `enrollment_token_list` | `GET /api/v1/enrollment-tokens` | `limit`, `cursor` | `enrollments:read` |
@@ -110,8 +113,8 @@ argument types:
 
 | Type | Arguments |
 |---|---|
-| integer | `limit`, `count`, `wait_seconds`: a JSON number without a fraction; `1e2` and `5.0` are taken as `100` and `5`, and a string such as `"5"` is refused |
-| boolean | `confirm` |
+| integer | `limit`, `count`, `wait_seconds`, `ttl_seconds`: a JSON number without a fraction; `1e2` and `5.0` are taken as `100` and `5`, and a string such as `"5"` is refused |
+| boolean | `confirm`, `now` |
 | string or null | `release` (of `fleet_create`, `fleet_set` and `device_override_set`), `default_release`, `device_override_set`'s `update_mode` |
 | array of strings | `device_list`'s `label`, each `k=v` |
 | array of objects | `release_create`'s `apps`, each an app as the REST API takes it |
@@ -120,6 +123,19 @@ argument types:
 | string | every other argument |
 
 A null inside an object of strings or an array of strings is refused.
+
+`device_show` returns the device with `actual`, its last inventory, and
+`last_seen` beside `desired`; `device_list`'s `state` is `Enrolled`, `Online`
+or `Offline` ([api.md](api.md#devices)).
+
+`device_update` and `fleet_update` are the commands `device update --now` and
+`fleet update --now`: `now` must be true, as the flag must be given, and is
+not sent to the endpoint. A call without it, or with `now` false, is refused
+with 400 `invalid-request` and nothing is sent. `ttl_seconds` (1 to 86400)
+and `wait_seconds` (1 to 300) are checked before any request. The result is
+the endpoint's `{"nudges": [...]}` ([api.md](api.md#updating-on-demand)), and
+the tool call returns when the endpoint answers, after `wait_seconds` at the
+latest.
 
 ## Results
 

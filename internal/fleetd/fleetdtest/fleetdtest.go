@@ -3,8 +3,12 @@
 // tests import it.
 //
 // NewBroker and StartBroker give a test the MQTT broker beside the fleet
-// service, both under one CA, CaptureLog what the fleet service logs, and
-// ConnectMQTT a client of a broker.
+// service, both under one CA, CaptureLog what the fleet service logs and
+// Broker.FollowLog what it logs about one broker, ConnectMQTT a client of a
+// broker, and Broker.Connect one that publishes as a device does, such as an
+// InventoryPublication or a DesiredStateRequest, reads what the broker sends
+// it, and acknowledges the fleet service's nudges (AnswerNudges,
+// NudgeResponse).
 //
 // A test that starts the fleet service with a broker may run in parallel
 // with others that do: the fleet service is given the CA and the broker's
@@ -35,11 +39,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/eclipse/paho.golang/packets"
 	"github.com/eclipse/paho.golang/paho"
+	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 
 	"github.com/txsvc/fleetctl/internal/broker"
@@ -142,6 +148,9 @@ type Config struct {
 	// BrokerRetryCap is the longest the fleet service waits between two
 	// attempts to connect to the broker; 60 s when 0.
 	BrokerRetryCap time.Duration
+	// NoNudges keeps the fleet service from telling a device that its desired
+	// state changed, so that a test sees the device find a change by itself.
+	NoNudges bool
 }
 
 // StartWith starts the fleet service as cfg says on a free loopback port: on
@@ -158,7 +167,7 @@ func StartWith(t testing.TB, cfg Config) *Service {
 	token := cfg.AdminToken
 	opts := fleetd.Options{
 		DBPath: dbPath, Addr: "127.0.0.1:0", Now: cfg.Now, Signer: cfg.Signer, SignTimeout: cfg.SignTimeout,
-		Extensions: cfg.Extensions, Commands: cfg.Commands, BrokerRetryCap: cfg.BrokerRetryCap,
+		Extensions: cfg.Extensions, Commands: cfg.Commands, BrokerRetryCap: cfg.BrokerRetryCap, NoNudges: cfg.NoNudges,
 	}
 	if b := cfg.Broker; b != nil {
 		opts.BrokerURL = b.URL
@@ -570,6 +579,252 @@ func ConnackReason(addr string, tlsConfig *tls.Config, timeout time.Duration, cl
 	return ack.ReasonCode, nil
 }
 
+// connectPatience is how long Connect waits for the broker to admit a client:
+// a device is admitted once the fleet service has published a list with it.
+const connectPatience = 10 * time.Second
+
+// Client is a test's own client of the broker, connected with a certificate
+// for CommonName. It keeps every publication the broker sends it, for Next.
+type Client struct {
+	CommonName string
+	client     *paho.Client
+	received   chan *paho.Publish
+}
+
+// receivedBacklog is how many publications a Client keeps that the test has
+// not taken with Next; more than any test leaves waiting.
+const receivedBacklog = 1024
+
+// Connect connects a client that shows a certificate for commonName, a
+// device's DID or the fleet service's name, to the running broker, and waits
+// until the broker admits it: a device that was just approved is refused
+// until the fleet service has told the broker of it. The client is
+// disconnected when the test ends.
+func (b *Broker) Connect(t testing.TB, commonName string) *Client {
+	t.Helper()
+	tlsConfig := b.ClientTLS(b.ClientCert(t, commonName))
+	suffix := make([]byte, 8)
+	if _, err := rand.Read(suffix); err != nil {
+		t.Fatalf("make a client id: %v", err)
+	}
+	received := make(chan *paho.Publish, receivedBacklog)
+	config := paho.ClientConfig{
+		OnPublishReceived: []func(paho.PublishReceived) (bool, error){
+			func(r paho.PublishReceived) (bool, error) {
+				select {
+				case received <- r.Packet:
+				default:
+					// A test that leaves this many waiting reads none of them.
+				}
+				return true, nil
+			},
+		},
+	}
+	deadline := time.Now().Add(connectPatience)
+	for {
+		client, _, err := ConnectMQTT(b.Addr, tlsConfig, connectPatience,
+			&paho.Connect{ClientID: fmt.Sprintf("test-%x", suffix), KeepAlive: 30, CleanStart: true}, config)
+		if err == nil {
+			t.Cleanup(func() { _ = client.Disconnect(&paho.Disconnect{}) })
+			return &Client{CommonName: commonName, client: client, received: received}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the broker did not admit %s within %s: %v", commonName, connectPatience, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// Publish publishes p and fails the test unless the broker takes it.
+func (c *Client) Publish(t testing.TB, p *paho.Publish) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), connectPatience)
+	defer cancel()
+	if _, err := c.client.Publish(ctx, p); err != nil {
+		t.Fatalf("%s publishes on %s: %v", c.CommonName, p.Topic, err)
+	}
+}
+
+// Subscribe subscribes the client to filter with QoS 1, and fails the test
+// unless the broker grants it: a device may subscribe to fleet/<its DID>
+// alone, the fleet service's name to anything.
+func (c *Client) Subscribe(t testing.TB, filter string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), connectPatience)
+	defer cancel()
+	if _, err := c.client.Subscribe(ctx, &paho.Subscribe{Subscriptions: []paho.SubscribeOptions{{Topic: filter, QoS: 1}}}); err != nil {
+		t.Fatalf("%s subscribes to %s: %v", c.CommonName, filter, err)
+	}
+}
+
+// Next returns the next publication the broker sent the client, in the order
+// they arrived, and fails the test when there is none within limit.
+func (c *Client) Next(t testing.TB, limit time.Duration) *paho.Publish {
+	t.Helper()
+	p := c.Within(limit)
+	if p == nil {
+		t.Fatalf("the broker sent %s nothing within %s", c.CommonName, limit)
+	}
+	return p
+}
+
+// Within returns the next publication the broker sent the client, or nil
+// when there is none within limit: what a test asks that expects none.
+func (c *Client) Within(limit time.Duration) *paho.Publish {
+	select {
+	case p := <-c.received:
+		return p
+	case <-time.After(limit):
+		return nil
+	}
+}
+
+// UserProperty returns the user property key of the publication p, and ""
+// when it has none.
+func UserProperty(p *paho.Publish, key string) string {
+	if p.Properties == nil {
+		return ""
+	}
+	return p.Properties.User.Get(key)
+}
+
+// DesiredStateRequest is the publication the QM agent of the device did asks
+// for its desired state with, and the id it carries, which the response
+// names as its correlation data: what up-transport-mqtt5 writes for a request
+// from //<did>/2/1/0 to the method //fleet/1/1/1 that lives 5 s, under a new
+// message id. Like InventoryPublication it is written out here.
+func DesiredStateRequest(did string) (*paho.Publish, uuid.UUID) {
+	id, err := uuid.NewV7()
+	if err != nil {
+		panic(fmt.Sprintf("make a message id: %v", err))
+	}
+	expiry := uint32(5)
+	return &paho.Publish{
+		QoS: 1, Topic: did + "/fleet",
+		Properties: &paho.PublishProperties{
+			MessageExpiry: &expiry,
+			User: paho.UserProperties{
+				{Key: "uP", Value: "1"},
+				{Key: "1", Value: id.String()},
+				{Key: "2", Value: "up-req.v1"},
+				{Key: "3", Value: "//" + did + "/2/1/0"},
+				{Key: "4", Value: "//fleet/1/1/1"},
+				{Key: "5", Value: "CS4"},
+			},
+		},
+	}, id
+}
+
+// IsNudge reports whether the publication p is a nudge for the device did: a
+// request of the fleet service to the device's method 1, on fleet/<did>.
+func IsNudge(p *paho.Publish, did string) bool {
+	return p.Topic == "fleet/"+did && UserProperty(p, "2") == "up-req.v1" && UserProperty(p, "4") == "//"+did+"/2/1/1"
+}
+
+// NudgeResponse is the publication the QM agent of a device acknowledges the
+// nudge with: what up-transport-mqtt5 writes for the response to that
+// request, from the method the nudge was for to where it came from, under a
+// new message id, with the nudge's id as its correlation data and the
+// nudge's priority and time-to-live. Like InventoryPublication it is written
+// out here.
+func NudgeResponse(nudge *paho.Publish) *paho.Publish {
+	id, err := uuid.NewV7()
+	if err != nil {
+		panic(fmt.Sprintf("make a message id: %v", err))
+	}
+	request, err := uuid.Parse(UserProperty(nudge, "1"))
+	if err != nil {
+		panic(fmt.Sprintf("the nudge's id %q: %v", UserProperty(nudge, "1"), err))
+	}
+	did := strings.TrimPrefix(nudge.Topic, "fleet/")
+	props := &paho.PublishProperties{
+		CorrelationData: request[:],
+		User: paho.UserProperties{
+			{Key: "uP", Value: "1"},
+			{Key: "1", Value: id.String()},
+			{Key: "2", Value: "up-res.v1"},
+			{Key: "3", Value: UserProperty(nudge, "4")},
+			{Key: "4", Value: UserProperty(nudge, "3")},
+			{Key: "5", Value: "CS4"},
+		},
+	}
+	if nudge.Properties != nil && nudge.Properties.MessageExpiry != nil {
+		expiry := *nudge.Properties.MessageExpiry
+		props.MessageExpiry = &expiry
+	}
+	return &paho.Publish{QoS: 1, Topic: did + "/fleet", Properties: props}
+}
+
+// AnswerNudges subscribes the client, a device's, to what the fleet service
+// sends the device, and has it acknowledge every nudge from now to the end
+// of the test, each after delay, as the device's QM agent does at once. It
+// returns how many nudges the client has been sent so far. The client's
+// publications are taken by it: a test that calls it does not call Next or
+// Within.
+func (c *Client) AnswerNudges(t testing.TB, delay time.Duration) (nudged func() int) {
+	t.Helper()
+	c.Subscribe(t, "fleet/"+c.CommonName)
+	var count atomic.Int64
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case p := <-c.received:
+				if !IsNudge(p, c.CommonName) {
+					continue
+				}
+				count.Add(1)
+				go func() {
+					select {
+					case <-done:
+						return
+					case <-time.After(delay):
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), connectPatience)
+					defer cancel()
+					if _, err := c.client.Publish(ctx, NudgeResponse(p)); err != nil {
+						select {
+						case <-done:
+						default:
+							t.Errorf("%s acknowledges a nudge: %v", c.CommonName, err)
+						}
+					}
+				}()
+			}
+		}
+	}()
+	return func() int { return int(count.Load()) }
+}
+
+// InventoryPublication is the publication the QM agent of the device did
+// sends payload as its inventory with: what up-transport-mqtt5 writes for a
+// notification from //<did>/2/1/8001 to //fleet/1/1/0 with a JSON payload,
+// under a new message id. It is written out here, not made by the fleet
+// service's own mapping, so that a test of the fleet service holds it to the
+// device's side.
+func InventoryPublication(did string, payload []byte) *paho.Publish {
+	id, err := uuid.NewV7()
+	if err != nil {
+		panic(fmt.Sprintf("make a message id: %v", err))
+	}
+	return &paho.Publish{
+		QoS: 1, Topic: did + "/fleet", Payload: payload,
+		Properties: &paho.PublishProperties{
+			ContentType: "3",
+			User: paho.UserProperties{
+				{Key: "uP", Value: "1"},
+				{Key: "1", Value: id.String()},
+				{Key: "2", Value: "up-not.v1"},
+				{Key: "3", Value: "//" + did + "/2/1/8001"},
+				{Key: "4", Value: "//fleet/1/1/0"},
+			},
+		},
+	}
+}
+
 // Log collects a log of one JSON object per line: the broker's, or the fleet
 // service's.
 type Log struct {
@@ -639,6 +894,64 @@ func (l *Log) Wait(t testing.TB, limit time.Duration, want map[string]any) map[s
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// followed are the logs FollowLog feeds, each with the broker whose lines it
+// takes.
+var followed struct {
+	hook sync.Once
+	mu   sync.Mutex
+	logs map[*Log]string
+}
+
+// logFollower is the hook that hands every line of the process's log to the
+// logs that follow its broker.
+type logFollower struct{}
+
+func (logFollower) Levels() []logrus.Level { return logrus.AllLevels }
+
+func (logFollower) Fire(entry *logrus.Entry) error {
+	about, _ := entry.Data["broker"].(string)
+	followed.mu.Lock()
+	defer followed.mu.Unlock()
+	var line []byte
+	for log, broker := range followed.logs {
+		if broker != about {
+			continue
+		}
+		if line == nil {
+			var err error
+			if line, err = (&logrus.JSONFormatter{}).Format(entry); err != nil {
+				return nil
+			}
+		}
+		_, _ = log.Write(line)
+	}
+	return nil
+}
+
+// FollowLog collects what a fleet service logs about its connection to the
+// broker, from now to the end of the test: every line whose "broker" is the
+// broker's URL, such as broker-connected and message-dropped, at the level
+// the process logs at. Unlike CaptureLog it leaves the process's log where it
+// goes, even when that is nowhere, and takes no line of another test's
+// broker: tests that run in parallel each follow their own.
+func (b *Broker) FollowLog(t testing.TB) *Log {
+	t.Helper()
+	followed.hook.Do(func() {
+		followed.logs = map[*Log]string{}
+		logrus.AddHook(logFollower{})
+	})
+	log := &Log{}
+	followed.mu.Lock()
+	followed.logs[log] = b.URL
+	followed.mu.Unlock()
+	t.Cleanup(func() {
+		followed.mu.Lock()
+		delete(followed.logs, log)
+		followed.mu.Unlock()
+	})
+	return log
 }
 
 // CaptureLog collects what the fleet service logs from now to the end of the

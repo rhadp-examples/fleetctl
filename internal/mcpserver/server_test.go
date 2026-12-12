@@ -45,6 +45,7 @@ var everyTool = []string{
 	"device_type_list",
 	"device_type_set",
 	"device_type_show",
+	"device_update",
 	"enrollment_approve",
 	"enrollment_deny",
 	"enrollment_list",
@@ -57,10 +58,12 @@ var everyTool = []string{
 	"fleet_list",
 	"fleet_set",
 	"fleet_show",
+	"fleet_update",
 	"release_create",
 	"release_delete",
 	"release_list",
 	"release_show",
+	"status",
 }
 
 // bearer is an http.RoundTripper that sends every request with an

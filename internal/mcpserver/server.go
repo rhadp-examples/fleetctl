@@ -132,7 +132,8 @@ func refuse(w http.ResponseWriter, status int, message string) {
 const confirmRequired = "confirm-required"
 
 // handle is the tool handler of the action: it checks the call's arguments
-// and, for an action that deletes an object, that confirm is true, then
+// and, for an action that deletes an object, that confirm is true, and for
+// one that is sent only at once, that now is true, then
 // sends the action's REST request to api with the caller's Authorization
 // header, and returns the answer as the tool's result. A call of an action
 // that waits for a fleet's members, with wait_seconds and a release other
@@ -147,6 +148,10 @@ func (a Action) handle(api http.Handler) mcp.ToolHandler {
 		}
 		if !a.confirmed(args) {
 			return toolError(http.StatusBadRequest, a.unconfirmed(args), confirmRequired), nil
+		}
+		if !a.immediate(args) {
+			return toolError(http.StatusBadRequest,
+				fmt.Sprintf("%s needs the argument %s set to true; nothing was sent", a.Name, nowName), "invalid-request"), nil
 		}
 		var authorization string
 		if req.Extra != nil {

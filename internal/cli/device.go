@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/txsvc/apikit"
@@ -14,9 +15,9 @@ import (
 func newDeviceCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "device",
-		Short: "List and show devices, label them and override their release or update mode",
+		Short: "List and show devices, label them, override their release or update mode, and update them now",
 	}
-	show := newCatalogShowCmd("/devices", "Show a device with its desired state")
+	show := newCatalogShowCmd("/devices", "Show a device with its desired state and, as actual, its last report")
 	show.Use = "show <did>"
 	show.Annotations["path"] = "/devices/:did"
 	del := newCatalogDeleteCmd("/devices", "device", "Delete a device")
@@ -27,6 +28,8 @@ func newDeviceCmd() *cobra.Command {
 		show,
 		newDeviceLabelCmd(),
 		newDeviceOverrideCmd(),
+		newUpdateNowCmd("device", "did", "/devices",
+			"Nudge a device to reconcile now, and print what became of the nudge"),
 		del,
 	)
 	return cmd
@@ -40,7 +43,7 @@ func newDeviceListCmd() *cobra.Command {
 		catalogFilter{name: "fleet", usage: "Only the members of this fleet"},
 		catalogFilter{name: "type", usage: "Only devices of this device type"},
 		catalogFilter{name: "label", usage: "Only devices with this label k=v (repeatable)", repeatable: true},
-		catalogFilter{name: "state", usage: "Only devices in this state"},
+		catalogFilter{name: "state", usage: "Only devices in this state: Enrolled, Online or Offline"},
 	)
 }
 
@@ -149,4 +152,85 @@ func newDeviceOverrideClearCmd() *cobra.Command {
 			return runRequest(cmd, http.MethodDelete, "/devices/"+url.PathEscape(args[0])+"/override", nil, nil)
 		},
 	}
+}
+
+// The bounds of --ttl and --wait of an update on demand, in seconds, which
+// are the fleet service's, and the wait of an update that names none.
+const (
+	minUpdateTTLSeconds      = 1
+	maxUpdateTTLSeconds      = 86400
+	minUpdateWaitSeconds     = 1
+	maxUpdateWaitSeconds     = 300
+	defaultUpdateWaitSeconds = 10
+)
+
+// newUpdateNowCmd returns `<noun> update <arg> --now [--ttl n] [--wait n]`:
+// POST <collection>/:<arg>/update with the time-to-live of the nudges and the
+// longest wait for their responses, each sent only when given. It is the
+// update on demand of a device and of a fleet, which differ in what they
+// name. Without --now, and with a --ttl or a --wait outside its bounds, it
+// is a usage error, and nothing is sent.
+func newUpdateNowCmd(noun, arg, collection, short string) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "update <" + arg + "> --now",
+		Short: short,
+		Long: short + ".\n\n" +
+			"The fleet service sends each device a nudge that lives --ttl seconds, and answers once every\n" +
+			"device has acknowledged its nudge or the nudge has expired, after --wait seconds at the\n" +
+			"latest. Each device is printed as Acknowledged, as Expired, or as Sent when it had not\n" +
+			"answered a nudge that still lives when the wait ended.",
+		Args: cobra.ExactArgs(1),
+		Annotations: map[string]string{
+			"auth":   "api_key",
+			"method": http.MethodPost,
+			"path":   collection + "/:" + arg + "/update",
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			flags := cmd.Flags()
+			if now, _ := flags.GetBool("now"); !now {
+				return apikit.CLIHandleError(cmd, newClientError(ErrorTypeUsage,
+					noun+" update needs --now: an update is sent at once or not at all", nil))
+			}
+			body := map[string]any{}
+			wait := defaultUpdateWaitSeconds
+			for _, f := range []struct {
+				flag, field string
+				least, most int
+			}{
+				{"ttl", "ttl_seconds", minUpdateTTLSeconds, maxUpdateTTLSeconds},
+				{"wait", "wait_seconds", minUpdateWaitSeconds, maxUpdateWaitSeconds},
+			} {
+				if !flags.Changed(f.flag) {
+					continue
+				}
+				seconds, _ := flags.GetInt(f.flag)
+				if seconds < f.least || seconds > f.most {
+					return apikit.CLIHandleError(cmd, newClientError(ErrorTypeUsage,
+						fmt.Sprintf("invalid --%s %d: want whole seconds from %d to %d", f.flag, seconds, f.least, f.most), nil))
+				}
+				body[f.field] = seconds
+				if f.flag == "wait" {
+					wait = seconds
+				}
+			}
+
+			client, err := ClientFromCmd(cmd)
+			if err != nil {
+				return apikit.CLIHandleError(cmd, err)
+			}
+			// The fleet service answers when the wait is over, which may be
+			// later than a request gets otherwise.
+			limit := time.Duration(wait)*time.Second + requestTimeout
+			result, err := client.DoWithin(cmd.Context(), limit, http.MethodPost,
+				collection+"/"+url.PathEscape(args[0])+"/update", nil, body)
+			if err != nil {
+				return apikit.CLIHandleError(cmd, err)
+			}
+			return apikit.CLIPrintResult(cmd, result)
+		},
+	}
+	cmd.Flags().Bool("now", false, "Send the nudges now; the command does nothing without it")
+	cmd.Flags().Int("ttl", 0, "How many seconds each nudge lives (1-86400; 300 when left out)")
+	cmd.Flags().Int("wait", 0, "Wait up to this many seconds (1-300; 10 when left out) for the devices to acknowledge")
+	return cmd
 }

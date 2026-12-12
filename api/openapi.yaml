@@ -97,6 +97,35 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /api/v1/status:
+    get:
+      summary: Whether the broker is connected, and the devices of each state
+      description: >-
+        Needs devices:read. fleetctl status. broker is unreachable while the
+        fleet service is not connected to the broker, and for a fleet service
+        that was given none. /readyz does not depend on the broker.
+      operationId: status
+      responses:
+        "200":
+          description: The fleet service's status.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [broker, devices]
+                properties:
+                  broker: {type: string, enum: [connected, unreachable]}
+                  devices:
+                    type: object
+                    required: [online, offline, enrolled]
+                    properties:
+                      online: {type: integer}
+                      offline: {type: integer}
+                      enrolled: {type: integer}
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
   /api/v1/audit:
     get:
       summary: The audit log, newest first
@@ -627,6 +656,40 @@ paths:
           $ref: "#/components/responses/UnknownFleet"
         "503":
           $ref: "#/components/responses/Unavailable"
+  /api/v1/fleets/{name}/update:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: {$ref: "#/components/schemas/Name"}
+    post:
+      summary: Nudge every member of a fleet to reconcile now
+      description: >-
+        Needs fleets:write. fleetctl fleet update --now. As
+        /api/v1/devices/{did}/update, for every member of the fleet; a fleet
+        without members answers an empty list. Audit action fleet.update.
+      operationId: fleet.update
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Update"
+      responses:
+        "200":
+          description: What became of each member's nudge, in the order of the DIDs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Nudges"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownFleet"
   /api/v1/devices:
     get:
       summary: Devices, in the order of their DIDs
@@ -679,7 +742,7 @@ paths:
     parameters:
       - $ref: "#/components/parameters/DID"
     get:
-      summary: Show a device with its fleet, conditions and desired state
+      summary: Show a device with its fleet, conditions, desired state and last report
       description: Needs devices:read. fleetctl device show.
       operationId: device.show
       responses:
@@ -826,6 +889,40 @@ paths:
           $ref: "#/components/responses/UnknownDevice"
         "503":
           $ref: "#/components/responses/Unavailable"
+  /api/v1/devices/{did}/update:
+    parameters:
+      - $ref: "#/components/parameters/DID"
+    post:
+      summary: Nudge a device to reconcile now
+      description: >-
+        Needs devices:write. fleetctl device update --now. Sends the device a
+        nudge and answers as soon as it acknowledged or the nudge's
+        time-to-live ended, after wait_seconds at the latest. While the fleet
+        service is not connected to the broker the device is Expired at once.
+        Changes neither the desired state nor the stored report. Audit action
+        device.update; a refusal sends no nudge and is not audited.
+      operationId: device.update
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Update"
+      responses:
+        "200":
+          description: What became of the nudge.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Nudges"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownDevice"
   /api/v1/enrollment-tokens:
     post:
       summary: Make enrollment tokens, each answered with its plaintext once
@@ -1413,7 +1510,47 @@ components:
       pattern: "^[0-9a-f]{32}$"
     DeviceState:
       type: string
-      enum: [Enrolled]
+      description: >-
+        Worked out when the device is read: Enrolled until its first report,
+        Online while its last report arrived less than 180 s ago, else
+        Offline.
+      enum: [Enrolled, Online, Offline]
+    Nudges:
+      type: object
+      required: [nudges]
+      properties:
+        nudges:
+          type: array
+          description: One entry per device nudged, in the order of the DIDs.
+          items:
+            type: object
+            required: [did, state]
+            properties:
+              did: {$ref: "#/components/schemas/DID"}
+              state:
+                type: string
+                description: >-
+                  Acknowledged: the device's response arrived within the
+                  time-to-live. Expired: the time-to-live ended without one,
+                  or the fleet service is not connected to the broker. Sent:
+                  wait_seconds ended first.
+                enum: [Acknowledged, Sent, Expired]
+    Update:
+      type: object
+      additionalProperties: false
+      properties:
+        ttl_seconds:
+          type: integer
+          minimum: 1
+          maximum: 86400
+          default: 300
+          description: How long each nudge lives. Written as an integer; 300.0 and 3e2 are refused.
+        wait_seconds:
+          type: integer
+          minimum: 1
+          maximum: 300
+          default: 10
+          description: How long the answer waits at most for the devices.
     Fleet:
       type: object
       required: [name, device_type, selector, release, update_mode, config_values, change, created_at]
@@ -1431,7 +1568,7 @@ components:
         created_at: {type: string, format: date-time}
     Device:
       type: object
-      required: [did, device_type, labels, state, fleet, override, conditions, desired, change, created_at]
+      required: [did, device_type, labels, state, fleet, override, conditions, desired, actual, last_seen, change, created_at]
       properties:
         did: {$ref: "#/components/schemas/DID"}
         device_type: {$ref: "#/components/schemas/Name"}
@@ -1472,6 +1609,20 @@ components:
               items:
                 $ref: "#/components/schemas/Release/properties/apps/items"
             change: {type: integer, format: int64, description: The number of the change this desired state was worked out by}
+        actual:
+          description: >-
+            The device's last inventory as it sent it, keys the fleet service
+            does not know included, or null before its first report
+            (docs/device.md).
+          oneOf:
+            - type: object
+              additionalProperties: true
+            - type: "null"
+        last_seen:
+          description: When the last inventory arrived, or null.
+          oneOf:
+            - {type: string, format: date-time}
+            - type: "null"
         change: {type: integer, format: int64, description: The number of the device's last change}
         created_at: {type: string, format: date-time}
     EnrollmentState:

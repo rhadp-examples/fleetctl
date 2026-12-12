@@ -132,6 +132,7 @@ link.
 
 ```sh
 host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>] [--device-type-file <path>]
+           [--bootc <program>] [--systemctl <program>]
 ```
 
 The host agent answers these requests, the resources 1 to 5 of its entity,
@@ -139,7 +140,7 @@ and nothing else. Answers carry JSON.
 
 | Resource | Operation | Answer |
 |---|---|---|
-| 1 | read status | `{"did":"<machine id>","architecture":"aarch64","device_type":"demo-a"}` (or `x86_64`; `device_type` is `null` without a device-type file) |
+| 1 | read status | `{"did":"<machine id>","architecture":"aarch64","device_type":"demo-a","os":{...},"qm":"Running"}` (or `x86_64`; `device_type` is `null` without a device-type file; `os` and `qm` are described below) |
 | 2 | stage | status `UNIMPLEMENTED`, message `not-implemented` |
 | 3 | activate | status `UNIMPLEMENTED`, message `not-implemented` |
 | 4 | roll back | status `UNIMPLEMENTED`, message `not-implemented` |
@@ -168,39 +169,77 @@ Read signals asks the device-state service (`--device-state-socket`, else
 within 2 s, the answer is the status `UNAVAILABLE` with the message
 `device-state-unavailable`, and the other operations keep working.
 
+For every read status the host agent runs two programs of the host, side by
+side, with these arguments and no others, and gives each 3 s:
+
+| Program | Flag (default) | Answer |
+|---|---|---|
+| `bootc status --json` | `--bootc` (`bootc`) | `os` |
+| `systemctl is-active qm.service` | `--systemctl` (`systemctl`) | `qm` |
+
+`os` holds the image of each of the host's three slots, as bootc's
+`status.booted`, `status.staged` and `status.rollback` name them: the
+image's reference (`image.image.image`), its digest (`image.imageDigest`)
+and its version (`image.version`, null for an image without one). A slot
+that is null or left out is null:
+
+```json
+{"booted": {"image": "quay.io/ns/demo-a-os:2", "digest": "sha256:22…", "version": "2.0"},
+ "staged": null,
+ "rollback": {"image": "quay.io/ns/demo-a-os:1", "digest": "sha256:11…", "version": null}}
+```
+
+When `bootc` cannot be started, exits non-zero, does not end within 3 s (it
+is killed) or prints anything that is not its status, `os` is
+`{"state":"Unknown","reason":"bootc-unavailable"}` and everything else of
+the status is answered as usual. The host agent logs the event
+`bootc-unavailable` (level `warn`, with `bootc` and a `reason`:
+`not-started`, `failed`, `no-answer`, `not-read` or `no-status`) when that
+begins and `bootc-available` when it ends, not with every status.
+
+`qm` is `Running` when `systemctl` prints `active`, and `Stopped` for
+anything else, a `systemctl` that cannot be run included.
+
 At its end the host agent removes the socket file.
 
 ## The QM agent
 
 ```sh
-qm-agent [--socket <path>] [--answer-limit-seconds <n>] [--ask-again-seconds <n>]
+qm-agent [--socket <path>] [--answer-limit-seconds <n>] [--ask-again-seconds <n>] [--poll-interval-seconds <n>]
          [--seed-dir <path>] [--state-dir <path>]
          [--outcome-interval-seconds <n>] [--rejected-interval-seconds <n>] [--retry-cap-seconds <n>]
+         [--inventory-interval-seconds <n>] [--reconcile-interval-seconds <n>]
 ```
 
 The QM agent reads the host agent's status and signals, enrolls the device
 with the seed it was given, and from the approval on holds the device's one
-connection to the cloud, to the MQTT broker. It listens on nothing, and opens
-no network connection but to the seed's endpoint and to the broker.
+connection to the cloud, to the MQTT broker. Over that connection it sends
+the device's inventory and asks for the device's desired state. It listens
+on nothing, and opens no network connection but to the seed's endpoint and
+to the broker.
 
 ### The link to the host agent
 
-At start it asks the host agent for its status and its signals and logs both:
+It asks the host agent for its status and its signals every 2 s, for as long
+as it runs, keeps the last answers for the inventory, and logs an answer
+when it differs from the one it logged last:
 
 ```json
-{"architecture":"aarch64","device_type":"demo-a","did":"0123456789abcdef0123456789abcdef","event":"host-status","level":"info"}
+{"architecture":"aarch64","device_type":"demo-a","did":"0123456789abcdef0123456789abcdef","event":"host-status","level":"info","os":{"booted":{...},"staged":null,"rollback":null},"qm":"Running"}
 {"event":"signals","level":"info","signals":{"accessory":"connected","safe-to-update":"true"}}
 ```
 
 When the host agent does not answer within 5 s, or the socket cannot be
 connected in that time, it logs the event `host-agent-unreachable` with
-level `warn`, keeps running, and asks again every 10 s until both answers
-are logged. A read signals answered `UNAVAILABLE` is logged as
-`signals-unavailable` and asked again the same way.
+level `warn`, keeps running, holds nothing of the host for known, and asks
+again over a new connection after 10 s. A read signals answered
+`UNAVAILABLE` is logged as `signals-unavailable` (once, until the signals
+are told again); the status is kept all the same.
 
-The two waits are options, whole seconds of at least 1:
-`--answer-limit-seconds` (default 5) and `--ask-again-seconds` (default 10).
-The agent's own tests shorten them; a device keeps the defaults.
+The three waits are options, whole seconds of at least 1:
+`--answer-limit-seconds` (default 5), `--ask-again-seconds` (default 10) and
+`--poll-interval-seconds` (default 2). The agent's own tests shorten them; a
+device keeps the defaults.
 
 ### Enrolling
 
@@ -240,6 +279,7 @@ mode 0700), each file with mode 0600:
 | `broker` | the broker's address as the fleet service gave it, `tls://host:port` |
 | `token.sha256` | the SHA-256 of the token the request was sent with, 64 hexadecimal characters; written when the fleet service has taken the request |
 | `refused.sha256` | the SHA-256 of the token the fleet service refused, 64 hexadecimal characters |
+| `desired.json` | the desired state the device last took in, as the fleet service answered it ([below](#the-desired-state)) |
 
 What the state directory holds counts for one token. Until the fleet service
 has answered the request, the agent sends the stored request again
@@ -262,9 +302,9 @@ a uProtocol MQTT 5 transport (`up-transport-mqtt5`, off-vehicle mode) whose
 authority and MQTT client id are the DID, with `device.crt` and `device.key`,
 trusting the certificates of the stored `ca.crt` and no others. The
 connection is up within 30 s of the operator's approval and within 10 s of a
-start with a stored certificate. Nothing is sent over it in this version; a
-device may publish on `<did>/fleet` and subscribe to `fleet/<did>`
-([broker.md](broker.md)).
+start with a stored certificate. A device may publish on `<did>/fleet` and
+subscribe to `fleet/<did>` ([broker.md](broker.md)): what it sends and takes
+there is the inventory and the desired state, below.
 
 | Event | Level | When | Fields |
 |---|---|---|---|
@@ -283,6 +323,94 @@ Two things differ from what one might expect
 every refusal of the broker is `broker-refused`, since the MQTT client does
 not tell the reason; and a loss the transport repairs by itself within
 250 ms is not logged.
+
+### The inventory
+
+The inventory is what the device tells the fleet service of itself: one JSON
+object, sent as a uProtocol notification from the device's resource
+`//<did>/2/1/8001` to the fleet service's `//fleet/1/1/0`. The fleet service
+keeps the last one whole and shows it as the device's `actual`
+([api.md](api.md#devices)).
+
+```json
+{"did": "0123456789abcdef0123456789abcdef",
+ "sent_at": "2026-12-11T09:40:00.123456Z",
+ "desired_change": 7,
+ "update_mode": "automatic",
+ "os": {"booted": {"image": "quay.io/ns/demo-a-os:2", "digest": "sha256:22…", "version": "2.0"}, "staged": null, "rollback": null},
+ "qm": "Running",
+ "signals": {"state": "Known", "values": {"safe-to-update": "true"}},
+ "apps": [],
+ "changes": [],
+ "features": []}
+```
+
+| Key | Content |
+|---|---|
+| `did` | the device's DID |
+| `sent_at` | when it was sent, RFC 3339 in UTC |
+| `desired_change`, `update_mode` | the change number and the update mode of the desired state the device last took in; `0` and `automatic` before the first |
+| `os` | the host agent's `os`, as it answered it |
+| `qm` | `Running`, `Stopped`, or `Unknown` |
+| `signals` | `{"state":"Known","values":{...}}` with every signal the device-state service holds, by name, or `{"state":"Unknown","reason":"device-state-unavailable"}` |
+| `changes` | empty, or the one entry `{"kind":"desired-state","state":"Failed","reason":"invalid-desired-state"}` while the fleet service's last answer was no desired state the device could take in |
+| `apps`, `features` | empty lists in this version |
+
+While the host agent is silent, `os` and `signals` are
+`{"state":"Unknown","reason":"host-agent-unreachable"}` and `qm` is
+`Unknown`: nothing of the host is told as known from an earlier answer. The
+agent names signals as it holds them and knows none from another.
+
+It is sent when a connection to the broker begins, within 5 s of a change of
+its content (anything but `sent_at`), and every
+`--inventory-interval-seconds` (default 60) when nothing changed. Without a
+connection nothing is sent or kept for later; the next connection begins
+with an inventory.
+
+| Event | Level | When | Fields |
+|---|---|---|---|
+| `inventory-sent` | info | the broker took an inventory | `did`, `why` (`connected`, `changed` or `interval`) |
+| `inventory-not-sent` | warn | an inventory could not be sent over a connection that is up; it is sent again after 5 s, or with the next change | `did`, `reason` |
+
+### The desired state
+
+The agent asks the fleet service for the device's desired state
+([desired-state.md](desired-state.md#delivering-it-to-the-device)) when a
+connection to the broker begins, when the fleet service nudges it, and when
+it has not asked for `--reconcile-interval-seconds` (default 900). The
+request goes from `//<did>/2/1/0` to the fleet service's method
+`//fleet/1/1/1`, and the answer has 5 s.
+
+An answer is taken in whole or not at all. One that is the desired state's
+whole shape, with no key missing, none unknown and every value of its type,
+is kept in memory and, as it was answered, in `desired.json` of the state
+directory (mode 0600), and the next inventory names its `change` and its
+`update_mode`. Any other answer changes nothing the device holds: the event
+`invalid-desired-state` is logged, and the inventory's `changes` say so
+until a later answer is taken in. An agent that starts reads `desired.json`
+and names that desired state until the fleet service answers.
+
+Nothing of a desired state is applied in this version: the agent stages no
+OS image and starts no app.
+
+A nudge is a request to the device's method `//<did>/2/1/1`. The agent
+responds at once, before it asks for anything: the response is what tells
+the fleet service that the device heard it. A nudge that arrives while the
+agent waits for an answer is responded to, and the agent asks once more
+after that answer. The broker lets a device subscribe to `fleet/<did>` only,
+so the agent listens there for everything and tells the responses to its own
+requests from the nudges itself
+([ADR 14](adr/14-report-and-reconcile-over-the-devices-one-topic-pair.md)).
+
+| Event | Level | When | Fields |
+|---|---|---|---|
+| `nudged` | info | a nudge arrived | `did` |
+| `desired-state-taken` | info | an answer was taken in | `did`, `why` (`connected`, `nudge` or `interval`), `change`, `update_mode` |
+| `invalid-desired-state` | warn | an answer was no desired state | `did`, `why`, `reason` |
+| `desired-state-unavailable` | warn | the request could not be sent, was answered with a status that is not OK (`status-<name>`, as `status-INTERNAL`), or was not answered within 5 s (`no-answer`), and the next nudge, connection or interval is the next try; or the agent could not listen on a new connection, which it tries again after 5 s | `did`, `why`, `reason` |
+| `desired-state-not-kept` | warn | `desired.json` could not be written; the desired state is held in memory all the same | `did`, `reason` |
+| `nudge-not-acknowledged` | warn | the response to a nudge could not be sent | `did`, `reason` |
+| `message-dropped` | warn | the fleet service sent something that is neither a nudge nor an answer the agent waits for | `did`, `reason` (`unexpected-message`), `source`, `sink` |
 
 ## Running the three programs by hand
 

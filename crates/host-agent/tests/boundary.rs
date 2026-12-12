@@ -4,9 +4,13 @@
 use std::os::unix::net::UnixListener;
 use std::time::{Duration, Instant};
 
-use hostlink::{Link, Operation, Signals};
+use hostlink::{Image, Link, Operation, Os, Qm, Signals};
 use serde_json::json;
-use testkit::{event, network_sockets, run, wait_started, Device, Program, DID, SIGTERM};
+use testkit::{
+    bootc_slot, bootc_status, event, network_sockets, printing, run, wait_started, Device, Program,
+    BOOTED_DIGEST, BOOTED_IMAGE, BOOTED_VERSION, DID, ROLLBACK_DIGEST, ROLLBACK_IMAGE,
+    ROLLBACK_VERSION, SIGTERM,
+};
 use up_rust::communication::ServiceInvocationError;
 
 const HOST_AGENT: &str = env!("CARGO_BIN_EXE_host-agent");
@@ -56,6 +60,177 @@ async fn answers_read_status_with_the_did_the_architecture_and_the_device_type()
         assert_eq!(logged["did"], DID);
         assert_eq!(logged["device_type"], json!(device_type));
     }
+}
+
+fn image(image: &str, digest: &str, version: &str) -> Option<Image> {
+    Some(Image {
+        image: image.into(),
+        digest: digest.into(),
+        version: Some(version.into()),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_read_status_with_the_os_images_bootc_names_and_whether_qm_is_active() {
+    // A new device's bootc names a booted image and one to roll back to, and
+    // its systemctl calls QM active.
+    let host = Device::new();
+    let _agent = host.host_agent();
+    let link = link(&host).await;
+    let status = link.read_status().await.expect("a status");
+    assert_eq!(
+        status.os,
+        Os::Images {
+            booted: image(BOOTED_IMAGE, BOOTED_DIGEST, BOOTED_VERSION),
+            staged: None,
+            rollback: image(ROLLBACK_IMAGE, ROLLBACK_DIGEST, ROLLBACK_VERSION),
+        }
+    );
+    assert_eq!(status.qm, Qm::Running);
+    assert_eq!(status.did, DID);
+
+    // Both programs are asked for every status: what they say next is what
+    // the next status holds. systemctl exits 3 for a unit that is not
+    // active.
+    let staged_digest = format!("sha256:{}", "3".repeat(64));
+    let booted = bootc_slot(BOOTED_IMAGE, BOOTED_DIGEST, BOOTED_VERSION);
+    let staged = bootc_slot("quay.io/ns/os:3", &staged_digest, "3.0");
+    host.set_bootc(&printing(
+        &bootc_status(&booted, &staged, &json!(null)).to_string(),
+    ));
+    for (said, code) in [("inactive", 3), ("failed", 3), ("activating", 3), ("", 4)] {
+        host.set_systemctl(&format!("#!/bin/sh\necho '{said}'\nexit {code}\n"));
+        let status = link.read_status().await.expect("a status");
+        assert_eq!(status.qm, Qm::Stopped, "systemctl says {said:?}");
+        assert_eq!(
+            status.os,
+            Os::Images {
+                booted: image(BOOTED_IMAGE, BOOTED_DIGEST, BOOTED_VERSION),
+                staged: image("quay.io/ns/os:3", &staged_digest, "3.0"),
+                rollback: None,
+            },
+            "systemctl says {said:?}"
+        );
+    }
+
+    // On the link the status is the object the QM agent reads: three slots,
+    // each null or an image, and QM's state as a word.
+    host.set_systemctl(&printing("active"));
+    let answer = link
+        .request(Operation::ReadStatus.resource_id(), None, 5_000)
+        .await
+        .expect("an answer")
+        .expect("a payload");
+    let read: serde_json::Value = serde_json::from_slice(&answer.payload()).expect("JSON");
+    assert_eq!(
+        read["os"],
+        json!({
+            "booted": {"image": BOOTED_IMAGE, "digest": BOOTED_DIGEST, "version": BOOTED_VERSION},
+            "staged": {"image": "quay.io/ns/os:3", "digest": staged_digest, "version": "3.0"},
+            "rollback": null,
+        })
+    );
+    assert_eq!(read["qm"], "Running");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_read_status_with_an_unknown_os_while_bootc_does_not_tell_its_status() {
+    let no_status = json!({"apiVersion": "org.containers.bootc/v1", "kind": "BootcHost"});
+    let no_digest = json!({"status": {"booted": {"image": {"image": {"image": "quay.io/ns/os"}}}}});
+    let cases = [
+        ("no file", None),
+        (
+            "a script that exits 1",
+            Some("#!/bin/sh\nexit 1\n".to_string()),
+        ),
+        ("a script that prints x", Some(printing("x"))),
+        (
+            "a script that prints its status and exits 1",
+            Some(format!(
+                "#!/bin/sh\necho '{}'\nexit 1\n",
+                bootc_status(&json!(null), &json!(null), &json!(null))
+            )),
+        ),
+        (
+            "JSON without a status",
+            Some(printing(&no_status.to_string())),
+        ),
+        (
+            "an image without its digest",
+            Some(printing(&no_digest.to_string())),
+        ),
+    ];
+    for (case, script) in cases {
+        let host = Device::new();
+        host.set_device_type("demo-a");
+        match script {
+            Some(script) => host.set_bootc(&script),
+            None => std::fs::remove_file(host.bootc()).expect("no bootc"),
+        }
+        let agent = host.host_agent();
+        let link = link(&host).await;
+        for _ in 0..3 {
+            let status = link.read_status().await.expect("a status");
+            assert_eq!(status.os, Os::unknown("bootc-unavailable"), "{case}");
+            assert_eq!(status.did, DID, "{case}");
+            assert_eq!(status.architecture, architecture(), "{case}");
+            assert_eq!(status.device_type.as_deref(), Some("demo-a"), "{case}");
+            assert_eq!(status.qm, Qm::Running, "{case}");
+        }
+        let said = |event: &str| {
+            agent
+                .stderr()
+                .iter()
+                .filter(|line| {
+                    serde_json::from_str::<serde_json::Value>(&line.text)
+                        .is_ok_and(|line| line["event"] == event)
+                })
+                .count()
+        };
+        // Said when it begins, not with every status.
+        assert_eq!(said("bootc-unavailable"), 1, "{case}: {:?}", agent.stderr());
+
+        // And said again only after bootc told its status in between.
+        let booted = bootc_slot(BOOTED_IMAGE, BOOTED_DIGEST, BOOTED_VERSION);
+        host.set_bootc(&printing(
+            &bootc_status(&booted, &json!(null), &json!(null)).to_string(),
+        ));
+        let status = link.read_status().await.expect("a status");
+        assert_eq!(
+            status.os,
+            Os::Images {
+                booted: image(BOOTED_IMAGE, BOOTED_DIGEST, BOOTED_VERSION),
+                staged: None,
+                rollback: None,
+            },
+            "{case}"
+        );
+        host.set_bootc("#!/bin/sh\nexit 1\n");
+        let status = link.read_status().await.expect("a status");
+        assert_eq!(status.os, Os::unknown("bootc-unavailable"), "{case}");
+        assert_eq!(said("bootc-unavailable"), 2, "{case}: {:?}", agent.stderr());
+    }
+}
+
+/// A bootc that never answers must not keep the status from the QM agent,
+/// which waits 5 s for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_read_status_within_its_limit_while_bootc_and_systemctl_hang() {
+    let host = Device::new();
+    host.set_bootc("#!/bin/sh\nexec sleep 30\n");
+    host.set_systemctl("#!/bin/sh\nexec sleep 30\n");
+    let _agent = host.host_agent();
+    let link = link(&host).await;
+    let asked = Instant::now();
+    let status = link.read_status().await.expect("a status");
+    assert!(
+        asked.elapsed() < Duration::from_secs(4),
+        "answered after {:?}",
+        asked.elapsed()
+    );
+    assert_eq!(status.os, Os::unknown("bootc-unavailable"));
+    assert_eq!(status.qm, Qm::Stopped);
+    assert_eq!(status.did, DID);
 }
 
 #[tokio::test(flavor = "multi_thread")]

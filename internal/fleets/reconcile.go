@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/txsvc/fleetctl/internal/catalog"
 )
@@ -16,7 +17,9 @@ import (
 // fleet, the conditions and the desired state of every device it can affect,
 // with WorkOut, and stores them under its number. A change of a fleet or of a
 // device does so inside its own transaction, so its answer is already worked
-// in; a change of a device type's default release does so inside the
+// in, and once that transaction is committed the devices whose desired state
+// got another change number are told to whoever registered with
+// OnDesiredChange; a change of a device type's default release does so inside the
 // catalog's transaction of the change (defaultReleaseChanged); and NewStore
 // works in whatever a stop left out (catchUp). A test can hold the
 // working-out back (HoldWorkingOut).
@@ -46,7 +49,7 @@ func (s *Store) HoldWorkingOut() (release func(context.Context) error) {
 // workOutDevice works out the device did, inside tx, by the change numbered
 // change, and stores the result.
 func (s *Store) workOutDevice(ctx context.Context, tx *sql.Tx, change int64, did string) error {
-	devices, err := readDevices(ctx, tx, `WHERE did = ?`, did)
+	devices, err := readDevices(ctx, tx, s.now(), `WHERE did = ?`, did)
 	if err != nil {
 		return err
 	}
@@ -56,7 +59,7 @@ func (s *Store) workOutDevice(ctx context.Context, tx *sql.Tx, change int64, did
 // workOutDevices works out every device affected reports true for, inside tx,
 // by the change numbered change, and stores the results.
 func (s *Store) workOutDevices(ctx context.Context, tx *sql.Tx, change int64, affected func(Device) bool) error {
-	all, err := readDevices(ctx, tx, ``)
+	all, err := readDevices(ctx, tx, s.now(), ``)
 	if err != nil {
 		return err
 	}
@@ -75,9 +78,23 @@ func (s *Store) workOutAll(ctx context.Context, tx *sql.Tx, change int64, device
 		return err
 	}
 	for _, d := range devices {
-		if err := writeWorkedOut(ctx, tx, WorkOut(d, in, change)); err != nil {
+		if err := s.storeWorkedOut(ctx, tx, d, WorkOut(d, in, change)); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// storeWorkedOut stores worked, the device before as it was worked out, and
+// keeps for the time after tx whether its desired state got another change
+// number: a device that keeps its desired state through a change keeps the
+// number as well.
+func (s *Store) storeWorkedOut(ctx context.Context, tx *sql.Tx, before, worked Device) error {
+	if err := writeWorkedOut(ctx, tx, worked); err != nil {
+		return err
+	}
+	if worked.Desired.Change != before.Desired.Change {
+		s.noteWorked(tx, worked.DID)
 	}
 	return nil
 }
@@ -122,8 +139,8 @@ func (s *Store) defaultReleaseChanged(ctx context.Context, tx *sql.Tx, deviceTyp
 // other than stored is behind, and every one behind is worked out under one
 // new change number. When none is behind it takes no number.
 func (s *Store) catchUp(ctx context.Context) error {
-	return s.db.WithTx(ctx, func(tx *sql.Tx) error {
-		devices, err := readDevices(ctx, tx, ``)
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		devices, err := readDevices(ctx, tx, s.now(), ``)
 		if err != nil {
 			return err
 		}
@@ -152,7 +169,7 @@ func (s *Store) catchUp(ctx context.Context) error {
 			return err
 		}
 		for _, d := range behind {
-			if err := writeWorkedOut(ctx, tx, WorkOut(d, in, change)); err != nil {
+			if err := s.storeWorkedOut(ctx, tx, d, WorkOut(d, in, change)); err != nil {
 				return err
 			}
 		}
@@ -200,16 +217,18 @@ func writeWorkedOut(ctx context.Context, tx *sql.Tx, d Device) error {
 }
 
 // readDevices reads the devices the clause where (empty for all) with args
-// chooses, through tx, in the order of their DIDs.
-func readDevices(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]Device, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT `+deviceColumns+` FROM devices `+where+` ORDER BY did`, args...)
+// chooses, through tx, in the order of their DIDs, each in the state it is
+// in at now and without its last report: a desired state rests on nothing a
+// device reports, and working one out reads every device.
+func readDevices(ctx context.Context, tx *sql.Tx, now time.Time, where string, args ...any) ([]Device, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT `+deviceColumnsWithoutReport+` FROM devices `+where+` ORDER BY did`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reading devices: %w", err)
 	}
 	defer rows.Close()
 	var devices []Device
 	for rows.Next() {
-		d, err := scanDevice(rows)
+		d, err := scanDevice(rows, now)
 		if err != nil {
 			return nil, fmt.Errorf("reading devices: %w", err)
 		}

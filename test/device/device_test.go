@@ -23,6 +23,64 @@ const (
 	stopLimit = 5 * time.Second
 )
 
+// What a new device's stand-in for bootc names: the booted image and the one
+// to roll back to, each with its digest and its version, and no staged one.
+const (
+	bootedImage     = "quay.io/ns/os:2"
+	bootedDigest    = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	bootedVersion   = "2.0"
+	rollbackImage   = "quay.io/ns/os:1"
+	rollbackDigest  = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	rollbackVersion = "1.0"
+)
+
+// bootcSlot is what `bootc status --json` prints for a slot that holds an
+// image: the part of it the host agent reads, among what else bootc prints
+// there.
+func bootcSlot(image, digest, version string) map[string]any {
+	return map[string]any{
+		"image": map[string]any{
+			"image":        map[string]any{"image": image, "transport": "registry"},
+			"version":      version,
+			"timestamp":    "2026-01-01T00:00:00Z",
+			"imageDigest":  digest,
+			"architecture": "arm64",
+		},
+		"cachedUpdate": nil, "incompatible": false, "pinned": false,
+		"store": "ostreeContainer", "ostree": map[string]any{"checksum": "0f", "deploySerial": 0},
+	}
+}
+
+// bootcStatus is what `bootc status --json` prints for a host with these
+// three slots, each nil or a bootcSlot.
+func bootcStatus(booted, staged, rollback map[string]any) string {
+	slot := func(s map[string]any) any {
+		if s == nil {
+			return nil
+		}
+		return s
+	}
+	status, err := json.Marshal(map[string]any{
+		"apiVersion": "org.containers.bootc/v1", "kind": "BootcHost",
+		"metadata": map[string]any{"name": "host"},
+		"spec":     map[string]any{"image": nil, "bootOrder": "default"},
+		"status": map[string]any{
+			"staged": slot(staged), "booted": slot(booted), "rollback": slot(rollback),
+			"rollbackQueued": false, "type": "bootcHost",
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return string(status)
+}
+
+// printing is a shell script that prints text and exits 0: a stand-in for a
+// program whose answer a test chooses.
+func printing(text string) string {
+	return "#!/bin/sh\ncat <<'END_OF_ANSWER'\n" + text + "\nEND_OF_ANSWER\n"
+}
+
 // device is one test's device: a directory with what the device programs
 // read and write, as testkit's Device is for the Rust tests.
 type device struct {
@@ -35,11 +93,17 @@ type device struct {
 	// keeps its key and certificate.
 	SeedDir  string
 	StateDir string
+	// DeviceState and HostAgent are the device's host side as it was last
+	// started, nil before.
+	DeviceState *process
+	HostAgent   *process
 }
 
-// newDevice makes a device with a DID of its own and the device-type file of
-// an image of deviceType. It has no seed and runs no program yet; its
-// directory is removed when the test ends.
+// newDevice makes a device with a DID of its own, the device-type file of
+// an image of deviceType, a stand-in for bootc whose status names
+// bootedImage as booted, rollbackImage as the rollback and no staged image,
+// and a stand-in for systemctl that calls QM active. It has no seed and runs
+// no program yet; its directory is removed when the test ends.
 func newDevice(t *testing.T) *device {
 	t.Helper()
 	build(t)
@@ -58,7 +122,45 @@ func newDevice(t *testing.T) *device {
 	}
 	d.write(t, d.path("machine-id"), d.DID+"\n", 0o444)
 	d.write(t, d.path("device-type"), deviceType+"\n", 0o644)
+	d.SetBootc(t, printing(bootcStatus(
+		bootcSlot(bootedImage, bootedDigest, bootedVersion), nil,
+		bootcSlot(rollbackImage, rollbackDigest, rollbackVersion))))
+	d.SetSystemctl(t, printing("active"))
 	return d
+}
+
+// SetBootc makes script the device's stand-in for bootc: what the host agent
+// runs with `status --json`.
+func (d *device) SetBootc(t *testing.T, script string) {
+	t.Helper()
+	d.script(t, d.path("bootc"), script)
+}
+
+// SetSystemctl makes script the device's stand-in for systemctl: what the
+// host agent runs with `is-active qm.service`.
+func (d *device) SetSystemctl(t *testing.T, script string) {
+	t.Helper()
+	d.script(t, d.path("systemctl"), script)
+}
+
+// script writes a script that can be run and puts it at path in one step: a
+// host agent that runs it meanwhile runs the old one or the new one, never
+// half of either.
+func (d *device) script(t *testing.T, path, script string) {
+	t.Helper()
+	d.write(t, d.path(".script"), script, 0o755)
+	if err := os.Rename(d.path(".script"), path); err != nil {
+		t.Fatalf("put the script at %s: %v", path, err)
+	}
+}
+
+// Set sets signals of the device with `device-state set`, each a name=value.
+func (d *device) Set(t *testing.T, pairs ...string) {
+	t.Helper()
+	args := append(append([]string{"set"}, pairs...), "--socket", d.path("d.sock"))
+	if out, err := exec.Command(program("device-state"), args...).CombinedOutput(); err != nil {
+		t.Fatalf("device-state set %s: %v: %s", strings.Join(pairs, " "), err, out)
+	}
 }
 
 func (d *device) path(name string) string { return filepath.Join(d.Dir, name) }
@@ -117,15 +219,33 @@ func (d *device) HasState(name string) bool {
 // They stop when the test ends, unless the test stopped them before.
 func (d *device) StartHost(t *testing.T) (state, host *process) {
 	t.Helper()
-	state = start(t, "device-state", "serve", "--socket", d.path("d.sock"))
-	state.Wait(t, startLimit, "started", nil)
-	host = start(t, "host-agent",
+	return d.StartDeviceState(t), d.StartHostAgent(t)
+}
+
+// StartDeviceState starts the device-state service on the device's socket
+// for it and waits until it has logged its start. It stops when the test
+// ends, unless the test stopped it before.
+func (d *device) StartDeviceState(t *testing.T) *process {
+	t.Helper()
+	d.DeviceState = start(t, "device-state", "serve", "--socket", d.path("d.sock"))
+	d.DeviceState.Wait(t, startLimit, "started", nil)
+	return d.DeviceState
+}
+
+// StartHostAgent starts the host agent on the device's paths, with the
+// device's stand-ins for bootc and systemctl, and waits until it has logged
+// its start. It stops when the test ends, unless the test stopped it before.
+func (d *device) StartHostAgent(t *testing.T) *process {
+	t.Helper()
+	d.HostAgent = start(t, "host-agent",
 		"--socket", d.path("l.sock"),
 		"--device-state-socket", d.path("d.sock"),
 		"--machine-id-file", d.path("machine-id"),
-		"--device-type-file", d.path("device-type"))
-	host.Wait(t, startLimit, "started", nil)
-	return state, host
+		"--device-type-file", d.path("device-type"),
+		"--bootc", d.path("bootc"),
+		"--systemctl", d.path("systemctl"))
+	d.HostAgent.Wait(t, startLimit, "started", nil)
+	return d.HostAgent
 }
 
 // StartQM starts the QM agent on the device's socket, seed and state

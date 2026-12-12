@@ -2,8 +2,16 @@
 //!
 //! ```text
 //! host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>]
-//!            [--device-type-file <path>]
+//!            [--device-type-file <path>] [--bootc <program>] [--systemctl <program>]
 //! ```
+//!
+//! With every status it tells the OS images of the host, the booted, the
+//! staged and the rollback one, as `bootc status --json` names them, and
+//! whether QM runs, which is whether `systemctl is-active qm.service` prints
+//! `active`. `--bootc` and `--systemctl` name the two programs (default
+//! `bootc` and `systemctl`, found on `PATH`). While `bootc` cannot tell its
+//! status the OS images are unknown, with the reason `bootc-unavailable`:
+//! see [`os`].
 //!
 //! It tells the QM agent the device type of the booted image, the one line of
 //! the file `--device-type-file` names (default `/usr/lib/fleet/device-type`);
@@ -16,6 +24,7 @@
 //! for anything else is refused. Exit code 2 is a mistake in how it was
 //! called, 1 a failure, 0 the end on SIGTERM or SIGINT.
 
+mod os;
 mod requests;
 
 use std::path::{Path, PathBuf};
@@ -36,8 +45,15 @@ const MACHINE_ID_FILE: &str = "/etc/machine-id";
 /// another: the image holds it.
 const DEVICE_TYPE_FILE: &str = "/usr/lib/fleet/device-type";
 
+/// The program that tells the OS images unless `--bootc` names another.
+const BOOTC: &str = "bootc";
+
+/// The program that tells whether QM runs unless `--systemctl` names another.
+const SYSTEMCTL: &str = "systemctl";
+
 const USAGE: &str = "usage: host-agent [--socket <path>] [--device-state-socket <path>] \
-[--machine-id-file <path>] [--device-type-file <path>]";
+[--machine-id-file <path>] [--device-type-file <path>] [--bootc <program>] \
+[--systemctl <program>]";
 
 /// What the command line names.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -46,6 +62,8 @@ struct Call {
     device_state_socket: Option<String>,
     machine_id_file: Option<String>,
     device_type_file: Option<String>,
+    bootc: Option<String>,
+    systemctl: Option<String>,
 }
 
 /// Reads the command line, without the program's name.
@@ -58,9 +76,11 @@ fn parse_args(args: &[String]) -> Result<Call, String> {
             "--device-state-socket" => &mut call.device_state_socket,
             "--machine-id-file" => &mut call.machine_id_file,
             "--device-type-file" => &mut call.device_type_file,
+            "--bootc" => &mut call.bootc,
+            "--systemctl" => &mut call.systemctl,
             other => return Err(format!("unexpected argument {other:?}")),
         };
-        *slot = Some(args.next().ok_or(format!("{arg} needs a path"))?.clone());
+        *slot = Some(args.next().ok_or(format!("{arg} needs a value"))?.clone());
     }
     Ok(call)
 }
@@ -145,6 +165,10 @@ async fn main() -> ExitCode {
         did,
         device_type,
         device_state,
+        host: os::Host::new(
+            PathBuf::from(call.bootc.as_deref().unwrap_or(BOOTC)),
+            PathBuf::from(call.systemctl.as_deref().unwrap_or(SYSTEMCTL)),
+        ),
     };
     match serve(&socket, device).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -234,13 +258,24 @@ mod tests {
             "/d",
             "--device-type-file",
             "/t",
+            "--bootc",
+            "/b",
+            "--systemctl",
+            "/c",
         ]))
-        .expect("four paths");
+        .expect("four paths and two programs");
+        assert_eq!(call.bootc.as_deref(), Some("/b"));
+        assert_eq!(call.systemctl.as_deref(), Some("/c"));
         assert_eq!(call.device_type_file.as_deref(), Some("/t"));
         assert_eq!(call.socket.as_deref(), Some("/s"));
         assert_eq!(call.device_state_socket.as_deref(), Some("/d"));
         assert_eq!(call.machine_id_file.as_deref(), Some("/m"));
-        for bad in [&["--socket"][..], &["serve"], &["--verbose", "x"]] {
+        for bad in [
+            &["--socket"][..],
+            &["serve"],
+            &["--verbose", "x"],
+            &["--bootc"],
+        ] {
             assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
         }
     }

@@ -90,11 +90,13 @@ type Store struct {
 	db  *apikit.DB
 	now func() time.Time
 
-	// mu guards sources, the references asked before a delete, by kind, and
-	// defaultHooks, what is told of a changed default release.
+	// mu guards sources, the references asked before a delete, by kind,
+	// defaultHooks, what is told of a changed default release, and
+	// doneHooks, what is told how the transaction of such a change ended.
 	mu           sync.RWMutex
 	sources      map[Kind][]ReferenceSource
 	defaultHooks []DefaultReleaseHook
+	doneHooks    []DefaultReleaseDoneHook
 }
 
 // NewStore returns the catalog in db, creating its tables when they do not
@@ -223,9 +225,12 @@ func (s *Store) ListDeviceTypes(ctx context.Context, after string, limit int) ([
 // *TypeMismatchError; each leaves the device type as it is. Every hook
 // registered with OnDefaultReleaseChange is called in the transaction of the
 // change, after it is written; the error of one undoes the change and is
-// returned.
+// returned. Every hook registered with OnDefaultReleaseDone is told how that
+// transaction ended.
 func (s *Store) SetDefaultRelease(ctx context.Context, name string, release *string) (DeviceType, error) {
 	var dt DeviceType
+	// told is the transaction the hooks of the change were called in.
+	var told *sql.Tx
 	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
 		if err := DeviceTypeExists(ctx, tx, name); err != nil {
 			return err
@@ -242,6 +247,7 @@ func (s *Store) SetDefaultRelease(ctx context.Context, name string, release *str
 		if _, err := tx.ExecContext(ctx, `UPDATE device_types SET default_release = ? WHERE name = ?`, value, name); err != nil {
 			return fmt.Errorf("setting the default release of device type %q: %w", name, err)
 		}
+		told = tx
 		if err := s.defaultReleaseChanged(ctx, tx, name); err != nil {
 			return err
 		}
@@ -253,6 +259,9 @@ func (s *Store) SetDefaultRelease(ctx context.Context, name string, release *str
 		}
 		return nil
 	})
+	if told != nil {
+		s.defaultReleaseDone(told, err == nil)
+	}
 	if err != nil {
 		return DeviceType{}, err
 	}
