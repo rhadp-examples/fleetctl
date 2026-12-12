@@ -35,6 +35,22 @@ host left, and the reason `rollback-failed` of a `Failed` update.
 `reason` and `failed_checks`. A host whose OS cannot be read shows as
 `Failed` with the host's reason.
 
+**A desired state without an OS image, or with the booted digest.** The
+package says it asks for nothing. While the host still has an image queued
+for the next boot, the QM agent asks the host agent to drop it, with a
+sixth operation of the host link, where the package's PRD says the host
+agent takes five and no sixth; on a host without a rollback image, where
+bootc cannot drop a staged image, the request is refused and the image
+stays staged.
+
+**A boot nobody asked for.** The package checks an image after the reboot an
+activate request asked for. The host agent also checks one the host booted
+without such a request, when it had queued that image itself.
+
+**A wait and a device that is away.** The package counts an `Offline` device
+as resting. One whose last report names its OS update `Activating` does not
+rest: it is away for the reboot.
+
 **The tests' places.** The wait's checks are in `cmd/fleetctl/fleets_test.go`
 and `internal/mcpserver/wait_test.go`; the booted-device check is
 `test/e2e/os_test.go`. The QM agent's checks of what it asks record the

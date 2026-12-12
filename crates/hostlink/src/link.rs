@@ -11,8 +11,8 @@ use up_rust::{UPayloadFormat, UStatus};
 use up_transport_zenoh::UPTransportZenoh;
 
 use crate::{
-    config, host_resource, qm, Operation, OsUpdate, PlatformApp, ReadStatus, Signals, Status,
-    QM_AUTHORITY,
+    config, host_resource, qm, Dropped, Operation, OsUpdate, PlatformApp, ReadStatus, Signals,
+    Status, QM_AUTHORITY,
 };
 
 /// How long the host agent has to answer a request, in milliseconds.
@@ -146,6 +146,22 @@ impl Link {
     /// `RpcError` of the code `ABORTED` with [`crate::BUSY`].
     pub async fn roll_back(&self) -> Result<OsUpdate, ServiceInvocationError> {
         self.ask(Operation::RollBack, None).await
+    }
+
+    /// Asks the host agent to drop what it has queued for the next boot, a
+    /// staged image or the rollback image, and returns the digest of what
+    /// was queued, if anything was.
+    ///
+    /// # Errors
+    ///
+    /// As [`Link::request`]: `FailedPrecondition` with
+    /// [`crate::NO_ROLLBACK_IMAGE`] on a host whose `bootc` can drop a
+    /// staged image only by way of a rollback image it does not have,
+    /// `Internal` with [`crate::DROP_FAILED`], `Unavailable` with
+    /// [`crate::BOOTC_UNAVAILABLE`], and an `RpcError` of the code `ABORTED`
+    /// with [`crate::BUSY`].
+    pub async fn drop_queued(&self) -> Result<Dropped, ServiceInvocationError> {
+        self.ask(Operation::Drop, None).await
     }
 
     /// Asks the host agent for every signal of the device.

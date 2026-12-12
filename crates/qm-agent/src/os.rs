@@ -12,6 +12,12 @@
 //! one request at most, and none for an image that is booted, being staged,
 //! or the one the host left again.
 //!
+//! A desired state that names no image, or the booted one, wants nothing
+//! queued for the next boot. While the host still has an image queued then,
+//! one it staged or the rollback image, for a desired state from before, the
+//! request of the round is drop: a reboot would else boot an image nobody
+//! asks for any more.
+//!
 //! Nothing reaches the host agent unchecked: a reference that is not pinned
 //! by digest ([`hostlink::pinned`]) is not sent, and is told as `Failed`,
 //! reason `not-pinned`. The host agent checks again, and it alone decides
@@ -122,6 +128,9 @@ pub struct Driver {
     refused: Option<Refused>,
     /// Whether a desired state was taken in since the last look.
     anew: bool,
+    /// Whether the host agent refused to drop what it has queued, until a
+    /// desired state is taken in again.
+    not_dropped: bool,
 }
 
 impl Default for Driver {
@@ -138,6 +147,7 @@ impl Driver {
             reports: watch::Sender::new(Report::default()),
             refused: None,
             anew: false,
+            not_dropped: false,
         }
     }
 
@@ -170,6 +180,11 @@ impl Driver {
     /// desired state is taken in; a refused activate request is reported so
     /// by this look alone, and sent again by the next one that finds the
     /// image still ready.
+    ///
+    /// For a desired state that names no image, or the booted one, the host
+    /// agent is asked to drop what it still has queued for the next boot. A
+    /// refused drop request is logged, and not sent again until a desired
+    /// state is taken in.
     pub async fn drive(
         &mut self,
         link: &Link,
@@ -249,8 +264,12 @@ impl Driver {
         desired: &DesiredState,
         anew: bool,
     ) -> Option<Update> {
+        if anew {
+            self.not_dropped = false;
+        }
         let Some(image) = desired.os_image.as_deref() else {
             self.refused = None;
+            self.drop_queued(link, status).await;
             return under_way(status);
         };
         let Some(digest) = pinned(image) else {
@@ -286,6 +305,7 @@ impl Driver {
             }
         };
         if booted == Some(digest) {
+            self.drop_queued(link, status).await;
             return shown();
         }
         if status.rolled_back_digest.as_deref() == Some(digest) {
@@ -339,6 +359,38 @@ impl Driver {
             Err(err) => self
                 .refuse(operation, digest, &err)
                 .or_else(|| Some(Update::of(UpdateState::Staging, digest))),
+        }
+    }
+
+    /// Asks the host agent to drop what it has queued for the next boot,
+    /// when its status names something: a staged image, or an image it
+    /// tells as ready to activate, which is the rollback image once that is
+    /// queued. Nothing is asked while the host agent stages or activates an
+    /// image, and nothing after a refusal, until a desired state is taken
+    /// in again; a request that was not answered is sent again with the
+    /// next look.
+    async fn drop_queued(&mut self, link: &Link, status: &Status) {
+        if self.not_dropped || under_way(status).is_some() {
+            return;
+        }
+        let staged = match &status.os {
+            Os::Images {
+                staged: Some(image),
+                ..
+            } => Some(image.digest.as_str()),
+            _ => None,
+        };
+        let ready = status
+            .os_update
+            .as_ref()
+            .filter(|update| update.state == OsUpdateState::ReadyToActivate)
+            .map(|update| update.digest.as_str());
+        let Some(digest) = staged.or(ready) else {
+            return;
+        };
+        hostlink::log("info", "os-drop", json!({"digest": digest}));
+        if let Err(err) = link.drop_queued().await {
+            self.not_dropped = refused("drop", digest, &err).is_some();
         }
     }
 

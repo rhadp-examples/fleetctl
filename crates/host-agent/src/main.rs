@@ -321,7 +321,7 @@ async fn serve(socket: &Path, device: Device) -> Result<(), String> {
         .map_err(listen)?;
 
     // One listener for every request to any resource of the host agent: the
-    // five operations are answered, and so is everything else, with a
+    // six operations are answered, and so is everything else, with a
     // refusal.
     let started = json!({
         "socket": socket,

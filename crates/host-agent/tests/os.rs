@@ -5,11 +5,13 @@
 //! host's `bootc`, `systemctl` and `skopeo` are stand-ins that record their
 //! calls, and a reboot is the call of `systemctl reboot`: the test then
 //! stops the host agent, changes the id of the host's boot and what
-//! `bootc status` names as booted, and starts it again.
+//! `bootc status` names as booted, and starts it again. A stand-in does not
+//! change what it prints by itself: after a call that changes the host's
+//! slots, the test says what `bootc status` names from then on.
 
 use std::time::{Duration, Instant};
 
-use hostlink::{Link, Operation, OsUpdate, OsUpdateState, PlatformApp, Status};
+use hostlink::{Dropped, Link, Operation, OsUpdate, OsUpdateState, PlatformApp, Status};
 use serde_json::{json, Value};
 use testkit::{
     bootc_slot, bootc_status, calls, demo_a_device, digest, pinned, wait_started, Device, Program,
@@ -561,6 +563,21 @@ fn about_to_boot(host: &Device, digest: &str) -> Value {
     })
 }
 
+/// What the state file holds once the host agent has queued the image of
+/// `digest` for the next boot, from the image a new device has booted, in
+/// the boot the device is in now, and was not asked to boot it.
+fn queued_for_the_next_boot(host: &Device, digest: &str) -> Value {
+    json!({
+        "pending": null,
+        "rolled_back": null,
+        "staged": {
+            "digest": digest,
+            "booted_digest": BOOTED_DIGEST,
+            "boot_id": host.boot_id(),
+        },
+    })
+}
+
 /// The slot of bootc's status that holds the image a test asked for.
 fn asked_slot(of: char) -> Value {
     bootc_slot(&pinned(of), &digest(of), "3.0")
@@ -698,10 +715,9 @@ async fn records_the_digest_it_is_about_to_boot_answers_and_then_asks_for_the_re
     let _agent = host.host_agent();
     let link = link(&host).await;
     staged(&link, 'b').await;
-    assert!(
-        !state_file(&host).exists(),
-        "a state file before activation"
-    );
+    // Before the activation the file names the image as queued, and not as
+    // one the host agent is about to boot.
+    assert_eq!(kept(&host), queued_for_the_next_boot(&host, &digest('b')));
 
     let answer = link
         .request(
@@ -790,11 +806,9 @@ async fn refuses_to_activate_a_digest_that_is_not_ready_and_neither_reboots_nor_
 
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(calls(&host, "systemctl reboot"), Vec::<String>::new());
-    assert!(!state_file(&host).exists(), "a state file was written");
-    assert!(
-        !host.host_state_dir().exists(),
-        "a state directory was made"
-    );
+    // The file names the image as queued, which the stage request wrote;
+    // no refusal made it one the host agent is about to boot.
+    assert_eq!(kept(&host), queued_for_the_next_boot(&host, &digest('b')));
     assert_eq!(
         refusals(&agent, "not-staged").len(),
         9,
@@ -1149,9 +1163,9 @@ async fn queues_the_rollback_image_when_asked_to_roll_back_and_boots_it_when_act
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(calls(&host, "bootc rollback"), ["bootc rollback"]);
     assert_eq!(calls(&host, "systemctl reboot"), Vec::<String>::new());
-    assert!(
-        !state_file(&host).exists(),
-        "a state file before activation"
+    assert_eq!(
+        kept(&host),
+        queued_for_the_next_boot(&host, ROLLBACK_DIGEST)
     );
 
     let activating = link.activate(ROLLBACK_DIGEST).await.expect("an answer");
@@ -1212,7 +1226,7 @@ async fn queues_the_rollback_image_no_second_time_when_asked_again_after_a_resta
     stop(agent);
 
     // bootc tells from now on that the rollback image is queued; the host
-    // agent that starts knows of no update.
+    // agent that starts tells it as ready, from its state file.
     let mut queued = bootc_status(
         &first_slot(),
         &Value::Null,
@@ -1223,7 +1237,10 @@ async fn queues_the_rollback_image_no_second_time_when_asked_again_after_a_resta
         .answer("bootc status", 0, &queued.to_string());
     let _agent = host.host_agent();
     let link = link(&host).await;
-    assert_eq!(read(&link, None).await["os_update"], Value::Null);
+    assert_eq!(
+        read(&link, None).await["os_update"],
+        json!({"state": "ReadyToActivate", "digest": ROLLBACK_DIGEST})
+    );
 
     // Asked again, it answers that the image is ready and runs no second
     // `bootc rollback`, which would queue the booted image again.
@@ -1359,7 +1376,8 @@ async fn reports_an_image_it_was_about_to_boot_as_ready_when_the_host_never_rebo
         json!({"state": "ReadyToActivate", "digest": digest('b')})
     );
     assert_eq!(first["rolled_back_digest"], Value::Null);
-    assert_eq!(kept(&host), json!({"pending": null, "rolled_back": null}));
+    // It is queued still, and no longer one the host agent asked to boot.
+    assert_eq!(kept(&host), queued_for_the_next_boot(&host, &digest('b')));
 
     // Nothing is run for it, not when the time of a check has passed
     // either, and an activate request boots it.
@@ -1388,4 +1406,296 @@ async fn reports_an_image_it_was_about_to_boot_as_ready_when_the_host_never_rebo
         json!({"state": "RolledBack", "digest": digest('b'), "reason": "boot-failed"})
     );
     assert_eq!(read["rolled_back_digest"], digest('b'));
+}
+
+/// The slot of bootc's status that holds the image a new device can roll
+/// back to.
+fn rollback_slot() -> Value {
+    bootc_slot(ROLLBACK_IMAGE, ROLLBACK_DIGEST, ROLLBACK_VERSION)
+}
+
+/// Makes the host's `bootc status` name the image a new device has booted,
+/// these two beside it, and whether the rollback image is queued.
+fn slots(host: &Device, staged: &Value, rollback: &Value, rollback_queued: bool) {
+    let mut status = bootc_status(&first_slot(), staged, rollback);
+    status["status"]["rollbackQueued"] = json!(rollback_queued);
+    host.host_stand_ins()
+        .answer("bootc status", 0, &status.to_string());
+}
+
+/// Asserts that the answer is the refusal `ABORTED` with the message
+/// `busy`.
+fn assert_busy<T: std::fmt::Debug>(answer: Result<T, ServiceInvocationError>, case: &str) {
+    match answer {
+        Err(ServiceInvocationError::RpcError(refusal)) => {
+            assert_eq!(refusal.get_code(), UCode::ABORTED, "{case}");
+            assert_eq!(refusal.get_message(), "busy", "{case}");
+        }
+        other => panic!("{case}: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drops_a_staged_image_with_two_rollbacks_and_tells_no_update_of_it() {
+    // A staged image beside the booted one and the one to roll back to.
+    let host = demo_a_device();
+    host.host_stand_ins()
+        .answer_after("bootc switch", Duration::from_millis(500), 0, "");
+    let agent = host.host_agent();
+    let link = link(&host).await;
+
+    // While the image is being staged nothing is dropped.
+    link.stage(&pinned('b')).await.expect("an answer");
+    assert_busy(link.drop_queued().await, "a drop while staging");
+    update_in(
+        &link,
+        OsUpdateState::ReadyToActivate,
+        Duration::from_secs(5),
+    )
+    .await;
+    slots(&host, &asked_slot('b'), &rollback_slot(), false);
+    assert_eq!(kept(&host), queued_for_the_next_boot(&host, &digest('b')));
+    assert_eq!(calls(&host, "bootc rollback"), Vec::<String>::new());
+
+    // The first `bootc rollback` discards the staged image and queues the
+    // rollback image, the second undoes that: the host boots what it runs.
+    let dropped = link.drop_queued().await.expect("an answer");
+    assert_eq!(
+        dropped,
+        Dropped {
+            digest: Some(digest('b'))
+        }
+    );
+    assert_eq!(
+        calls(&host, "bootc rollback"),
+        ["bootc rollback", "bootc rollback"]
+    );
+    slots(&host, &Value::Null, &rollback_slot(), false);
+    let read = read(&link, None).await;
+    assert_eq!(read["os_update"], Value::Null);
+    assert_eq!(read["rolled_back_digest"], Value::Null);
+    assert_eq!(kept(&host), json!({"pending": null, "rolled_back": null}));
+    assert!(
+        agent
+            .stderr()
+            .iter()
+            .any(|line| line.text.contains("\"dropped\"")),
+        "{:?}",
+        agent.stderr()
+    );
+
+    // The image is no longer one to activate, there is nothing more to
+    // drop, and nothing rebooted.
+    assert_precondition(link.activate(&digest('b')).await, "not-staged", "dropped");
+    assert_eq!(
+        link.drop_queued().await.expect("an answer"),
+        Dropped { digest: None }
+    );
+    assert_eq!(calls(&host, "bootc rollback").len(), 2);
+    assert_eq!(calls(&host, "systemctl reboot"), Vec::<String>::new());
+
+    // It can be staged again.
+    assert_eq!(
+        link.stage(&pinned('b')).await.expect("an answer"),
+        OsUpdate::new(OsUpdateState::Staging, &digest('b'))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undoes_a_queued_rollback_image_with_one_rollback() {
+    let host = demo_a_device();
+    let _agent = host.host_agent();
+    let link = link(&host).await;
+    link.roll_back().await.expect("an answer");
+    slots(&host, &Value::Null, &rollback_slot(), true);
+    assert_eq!(
+        kept(&host),
+        queued_for_the_next_boot(&host, ROLLBACK_DIGEST)
+    );
+
+    // A second `bootc rollback` undoes the first, and no third is run.
+    let dropped = link.drop_queued().await.expect("an answer");
+    assert_eq!(
+        dropped,
+        Dropped {
+            digest: Some(ROLLBACK_DIGEST.into())
+        }
+    );
+    assert_eq!(
+        calls(&host, "bootc rollback"),
+        ["bootc rollback", "bootc rollback"]
+    );
+    assert_eq!(read(&link, None).await["os_update"], Value::Null);
+    assert_eq!(kept(&host), json!({"pending": null, "rolled_back": null}));
+    assert_eq!(calls(&host, "systemctl reboot"), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_to_drop_a_staged_image_on_a_host_without_a_rollback_image_and_keeps_it_named() {
+    // A host that never updated: bootc has nothing to roll back to, and so
+    // no way to drop what is staged.
+    let host = demo_a_device();
+    slots(&host, &Value::Null, &Value::Null, false);
+    let agent = host.host_agent();
+    let link = link(&host).await;
+    staged(&link, 'b').await;
+    slots(&host, &asked_slot('b'), &Value::Null, false);
+
+    assert_precondition(link.drop_queued().await, "no-rollback-image", "no image");
+    assert_eq!(refusals(&agent, "no-rollback-image").len(), 1);
+    assert_eq!(calls(&host, "bootc rollback"), Vec::<String>::new());
+
+    // The image is still ready, and still named as queued, so that a boot
+    // into it is checked.
+    assert_eq!(
+        read(&link, None).await["os_update"],
+        json!({"state": "ReadyToActivate", "digest": digest('b')})
+    );
+    assert_eq!(kept(&host), queued_for_the_next_boot(&host, &digest('b')));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_drop_failed_when_bootc_does_not_roll_back_and_keeps_the_image_named() {
+    let host = demo_a_device();
+    let agent = host.host_agent();
+    let link = link(&host).await;
+    staged(&link, 'b').await;
+    slots(&host, &asked_slot('b'), &rollback_slot(), false);
+    host.host_stand_ins().answer("bootc rollback", 1, "");
+
+    match link.drop_queued().await {
+        Err(ServiceInvocationError::Internal(message)) => assert_eq!(message, "drop-failed"),
+        other => panic!("a drop with a bootc that fails: {other:?}"),
+    }
+    // The first run failed, so no second was made, and what bootc boots
+    // next is what the file names.
+    assert_eq!(calls(&host, "bootc rollback"), ["bootc rollback"]);
+    assert_eq!(kept(&host), queued_for_the_next_boot(&host, &digest('b')));
+    assert_eq!(
+        read(&link, None).await["os_update"],
+        json!({"state": "ReadyToActivate", "digest": digest('b')})
+    );
+    assert!(
+        agent
+            .stderr()
+            .iter()
+            .any(|line| line.text.contains("\"drop-failed\"")),
+        "{:?}",
+        agent.stderr()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checks_an_image_the_host_booted_without_being_asked_and_reports_it_updated() {
+    // The file names the image as queued, nobody asked for a reboot, and
+    // the host has rebooted into it all the same.
+    let host = demo_a_device();
+    keep(&host, &queued_for_the_next_boot(&host, &digest('b')));
+    let boot_id_then = host.boot_id();
+    host.reboot();
+    boots(&host, &asked_slot('b'), &first_slot());
+    let agent = agent_that_checks_for(&host, 5);
+    let link = link(&host).await;
+
+    // It is checked as an image the host agent was about to boot, and the
+    // file names it as that while the check runs.
+    let apps = [app("ticker", true)];
+    let first = link.read_status_with(&apps).await.expect("a status");
+    assert_eq!(
+        first.os_update,
+        Some(OsUpdate::new(OsUpdateState::Activating, &digest('b')))
+    );
+    assert!(
+        agent
+            .stderr()
+            .iter()
+            .any(|line| line.text.contains("\"booted-unasked\"")),
+        "{:?}",
+        agent.stderr()
+    );
+    let updated =
+        update_in_telling(&link, &apps, OsUpdateState::Updated, Duration::from_secs(5)).await;
+    assert_eq!(updated, OsUpdate::new(OsUpdateState::Updated, &digest('b')));
+    assert_eq!(kept(&host), json!({"pending": null, "rolled_back": null}));
+    assert_ne!(host.boot_id(), boot_id_then);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(calls(&host, "bootc rollback"), Vec::<String>::new());
+    assert_eq!(calls(&host, "systemctl reboot"), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaves_an_image_the_host_booted_without_being_asked_when_its_check_fails() {
+    // As above, and QM does not run under the image.
+    let host = demo_a_device();
+    keep(&host, &queued_for_the_next_boot(&host, &digest('b')));
+    host.reboot();
+    boots(&host, &asked_slot('b'), &first_slot());
+    systemctl_that_copies_the_state_file(&host, "failed");
+    let agent = agent_that_checks_for(&host, 2);
+    let link = link(&host).await;
+    let status = link
+        .read_status_with(&[app("ticker", true)])
+        .await
+        .expect("a status");
+    assert_eq!(
+        status.os_update,
+        Some(OsUpdate::new(OsUpdateState::Activating, &digest('b')))
+    );
+
+    // When its time has ended the host agent queues the image from before
+    // and reboots, with the failure in its file, as after an activation.
+    seen(&host, "systemctl reboot", 1, Duration::from_secs(10)).await;
+    assert_eq!(
+        at_the_reboot(&host),
+        json!({
+            "pending": null,
+            "rolled_back": {
+                "digest": digest('b'),
+                "reason": "health-check-failed",
+                "failed_checks": ["qm-not-running"],
+            },
+        })
+    );
+    assert_eq!(calls(&host, "bootc rollback"), ["bootc rollback"]);
+    stop(agent);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tells_a_queued_image_as_ready_after_a_restart_and_forgets_one_that_is_queued_no_more() {
+    // The host agent starts again, in the same boot or another, and the
+    // image its file names as queued is still the one bootc boots next.
+    let host = demo_a_device();
+    keep(&host, &queued_for_the_next_boot(&host, &digest('b')));
+    host.reboot();
+    slots(&host, &asked_slot('b'), &rollback_slot(), false);
+    let agent = agent_that_checks_for(&host, 1);
+    let asking = link(&host).await;
+    assert_eq!(
+        read(&asking, None).await["os_update"],
+        json!({"state": "ReadyToActivate", "digest": digest('b')})
+    );
+    assert_eq!(read(&asking, None).await["rolled_back_digest"], Value::Null);
+    // The file names it in the boot the host is in now.
+    assert_eq!(kept(&host), queued_for_the_next_boot(&host, &digest('b')));
+
+    // Nothing is run for it, not when the time of a check has passed.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for call in host.host_stand_ins().calls() {
+        assert!(
+            call == "bootc status --json" || call == "systemctl is-active qm.service",
+            "the agent ran {call:?}"
+        );
+    }
+    drop(asking);
+    stop(agent);
+
+    // Once bootc boots it next no more, the host agent that starts forgets
+    // it and tells no update.
+    slots(&host, &Value::Null, &rollback_slot(), false);
+    let _agent = host.host_agent();
+    let link = link(&host).await;
+    let read = read(&link, None).await;
+    assert_eq!(read["os_update"], Value::Null);
+    assert_eq!(read["rolled_back_digest"], Value::Null);
+    assert_eq!(kept(&host), json!({"pending": null, "rolled_back": null}));
 }

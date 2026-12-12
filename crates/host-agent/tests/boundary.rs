@@ -314,7 +314,7 @@ async fn answers_unavailable_while_the_device_state_service_is_silent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn answers_the_five_operations_refuses_any_other_resource_and_changes_nothing_by_a_refusal() {
+async fn answers_the_six_operations_refuses_any_other_resource_and_changes_nothing_by_a_refusal() {
     // A host with nothing to roll back to, nothing staged, and no
     // device-state service.
     let host = Device::new();
@@ -333,6 +333,14 @@ async fn answers_the_five_operations_refuses_any_other_resource_and_changes_noth
         let answer = link.request(op.resource_id(), None, 5_000).await;
         let refusal = match (op, answer) {
             (Operation::ReadStatus, Ok(Some(_))) => continue,
+            // Nothing is queued for the next boot: there is nothing to
+            // drop, and nothing is run for it.
+            (Operation::Drop, Ok(Some(answer))) => {
+                let dropped: serde_json::Value =
+                    serde_json::from_slice(&answer.payload()).expect("JSON");
+                assert_eq!(dropped, json!({"digest": null}));
+                continue;
+            }
             (Operation::ReadSignals, Err(ServiceInvocationError::Unavailable(message))) => {
                 (message, "device-state-unavailable")
             }
@@ -349,13 +357,13 @@ async fn answers_the_five_operations_refuses_any_other_resource_and_changes_noth
         };
         assert_eq!(refusal.0, refusal.1, "{}", op.name());
     }
-    // A sixth resource is none of the host agent's, whatever it carries.
+    // A seventh resource is none of the host agent's, whatever it carries.
     let payload = json!({"digest": BOOTED_DIGEST, "image": BOOTED_IMAGE});
-    match link.request(0x0006, Some(&payload), 5_000).await {
+    match link.request(0x0007, Some(&payload), 5_000).await {
         Err(ServiceInvocationError::PermissionDenied(message)) => {
             assert_eq!(message, "operation-not-allowed");
         }
-        other => panic!("a sixth resource: {other:?}"),
+        other => panic!("a seventh resource: {other:?}"),
     }
 
     // The refusals ran nothing but the questions of a status, and wrote
@@ -370,14 +378,14 @@ async fn answers_the_five_operations_refuses_any_other_resource_and_changes_noth
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn refuses_every_resource_that_is_not_one_of_the_five_operations() {
+async fn refuses_every_resource_that_is_not_one_of_the_six_operations() {
     let host = Device::new();
     let agent = host.host_agent();
     let link = link(&host).await;
     let before = host.files();
 
     let payload = json!({"run": "touch /tmp/owned"});
-    for resource_id in [0x0006u16, 0x0100, 0x7FFF] {
+    for resource_id in [0x0007u16, 0x0100, 0x7FFF] {
         let asked = Instant::now();
         match link.request(resource_id, Some(&payload), 5_000).await {
             Err(ServiceInvocationError::PermissionDenied(message)) => {

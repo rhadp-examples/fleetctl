@@ -11,7 +11,10 @@ decided while it was built, some of them against the package's text. `bootc
 switch`, `skopeo inspect` and the bootloader's fallback were run on devices
 booted from the image of `demo-a` (bootc 1.17.5, ukiboot 0.2.2); `bootc
 rollback` and an activation that ends `Updated` were run against stand-ins
-only.
+only when the package was built. For issue 33, `bootc switch`, `bootc
+rollback` and a power cut were run by hand on two such devices, one of them
+rebooted into a second image; the host agent's and the QM agent's own
+handling of what they showed was run against stand-ins.
 
 ## Decision
 
@@ -169,6 +172,40 @@ back is shown, wait after wait, as not done with its OS update
 `Activating`, until it reports or is removed. An `Offline` device in any
 other state still rests.
 
+**A sixth operation on the host link drops what is queued for the next
+boot.** A desired state that returns to the booted image, or names none,
+left the image staged for the one before it queued: any reboot booted it.
+The QM agent now sends `drop`, resource 6, in that round, and for a rollback
+image that is queued as well. Package `07_device_components` gave the link
+five operations, and this package's PRD says "no sixth"; a stage request for the booted image could not stand in, as a
+desired state without an image names nothing to send.
+
+**`bootc rollback` is what drops.** bootc 1.17.5 has no command that drops a
+staged image. On a booted device `bootc switch` to the booted image was
+refused ("Target image has the same fs-verity digest as the existing Booted
+deployment") and left the staged image; a reference that cannot be pulled
+failed alike; removing `/run/composefs/staged-deployment` did not keep the
+host from booting the image. `bootc rollback` discarded the staged image
+and queued the rollback image, a second one undid that ("Reverting queued
+rollback state", `bootOrder: default`), and the host booted its own image
+at the next reboot. So a queued rollback image is taken back with one run
+and a staged image with two. Without a rollback image `bootc rollback`
+fails ("No rollback available") and the staged image stays: the drop is
+refused with `no-rollback-image`.
+
+**The state file names what is queued, and a boot into it is checked.**
+Because a staged image cannot always be dropped, and a host can reboot at
+any time, the host agent writes the image a stage or a roll back request
+queued to its state file as `staged`. Started on that image without having
+asked for the reboot, it checks it as after an activation and leaves it the
+same way. Started on another image, it tells the queued one
+`ReadyToActivate` while bootc still boots it next, also after a reboot, and
+never `boot-failed`: after a power cut the device listed its staged image as
+staged in the next boot, exactly as it lists one the bootloader gave up on,
+so nothing tells the two apart for a reboot the host agent did not ask for.
+A host agent that restarts therefore knows its staged image again, and the
+QM agent no longer stages it a second time.
+
 **The shared test helpers give every host agent stand-ins and a state
 directory.** `testkit::Device` and `test/device` pass `--skopeo` and
 `--state-dir` inside the test's directory, and keep a second directory of
@@ -188,10 +225,23 @@ asks for nothing but its apps.
 - Not covered by a test: the `bootc-unavailable` and `state-not-written`
   refusals of the host agent itself, a state file that cannot be written,
   and a `bootc rollback` that fails.
-- A staged image the desired state no longer names stays staged, and a
-  reboot nobody asked the host agent for boots it with no record and no
-  check after it: the host link has no operation that drops a staged image,
-  and none was run on a device.
+- On a device that never updated, a staged image the desired state no
+  longer names stays staged, since bootc has no way to drop it there. A
+  reboot nobody asked for boots it, and the host agent checks it. An image
+  that passes then runs until the QM agent has the host roll back to the
+  desired one, which is the rollback image by then: two reboots nobody
+  wanted. One the bootloader gives up on leaves no record: the host is back
+  on its image, and the image is `ReadyToActivate` again.
+- Between the two `bootc rollback` of a drop the rollback image is queued.
+  A host that loses power just then boots it; the state file names the
+  staged image at that moment, not the rollback image, so that boot is not
+  checked.
+- After a power cut bootc still lists a staged image as staged. A host
+  agent that had asked for the reboot, and was cut off before it, therefore
+  still tells the image `RolledBack`, `boot-failed`, in the next boot,
+  though the host never tried it.
+- The host agent and the QM agent with the drop operation were not run on a
+  booted device.
 - Not run on a booted device: the boot id across a reboot, and
   `rollbackQueued` after a `bootc rollback`.
 - The host agent's unit passes none of the new options; a device runs with
