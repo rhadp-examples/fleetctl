@@ -3,8 +3,8 @@
 //! ```text
 //! host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>]
 //!            [--device-type-file <path>] [--bootc <program>] [--systemctl <program>]
-//!            [--skopeo <program>] [--state-dir <path>] [--pull-retry-seconds <n>]
-//!            [--post-boot-timeout-seconds <n>]
+//!            [--skopeo <program>] [--state-dir <path>] [--boot-id-file <path>]
+//!            [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]
 //! ```
 //!
 //! With every status it tells the OS images of the host, the booted, the
@@ -32,8 +32,12 @@
 //! Asked to activate the image that is ready, it writes what it is about to
 //! boot to the file `os-update.json` of the directory `--state-dir` names
 //! (default `/var/lib/host-agent`, made when it is first written to),
-//! answers, and reboots the host with `systemctl reboot`. When it starts
-//! again on that image it checks, for `--post-boot-timeout-seconds` (default
+//! answers, and reboots the host with `systemctl reboot`. With the image it
+//! writes the id of the host's boot, the one line of the file
+//! `--boot-id-file` names (default `/proc/sys/kernel/random/boot_id`): a host
+//! agent that starts again in the same boot knows that the host did not
+//! reboot, and does not take the image for one that failed to boot. When it
+//! starts again on that image it checks, for `--post-boot-timeout-seconds` (default
 //! 300) from its start, that QM runs, that the QM agent asks it something,
 //! and that the QM agent names no platform-bound app that is not healthy;
 //! an image that does not pass in that time is left again, with
@@ -84,6 +88,10 @@ const SKOPEO: &str = "skopeo";
 /// names another.
 const STATE_DIR: &str = "/var/lib/host-agent";
 
+/// The file the id of the host's boot is read from unless `--boot-id-file`
+/// names another: the kernel makes a new id with every boot.
+const BOOT_ID_FILE: &str = "/proc/sys/kernel/random/boot_id";
+
 /// How many seconds the host agent waits before it tries again to read an
 /// image's label or to stage the image, unless `--pull-retry-seconds` says
 /// otherwise.
@@ -97,7 +105,7 @@ const POST_BOOT_TIMEOUT_SECONDS: u64 = 300;
 const USAGE: &str = "usage: host-agent [--socket <path>] [--device-state-socket <path>] \
 [--machine-id-file <path>] [--device-type-file <path>] [--bootc <program>] \
 [--systemctl <program>] [--skopeo <program>] [--state-dir <path>] \
-[--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]";
+[--boot-id-file <path>] [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]";
 
 /// What the command line names.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -110,6 +118,7 @@ struct Call {
     systemctl: Option<String>,
     skopeo: Option<String>,
     state_dir: Option<String>,
+    boot_id_file: Option<String>,
     pull_retry_seconds: Option<String>,
     post_boot_timeout_seconds: Option<String>,
 }
@@ -166,6 +175,7 @@ fn parse_args(args: &[String]) -> Result<Call, String> {
             "--systemctl" => &mut call.systemctl,
             "--skopeo" => &mut call.skopeo,
             "--state-dir" => &mut call.state_dir,
+            "--boot-id-file" => &mut call.boot_id_file,
             "--pull-retry-seconds" => &mut call.pull_retry_seconds,
             "--post-boot-timeout-seconds" => &mut call.post_boot_timeout_seconds,
             other => return Err(format!("unexpected argument {other:?}")),
@@ -266,6 +276,7 @@ async fn main() -> ExitCode {
             pull_retry,
             post_boot,
             state_dir: state_dir.clone(),
+            boot_id_file: PathBuf::from(call.boot_id_file.as_deref().unwrap_or(BOOT_ID_FILE)),
         },
     );
     // Before the first request is answered: what the host agent was about
@@ -376,12 +387,14 @@ mod tests {
             "/k",
             "--state-dir",
             "/v",
+            "--boot-id-file",
+            "/i",
             "--pull-retry-seconds",
             "7",
             "--post-boot-timeout-seconds",
             "9",
         ]))
-        .expect("five paths, three programs, a wait and a time");
+        .expect("six paths, three programs, a wait and a time");
         assert_eq!(call.post_boot_timeout(), Ok(Duration::from_secs(9)));
         assert_eq!(
             Call::default().post_boot_timeout(),
@@ -389,6 +402,7 @@ mod tests {
         );
         assert_eq!(call.skopeo.as_deref(), Some("/k"));
         assert_eq!(call.state_dir.as_deref(), Some("/v"));
+        assert_eq!(call.boot_id_file.as_deref(), Some("/i"));
         assert_eq!(call.pull_retry(), Ok(Duration::from_secs(7)));
         assert_eq!(Call::default().pull_retry(), Ok(Duration::from_secs(5)));
         for bad in ["0", "-1", "1.5", "soon", ""] {
@@ -409,6 +423,7 @@ mod tests {
             &["--verbose", "x"],
             &["--bootc"],
             &["--skopeo"],
+            &["--boot-id-file"],
             &["--pull-retry-seconds"],
             &["--post-boot-timeout-seconds"],
         ] {

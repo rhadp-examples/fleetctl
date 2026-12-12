@@ -20,31 +20,19 @@ use qm_agent::desired::{self, DesiredState};
 use qm_agent::os::{Driver, Report};
 use serde_json::{json, Value};
 use testkit::{
-    program, wait_started, Device, Program, BOOTED_DIGEST, BOOTED_IMAGE, BOOTED_VERSION, DID,
-    ROLLBACK_DIGEST, ROLLBACK_IMAGE, ROLLBACK_VERSION,
+    calls, demo_a_device, digest, pinned, program, wait_started, Device, Program, BOOTED_DIGEST,
+    BOOTED_IMAGE, BOOTED_VERSION, DID, REPOSITORY, ROLLBACK_DIGEST, ROLLBACK_IMAGE,
+    ROLLBACK_VERSION,
 };
 use up_rust::{UCode, UListener, UMessage, UMessageBuilder, UPayloadFormat, UStatus, UTransport};
 use up_transport_zenoh::UPTransportZenoh;
 
-/// The repository of every image a test asks for.
-const REPOSITORY: &str = "quay.io/ns/os";
-
 /// How often a wait looks again.
 const POLL: Duration = Duration::from_millis(50);
-
-/// A digest of 64 times one hexadecimal character.
-fn digest(of: char) -> String {
-    format!("sha256:{}", of.to_string().repeat(64))
-}
 
 /// The image of [`REPOSITORY`] pinned by `digest`.
 fn at(digest: &str) -> String {
     format!("{REPOSITORY}@{digest}")
-}
-
-/// The image of [`REPOSITORY`] pinned by [`digest`].
-fn pinned(of: char) -> String {
-    at(&digest(of))
 }
 
 /// A desired state without apps, made by the change `change`, that names
@@ -633,32 +621,47 @@ async fn shows_what_the_host_agent_tells_of_the_update_and_a_refusal_as_failed()
     }
 }
 
-/// The calls of the host's stand-ins so far that begin with `call`.
-fn calls(host: &Device, call: &str) -> Vec<String> {
-    host.host_stand_ins()
-        .calls()
-        .into_iter()
-        .filter(|made| made == call || made.starts_with(&format!("{call} ")))
-        .collect()
-}
-
-/// A device whose image is of the device type `demo-a`, and whose `skopeo`
-/// says the same of every image it is asked about.
-fn device() -> Device {
-    let host = Device::new();
-    host.set_device_type("demo-a");
-    let inspected = json!({
-        "Name": REPOSITORY,
-        "Labels": {"containers.bootc": "1", "device.type": "demo-a"},
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_again_to_activate_an_image_whose_activation_the_host_agent_refused_once() {
+    let host = RecordingHost::start().await;
+    let link = host.link().await;
+    let mut driver = Driver::new();
+    // The image is staged, and the host cannot tell its booted image when
+    // it is first asked to activate.
+    host.tell(|told| {
+        told.status.os_update = Some(OsUpdate::new(OsUpdateState::ReadyToActivate, &digest('b')));
+        told.activate = Some(Err((UCode::UNAVAILABLE, "bootc-unavailable")));
     });
-    host.host_stand_ins()
-        .answer("skopeo inspect", 0, &inspected.to_string());
-    host
+    let wanted = desired(40, "automatic", Some(&pinned('b')));
+    let activate = (Operation::Activate, json!({"digest": digest('b')}));
+
+    let refused = round(&mut driver, &link, Some(&wanted)).await;
+    assert_eq!(refused.change, 40);
+    assert_eq!(
+        shown(&refused),
+        json!({
+            "state": "Failed",
+            "digest": digest('b'),
+            "reason": "bootc-unavailable",
+            "failed_checks": [],
+        })
+    );
+    assert_eq!(host.asked(), std::slice::from_ref(&activate));
+
+    // The image is still ready: the next look asks again, with no desired
+    // state taken in between, and the update goes on.
+    host.tell(|told| told.activate = None);
+    let asked_again = round(&mut driver, &link, Some(&wanted)).await;
+    assert_eq!(host.asked(), [activate.clone(), activate.clone()]);
+    assert_eq!(shown(&asked_again), update("ReadyToActivate", &digest('b')));
+    let activating = round(&mut driver, &link, Some(&wanted)).await;
+    assert_eq!(shown(&activating), update("Activating", &digest('b')));
+    assert_eq!(host.asked().len(), 2, "{:?}", host.asked());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn holds_a_staged_image_in_safe_mode_and_activates_it_once_the_mode_is_automatic() {
-    let host = device();
+    let host = demo_a_device();
     let _agent = host.host_agent();
     let link = Link::connect(&host.socket())
         .await
@@ -734,7 +737,7 @@ fn keep(device: &Device, kept: &Value) {
 
 #[test]
 fn the_agent_stages_the_os_image_of_its_desired_state_and_activates_it_in_automatic_mode() {
-    let device = device();
+    let device = demo_a_device();
     keep(&device, &kept(11, "automatic", Some(&pinned('b')), &[]));
     let host = Program::start(
         program("host-agent", "host-agent"),

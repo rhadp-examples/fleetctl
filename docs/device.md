@@ -141,7 +141,7 @@ link.
 ```sh
 host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>] [--device-type-file <path>]
            [--bootc <program>] [--systemctl <program>] [--skopeo <program>] [--state-dir <path>]
-           [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]
+           [--boot-id-file <path>] [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]
 ```
 
 The host agent answers these requests, the resources 1 to 5 of its entity,
@@ -263,18 +263,35 @@ One for another digest replaces the update, unless the first is `Staging` or
 `Activating`: then it is refused with `ABORTED`, message `busy`.
 
 **Activate.** For the digest that is `ReadyToActivate`, the host agent
-writes the digest and the booted digest to `os-update.json`, answers
-`Activating`, and then runs `systemctl reboot`. Any other request is refused
-with `FAILED_PRECONDITION`, message `not-staged`: no digest, another digest,
-nothing staged, an image still `Staging`. A repeated request for the digest
-that is `Activating` is answered again and reboots no second time.
+writes the digest, the booted digest and the host's boot id to
+`os-update.json`, answers `Activating`, and then runs `systemctl reboot`.
+The boot id is the one line of `--boot-id-file` (default
+`/proc/sys/kernel/random/boot_id`, which the kernel fills anew with every
+boot); a file that cannot be read, or is empty, is a boot id that is not
+known. Any other request is refused with `FAILED_PRECONDITION`, message
+`not-staged`: no digest, another digest, nothing staged, an image still
+`Staging`. When the file cannot be written, the request is refused with
+`INTERNAL`, message `state-not-written`, and no reboot is asked for. A repeated request for the digest that is `Activating` is
+answered again and reboots no second time.
+
+When `systemctl reboot` fails or does not end within its limit, the update
+is `ReadyToActivate` again, so that the next activate request runs it again,
+and `os-update.json` keeps the digest as pending: if the host reboots all
+the same, the image is checked as after any activation.
 
 **After the reboot.** A host agent that starts with a digest it was about to
 boot looks at what is booted:
 
-- Another image is booted: the bootloader did not get the new image up and
-  returned to the one before. The update is `RolledBack`, reason
-  `boot-failed`, and no program is run.
+- Another image is booted, and the host's boot id is the one the file
+  names: the host never rebooted. Nothing is pending any more. The update is
+  `ReadyToActivate` when the digest is still what bootc boots next, its
+  staged image, or its rollback image while `status.rollbackQueued` is
+  true; else there is none. No program is run.
+- Another image is booted, and the boot id is another one or not known, in
+  the file or now: the bootloader did not get the new image up and returned
+  to the one before. The update is `RolledBack`, reason `boot-failed`, and
+  no program is run. bootc still lists such an image as staged, which is
+  why the boot id decides.
 - The image is booted: for `--post-boot-timeout-seconds` (default 300) from
   its start, at once and then every 2 s, the host agent checks that
   `systemctl is-active qm.service` prints `active`, that the QM agent has
@@ -305,7 +322,12 @@ digest is `Updated`.
 **Roll back.** With a rollback image and nothing `Staging` or `Activating`,
 the host agent runs `bootc rollback` and answers `ReadyToActivate` with the
 rollback image's digest; an activate request for that digest boots it.
-Without a rollback image the request is refused with `FAILED_PRECONDITION`,
+`bootc rollback` run a second time would queue the booted image again, so a
+request that finds the rollback image already queued runs nothing and
+answers the same: when the update is `ReadyToActivate` for that digest, and
+when bootc's `status.rollbackQueued` is true, which a host agent that was
+started again reads instead of the update it has forgotten (a status
+without the key reads as false). Without a rollback image the request is refused with `FAILED_PRECONDITION`,
 message `no-rollback-image`; while an update is `Staging` or `Activating`,
 with `ABORTED`, `busy`.
 
@@ -317,13 +339,15 @@ with `UNAVAILABLE`, message `bootc-unavailable`.
 whole, by a rename:
 
 ```json
-{"pending": {"digest": "sha256:33…", "booted_digest": "sha256:22…"},
+{"pending": {"digest": "sha256:33…", "booted_digest": "sha256:22…", "boot_id": "6c0b9f0e-…"},
  "rolled_back": {"digest": "sha256:44…", "reason": "boot-failed", "failed_checks": []}}
 ```
 
-`pending` is the digest the host agent was about to boot and the one that
-was booted then, null once that is settled; `rolled_back` is the image it
-left, or null. `Updated` is not kept: a host agent that starts on an image
+`pending` is the digest the host agent was about to boot, the one that was
+booted then and the host's boot id then (null when it was not known). It is
+null once a host agent that started has seen what is booted and the update
+is settled, and not before: a `systemctl reboot` that failed leaves it.
+`rolled_back` is the image it left, or null. `Updated` is not kept: a host agent that starts on an image
 that passed its check tells no update.
 
 | Event | Level | When |
@@ -332,9 +356,10 @@ that passed its check tells no update.
 | `staging`, `staged` | info | an image's staging began, and `bootc switch` succeeded |
 | `stage-retry`, `stage-failed` | warn | an attempt failed, and the last one |
 | `activating`, `rebooting` | info | the state file is written, and the reboot is asked for |
+| `not-rebooted` | info | a host agent started with a pending digest in the boot the file names; with `queued`, whether bootc still boots the digest next |
 | `post-boot-check`, `updated` | info | the check after a reboot began, and passed |
 | `post-boot-check-failed`, `rolled-back` | warn | the check's time ended, and an image was left |
-| `rollback-queued` | info | `bootc rollback` succeeded |
+| `rollback-queued` | info | the `bootc rollback` of a roll back request succeeded, or, with `already`, bootc told the rollback image as queued and nothing was run |
 | `rollback-failed`, `reboot-failed`, `state-not-read`, `state-not-written` | warn or error | a program or the state file failed |
 
 ## The QM agent
@@ -395,7 +420,10 @@ agent's status, and sends one request at most:
 - Nothing, for a reference that is not pinned by digest: it is reported as
   `Failed`, reason `not-pinned`, and never reaches the host agent.
 - Roll back, when the digest is the rollback image's.
-- Stage, for any other digest.
+- Stage, for any other digest, unless the host agent is staging or
+  activating another image, or cannot read its OS images: then nothing is
+  asked in that round, and the second shows as `Failed` with the host's
+  reason while it lasts.
 - Activate, once the host agent tells the digest as `ReadyToActivate` and
   the device's update mode is `automatic`. In update mode `safe` the image
   stays staged and is reported as `AwaitingApproval`; the activation follows
@@ -403,10 +431,15 @@ agent's status, and sends one request at most:
 
 A request the host agent refuses is reported as `Failed` with the refusal's
 message as the reason (`busy`, `rolled-back`, `not-staged`,
-`no-rollback-image`, `bootc-unavailable`). The agent does not ask again for
-an image that failed or that the host left until it takes a desired state
-in again. An image the host has staged without telling an update of it, as
-after the host agent restarted, is asked for again.
+`no-rollback-image`, `bootc-unavailable`, `state-not-written`). A refused
+activate is reported so for that round only: while the host agent still
+tells the digest as `ReadyToActivate` and the mode is `automatic`, a later
+round sends it again. After a refused stage or roll back, and for an image
+that failed, the agent does not ask again until it takes a desired state in
+again. For the image the host left it does not ask at all while the host
+agent names it as `rolled_back_digest`. An image the host has staged without
+telling an update of it, as after the host agent restarted, is asked for
+again.
 
 | Event | Level | When |
 |---|---|---|
@@ -529,7 +562,7 @@ keeps the last one whole and shows it as the device's `actual`
 | `sent_at` | when it was sent, RFC 3339 in UTC |
 | `desired_change`, `update_mode` | the change number and the update mode of the desired state the device last took in; `0` and `automatic` before the first. `desired_change` is never later than the change `apps` and `os_update` were worked out for: a desired state the device took in is named once its reconcile has reported and a round with the host agent has looked at its OS image, so an inventory that names change N lists the apps and the OS update of N |
 | `os` | the host agent's `os`, as it answered it |
-| `os_update` | null, or where the update to the desired state's OS image stands: `state` (`Staging`, `ReadyToActivate`, `Activating`, `Updated`, `Failed`, `RolledBack` as the host agent tells them, or `AwaitingApproval` for a staged image the device holds in update mode `safe`), `digest` (null for a reference that names none), `reason` and `failed_checks`: see [The OS image](#the-os-image) |
+| `os_update` | null, or where the update to the desired state's OS image stands: `state` (`Staging`, `ReadyToActivate`, `Activating`, `Updated`, `Failed`, `RolledBack` as the host agent tells them, `Failed` as the QM agent found it for a reference that is not pinned, a refused request or a host whose OS images cannot be read, or `AwaitingApproval` for a staged image the device holds in update mode `safe`), `digest` (null for a reference that names none), `reason` and `failed_checks`: see [The OS image](#the-os-image) |
 | `qm` | `Running`, `Stopped`, or `Unknown` |
 | `signals` | `{"state":"Known","values":{...}}` with every signal the device-state service holds, by name, or `{"state":"Unknown","reason":"device-state-unavailable"}` |
 | `changes` | empty, or the one entry `{"kind":"desired-state","state":"Failed","reason":"invalid-desired-state"}` while the fleet service's last answer was no desired state the device could take in |

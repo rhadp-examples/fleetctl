@@ -66,19 +66,29 @@ impl Host {
     /// The OS images as `bootc` tells them, or unknown with the reason
     /// [`BOOTC_UNAVAILABLE`].
     pub async fn os(&self) -> Os {
+        self.os_and_queue().await.0
+    }
+
+    /// The OS images as [`Host::os`] tells them, and whether `bootc` says
+    /// that the rollback image is queued for the next boot, which is its
+    /// `status.rollbackQueued`. The host agent keeps that to itself: it is
+    /// no part of a status.
+    pub async fn os_and_queue(&self) -> (Os, bool) {
         let told = match run(&self.bootc, &["status", "--json"], LIMIT).await {
-            Ok((true, printed)) => images(&printed).ok_or("no-status"),
+            Ok((true, printed)) => images(&printed)
+                .map(|os| (os, rollback_queued(&printed)))
+                .ok_or("no-status"),
             Ok((false, _)) => Err("failed"),
             Err(why) => Err(why),
         };
         let unavailable = told.is_err();
         let changed = self.bootc_unavailable.swap(unavailable, Ordering::SeqCst) != unavailable;
         match told {
-            Ok(os) => {
+            Ok(told) => {
                 if changed {
                     hostlink::log("info", "bootc-available", json!({"bootc": self.bootc}));
                 }
-                os
+                told
             }
             Err(why) => {
                 if changed {
@@ -88,7 +98,7 @@ impl Host {
                         json!({"bootc": self.bootc, "reason": why}),
                     );
                 }
-                Os::unknown(BOOTC_UNAVAILABLE)
+                (Os::unknown(BOOTC_UNAVAILABLE), false)
             }
         }
     }
@@ -167,6 +177,16 @@ fn images(printed: &[u8]) -> Option<Os> {
     })
 }
 
+/// Whether what `bootc status --json` printed says that the rollback image
+/// is queued for the next boot: its `status.rollbackQueued` is `true`. A
+/// status without the key, or with anything else there, says it is not.
+fn rollback_queued(printed: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(printed)
+        .ok()
+        .and_then(|read| read.get("status")?.get("rollbackQueued")?.as_bool())
+        .unwrap_or(false)
+}
+
 /// The image of one slot of bootc's status: its reference
 /// (`image.image.image`), its digest (`image.imageDigest`) and its version
 /// (`image.version`), which an image need not have. A slot that is `null`
@@ -240,6 +260,29 @@ mod tests {
                 }),
             })
         );
+    }
+
+    #[test]
+    fn the_rollback_image_is_queued_only_when_bootcs_status_says_so() {
+        let printed = |status: Value| json!({"status": status}).to_string().into_bytes();
+        assert!(rollback_queued(&printed(json!({"rollbackQueued": true}))));
+        for status in [
+            json!({"rollbackQueued": false}),
+            json!({}),
+            json!({"rollbackQueued": null}),
+            json!({"rollbackQueued": "true"}),
+            json!({"rollbackQueued": 1}),
+            json!(null),
+        ] {
+            assert!(!rollback_queued(&printed(status.clone())), "{status}");
+        }
+        assert!(!rollback_queued(b"{}"));
+        assert!(!rollback_queued(b"x"));
+        assert!(!rollback_queued(b""));
+        // What a booted device's bootc printed, which queued nothing.
+        assert!(!rollback_queued(include_bytes!(
+            "../tests/fixtures/bootc-1.17.5-status.json"
+        )));
     }
 
     #[test]

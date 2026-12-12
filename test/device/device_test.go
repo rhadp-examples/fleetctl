@@ -144,7 +144,7 @@ type device struct {
 }
 
 // newDevice makes a device with a DID of its own, the device-type file of
-// an image of deviceType, and stand-ins for the host's bootc, systemctl and
+// an image of deviceType, a boot id of its host, and stand-ins for the host's bootc, systemctl and
 // skopeo that record their calls and answer from a table: `bootc status`
 // names bootedImage as booted, rollbackImage as the rollback and no staged
 // image, `systemctl is-active` calls QM active, and every other call exits 0
@@ -180,6 +180,7 @@ func newDevice(t *testing.T) *device {
 	d.write(t, filepath.Join(d.StandIns, ".answers"), standInDefaults(t), 0o644)
 	d.write(t, d.path("machine-id"), d.DID+"\n", 0o444)
 	d.write(t, d.path("device-type"), deviceType+"\n", 0o644)
+	d.NewBootID(t)
 	for _, name := range []string{"bootc", "systemctl", "skopeo"} {
 		d.write(t, filepath.Join(d.HostStandIns, name), standIn(t), 0o755)
 	}
@@ -189,6 +190,18 @@ func newDevice(t *testing.T) *device {
 		bootcSlot(bootedImage, bootedDigest, bootedVersion), nil,
 		bootcSlot(rollbackImage, rollbackDigest, rollbackVersion)))
 	return d
+}
+
+// NewBootID gives the host of the device another boot id, as a reboot does:
+// the one line of the file the host agent reads it from, which is the
+// kernel's /proc/sys/kernel/random/boot_id on a device.
+func (d *device) NewBootID(t *testing.T) {
+	t.Helper()
+	id := make([]byte, 16)
+	if _, err := rand.Read(id); err != nil {
+		t.Fatalf("make a boot id: %v", err)
+	}
+	d.write(t, d.path("boot-id"), hex.EncodeToString(id)+"\n", 0o644)
 }
 
 // SetBootc makes script the whole of the device's stand-in for bootc, which
@@ -365,8 +378,8 @@ func (d *device) StartDeviceState(t *testing.T) *process {
 }
 
 // StartHostAgent starts the host agent on the device's paths, with the
-// device's stand-ins for bootc, systemctl and skopeo and a state directory
-// of the device's own, with args after them: the waits a test shortens. It
+// device's stand-ins for bootc, systemctl and skopeo, a state directory of
+// the device's own and the device's file of its boot id, with args after them: the waits a test shortens. It
 // waits until the agent has logged its start. It stops when the test ends,
 // unless the test stopped it before.
 func (d *device) StartHostAgent(t *testing.T, args ...string) *process {
@@ -380,6 +393,7 @@ func (d *device) StartHostAgent(t *testing.T, args ...string) *process {
 		"--systemctl", filepath.Join(d.HostStandIns, "systemctl"),
 		"--skopeo", filepath.Join(d.HostStandIns, "skopeo"),
 		"--state-dir", d.HostStateDir,
+		"--boot-id-file", d.path("boot-id"),
 	}, args...)...)
 	d.HostAgent.Wait(t, startLimit, "started", nil)
 	return d.HostAgent

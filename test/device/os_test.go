@@ -52,10 +52,12 @@ func (d *device) slotFile(t *testing.T, name string, slot map[string]any) {
 	d.write(t, filepath.Join(d.HostStandIns, name), string(raw), 0o644)
 }
 
-// Reboot is what a reboot does to the slots of bootcWithSlots: the staged
-// image is the booted one, and the one that was booted is the rollback.
+// Reboot is what a reboot does to the slots of bootcWithSlots, the staged
+// image is the booted one and the one that was booted is the rollback, and
+// to the host's boot id, which is another one.
 func (d *device) Reboot(t *testing.T) {
 	t.Helper()
+	d.NewBootID(t)
 	for _, move := range [][2]string{{"booted", "rollback"}, {"staged", "booted"}} {
 		if err := os.Rename(filepath.Join(d.HostStandIns, move[0]), filepath.Join(d.HostStandIns, move[1])); err != nil {
 			t.Fatalf("reboot the stand-in for bootc: %v", err)

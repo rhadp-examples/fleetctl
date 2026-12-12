@@ -57,6 +57,46 @@ booted image; activate `INTERNAL`, `state-not-written`, when the state file
 cannot be written; a `bootc rollback` that fails on request ends `Failed`,
 reason `rollback-failed`.
 
+**A roll back request never runs `bootc rollback` while the rollback image
+is queued.** `bootc rollback` toggles: run twice, it queues the booted image
+again, and the activation that follows boots the same image and reads as
+`boot-failed`. The update a host agent holds does not survive its restart,
+so it also reads `status.rollbackQueued` of `bootc status --json` and
+answers `ReadyToActivate` without running anything when that is true. The
+flag is the host agent's own business and no part of the status on the
+link; a status without the key reads as false.
+
+**A reboot that could not be confirmed leaves the pending record.** When
+`systemctl reboot` fails or hits its limit, the update is `ReadyToActivate`
+again in memory, so that activate can be asked again, and the state file
+keeps `pending`: the host may reboot all the same, and an image that boots
+without the record would run with no check and no rollback. `pending` goes
+only once a host agent that started has seen what is booted, or the update
+has ended.
+
+**The boot id tells an image that failed to boot from one that was never
+booted.** With `pending` on disk and the image from before booted, both
+look alike in bootc's status: bootc still lists an image the bootloader
+gave up on as staged. Activate therefore writes the host's boot id
+(`--boot-id-file`, default `/proc/sys/kernel/random/boot_id`) into
+`pending`. A host agent that starts in that same boot clears `pending` and
+tells the image `ReadyToActivate` when bootc still boots it next, and no
+update when it does not; in another boot, or with a boot id that is not
+known then or now, the image is `RolledBack`, `boot-failed`, as before. The
+test helpers pass a boot-id file of their own, and their reboot changes it.
+
+**A refused activate is asked again; a refused stage or roll back is not.**
+The QM agent reports a refused activate as `Failed` with the refusal's
+message for that round, and keeps nothing of it: while the host agent still
+tells the digest `ReadyToActivate` and the mode is `automatic`, a later
+round sends activate again. `bootc-unavailable` from one slow `bootc
+status`, or `state-not-written`, would else hold a staged image back until
+a desired state is taken in again, 900 s by default. A refused stage or
+roll back says something of the image itself and stays until then.
+
+**One check of a pinned reference, used by both agents.** `hostlink::pinned`
+is the one function; each agent still calls it for itself.
+
 **`Updated` is not kept across a restart.** The state file holds what is
 pending and what was left. The QM agent therefore compares the desired
 digest with the booted one before it asks for anything.
@@ -122,11 +162,14 @@ asks for nothing but its apps.
   the booted device the staged `imageDigest` was the pushed digest.
 - Not run on a booted device: `bootc rollback`, the check after a reboot
   that passes, and the rollback after one that fails.
-- Not covered by a test: a `systemctl reboot` that fails, the
-  `bootc-unavailable` and `state-not-written` refusals, and a `bootc
-  rollback` that fails.
+- Not covered by a test: the `bootc-unavailable` and `state-not-written`
+  refusals of the host agent itself, a state file that cannot be written,
+  and a `bootc rollback` that fails.
+- Not run on a booted device: the boot id across a reboot, and
+  `rollbackQueued` after a `bootc rollback`.
 - The host agent's unit passes none of the new options; a device runs with
-  `skopeo`, `/var/lib/host-agent`, 5 s and 300 s.
+  `skopeo`, `/var/lib/host-agent`, `/proc/sys/kernel/random/boot_id`, 5 s
+  and 300 s.
 - The booted-device checks of the apps name an OS image no registry holds,
   so their devices report the OS update `Failed`, `pull-failed`; those checks
   leave the target `os` out of what they compare.

@@ -7,19 +7,21 @@
 //! it left again. An image that is not there yet is asked for with one
 //! request, stage, or roll back when it is the rollback image; once the host
 //! agent tells it as ready, and the device's update mode is `automatic`, the
-//! next request is activate. A round sends one request at most, and none for
-//! an image that is booted, being staged, or the one the host left again.
+//! next request is activate, which is sent again with a later round when the
+//! host agent refused it and still tells the image as ready. A round sends
+//! one request at most, and none for an image that is booted, being staged,
+//! or the one the host left again.
 //!
 //! Nothing reaches the host agent unchecked: a reference that is not pinned
-//! by digest ([`pinned`]) is not sent, and is told as `Failed`, reason
-//! `not-pinned`. The host agent checks again, and it alone decides what is
-//! staged.
+//! by digest ([`hostlink::pinned`]) is not sent, and is told as `Failed`,
+//! reason `not-pinned`. The host agent checks again, and it alone decides
+//! what is staged.
 //!
 //! What a round found is a [`Report`]: the update as the inventory says it,
 //! and the change of the desired state it was worked out for, so that an
 //! inventory names a change only with the OS update of that change in it.
 
-use hostlink::{Link, Os, OsUpdate, OsUpdateState, Status, NOT_PINNED};
+use hostlink::{pinned, Link, Os, OsUpdate, OsUpdateState, Status, NOT_PINNED};
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::watch;
@@ -114,8 +116,9 @@ struct Refused {
 /// its status after the other, and says where the update stands.
 pub struct Driver {
     reports: watch::Sender<Report>,
-    /// What the host agent refused, until the desired state names another
-    /// image or is taken in again.
+    /// The stage or roll back request the host agent refused, until the
+    /// desired state names another image or is taken in again. A refused
+    /// activate request is not kept.
     refused: Option<Refused>,
     /// Whether a desired state was taken in since the last look.
     anew: bool,
@@ -162,7 +165,11 @@ impl Driver {
     /// `automatic`, and reported as awaiting approval in `safe`. While the
     /// host agent stages or activates another image nothing is asked: that
     /// update is reported until it ends. A request the host agent refuses
-    /// is reported as failed with the refusal's message.
+    /// is reported as failed with the refusal's message. A refused stage or
+    /// roll back request is reported so, and not sent again, until a
+    /// desired state is taken in; a refused activate request is reported so
+    /// by this look alone, and sent again by the next one that finds the
+    /// image still ready.
     pub async fn drive(
         &mut self,
         link: &Link,
@@ -296,7 +303,11 @@ impl Driver {
                 return match link.activate(digest).await {
                     // The host agent tells the reboot with its next status.
                     Ok(_) => shown(),
-                    Err(err) => self.refuse("activate", digest, &err).or_else(shown),
+                    // A refusal to activate is told for this look only:
+                    // while the image stays ready the next look asks again.
+                    Err(err) => refused("activate", digest, &err)
+                        .map(|refused| Update::failed(Some(digest), &refused.reason))
+                        .or_else(shown),
                 };
             }
             // The host agent gave the image up: it is asked again only for
@@ -331,35 +342,45 @@ impl Driver {
         }
     }
 
-    /// Takes the host agent's refusal of a request for the image of
-    /// `digest`: the update failed, for the reason the refusal names. None
-    /// for a request that was not answered at all, which is no refusal.
+    /// Takes the host agent's refusal of a request to stage the image of
+    /// `digest` or to roll back to it, and keeps it: the update failed, for
+    /// the reason the refusal names, and the image is not asked for again
+    /// with every look. None for a request that was not answered at all,
+    /// which is no refusal.
     fn refuse(
         &mut self,
         operation: &str,
         digest: &str,
         err: &ServiceInvocationError,
     ) -> Option<Update> {
-        let Some(reason) = refusal(err) else {
-            hostlink::log(
-                "warn",
-                "os-request-unanswered",
-                json!({"operation": operation, "digest": digest}),
-            );
-            return None;
-        };
-        hostlink::log(
-            "warn",
-            "os-request-refused",
-            json!({"operation": operation, "digest": digest, "reason": reason}),
-        );
-        let failed = Update::failed(Some(digest), &reason);
-        self.refused = Some(Refused {
-            digest: digest.into(),
-            reason,
-        });
+        let refused = refused(operation, digest, err)?;
+        let failed = Update::failed(Some(digest), &refused.reason);
+        self.refused = Some(refused);
         Some(failed)
     }
+}
+
+/// The host agent's refusal of a request for the image of `digest`, which
+/// is logged. None for a request that was not answered at all, which is no
+/// refusal, and is logged as that.
+fn refused(operation: &str, digest: &str, err: &ServiceInvocationError) -> Option<Refused> {
+    let Some(reason) = refusal(err) else {
+        hostlink::log(
+            "warn",
+            "os-request-unanswered",
+            json!({"operation": operation, "digest": digest}),
+        );
+        return None;
+    };
+    hostlink::log(
+        "warn",
+        "os-request-refused",
+        json!({"operation": operation, "digest": digest, "reason": reason}),
+    );
+    Some(Refused {
+        digest: digest.into(),
+        reason,
+    })
 }
 
 /// The update the host agent is busy with, whatever image it is of: one it
@@ -394,57 +415,5 @@ fn refusal(err: &ServiceInvocationError) -> Option<String> {
         | E::Unimplemented(message) => Some(message.clone()),
         E::RpcError(status) => Some(status.get_message()),
         E::Unauthenticated => Some("unauthenticated".into()),
-    }
-}
-
-/// The digest of an image reference that is pinned,
-/// `<repository>@sha256:<64 hex>`; `None` for every other reference.
-///
-/// The repository is letters, digits, `.`, `_`, `-`, `/` and `:`, the first
-/// a letter or a digit, and the digest's 64 characters are `0-9` and `a-f`:
-/// what the host agent takes, which checks the reference again.
-#[must_use]
-pub fn pinned(image: &str) -> Option<&str> {
-    let (repository, digest) = image.split_once('@')?;
-    let hex = digest.strip_prefix("sha256:")?;
-    let plain = |c: char| c.is_ascii_alphanumeric();
-    let named = repository.starts_with(plain)
-        && repository
-            .chars()
-            .all(|c| plain(c) || matches!(c, '.' | '_' | '-' | '/' | ':'));
-    let hashed = hex.len() == 64
-        && hex
-            .chars()
-            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
-    (named && hashed).then_some(digest)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_reference_is_pinned_only_by_a_whole_sha256_digest_of_a_plain_repository() {
-        let hex = "ab".repeat(32);
-        let digest = format!("sha256:{hex}");
-        for repository in ["quay.io/ns/os", "10.0.2.2:5000/e2e/demo-a-os", "os_1.x-y"] {
-            let image = format!("{repository}@{digest}");
-            assert_eq!(pinned(&image), Some(digest.as_str()), "{image}");
-        }
-        for image in [
-            "quay.io/ns/os:latest".to_string(),
-            "quay.io/ns/os".to_string(),
-            String::new(),
-            format!("@{digest}"),
-            "quay.io/ns/os@sha256:abc".to_string(),
-            format!("quay.io/ns/os@sha256:{hex}0"),
-            format!("quay.io/ns/os@sha256:{}", hex.to_uppercase()),
-            format!("quay.io/ns/os@md5:{hex}"),
-            format!("quay.io/ns/os x@{digest}"),
-            format!("--help@{digest}"),
-            format!("quay.io/ns/os@{digest}@{digest}"),
-        ] {
-            assert_eq!(pinned(&image), None, "{image:?}");
-        }
     }
 }

@@ -416,9 +416,75 @@ fn socket_path_from(flag: Option<&str>, env: Option<std::ffi::OsString>) -> Path
     }
 }
 
+/// The digest of an image reference that is pinned,
+/// `<repository>@sha256:<64 hex>`; `None` for every other reference.
+///
+/// The repository is letters, digits, `.`, `_`, `-`, `/` and `:`, the first
+/// a letter or a digit, so that no program reads the reference as an option
+/// or as more than one argument; the digest's 64 characters are `0-9` and
+/// `a-f`, as bootc prints a digest. Both agents check a reference with this,
+/// each for itself: the QM agent before it sends one, the host agent before
+/// it stages one.
+#[must_use]
+pub fn pinned(image: &str) -> Option<&str> {
+    let (repository, digest) = image.split_once('@')?;
+    let hex = digest.strip_prefix("sha256:")?;
+    let plain = |c: char| c.is_ascii_alphanumeric();
+    let named = repository.starts_with(plain)
+        && repository
+            .chars()
+            .all(|c| plain(c) || matches!(c, '.' | '_' | '-' | '/' | ':'));
+    let hashed = hex.len() == 64
+        && hex
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
+    (named && hashed).then_some(digest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_repository_with_a_sha256_digest_of_64_characters_is_pinned() {
+        let hex = "0123456789abcdef".repeat(4);
+        let digest = format!("sha256:{hex}");
+        for repository in [
+            "quay.io/ns/os",
+            "localhost:5000/fleet-device-demo-a",
+            "10.0.2.2:5000/e2e/demo-a-os",
+            "registry.example.com/a_b/c-d:1.0",
+            "os_1.x-y",
+            "R",
+        ] {
+            let image = format!("{repository}@{digest}");
+            assert_eq!(pinned(&image), Some(digest.as_str()), "{image}");
+        }
+        for image in [
+            String::new(),
+            "quay.io/ns/os".into(),
+            "quay.io/ns/os:latest".into(),
+            "quay.io/ns/os@sha256:abc".into(),
+            format!("quay.io/ns/os@md5:{}", &hex[..32]),
+            format!("quay.io/ns/os@md5:{hex}"),
+            format!("quay.io/ns/os@sha512:{hex}{hex}"),
+            format!("quay.io/ns/os@{hex}"),
+            format!("@{digest}"),
+            format!("quay.io/ns/os@{digest}0"),
+            format!("quay.io/ns/os@sha256:{}", hex.to_uppercase()),
+            format!("quay.io/ns/os@sha256:{}g", &hex[1..]),
+            format!("quay.io/ns/os@{digest}@{digest}"),
+            format!("-quay.io/ns/os@{digest}"),
+            format!("--help@{digest}"),
+            format!("--authfile=/etc/shadow@{digest}"),
+            format!("quay.io/ns/os x@{digest}"),
+            format!("quay.io/ns/os\n@{digest}"),
+            format!("docker://quay.io/ns/ös@{digest}"),
+            format!("quay.io/ns/os@{digest} "),
+        ] {
+            assert_eq!(pinned(&image), None, "{image:?}");
+        }
+    }
 
     #[test]
     fn the_operations_are_resources_one_to_five() {

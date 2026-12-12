@@ -4,37 +4,25 @@
 //! it starts again, and what read status tells of the update meanwhile. The
 //! host's `bootc`, `systemctl` and `skopeo` are stand-ins that record their
 //! calls, and a reboot is the call of `systemctl reboot`: the test then
-//! stops the host agent, changes what `bootc status` names as booted, and
-//! starts it again.
+//! stops the host agent, changes the id of the host's boot and what
+//! `bootc status` names as booted, and starts it again.
 
 use std::time::{Duration, Instant};
 
 use hostlink::{Link, Operation, OsUpdate, OsUpdateState, PlatformApp, Status};
 use serde_json::{json, Value};
 use testkit::{
-    bootc_slot, bootc_status, wait_started, Device, Program, BOOTED_DIGEST, BOOTED_IMAGE,
-    BOOTED_VERSION, ROLLBACK_DIGEST, ROLLBACK_IMAGE, ROLLBACK_VERSION, SIGTERM,
+    bootc_slot, bootc_status, calls, demo_a_device, digest, pinned, wait_started, Device, Program,
+    BOOTED_DIGEST, BOOTED_IMAGE, BOOTED_VERSION, REPOSITORY, ROLLBACK_DIGEST, ROLLBACK_IMAGE,
+    ROLLBACK_VERSION, SIGTERM,
 };
 use up_rust::communication::ServiceInvocationError;
 use up_rust::UCode;
 
 const HOST_AGENT: &str = env!("CARGO_BIN_EXE_host-agent");
 
-/// The repository of every image a test asks for.
-const REPOSITORY: &str = "quay.io/ns/os";
-
 /// How often a wait looks again.
 const POLL: Duration = Duration::from_millis(20);
-
-/// A digest of 64 times one hexadecimal character.
-fn digest(of: char) -> String {
-    format!("sha256:{}", of.to_string().repeat(64))
-}
-
-/// The image of [`REPOSITORY`] pinned by [`digest`].
-fn pinned(of: char) -> String {
-    format!("{REPOSITORY}@{}", digest(of))
-}
 
 /// What `skopeo inspect` prints, on one line, for an image with these
 /// labels.
@@ -52,16 +40,6 @@ fn inspected(labels: &Value) -> String {
 /// What `skopeo inspect` prints for an image built for `device_type`.
 fn built_for(device_type: &str) -> String {
     inspected(&json!({"containers.bootc": "1", "device.type": device_type}))
-}
-
-/// A device whose image is of the device type `demo-a`, and whose `skopeo`
-/// says the same of every image it is asked about.
-fn device() -> Device {
-    let host = Device::new();
-    host.set_device_type("demo-a");
-    host.host_stand_ins()
-        .answer("skopeo inspect", 0, &built_for("demo-a"));
-    host
 }
 
 /// Starts the host agent with a wait of one second before it tries a label
@@ -114,15 +92,6 @@ async fn update_in(link: &Link, state: OsUpdateState, limit: Duration) -> OsUpda
     }
 }
 
-/// The calls of the host's stand-ins so far that begin with `call`.
-fn calls(host: &Device, call: &str) -> Vec<String> {
-    host.host_stand_ins()
-        .calls()
-        .into_iter()
-        .filter(|made| made == call || made.starts_with(&format!("{call} ")))
-        .collect()
-}
-
 /// When each of the first `count` calls that begin with `call` was seen,
 /// waiting at most `limit` for them.
 async fn seen(host: &Device, call: &str, count: usize, limit: Duration) -> Vec<Instant> {
@@ -155,7 +124,7 @@ fn refusals(agent: &Program, reason: &str) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stages_a_pinned_image_of_the_booted_device_type_beside_the_booted_one() {
-    let host = device();
+    let host = demo_a_device();
     host.host_stand_ins()
         .answer_after("bootc switch", Duration::from_secs(1), 0, "");
     let _agent = host.host_agent();
@@ -270,7 +239,7 @@ async fn refuses_a_stage_request_whose_image_is_not_pinned_by_digest_and_runs_no
         Some(json!([pinned('b')])),
     ]);
 
-    let host = device();
+    let host = demo_a_device();
     let agent = host.host_agent();
     let link = link(&host).await;
 
@@ -428,7 +397,7 @@ fn assert_a_second_and_two_apart(seen: &[Instant], what: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn gives_up_on_an_image_after_three_attempts_and_starts_anew_when_asked_again() {
-    let host = device();
+    let host = demo_a_device();
     let stand_ins = host.host_stand_ins();
     stand_ins.answer("bootc switch", 1, "");
     let _agent = agent_that_retries_after_a_second(&host);
@@ -485,7 +454,7 @@ async fn gives_up_on_an_image_after_three_attempts_and_starts_anew_when_asked_ag
 
 #[tokio::test(flavor = "multi_thread")]
 async fn answers_a_repeated_stage_request_with_its_state_and_refuses_another_image_while_staging() {
-    let host = device();
+    let host = demo_a_device();
     host.host_stand_ins()
         .answer_after("bootc switch", Duration::from_secs(1), 0, "");
     let agent = host.host_agent();
@@ -579,10 +548,15 @@ fn keep(host: &Device, kept: &Value) {
 }
 
 /// What the state file holds once the host agent was about to boot the
-/// image of `digest` from the image a new device has booted.
-fn about_to_boot(digest: &str) -> Value {
+/// image of `digest` from the image a new device has booted, in the boot
+/// the device is in now.
+fn about_to_boot(host: &Device, digest: &str) -> Value {
     json!({
-        "pending": {"digest": digest, "booted_digest": BOOTED_DIGEST},
+        "pending": {
+            "digest": digest,
+            "booted_digest": BOOTED_DIGEST,
+            "boot_id": host.boot_id(),
+        },
         "rolled_back": null,
     })
 }
@@ -719,7 +693,7 @@ fn assert_precondition<T: std::fmt::Debug>(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn records_the_digest_it_is_about_to_boot_answers_and_then_asks_for_the_reboot() {
-    let host = device();
+    let host = demo_a_device();
     systemctl_that_copies_the_state_file(&host, "active");
     let _agent = host.host_agent();
     let link = link(&host).await;
@@ -747,8 +721,8 @@ async fn records_the_digest_it_is_about_to_boot_answers_and_then_asks_for_the_re
     // When the reboot was asked for, the file already named the image to
     // boot and the one booted before.
     seen(&host, "systemctl reboot", 1, Duration::from_secs(5)).await;
-    assert_eq!(at_the_reboot(&host), about_to_boot(&digest('b')));
-    assert_eq!(kept(&host), about_to_boot(&digest('b')));
+    assert_eq!(at_the_reboot(&host), about_to_boot(&host, &digest('b')));
+    assert_eq!(kept(&host), about_to_boot(&host, &digest('b')));
     assert_eq!(
         status(&link).await.os_update,
         Some(OsUpdate::new(OsUpdateState::Activating, &digest('b')))
@@ -767,7 +741,7 @@ async fn records_the_digest_it_is_about_to_boot_answers_and_then_asks_for_the_re
 
 #[tokio::test(flavor = "multi_thread")]
 async fn refuses_to_activate_a_digest_that_is_not_ready_and_neither_reboots_nor_writes() {
-    let host = device();
+    let host = demo_a_device();
     host.host_stand_ins()
         .answer_after("bootc switch", Duration::from_secs(1), 0, "");
     let agent = host.host_agent();
@@ -831,7 +805,7 @@ async fn refuses_to_activate_a_digest_that_is_not_ready_and_neither_reboots_nor_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reports_updated_once_qm_runs_its_agent_asked_and_every_platform_app_is_healthy() {
-    let host = device();
+    let host = demo_a_device();
     let agent = host.host_agent();
     let asking = link(&host).await;
     staged(&asking, 'b').await;
@@ -842,6 +816,7 @@ async fn reports_updated_once_qm_runs_its_agent_asked_and_every_platform_app_is_
 
     // The reboot: the new image is the booted one, the one from before the
     // rollback.
+    host.reboot();
     boots(&host, &asked_slot('b'), &first_slot());
     host.host_stand_ins().forget_calls();
     let _agent = agent_that_checks_for(&host, 5);
@@ -877,7 +852,7 @@ async fn reports_updated_once_qm_runs_its_agent_asked_and_every_platform_app_is_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn answers_every_read_status_alike_whatever_its_payload_and_writes_nothing() {
-    let host = device();
+    let host = demo_a_device();
     let _agent = host.host_agent();
     let link = link(&host).await;
     let before = host.files();
@@ -948,8 +923,9 @@ async fn leaves_an_image_that_fails(
     check: &'static str,
 ) {
     // The host agent was about to boot the image, and it is the booted one.
-    let host = device();
-    keep(&host, &about_to_boot(&digest('b')));
+    let host = demo_a_device();
+    keep(&host, &about_to_boot(&host, &digest('b')));
+    host.reboot();
     boots(&host, &asked_slot('b'), &first_slot());
     systemctl_that_copies_the_state_file(&host, said);
     let started = Instant::now();
@@ -992,6 +968,7 @@ async fn leaves_an_image_that_fails(
     stop(agent);
 
     // The reboot: the image from before is the booted one again.
+    host.reboot();
     boots(&host, &first_slot(), &asked_slot('b'));
     host.host_stand_ins().forget_calls();
     let _agent = host.host_agent();
@@ -1042,10 +1019,11 @@ async fn rolls_back_and_reboots_when_the_check_after_the_reboot_has_not_passed_i
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reports_an_image_it_was_about_to_boot_and_did_not_as_rolled_back() {
-    // The file names the image the host agent was about to boot, and the
-    // booted one is the one from before.
-    let host = device();
-    keep(&host, &about_to_boot(&digest('b')));
+    // The file names the image the host agent was about to boot, the host
+    // has rebooted since, and the booted one is the one from before.
+    let host = demo_a_device();
+    keep(&host, &about_to_boot(&host, &digest('b')));
+    host.reboot();
     let _agent = agent_that_checks_for(&host, 2);
     let link = link(&host).await;
 
@@ -1079,7 +1057,7 @@ async fn reports_an_image_it_was_about_to_boot_and_did_not_as_rolled_back() {
 async fn tells_the_digest_it_rolled_back_and_refuses_to_stage_it_until_another_is_updated() {
     // The host left the image again after its check, and booted the one
     // from before.
-    let host = device();
+    let host = demo_a_device();
     keep(
         &host,
         &json!({
@@ -1130,6 +1108,7 @@ async fn tells_the_digest_it_rolled_back_and_refuses_to_stage_it_until_another_i
     stop(agent);
 
     // The reboot into the other image, which passes its check.
+    host.reboot();
     boots(&host, &asked_slot('c'), &first_slot());
     let agent = agent_that_checks_for(&host, 5);
     let link = link(&host).await;
@@ -1153,7 +1132,7 @@ async fn tells_the_digest_it_rolled_back_and_refuses_to_stage_it_until_another_i
 #[tokio::test(flavor = "multi_thread")]
 async fn queues_the_rollback_image_when_asked_to_roll_back_and_boots_it_when_activated() {
     // A new device can roll back to the image from before its booted one.
-    let host = device();
+    let host = demo_a_device();
     let _agent = host.host_agent();
     let link = link(&host).await;
     let ready = OsUpdate::new(OsUpdateState::ReadyToActivate, ROLLBACK_DIGEST);
@@ -1181,14 +1160,14 @@ async fn queues_the_rollback_image_when_asked_to_roll_back_and_boots_it_when_act
         OsUpdate::new(OsUpdateState::Activating, ROLLBACK_DIGEST)
     );
     seen(&host, "systemctl reboot", 1, Duration::from_secs(5)).await;
-    assert_eq!(kept(&host), about_to_boot(ROLLBACK_DIGEST));
+    assert_eq!(kept(&host), about_to_boot(&host, ROLLBACK_DIGEST));
     assert_eq!(calls(&host, "bootc rollback"), ["bootc rollback"]);
     assert_eq!(calls(&host, "skopeo"), Vec::<String>::new());
     assert_eq!(calls(&host, "bootc switch"), Vec::<String>::new());
 
     // A host without a rollback image has nothing to queue, and while an
     // image is being staged nothing else is queued.
-    let host = device();
+    let host = demo_a_device();
     boots(&host, &first_slot(), &Value::Null);
     host.host_stand_ins()
         .answer_after("bootc switch", Duration::from_secs(1), 0, "");
@@ -1219,4 +1198,153 @@ async fn queues_the_rollback_image_when_asked_to_roll_back_and_boots_it_when_act
     .await;
     assert_eq!(calls(&host, "bootc rollback"), Vec::<String>::new());
     assert_eq!(calls(&host, "systemctl reboot"), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queues_the_rollback_image_no_second_time_when_asked_again_after_a_restart() {
+    let host = demo_a_device();
+    let agent = host.host_agent();
+    let asking = link(&host).await;
+    let ready = OsUpdate::new(OsUpdateState::ReadyToActivate, ROLLBACK_DIGEST);
+    assert_eq!(asking.roll_back().await.expect("an answer"), ready);
+    assert_eq!(calls(&host, "bootc rollback"), ["bootc rollback"]);
+    drop(asking);
+    stop(agent);
+
+    // bootc tells from now on that the rollback image is queued; the host
+    // agent that starts knows of no update.
+    let mut queued = bootc_status(
+        &first_slot(),
+        &Value::Null,
+        &bootc_slot(ROLLBACK_IMAGE, ROLLBACK_DIGEST, ROLLBACK_VERSION),
+    );
+    queued["status"]["rollbackQueued"] = json!(true);
+    host.host_stand_ins()
+        .answer("bootc status", 0, &queued.to_string());
+    let _agent = host.host_agent();
+    let link = link(&host).await;
+    assert_eq!(read(&link, None).await["os_update"], Value::Null);
+
+    // Asked again, it answers that the image is ready and runs no second
+    // `bootc rollback`, which would queue the booted image again.
+    assert_eq!(link.roll_back().await.expect("an answer"), ready);
+    assert_eq!(
+        read(&link, None).await["os_update"],
+        json!({"state": "ReadyToActivate", "digest": ROLLBACK_DIGEST})
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(calls(&host, "bootc rollback"), ["bootc rollback"]);
+
+    // An activate request then boots it.
+    let activating = link.activate(ROLLBACK_DIGEST).await.expect("an answer");
+    assert_eq!(
+        activating,
+        OsUpdate::new(OsUpdateState::Activating, ROLLBACK_DIGEST)
+    );
+    seen(&host, "systemctl reboot", 1, Duration::from_secs(5)).await;
+    assert_eq!(calls(&host, "bootc rollback"), ["bootc rollback"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_the_record_of_the_image_when_the_reboot_fails_and_reboots_when_asked_again() {
+    let host = demo_a_device();
+    host.host_stand_ins().answer("systemctl reboot", 1, "");
+    let agent = host.host_agent();
+    let link = link(&host).await;
+    staged(&link, 'b').await;
+
+    let activating = link.activate(&digest('b')).await.expect("an answer");
+    assert_eq!(
+        activating,
+        OsUpdate::new(OsUpdateState::Activating, &digest('b'))
+    );
+    seen(&host, "systemctl reboot", 1, Duration::from_secs(5)).await;
+
+    // The image is ready again, and the file still names it: a reboot that
+    // comes all the same is a reboot into an image that is checked.
+    let ready = update_in(
+        &link,
+        OsUpdateState::ReadyToActivate,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        ready,
+        OsUpdate::new(OsUpdateState::ReadyToActivate, &digest('b'))
+    );
+    assert_eq!(kept(&host), about_to_boot(&host, &digest('b')));
+    assert!(
+        agent
+            .stderr()
+            .iter()
+            .any(|line| line.text.contains("\"reboot-failed\"")),
+        "{:?}",
+        agent.stderr()
+    );
+
+    // Asked again, the host agent asks for the reboot again.
+    host.host_stand_ins().answer("systemctl reboot", 0, "");
+    let again = link.activate(&digest('b')).await.expect("an answer");
+    assert_eq!(again, activating);
+    seen(&host, "systemctl reboot", 2, Duration::from_secs(5)).await;
+    assert_eq!(kept(&host), about_to_boot(&host, &digest('b')));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        status(&link).await.os_update,
+        Some(OsUpdate::new(OsUpdateState::Activating, &digest('b')))
+    );
+    assert_eq!(calls(&host, "systemctl reboot").len(), 2);
+    assert_eq!(calls(&host, "bootc switch").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_an_image_it_was_about_to_boot_as_ready_when_the_host_never_rebooted() {
+    // The file names the image the host agent was about to boot, in this
+    // very boot: the booted image is the one from before, and the image is
+    // still the staged one.
+    let host = demo_a_device();
+    keep(&host, &about_to_boot(&host, &digest('b')));
+    host.host_stand_ins().answer(
+        "bootc status",
+        0,
+        &bootc_status(&first_slot(), &asked_slot('b'), &Value::Null).to_string(),
+    );
+    let agent = agent_that_checks_for(&host, 2);
+    let asking = link(&host).await;
+
+    let first = read(&asking, None).await;
+    assert_eq!(
+        first["os_update"],
+        json!({"state": "ReadyToActivate", "digest": digest('b')})
+    );
+    assert_eq!(first["rolled_back_digest"], Value::Null);
+    assert_eq!(kept(&host), json!({"pending": null, "rolled_back": null}));
+
+    // Nothing is run for it, not when the time of a check has passed
+    // either, and an activate request boots it.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    for call in host.host_stand_ins().calls() {
+        assert!(
+            call == "bootc status --json" || call == "systemctl is-active qm.service",
+            "the agent ran {call:?}"
+        );
+    }
+    assert_eq!(read(&asking, None).await["os_update"], first["os_update"]);
+    asking.activate(&digest('b')).await.expect("an answer");
+    seen(&host, "systemctl reboot", 1, Duration::from_secs(5)).await;
+    assert_eq!(kept(&host), about_to_boot(&host, &digest('b')));
+    drop(asking);
+    stop(agent);
+
+    // After a reboot that left the image from before booted, the same file
+    // and the same status of bootc are an image that did not boot.
+    host.reboot();
+    let _agent = host.host_agent();
+    let link = link(&host).await;
+    let read = read(&link, None).await;
+    assert_eq!(
+        read["os_update"],
+        json!({"state": "RolledBack", "digest": digest('b'), "reason": "boot-failed"})
+    );
+    assert_eq!(read["rolled_back_digest"], digest('b'));
 }

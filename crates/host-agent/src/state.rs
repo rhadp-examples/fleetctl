@@ -2,14 +2,17 @@
 //! directory.
 //!
 //! ```json
-//! {"pending": {"digest": "sha256:…", "booted_digest": "sha256:…"},
+//! {"pending": {"digest": "sha256:…", "booted_digest": "sha256:…",
+//!              "boot_id": "6c0b…"},
 //!  "rolled_back": {"digest": "sha256:…", "reason": "health-check-failed",
 //!                  "failed_checks": ["qm-not-running"]}}
 //! ```
 //!
 //! `pending` is the image the host agent was about to boot when it last
-//! asked for a reboot, with the digest of the image that was booted then;
-//! `rolled_back` is the image the host left again, with why. Each is `null`
+//! asked for a reboot, with the digest of the image that was booted then and
+//! the id of the host's boot then. It stays until a host agent that starts
+//! has seen what is booted, or the update has ended: a reboot that could not
+//! be asked for does not remove it. `rolled_back` is the image the host left again, with why. Each is `null`
 //! when there is none. The file is written whole beside its place and then
 //! renamed into it, so that a reboot finds the old file or the new one.
 
@@ -45,6 +48,10 @@ pub struct Pending {
     /// The digest of the image that was booted then, if that one had one.
     #[serde(default)]
     pub booted_digest: Option<String>,
+    /// The id of the host's boot then, if it could be read: a host agent
+    /// that starts in the same boot knows that the host did not reboot.
+    #[serde(default)]
+    pub boot_id: Option<String>,
 }
 
 /// The image the host left again for the one before it.
@@ -120,6 +127,7 @@ mod tests {
             pending: Some(Pending {
                 digest: "sha256:bb".into(),
                 booted_digest: Some("sha256:aa".into()),
+                boot_id: Some("6c0b".into()),
             }),
             rolled_back: Some(RolledBack {
                 digest: "sha256:cc".into(),
@@ -133,7 +141,11 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&text).expect("JSON"),
             json!({
-                "pending": {"digest": "sha256:bb", "booted_digest": "sha256:aa"},
+                "pending": {
+                    "digest": "sha256:bb",
+                    "booted_digest": "sha256:aa",
+                    "boot_id": "6c0b",
+                },
                 "rolled_back": {
                     "digest": "sha256:cc",
                     "reason": "health-check-failed",
@@ -171,7 +183,8 @@ mod tests {
             load(&dir).pending,
             Some(Pending {
                 digest: "sha256:bb".into(),
-                booted_digest: None
+                booted_digest: None,
+                boot_id: None,
             })
         );
     }

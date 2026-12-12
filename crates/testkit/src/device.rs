@@ -1,7 +1,7 @@
 //! A device in a directory of one test: the socket shared with QM, the
 //! device-state service's socket, the machine-id file, the device-type file,
 //! the stand-ins for the host's `bootc`, `systemctl` and `skopeo`, the host
-//! agent's state directory, the seed and the QM agent's state, QM's units
+//! agent's state directory, the file with the id of the host's boot, the seed and the QM agent's state, QM's units
 //! directory and the stand-ins for QM's `podman` and `systemctl`, with the
 //! programs started on them.
 
@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -78,6 +79,47 @@ pub fn bootc_status(booted: &Value, staged: &Value, rollback: &Value) -> Value {
     })
 }
 
+/// The repository of every OS image a test asks a device for.
+pub const REPOSITORY: &str = "quay.io/ns/os";
+
+/// A digest of 64 times one hexadecimal character.
+#[must_use]
+pub fn digest(of: char) -> String {
+    format!("sha256:{}", of.to_string().repeat(64))
+}
+
+/// The image of [`REPOSITORY`] pinned by [`digest`].
+#[must_use]
+pub fn pinned(of: char) -> String {
+    format!("{REPOSITORY}@{}", digest(of))
+}
+
+/// The calls of the host's stand-ins of `host` so far that begin with
+/// `call`.
+#[must_use]
+pub fn calls(host: &Device, call: &str) -> Vec<String> {
+    host.host_stand_ins()
+        .calls()
+        .into_iter()
+        .filter(|made| made == call || made.starts_with(&format!("{call} ")))
+        .collect()
+}
+
+/// A device whose image is of the device type `demo-a`, and whose `skopeo`
+/// says the same of every image it is asked about.
+#[must_use]
+pub fn demo_a_device() -> Device {
+    let host = Device::new();
+    host.set_device_type("demo-a");
+    let inspected = serde_json::json!({
+        "Name": REPOSITORY,
+        "Labels": {"containers.bootc": "1", "device.type": "demo-a"},
+    });
+    host.host_stand_ins()
+        .answer("skopeo inspect", 0, &inspected.to_string());
+    host
+}
+
 /// A shell script that prints `text` and exits 0: a stand-in for a program
 /// whose answer a test chooses.
 #[must_use]
@@ -93,6 +135,14 @@ pub struct Device {
     host_stand_ins: StandIns,
 }
 
+/// An id of a boot that no call returned before, in the form the kernel
+/// gives its own.
+fn new_boot_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let next = NEXT.fetch_add(1, Ordering::SeqCst);
+    format!("00000000-0000-4000-8000-{next:012x}")
+}
+
 /// The programs of the host a device has stand-ins for.
 const HOST_PROGRAMS: [&str; 3] = ["bootc", "systemctl", "skopeo"];
 
@@ -103,8 +153,8 @@ impl Default for Device {
 }
 
 impl Device {
-    /// A new directory with a machine-id file that holds [`DID`] and
-    /// stand-ins for the host's `bootc`, `systemctl` and `skopeo`, which
+    /// A new directory with a machine-id file that holds [`DID`], a file
+    /// with the id of the host's boot ([`Device::boot_id`]) and stand-ins for the host's `bootc`, `systemctl` and `skopeo`, which
     /// record their calls and answer from a table
     /// ([`Device::host_stand_ins`]): `bootc status` names [`BOOTED_IMAGE`]
     /// as booted, [`ROLLBACK_IMAGE`] as the rollback and no staged image,
@@ -123,6 +173,8 @@ impl Device {
             .tempdir_in("/tmp")
             .expect("a temporary directory");
         std::fs::write(dir.path().join("machine-id"), format!("{DID}\n")).expect("the machine id");
+        std::fs::write(dir.path().join("boot-id"), format!("{}\n", new_boot_id()))
+            .expect("the boot id");
         let stand_ins = StandIns::new(&dir.path().join("qm"));
         std::fs::create_dir(dir.path().join("units")).expect("the units directory");
         let host_stand_ins = StandIns::of(&dir.path().join("host"), &HOST_PROGRAMS);
@@ -172,6 +224,37 @@ impl Device {
     #[must_use]
     pub fn host_state_dir(&self) -> PathBuf {
         self.path("host-state")
+    }
+
+    /// The file that holds the id of the host's boot, as the kernel's
+    /// `/proc/sys/kernel/random/boot_id` does on a device.
+    #[must_use]
+    pub fn boot_id_file(&self) -> PathBuf {
+        self.path("boot-id")
+    }
+
+    /// The id of the host's boot: the one line of [`Device::boot_id_file`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when the file cannot be read.
+    #[must_use]
+    pub fn boot_id(&self) -> String {
+        std::fs::read_to_string(self.boot_id_file())
+            .expect("the boot id")
+            .trim_end()
+            .to_string()
+    }
+
+    /// What a reboot does to the id of the host's boot: it is another one
+    /// from now on. The programs of the device are the test's to stop and
+    /// to start again, and so is what its `bootc` names as booted.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the file cannot be written.
+    pub fn reboot(&self) {
+        std::fs::write(self.boot_id_file(), format!("{}\n", new_boot_id())).expect("the boot id");
     }
 
     /// Makes `script` the whole stand-in for `bootc`, which then records
@@ -333,8 +416,9 @@ impl Device {
     }
 
     /// The host agent's arguments for this device: its four paths, the
-    /// three stand-ins and its state directory, so that no test runs the
-    /// machine's programs or writes outside the device's directory.
+    /// three stand-ins, its state directory and the file with the id of
+    /// the host's boot, so that no test runs the machine's programs, reads
+    /// the machine's boot id or writes outside the device's directory.
     #[must_use]
     pub fn host_agent_args(&self) -> Vec<OsString> {
         vec![
@@ -354,6 +438,8 @@ impl Device {
             self.skopeo().into(),
             "--state-dir".into(),
             self.host_state_dir().into(),
+            "--boot-id-file".into(),
+            self.boot_id_file().into(),
         ]
     }
 

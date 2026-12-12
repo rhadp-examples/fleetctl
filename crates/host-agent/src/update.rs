@@ -13,13 +13,19 @@
 //! image instead, with `bootc rollback`, and nothing is pulled.
 //!
 //! **Activating.** An activate request names the digest that is ready. The
-//! host agent writes that digest and the booted one to its state file
-//! ([`crate::state`]), answers, and only then asks for the reboot.
+//! host agent writes that digest, the booted one and the id of the host's
+//! boot to its state file ([`crate::state`]), answers, and only then asks
+//! for the reboot. When the reboot cannot be asked for, the image is ready
+//! to activate again and the file stays as it is: a reboot that comes all
+//! the same is still one into an image that is checked.
 //!
 //! **After the reboot.** A host agent that starts with a digest it was about
-//! to boot looks at the booted image. If it is another one, the image did
-//! not boot and the update is `RolledBack` with the reason `boot-failed`. If
-//! it is that one, the host agent checks every [`POLL`], for the time it was
+//! to boot looks at the booted image. If it is another one, and the host's
+//! boot is the one the file names, the host never rebooted: the image is
+//! `ReadyToActivate` again when it is still the one bootc boots next, and
+//! nothing is pending. If it is another one in another boot, or in one
+//! whose id is not known, the image did not boot and the update is
+//! `RolledBack` with the reason `boot-failed`. If it is that one, the host agent checks every [`POLL`], for the time it was
 //! given from its start, that QM runs, that the QM agent has asked it
 //! something since the start, and that the last read status of the QM agent
 //! named no platform-bound app that is not healthy. Once all three hold the
@@ -33,12 +39,12 @@
 //! here.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use hostlink::{
-    Os, OsUpdate, OsUpdateState, Qm, APP_UNHEALTHY, BOOTC_UNAVAILABLE, BOOT_FAILED, BUSY,
+    pinned, Os, OsUpdate, OsUpdateState, Qm, APP_UNHEALTHY, BOOTC_UNAVAILABLE, BOOT_FAILED, BUSY,
     HEALTH_CHECK_FAILED, NOT_PINNED, NOT_STAGED, NO_ROLLBACK_IMAGE, PULL_FAILED,
     QM_AGENT_NOT_CONNECTED, QM_NOT_RUNNING, ROLLBACK_FAILED, ROLLED_BACK, TYPE_MISMATCH,
 };
@@ -91,6 +97,8 @@ pub struct Settings {
     pub post_boot: Duration,
     /// The directory of the state file.
     pub state_dir: PathBuf,
+    /// The file that holds the id of the host's boot.
+    pub boot_id_file: PathBuf,
 }
 
 /// What the host agent updates the OS with, the update it was last asked
@@ -128,9 +136,11 @@ pub struct Reboot {
 }
 
 impl Reboot {
-    /// Asks for the reboot. A host that refuses it is back where it was
-    /// before the request: the image is ready to activate, and nothing is
-    /// pending.
+    /// Asks for the reboot. When the host's `systemctl` fails or does not
+    /// answer, the image is ready to activate again, so that the next
+    /// activate request asks anew. The state file still names the image as
+    /// pending: the host may reboot all the same, and only a host agent
+    /// that starts and sees what is booted knows what became of it.
     pub async fn ask(self) {
         hostlink::log("info", "rebooting", json!({"digest": self.digest}));
         let Err(why) = self.inner.host.reboot().await else {
@@ -141,13 +151,8 @@ impl Reboot {
             "reboot-failed",
             json!({"digest": self.digest, "reason": why}),
         );
-        let mut state = self.inner.lock();
-        let kept = Kept {
-            pending: None,
-            rolled_back: state.kept.rolled_back.clone(),
-        };
-        self.inner.keep(&mut state, kept);
-        state.update = Some(OsUpdate::new(OsUpdateState::ReadyToActivate, &self.digest));
+        self.inner.lock().update =
+            Some(OsUpdate::new(OsUpdateState::ReadyToActivate, &self.digest));
     }
 }
 
@@ -172,16 +177,9 @@ impl Updates {
         let pending = kept.pending.clone();
         {
             let mut state = self.inner.lock();
-            state.update = match (&kept.pending, &kept.rolled_back) {
-                (Some(pending), _) => {
-                    Some(OsUpdate::new(OsUpdateState::Activating, &pending.digest))
-                }
-                (None, Some(left)) => Some(OsUpdate::rolled_back(
-                    &left.digest,
-                    &left.reason,
-                    &left.failed_checks,
-                )),
-                (None, None) => None,
+            state.update = match &kept.pending {
+                Some(pending) => Some(OsUpdate::new(OsUpdateState::Activating, &pending.digest)),
+                None => told_of(kept.rolled_back.as_ref()),
             };
             state.kept = kept;
         }
@@ -191,15 +189,15 @@ impl Updates {
         let inner = Arc::clone(&self.inner);
         // Asked once before the first request is answered: a host whose
         // bootc answers tells at once what became of the image.
-        if let Some(booted) = inner.booted().await {
-            inner.booted_with(&pending, booted.as_deref(), started);
+        if let Some(seen) = inner.seen().await {
+            inner.booted_with(&pending, &seen, started);
             return;
         }
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(POLL).await;
-                if let Some(booted) = inner.booted().await {
-                    inner.booted_with(&pending, booted.as_deref(), started);
+                if let Some(seen) = inner.seen().await {
+                    inner.booted_with(&pending, &seen, started);
                     return;
                 }
             }
@@ -294,12 +292,12 @@ impl Updates {
     /// Only the digest that is `ReadyToActivate` is activated: any other, a
     /// payload that names none, and a request while nothing is ready are
     /// refused with `FAILED_PRECONDITION` and [`NOT_STAGED`]. Before the
-    /// answer the state file holds the digest and the booted one; a host
-    /// whose `bootc` does not tell the booted image is refused with
-    /// `UNAVAILABLE` and [`BOOTC_UNAVAILABLE`], and one whose file cannot be
-    /// written with `INTERNAL`, and the image stays ready. A request for the
-    /// digest that is already `Activating` is answered with that update and
-    /// no second reboot.
+    /// answer the state file holds the digest, the booted one and the id of
+    /// the host's boot; a host whose `bootc` does not tell the booted image
+    /// is refused with `UNAVAILABLE` and [`BOOTC_UNAVAILABLE`], and one
+    /// whose file cannot be written with `INTERNAL`, and the image stays
+    /// ready. A request for the digest that is already `Activating` is
+    /// answered with that update and no second reboot.
     pub async fn activate(
         &self,
         payload: Option<&[u8]>,
@@ -343,7 +341,7 @@ impl Updates {
         let digest = activating.digest.clone();
         let ready = OsUpdate::new(OsUpdateState::ReadyToActivate, &digest);
 
-        let Some(booted) = self.inner.booted().await else {
+        let Some(Seen { booted, .. }) = self.inner.seen().await else {
             self.inner.lock().update = Some(ready);
             hostlink::log(
                 "warn",
@@ -356,17 +354,20 @@ impl Updates {
         };
         {
             let mut state = self.inner.lock();
+            let before = state.kept.clone();
             let kept = Kept {
                 pending: Some(Pending {
                     digest: digest.clone(),
                     booted_digest: booted.clone(),
+                    boot_id: boot_id(&self.inner.settings.boot_id_file),
                 }),
-                rolled_back: state.kept.rolled_back.clone(),
+                rolled_back: before.rolled_back.clone(),
             };
-            if !self.inner.keep(&mut state, kept.clone()) {
+            if !self.inner.keep(&mut state, kept) {
                 // Without the record the host agent would not know after
-                // the reboot what it had meant to boot.
-                state.kept.pending = None;
+                // the reboot what it had meant to boot. The file is the one
+                // from before, and so is what the host agent holds of it.
+                state.kept = before;
                 state.update = Some(ready);
                 return Err(ServiceInvocationError::Internal(STATE_NOT_WRITTEN.into()));
             }
@@ -392,11 +393,15 @@ impl Updates {
     /// request while an image is being staged or activated with `ABORTED`
     /// and [`BUSY`]. A request while the rollback image is already ready to
     /// activate is answered with that update and queues nothing: a second
-    /// `bootc rollback` would undo the first. A `bootc` that fails leaves
+    /// `bootc rollback` would undo the first. So is one that finds the
+    /// rollback image queued in bootc's own status, as after a restart of
+    /// the host agent, which has forgotten its update: it is answered
+    /// `ReadyToActivate` and nothing is run. A `bootc` that fails leaves
     /// the update `Failed` with [`ROLLBACK_FAILED`], and the next request
     /// tries again.
     pub async fn roll_back(&self) -> Result<OsUpdate, ServiceInvocationError> {
-        let digest = match self.inner.host.os().await {
+        let (os, queued) = self.inner.host.os_and_queue().await;
+        let digest = match os {
             Os::Images {
                 rollback: Some(image),
                 ..
@@ -431,6 +436,18 @@ impl Updates {
                     if last.digest == digest && last.state == OsUpdateState::ReadyToActivate =>
                 {
                     return Ok(last.clone());
+                }
+                // What a host agent that ran before has queued: this one
+                // knows of it from bootc alone.
+                _ if queued => {
+                    hostlink::log(
+                        "info",
+                        "rollback-queued",
+                        json!({"digest": digest, "already": true}),
+                    );
+                    let ready = OsUpdate::new(OsUpdateState::ReadyToActivate, &digest);
+                    state.update = Some(ready.clone());
+                    return Ok(ready);
                 }
                 // Until bootc has answered, every other request finds the
                 // host agent busy with this image.
@@ -540,19 +557,37 @@ impl Inner {
         written.is_ok()
     }
 
-    /// The digest of the booted image, `Some(None)` for a host whose booted
-    /// deployment is not an image; `None` while `bootc` does not tell.
-    async fn booted(&self) -> Option<Option<String>> {
-        match self.host.os().await {
-            Os::Images { booted, .. } => Some(booted.map(|image| image.digest)),
-            Os::Unknown { .. } => None,
+    /// What `bootc` tells of the booted image and of the next boot; `None`
+    /// while it does not tell.
+    async fn seen(&self) -> Option<Seen> {
+        match self.host.os_and_queue().await {
+            (
+                Os::Images {
+                    booted,
+                    staged,
+                    rollback,
+                },
+                queued,
+            ) => Some(Seen {
+                booted: booted.map(|image| image.digest),
+                next: staged
+                    .or(rollback.filter(|_| queued))
+                    .map(|image| image.digest),
+            }),
+            (Os::Unknown { .. }, _) => None,
         }
     }
 
     /// What became of the image the host agent was about to boot, now that
-    /// the booted one is known: it is checked when it is the booted one, and
-    /// else it did not boot.
-    fn booted_with(self: &Arc<Self>, pending: &Pending, booted: Option<&str>, started: Instant) {
+    /// the booted one is known: it is checked when it is the booted one. It
+    /// was never booted when the host's boot is still the one the record
+    /// names, and else it did not boot. A boot whose id cannot be read, now
+    /// or then, counts as another one: bootc lists an image that failed to
+    /// boot as staged too, so that nothing else tells the two apart.
+    fn booted_with(self: &Arc<Self>, pending: &Pending, seen: &Seen, started: Instant) {
+        let booted = seen.booted.as_deref();
+        let same_boot =
+            pending.boot_id.is_some() && pending.boot_id == boot_id(&self.settings.boot_id_file);
         if booted == Some(pending.digest.as_str()) {
             hostlink::log(
                 "info",
@@ -563,9 +598,39 @@ impl Inner {
                 }),
             );
             tokio::spawn(Arc::clone(self).check(pending.digest.clone(), started));
+        } else if same_boot {
+            self.not_rebooted(&pending.digest, seen.next.as_deref());
         } else {
             self.left(&pending.digest, BOOT_FAILED, Vec::new(), booted);
         }
+    }
+
+    /// Records that the host never rebooted for the image of `digest`,
+    /// which the state file names as pending: nothing is pending any more,
+    /// and the image is ready to activate when it is still `next`, the one
+    /// bootc boots next. When it is not, another image took its place, and
+    /// there is no update of it to tell.
+    fn not_rebooted(&self, digest: &str, next: Option<&str>) {
+        let queued = next == Some(digest);
+        hostlink::log(
+            "info",
+            "not-rebooted",
+            json!({"digest": digest, "queued": queued}),
+        );
+        let mut state = self.lock();
+        let kept = Kept {
+            pending: None,
+            rolled_back: state.kept.rolled_back.clone(),
+        };
+        state.update = if queued {
+            Some(OsUpdate::new(OsUpdateState::ReadyToActivate, digest))
+        } else {
+            told_of(kept.rolled_back.as_ref())
+        };
+        // A file that could not be written is logged there. It still names
+        // the image as pending, and the next start reads it as this one
+        // did.
+        self.keep(&mut state, kept);
     }
 
     /// Records that the host left the image of `digest` again, in the state
@@ -591,6 +656,11 @@ impl Inner {
                 failed_checks,
             }),
         };
+        // A file that could not be written is logged there, and nothing
+        // else can be done: the image is told as left, and refused, for as
+        // long as this host agent runs. The file still names it as pending,
+        // so that the next start, on the image from before, records it as
+        // left once more, then with the reason `boot-failed`.
         self.keep(&mut state, kept);
     }
 
@@ -606,7 +676,9 @@ impl Inner {
                 let mut state = self.lock();
                 state.update = Some(OsUpdate::new(OsUpdateState::Updated, &digest));
                 // The image the host left before is no longer told: another
-                // one has taken.
+                // one has taken. A file that could not be written is logged
+                // there; it still names this image as pending, and the next
+                // start checks the image again, which it passes again.
                 self.keep(&mut state, Kept::default());
                 return;
             }
@@ -734,6 +806,32 @@ impl Inner {
     }
 }
 
+/// What `bootc` tells that decides what became of an image.
+struct Seen {
+    /// The digest of the booted image; `None` for a host whose booted
+    /// deployment is not an image.
+    booted: Option<String>,
+    /// The digest of the image the host boots next, when one is queued:
+    /// the staged one, or the rollback image once `bootc rollback` has
+    /// queued it.
+    next: Option<String>,
+}
+
+/// The id of the host's boot: what `file` holds, without the white space
+/// around it. `None`, which is unknown, for a file that cannot be read or
+/// holds nothing.
+fn boot_id(file: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let id = text.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// The update a status tells of the image the host left again, when the
+/// state file names one.
+fn told_of(left: Option<&RolledBack>) -> Option<OsUpdate> {
+    left.map(|left| OsUpdate::rolled_back(&left.digest, &left.reason, &left.failed_checks))
+}
+
 /// The text a request's payload names under `key`, when it is a JSON object
 /// that holds one there.
 fn named(payload: Option<&[u8]>, key: &str) -> Option<String> {
@@ -790,28 +888,6 @@ fn mismatch(digest: &str, device_type: Option<&str>, image_device_type: Option<&
     OsUpdate::failed(digest, TYPE_MISMATCH)
 }
 
-/// The digest of an image reference that is pinned,
-/// `<repository>@sha256:<64 hex>`; `None` for every other reference.
-///
-/// The repository is letters, digits, `.`, `_`, `-`, `/` and `:`, the first
-/// a letter or a digit, so that no program reads the reference as an option
-/// or as more than one argument; the digest's 64 characters are `0-9` and
-/// `a-f`, as bootc prints a digest.
-fn pinned(image: &str) -> Option<&str> {
-    let (repository, digest) = image.split_once('@')?;
-    let hex = digest.strip_prefix("sha256:")?;
-    let plain = |c: char| c.is_ascii_alphanumeric();
-    let named = repository.starts_with(plain)
-        && repository
-            .chars()
-            .all(|c| plain(c) || matches!(c, '.' | '_' | '-' | '/' | ':'));
-    let hashed = hex.len() == 64
-        && hex
-            .chars()
-            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
-    (named && hashed).then_some(digest)
-}
-
 /// The device type an image names in its labels, of what `skopeo inspect`
 /// printed: the label [`DEVICE_TYPE_LABEL`] of `Labels`, `Some(None)` for an
 /// image without it or without labels. `None` when it is not what skopeo
@@ -831,43 +907,6 @@ fn labelled(printed: &[u8]) -> Option<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_a_repository_with_a_sha256_digest_of_64_characters_is_pinned() {
-        let hex = "0123456789abcdef".repeat(4);
-        let digest = format!("sha256:{hex}");
-        for repository in [
-            "quay.io/ns/os",
-            "localhost:5000/fleet-device-demo-a",
-            "registry.example.com/a_b/c-d:1.0",
-            "R",
-        ] {
-            let image = format!("{repository}@{digest}");
-            assert_eq!(pinned(&image), Some(digest.as_str()), "{image}");
-        }
-        for image in [
-            String::new(),
-            "quay.io/ns/os".into(),
-            "quay.io/ns/os:latest".into(),
-            "quay.io/ns/os@sha256:abc".into(),
-            format!("quay.io/ns/os@md5:{}", &hex[..32]),
-            format!("quay.io/ns/os@sha512:{hex}{hex}"),
-            format!("quay.io/ns/os@{hex}"),
-            format!("@{digest}"),
-            format!("quay.io/ns/os@{digest}0"),
-            format!("quay.io/ns/os@sha256:{}", hex.to_uppercase()),
-            format!("quay.io/ns/os@sha256:{}g", &hex[1..]),
-            format!("quay.io/ns/os@{digest}@{digest}"),
-            format!("-quay.io/ns/os@{digest}"),
-            format!("--authfile=/etc/shadow@{digest}"),
-            format!("quay.io/ns/os x@{digest}"),
-            format!("quay.io/ns/os\n@{digest}"),
-            format!("docker://quay.io/ns/ös@{digest}"),
-            format!("quay.io/ns/os@{digest} "),
-        ] {
-            assert_eq!(pinned(&image), None, "{image:?}");
-        }
-    }
 
     #[test]
     fn reads_the_platform_apps_of_a_read_status_and_calls_only_one_told_healthy_healthy() {
@@ -906,6 +945,28 @@ mod tests {
         assert_eq!(apps(None), []);
         assert_eq!(apps(Some(b"")), []);
         assert_eq!(apps(Some(b"x")), []);
+    }
+
+    #[test]
+    fn the_boot_id_is_the_one_line_of_its_file_and_unknown_without_one() {
+        let dir = std::env::temp_dir().join(format!("host-agent-boot-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the directory");
+        let file = dir.join("boot_id");
+        assert_eq!(boot_id(&file), None);
+        for (text, id) in [
+            (
+                "6c0b9f0e-1d2c-4b3a-8f4e-5a6b7c8d9e0f\n",
+                Some("6c0b9f0e-1d2c-4b3a-8f4e-5a6b7c8d9e0f"),
+            ),
+            ("6c0b", Some("6c0b")),
+            ("", None),
+            ("\n", None),
+        ] {
+            std::fs::write(&file, text).expect("the file");
+            assert_eq!(boot_id(&file).as_deref(), id, "{text:?}");
+        }
+        assert_eq!(boot_id(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
