@@ -51,6 +51,16 @@ type Options struct {
 	// SignTimeout is how long an approval waits for the signer;
 	// enrollment.DefaultSignTimeout, 30 s, when 0.
 	SignTimeout time.Duration
+	// CACertFile and CAKeyFile hold the CA certificates the fleet service
+	// runs under and the CA's private key, PEM; else the files
+	// FLEETD_CA_CERT_FILE and FLEETD_CA_KEY_FILE name when they are read,
+	// which is at each use.
+	CACertFile string
+	CAKeyFile  string
+	// BrokerPublicURL is the address devices reach the MQTT broker at, which
+	// an approved device is told; else FLEETD_BROKER_PUBLIC_URL, read at
+	// each answer.
+	BrokerPublicURL string
 	// BrokerURL is the MQTT broker the fleet service connects to,
 	// tls://host:port; else FLEETD_BROKER_URL. Without one the fleet service
 	// runs without a broker.
@@ -146,14 +156,17 @@ func New(opts Options) (*Server, error) {
 	cfg.Server.Port = port
 	cfg.Database.Path = firstOf(opts.DBPath, os.Getenv("FLEETD_DB"), cfg.Database.Path)
 
+	settings := enrollment.Settings{
+		CACertFile: opts.CACertFile, CAKeyFile: opts.CAKeyFile, BrokerPublicURL: opts.BrokerPublicURL,
+	}
 	signer := opts.Signer
 	if signer == nil {
-		if signer, err = enrollment.NewSigner(os.Getenv(enrollment.SignerEnv), opts.Now); err != nil {
+		if signer, err = enrollment.NewSigner(os.Getenv(enrollment.SignerEnv), settings, opts.Now); err != nil {
 			return nil, err
 		}
 	}
 
-	brokerCfg, err := newBrokerConfig(opts)
+	brokerCfg, err := newBrokerConfig(opts, settings)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +176,7 @@ func New(opts Options) (*Server, error) {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
 
-	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, opts.Extensions, opts.Commands, brokerCfg)
+	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, settings, opts.Extensions, opts.Commands, brokerCfg)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -171,7 +184,7 @@ func New(opts Options) (*Server, error) {
 	return srv, nil
 }
 
-func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration, extensions []Extension, commands []string, brokerCfg *brokerConfig) (*Server, error) {
+func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration, settings enrollment.Settings, extensions []Extension, commands []string, brokerCfg *brokerConfig) (*Server, error) {
 	err := apikit.Bootstrap(context.Background(), db, apikit.BootstrapOptions{AdminEmail: adminEmail})
 	if errors.Is(err, apikit.ErrBootstrapComplete) {
 		return nil, &BootstrapCompleteError{TokenFile: tokenFile()}
@@ -221,7 +234,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 		return nil, fmt.Errorf("mounting handlers: %w", err)
 	}
 	// Routes added after MountHandlers run behind apikit's auth middleware.
-	registerCA(api.APIGroup())
+	registerCA(api.APIGroup(), settings)
 	registerAudit(api.APIGroup(), store)
 	catalog.Register(api.APIGroup(), cat)
 	fleets.Register(api.APIGroup(), fl)
@@ -229,7 +242,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	enrollment.RegisterDecisions(api.APIGroup(), enroll)
 	// The device's endpoints are outside /api/v1: a device has no operator
 	// credential.
-	if err := enrollment.RegisterDevice(api.Echo(), enroll); err != nil {
+	if err := enrollment.RegisterDevice(api.Echo(), enroll, settings); err != nil {
 		return nil, err
 	}
 	for _, ext := range extensions {

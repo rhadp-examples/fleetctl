@@ -9,17 +9,21 @@
 // one CA and runs fleetctl as the operator, and device_test.go gives a test
 // a device: its directory, its seed and its three programs with their logs.
 //
-// The tests run one at a time: the fleet service of a test sets
-// XDG_CONFIG_HOME and the CA's settings for the test's process.
+// The tests run in parallel: each has a cloud and devices of its own, and
+// the fleet service of a test is given its CA and its broker's address as
+// options, not in the environment of the test's process.
 package device_test
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/sirupsen/logrus"
 
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
@@ -40,6 +44,9 @@ var built struct {
 }
 
 func TestMain(m *testing.M) {
+	// The fleet services log every request; a test reads what it needs from
+	// its cloud's Asked.
+	logrus.SetOutput(io.Discard)
 	code := m.Run()
 	if built.dir != "" {
 		os.RemoveAll(built.dir)
