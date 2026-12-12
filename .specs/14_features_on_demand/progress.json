@@ -3,7 +3,7 @@
   "spec_id": "14",
   "spec_name": "features_on_demand",
   "schema_version": 3,
-  "updated_at": "2026-12-12T22:52:28Z",
+  "updated_at": "2026-12-12T23:11:57Z",
   "tasks": [
     {
       "id": 1,
@@ -99,7 +99,273 @@
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestAddsAndRemovesFeaturesOfAFleetAndOfADevice",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFeatureAndEntitlementCommandsSendOneRequestAndPrintTheAnswer",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestAddsAndRemovesFeaturesOfAFleetAndOfADevice",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFeatureAndEntitlementCommandsSendOneRequestAndPrintTheAnswer",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestAddsAndRemovesFeaturesOfAFleetAndOfADevice",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestAddsAndRemovesFeaturesOfAFleetAndOfADevice",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFeatureCommandsWithNeitherOrBothOfFleetAndDeviceSendNoRequest",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.5",
+          "tests": [
+            {
+              "test": "./internal/mcpserver:TestFeatureAndEntitlementToolsDoWhatTheirCommandsDoForTheCaller",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestToolListNamesEveryTool",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestBuildingTheMCPServerFailsOnAToolThatCannotBeOfferedOrSent",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestGrantsRevokesAndListsEntitlements",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFeatureAndEntitlementCommandsSendOneRequestAndPrintTheAnswer",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestGrantsRevokesAndListsEntitlements",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestGrantsRevokesAndListsEntitlements",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.4",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestGrantsRevokesAndListsEntitlements",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.5",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestGrantsRevokesAndListsEntitlements",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestPermissionsNameReadingDecidingAndForcingApprovals",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.6",
+          "tests": [
+            {
+              "test": "./internal/mcpserver:TestFeatureAndEntitlementToolsDoWhatTheirCommandsDoForTheCaller",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestToolListNamesEveryTool",
+              "failed": {
+                "at": "2026-12-12T23:00:26Z",
+                "tree": "a1de8cf11df01997db9b8f19c441bd2a006afa2d"
+              },
+              "passed": {
+                "at": "2026-12-12T23:11:50Z",
+                "tree": "96d560ecb802c9ac3adbab03a2da273635af9ebb"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,

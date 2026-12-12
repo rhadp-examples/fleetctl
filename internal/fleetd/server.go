@@ -300,6 +300,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	enrollment.Register(api.APIGroup(), enroll)
 	enrollment.RegisterDecisions(api.APIGroup(), enroll)
 	approvals.Register(api.APIGroup(), appr, decided)
+	features.Register(api.APIGroup(), feat, fl, cat)
 	// The device's endpoints are outside /api/v1: a device has no operator
 	// credential.
 	if err := enrollment.RegisterDevice(api.Echo(), enroll, settings); err != nil {

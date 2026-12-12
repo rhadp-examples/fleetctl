@@ -2,6 +2,7 @@ package fleets
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -44,22 +45,33 @@ type DeviceFilter struct {
 // ListFleets returns at most limit fleets whose names come after after, in
 // the order of their names; an empty after starts at the first.
 func (s *Store) ListFleets(ctx context.Context, after string, limit int) ([]Fleet, error) {
-	rows, err := s.db.SqlDB.QueryContext(ctx,
-		`SELECT `+fleetColumns+` FROM fleets WHERE name > ? ORDER BY name LIMIT ?`, after, limit)
-	if err != nil {
-		return nil, fmt.Errorf("listing fleets: %w", err)
-	}
-	defer rows.Close()
 	fleets := []Fleet{}
-	for rows.Next() {
-		f, err := scanFleet(rows)
+	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx,
+			`SELECT `+fleetColumns+` FROM fleets WHERE name > ? ORDER BY name LIMIT ?`, after, limit)
 		if err != nil {
-			return nil, fmt.Errorf("reading fleet: %w", err)
+			return fmt.Errorf("listing fleets: %w", err)
 		}
-		fleets = append(fleets, f)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("listing fleets: %w", err)
+		defer rows.Close()
+		for rows.Next() {
+			f, err := scanFleet(rows)
+			if err != nil {
+				return fmt.Errorf("reading fleet: %w", err)
+			}
+			fleets = append(fleets, f)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("listing fleets: %w", err)
+		}
+		rows.Close()
+		shown := make([]*Fleet, len(fleets))
+		for i := range fleets {
+			shown[i] = &fleets[i]
+		}
+		return s.fleetFeatures(ctx, tx, shown...)
+	})
+	if err != nil {
+		return nil, err
 	}
 	return fleets, nil
 }
@@ -74,22 +86,33 @@ func (s *Store) ListDevices(ctx context.Context, filter DeviceFilter, after stri
 	if !some {
 		return []Device{}, nil
 	}
-	rows, err := s.db.SqlDB.QueryContext(ctx,
-		`SELECT `+deviceColumns+` FROM devices WHERE `+where+` ORDER BY did LIMIT ?`, append(args, limit)...)
-	if err != nil {
-		return nil, fmt.Errorf("listing devices: %w", err)
-	}
-	defer rows.Close()
 	devices := []Device{}
-	for rows.Next() {
-		d, err := scanDevice(rows, now)
+	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx,
+			`SELECT `+deviceColumns+` FROM devices WHERE `+where+` ORDER BY did LIMIT ?`, append(args, limit)...)
 		if err != nil {
-			return nil, fmt.Errorf("reading device: %w", err)
+			return fmt.Errorf("listing devices: %w", err)
 		}
-		devices = append(devices, d)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("listing devices: %w", err)
+		defer rows.Close()
+		for rows.Next() {
+			d, err := scanDevice(rows, now)
+			if err != nil {
+				return fmt.Errorf("reading device: %w", err)
+			}
+			devices = append(devices, d)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("listing devices: %w", err)
+		}
+		rows.Close()
+		shown := make([]*Device, len(devices))
+		for i := range devices {
+			shown[i] = &devices[i]
+		}
+		return s.deviceFeatures(ctx, tx, shown...)
+	})
+	if err != nil {
+		return nil, err
 	}
 	return devices, nil
 }

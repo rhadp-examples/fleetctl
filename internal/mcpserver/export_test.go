@@ -6,10 +6,11 @@ import (
 )
 
 // Route is the REST request an action sends: its method and its path below
-// /api/v1.
+// /api/v1, and the path of its other endpoint when it has two.
 type Route struct {
 	Method string
 	Path   string
+	OrPath string
 }
 
 // Routes returns the route of every action, by the name of its tool, for
@@ -17,7 +18,7 @@ type Route struct {
 func Routes() map[string]Route {
 	routes := map[string]Route{}
 	for _, a := range actions() {
-		routes[a.Name] = Route{Method: a.Method, Path: a.Path}
+		routes[a.Name] = Route{Method: a.Method, Path: a.Path, OrPath: a.OrPath}
 	}
 	return routes
 }

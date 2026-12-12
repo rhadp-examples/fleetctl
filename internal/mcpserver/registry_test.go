@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -304,6 +305,19 @@ func TestBuildingTheMCPServerFailsOnAToolThatCannotBeOfferedOrSent(t *testing.T)
 	optionalName.Required = false
 	numberName := requiredName
 	numberName.Kind = mcpserver.KindInteger
+	// A tool over two endpoints: a thing is put on a shelf or into a box.
+	withBoxes := append(slices.Clone(withThings), "thing_put")
+	requiredBox := thingArg("box", mcpserver.KindString)
+	requiredBox.Required = true
+	thingPut := func(args ...mcpserver.Arg) mcpserver.Action {
+		return mcpserver.Action{
+			Name: "thing_put", Description: "Put a thing on a shelf or into a box.", Method: http.MethodPut,
+			Path: "/shelves/:shelf/things/:name", OrPath: "/boxes/:box/things/:name",
+			Args: append([]mcpserver.Arg{thingArg("shelf", mcpserver.KindString)}, args...),
+		}
+	}
+	thingPutTwice := thingPut(requiredName)
+	thingPutTwice.OrPath = "/racks/:shelf/things/:name"
 	tests := []struct {
 		name     string
 		actions  []mcpserver.Action
@@ -326,6 +340,11 @@ func TestBuildingTheMCPServerFailsOnAToolThatCannotBeOfferedOrSent(t *testing.T)
 		{"a path argument that is optional", []mcpserver.Action{thingShow(optionalName)}, withThings, "thing_show"},
 		{"a path argument that is not a string", []mcpserver.Action{thingShow(numberName)}, withThings, "thing_show"},
 		{"a whole body beside another argument of the body", []mcpserver.Action{twoBodies}, withThings, "thing_create"},
+		{"a second path with a segment the first has too, as an optional argument", []mcpserver.Action{thingPut(optionalName, thingArg("box", mcpserver.KindString))}, withBoxes, "thing_put"},
+		{"a second path whose own segment is a required argument", []mcpserver.Action{thingPut(requiredName, requiredBox)}, withBoxes, "thing_put"},
+		{"a second path whose own segment is not a string", []mcpserver.Action{thingPut(requiredName, thingArg("box", mcpserver.KindInteger))}, withBoxes, "thing_put"},
+		{"a second path whose own segment no argument names", []mcpserver.Action{thingPut(requiredName)}, withBoxes, "thing_put"},
+		{"a second path with the segments of the first", []mcpserver.Action{thingPutTwice}, withBoxes, "thing_put"},
 		{"a method a tool does not send", []mcpserver.Action{{
 			Name: "thing_list", Description: "Check for things.", Method: http.MethodHead, Path: "/things",
 		}}, withThings, "thing_list"},
@@ -345,8 +364,8 @@ func TestBuildingTheMCPServerFailsOnAToolThatCannotBeOfferedOrSent(t *testing.T)
 	t.Run("tools with one name each, a command each and arguments that can be sent build", func(t *testing.T) {
 		sendable := []mcpserver.Action{thingCreate, thingDelete, thingShow(requiredName), thingList(
 			thingArg("owner", mcpserver.KindString), thingArg("limit", mcpserver.KindInteger), thingArg("tag", mcpserver.KindStringList),
-		)}
-		if _, err := mcpserver.NewHandler(mcpserver.Config{Actions: sendable, Commands: withThings}); err != nil {
+		), thingPut(requiredName, thingArg("box", mcpserver.KindString), thingArg("fragile", mcpserver.KindBoolean))}
+		if _, err := mcpserver.NewHandler(mcpserver.Config{Actions: sendable, Commands: withBoxes}); err != nil {
 			t.Errorf("NewHandler: %v", err)
 		}
 		if _, err := mcpserver.NewHandler(mcpserver.Config{}); err != nil {

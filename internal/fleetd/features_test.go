@@ -3,13 +3,18 @@ package fleetd_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/txsvc/apikit"
+
 	"github.com/txsvc/fleetctl/internal/catalog"
+	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 )
 
@@ -304,4 +309,607 @@ func TestWorksTheDesiredStateOutAgainAndNudgesWhenAFeatureOrAnEntitlementComesOr
 	}
 	changed("after the entitlement was revoked")
 	expectNothing(t, device, "after every change had its one nudge")
+}
+
+// startBesideABroker starts a fleet service with cfg beside a broker that
+// does not run: the service signs its devices' certificates under the
+// broker's CA, which is the test's own, so that tests of the REST API alone
+// run beside one another, and nothing reaches a device.
+func startBesideABroker(t *testing.T, cfg fleetdtest.Config) *fleetdtest.Service {
+	t.Helper()
+	cfg.Broker, cfg.NoNudges = fleetdtest.NewBroker(t), true
+	return fleetdtest.StartWith(t, cfg)
+}
+
+// refusedAs fails the test unless the answer status and raw is the error
+// envelope of the status want with the error type wantType, and returns its
+// message.
+func refusedAs(t *testing.T, what string, status int, raw []byte, want int, wantType string) string {
+	t.Helper()
+	if status != want {
+		t.Fatalf("%s: status %d, want %d %s: %s", what, status, want, wantType, raw)
+	}
+	e := fleetdtest.DecodeError(t, raw)
+	if e.Error.Code != want || e.Error.ErrorType != wantType || e.Error.Message == "" {
+		t.Errorf("%s: error %+v, want the code %d, the error type %s and a message", what, e.Error, want, wantType)
+	}
+	return e.Error.Message
+}
+
+// addedFeatures returns the features added to what GET path shows, a fleet
+// or a device, each as "<feature> prestage=<bool>", and fails the test
+// unless the answer holds the list features.
+func addedFeatures(t *testing.T, svc *fleetdtest.Service, path string) []string {
+	t.Helper()
+	var shown struct {
+		Features []struct {
+			Feature  string `json:"feature"`
+			Prestage bool   `json:"prestage"`
+		} `json:"features"`
+	}
+	raw := mustDo(t, svc, http.MethodGet, path, nil, http.StatusOK)
+	fleetdtest.Decode(t, raw, &shown)
+	if shown.Features == nil {
+		t.Fatalf("GET %s answers %s, want the list features", path, raw)
+	}
+	added := []string{}
+	for _, f := range shown.Features {
+		added = append(added, fmt.Sprintf("%s prestage=%t", f.Feature, f.Prestage))
+	}
+	return added
+}
+
+// auditedAs returns the audit entries of action, oldest first, each as
+// "<resource> by <user>".
+func auditedAs(t *testing.T, svc *fleetdtest.Service, action string) []string {
+	t.Helper()
+	found := []string{}
+	for _, e := range auditLog(t, svc) {
+		if e.Action == action {
+			found = append(found, e.Resource+" by "+e.User)
+		}
+	}
+	return found
+}
+
+func TestAddsAndRemovesFeaturesOfAFleetAndOfADevice(t *testing.T) {
+	t.Parallel()
+	svc := startBesideABroker(t, fleetdtest.Config{})
+	createDeviceType(t, svc)
+	createReleaseWithFeatures(t, svc, "r1")
+	for _, fleet := range []map[string]any{
+		{"name": "leads", "device_type": "demo-a", "release": "r1", "selector": map[string]string{"role": "lead"}, "config_values": map[string]string{"level": "3"}},
+		{"name": "tails", "device_type": "demo-a", "release": "r1", "selector": map[string]string{"role": "tail"}, "config_values": map[string]string{"level": "3"}},
+		{"name": "bare", "device_type": "demo-a", "selector": map[string]string{"role": "bare"}},
+	} {
+		mustDo(t, svc, http.MethodPost, "/api/v1/fleets", fleet, http.StatusCreated)
+	}
+	approve(t, svc, firstApproved)
+	mustDo(t, svc, http.MethodPatch, "/api/v1/devices/"+firstApproved+"/labels", map[string]string{"role": "lead"}, http.StatusOK)
+	// The second device is in no fleet, and its device type has no default
+	// release: no release is in force for it.
+	approve(t, svc, secondApproved)
+	operator := svc.CreateLocalUser(t, "operator")
+	fleetWriter := svc.CreateToken(t, operator, "fleets:write")
+	deviceWriter := svc.CreateToken(t, operator, "devices:write")
+	fleetReader := svc.CreateToken(t, operator, "fleets:read", "devices:read")
+	device := "/api/v1/devices/" + firstApproved
+	ctx := context.Background()
+
+	t.Run("an add is stored with whether it is pre-staged, in place of the one before, and recorded", func(t *testing.T) {
+		var answer map[string]any
+		status, raw := svc.Do(t, http.MethodPut, "/api/v1/fleets/leads/features/lane-assist", fleetWriter, map[string]any{"prestage": true})
+		if status != http.StatusOK {
+			t.Fatalf("add lane-assist to the fleet: status %d, want 200: %s", status, raw)
+		}
+		fleetdtest.Decode(t, raw, &answer)
+		if want := map[string]any{"feature": "lane-assist", "prestage": true}; !reflect.DeepEqual(answer, want) {
+			t.Errorf("the add is answered %s, want %v", raw, want)
+		}
+		if got := featuresOfDevice(t, svc, firstApproved); !reflect.DeepEqual(got, []string{"lane-assist prestage=true"}) {
+			t.Errorf("after the add to its fleet the device's desired features are %v, want lane-assist pre-staged", got)
+		}
+
+		answer = nil
+		status, raw = svc.Do(t, http.MethodPut, "/api/v1/fleets/leads/features/lane-assist", fleetWriter, map[string]any{"prestage": false})
+		if status != http.StatusOK {
+			t.Fatalf("add lane-assist to the fleet again: status %d, want 200: %s", status, raw)
+		}
+		fleetdtest.Decode(t, raw, &answer)
+		if want := map[string]any{"feature": "lane-assist", "prestage": false}; !reflect.DeepEqual(answer, want) {
+			t.Errorf("the second add is answered %s, want %v", raw, want)
+		}
+		if got, want := addedFeatures(t, svc, "/api/v1/fleets/leads"), []string{"lane-assist prestage=false"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("the fleet shows the features %v, want the one entry %v", got, want)
+		}
+
+		// An add without a body is one that is not pre-staged.
+		status, raw = svc.Do(t, http.MethodPut, device+"/features/parking", deviceWriter, map[string]any{"prestage": true})
+		if status != http.StatusOK {
+			t.Fatalf("add parking to the device: status %d, want 200: %s", status, raw)
+		}
+		status, raw = svc.Do(t, http.MethodPut, device+"/features/trailer", deviceWriter, nil)
+		if status != http.StatusOK {
+			t.Fatalf("add trailer to the device without a body: status %d, want 200: %s", status, raw)
+		}
+		if got, want := addedFeatures(t, svc, device), []string{"parking prestage=true", "trailer prestage=false"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("the device shows the features %v, want %v", got, want)
+		}
+		if got, want := featuresOfDevice(t, svc, firstApproved), []string{"lane-assist prestage=false", "parking prestage=true", "trailer prestage=false"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("the device's desired features are %v, want %v", got, want)
+		}
+		if got := addedFeatures(t, svc, "/api/v1/devices/"+secondApproved); len(got) != 0 {
+			t.Errorf("a device nothing was added to shows the features %v, want none", got)
+		}
+		want := []string{
+			"fleets/leads/features/lane-assist by " + operator, "fleets/leads/features/lane-assist by " + operator,
+			"devices/" + firstApproved + "/features/parking by " + operator, "devices/" + firstApproved + "/features/trailer by " + operator,
+		}
+		if got := auditedAs(t, svc, "feature.add"); !reflect.DeepEqual(got, want) {
+			t.Errorf("the audit log holds the adds %v, want %v", got, want)
+		}
+	})
+
+	t.Run("a remove deletes the add and is recorded, and one of a feature that was not added is answered the same", func(t *testing.T) {
+		feats := svc.Server.Features()
+		if err := feats.AddToFleet(ctx, "tails", "parking", true); err != nil {
+			t.Fatalf("add parking to the fleet: %v", err)
+		}
+		if err := feats.AddToDevice(ctx, secondApproved, "heated-seats", false); err != nil {
+			t.Fatalf("add heated-seats to the device: %v", err)
+		}
+		mustDo(t, svc, http.MethodPatch, "/api/v1/devices/"+secondApproved+"/labels", map[string]string{"role": "tail"}, http.StatusOK)
+		defer mustDo(t, svc, http.MethodPatch, "/api/v1/devices/"+secondApproved+"/labels", map[string]any{"role": nil}, http.StatusOK)
+		if _, err := feats.Grant(ctx, secondApproved, "parking", nil, "tester"); err != nil {
+			t.Fatalf("grant parking: %v", err)
+		}
+		defer func() { _ = feats.Revoke(ctx, secondApproved, "parking") }()
+		before := len(auditedAs(t, svc, "feature.remove"))
+
+		status, removed := svc.Do(t, http.MethodDelete, "/api/v1/fleets/tails/features/parking", fleetWriter, nil)
+		if status != http.StatusOK {
+			t.Fatalf("remove parking from the fleet: status %d, want 200: %s", status, removed)
+		}
+		status, never := svc.Do(t, http.MethodDelete, "/api/v1/fleets/tails/features/trailer", fleetWriter, nil)
+		if status != http.StatusOK {
+			t.Fatalf("remove a feature that was not added: status %d, want 200: %s", status, never)
+		}
+		var first, second map[string]any
+		fleetdtest.Decode(t, removed, &first)
+		fleetdtest.Decode(t, never, &second)
+		if !reflect.DeepEqual(first, map[string]any{"feature": "parking"}) || !reflect.DeepEqual(second, map[string]any{"feature": "trailer"}) {
+			t.Errorf("the removes are answered %s and %s, want each its feature alone", removed, never)
+		}
+		if got := addedFeatures(t, svc, "/api/v1/fleets/tails"); len(got) != 0 {
+			t.Errorf("after the remove the fleet shows the features %v, want none", got)
+		}
+		// The device is entitled to the feature, which it keeps.
+		if got, want := featuresOfDevice(t, svc, secondApproved), []string{"parking prestage=false"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("after the remove the entitled device's desired features are %v, want %v", got, want)
+		}
+
+		status, raw := svc.Do(t, http.MethodDelete, "/api/v1/devices/"+secondApproved+"/features/heated-seats", deviceWriter, nil)
+		if status != http.StatusOK {
+			t.Fatalf("remove heated-seats from the device: status %d, want 200: %s", status, raw)
+		}
+		if got := addedFeatures(t, svc, "/api/v1/devices/"+secondApproved); len(got) != 0 {
+			t.Errorf("after the remove the device shows the features %v, want none", got)
+		}
+		want := []string{"fleets/tails/features/parking by " + operator, "devices/" + secondApproved + "/features/heated-seats by " + operator}
+		if got := auditedAs(t, svc, "feature.remove")[before:]; !reflect.DeepEqual(got, want) {
+			t.Errorf("the audit log holds the removes %v, want %v: none for a feature that was not added", got, want)
+		}
+		// The remove that removed nothing is in the log as the request it
+		// was, which no handler named.
+		for _, e := range auditLog(t, svc) {
+			if e.Resource == "fleets/tails/features/trailer" && !strings.HasPrefix(e.Action, http.MethodDelete+" ") {
+				t.Errorf("the remove of a feature that was not added is recorded as %q, want the request's method and route", e.Action)
+			}
+		}
+	})
+
+	// Neither group of refusals below stores or records anything.
+	unchanged := func(t *testing.T, refuse func(t *testing.T)) {
+		t.Helper()
+		state := func() string {
+			return fmt.Sprint(addedFeatures(t, svc, "/api/v1/fleets/tails"), addedFeatures(t, svc, "/api/v1/fleets/bare"),
+				addedFeatures(t, svc, "/api/v1/devices/"+secondApproved), auditedAs(t, svc, "feature.add"), auditedAs(t, svc, "feature.remove"))
+		}
+		before := state()
+		refuse(t)
+		if after := state(); after != before {
+			t.Errorf("after the refusals the adds and their audit entries are %s, want them as before, %s", after, before)
+		}
+	}
+
+	t.Run("an add of a feature the release in force does not list is refused", func(t *testing.T) {
+		unchanged(t, func(t *testing.T) {
+			tests := []struct {
+				name      string
+				path      string
+				errorType string
+				named     []string
+			}{
+				{"a name the fleet's release does not list", "/api/v1/fleets/tails/features/sunroof", "unknown-feature", []string{`"sunroof"`, `"r1"`}},
+				{"an app of the fleet's release that is no feature", "/api/v1/fleets/tails/features/gateway", "unknown-feature", []string{`"gateway"`, `"r1"`}},
+				{"a fleet without a release", "/api/v1/fleets/bare/features/parking", "unknown-feature", []string{`"parking"`, "no release"}},
+				{"a device without a release", "/api/v1/devices/" + secondApproved + "/features/parking", "unknown-feature", []string{`"parking"`, "no release"}},
+				{"a fleet that does not exist", "/api/v1/fleets/nope/features/parking", "unknown-fleet", []string{`"nope"`}},
+				{"a DID of no device", "/api/v1/devices/" + neverEnrolled + "/features/parking", "unknown-device", []string{neverEnrolled}},
+				{"what is no DID", "/api/v1/devices/nope/features/parking", "unknown-device", []string{"nope"}},
+			}
+			for _, tt := range tests {
+				status, raw := svc.Do(t, http.MethodPut, tt.path, svc.AdminToken, map[string]any{"prestage": true})
+				message := refusedAs(t, tt.name, status, raw, http.StatusNotFound, tt.errorType)
+				for _, name := range tt.named {
+					if !strings.Contains(message, name) {
+						t.Errorf("%s: the message %q does not name %s", tt.name, message, name)
+					}
+				}
+			}
+			status, raw := svc.Do(t, http.MethodDelete, "/api/v1/fleets/nope/features/parking", svc.AdminToken, nil)
+			refusedAs(t, "a remove from a fleet that does not exist", status, raw, http.StatusNotFound, "unknown-fleet")
+			status, raw = svc.Do(t, http.MethodDelete, "/api/v1/devices/"+neverEnrolled+"/features/parking", svc.AdminToken, nil)
+			refusedAs(t, "a remove from a DID of no device", status, raw, http.StatusNotFound, "unknown-device")
+		})
+	})
+
+	t.Run("a body with another key and a credential without the permission are refused", func(t *testing.T) {
+		unchanged(t, func(t *testing.T) {
+			fleet, second := "/api/v1/fleets/tails/features/parking", "/api/v1/devices/"+secondApproved+"/features/parking"
+			for name, body := range map[string]any{
+				"a body with another key":       map[string]any{"prestage": true, "x": 1},
+				"a prestage that is no boolean": map[string]any{"prestage": "yes"},
+				"a body that is no object":      []string{"prestage"},
+			} {
+				status, raw := svc.Do(t, http.MethodPut, fleet, svc.AdminToken, body)
+				refusedAs(t, name, status, raw, http.StatusBadRequest, "invalid-request")
+			}
+			body := map[string]any{"prestage": true}
+			status, raw := svc.Do(t, http.MethodPut, fleet, fleetReader, body)
+			refusedAs(t, "an add to a fleet with fleets:read", status, raw, http.StatusForbidden, "forbidden")
+			status, raw = svc.Do(t, http.MethodPut, second, fleetWriter, body)
+			refusedAs(t, "an add to a device with fleets:write", status, raw, http.StatusForbidden, "forbidden")
+			status, raw = svc.Do(t, http.MethodPut, fleet, deviceWriter, body)
+			refusedAs(t, "an add to a fleet with devices:write", status, raw, http.StatusForbidden, "forbidden")
+			status, raw = svc.Do(t, http.MethodDelete, fleet, fleetReader, nil)
+			refusedAs(t, "a remove from a fleet with fleets:read", status, raw, http.StatusForbidden, "forbidden")
+			status, raw = svc.Do(t, http.MethodDelete, second, fleetWriter, nil)
+			refusedAs(t, "a remove from a device with fleets:write", status, raw, http.StatusForbidden, "forbidden")
+			// The permission is checked first: a refusal tells nothing of
+			// the fleets.
+			status, raw = svc.Do(t, http.MethodPut, "/api/v1/fleets/nope/features/parking", fleetReader, map[string]any{"x": 1})
+			refusedAs(t, "an add to no fleet with fleets:read", status, raw, http.StatusForbidden, "forbidden")
+		})
+	})
+}
+
+// featuresOfDevice returns the features of the desired state of the device
+// did, each as "<name> prestage=<bool>".
+func featuresOfDevice(t *testing.T, svc *fleetdtest.Service, did string) []string {
+	t.Helper()
+	d, _ := featuresOf(t, svc, did)
+	features := []string{}
+	for _, f := range d.Features {
+		features = append(features, fmt.Sprintf("%s prestage=%t", f["name"], f["prestage"]))
+	}
+	return features
+}
+
+// isTime reports whether text is the RFC 3339 time at, in UTC.
+func isTime(text string, at time.Time) bool {
+	got, err := time.Parse(time.RFC3339, text)
+	return err == nil && got.Equal(at) && strings.HasSuffix(text, "Z")
+}
+
+// listedEntitlement is an entitlement as the fleet service answers it.
+type listedEntitlement struct {
+	DID       string  `json:"did"`
+	Feature   string  `json:"feature"`
+	Until     *string `json:"until"`
+	GrantedBy string  `json:"granted_by"`
+	GrantedAt string  `json:"granted_at"`
+}
+
+// entitlements returns the entitlements GET /api/v1/entitlements with query
+// lists for the admin token, each as "<did>/<feature>", and the cursor of
+// the next page.
+func entitlements(t *testing.T, svc *fleetdtest.Service, query string) (names []string, next string) {
+	t.Helper()
+	var page struct {
+		Entitlements []listedEntitlement `json:"entitlements"`
+		NextCursor   string              `json:"next_cursor"`
+	}
+	raw := mustDo(t, svc, http.MethodGet, "/api/v1/entitlements"+query, nil, http.StatusOK)
+	fleetdtest.Decode(t, raw, &page)
+	if page.Entitlements == nil {
+		t.Fatalf("GET /api/v1/entitlements%s answers %s, want the list entitlements", query, raw)
+	}
+	names = []string{}
+	for _, e := range page.Entitlements {
+		names = append(names, e.DID+"/"+e.Feature)
+	}
+	return names, page.NextCursor
+}
+
+func TestGrantsRevokesAndListsEntitlements(t *testing.T) {
+	t.Parallel()
+	clock := newStepClock()
+	svc := startBesideABroker(t, fleetdtest.Config{Now: clock.Now})
+	createDeviceType(t, svc)
+	createReleaseWithFeatures(t, svc, "r1")
+	mustDo(t, svc, http.MethodPatch, "/api/v1/device-types/demo-a", map[string]any{"default_release": "r1"}, http.StatusOK)
+	approve(t, svc, firstApproved)
+	approve(t, svc, secondApproved)
+	// The devices in the order of their DIDs, which is the list's.
+	low, high := firstApproved, secondApproved
+	if low > high {
+		low, high = high, low
+	}
+	granter := svc.CreateLocalUser(t, "granter")
+	writer := svc.CreateToken(t, granter, "entitlements:write")
+	deviceWriter := svc.CreateToken(t, granter, "devices:write", "devices:read", "fleets:write")
+	entitlement := func(did, feature string) string { return "/api/v1/devices/" + did + "/entitlements/" + feature }
+	ctx := context.Background()
+	// revokeAll leaves no entitlement behind for the next group of cases.
+	revokeAll := func(t *testing.T) {
+		t.Helper()
+		names, _ := entitlements(t, svc, "?limit=1000")
+		for _, name := range names {
+			did, feature, _ := strings.Cut(name, "/")
+			if err := svc.Server.Features().Revoke(ctx, did, feature); err != nil {
+				t.Fatalf("revoke %s: %v", name, err)
+			}
+		}
+	}
+	rfc3339 := func(at time.Time) string { return at.UTC().Format(time.RFC3339) }
+
+	t.Run("a grant is stored in place of the one before and recorded", func(t *testing.T) {
+		defer revokeAll(t)
+		var first, second, third listedEntitlement
+		status, raw := svc.Do(t, http.MethodPut, entitlement(low, "parking"), writer, map[string]any{})
+		if status != http.StatusOK {
+			t.Fatalf("grant parking: status %d, want 200: %s", status, raw)
+		}
+		fleetdtest.Decode(t, raw, &first)
+		if want := (listedEntitlement{DID: low, Feature: "parking", GrantedBy: granter, GrantedAt: first.GrantedAt}); !reflect.DeepEqual(first, want) || !isTime(first.GrantedAt, clock.Now()) {
+			t.Errorf("the grant is answered %s, want %+v, granted at %s", raw, want, rfc3339(clock.Now()))
+		}
+		var keys map[string]json.RawMessage
+		fleetdtest.Decode(t, raw, &keys)
+		if len(keys) != 5 || string(keys["until"]) != "null" {
+			t.Errorf("the grant is answered %s, want did, feature, until null, granted_by and granted_at alone", raw)
+		}
+		if d, _ := featuresOf(t, svc, low); len(d.Features) != 1 || d.Features[0]["name"] != "parking" || d.Features[0]["entitled"] != true {
+			t.Errorf("after the grant the device's desired features are %v, want parking, entitled", d.Features)
+		}
+
+		clock.Advance(time.Minute)
+		status, raw = svc.Do(t, http.MethodPut, entitlement(low, "parking"), writer, map[string]any{"until": "2030-01-31"})
+		if status != http.StatusOK {
+			t.Fatalf("grant parking until a date: status %d, want 200: %s", status, raw)
+		}
+		fleetdtest.Decode(t, raw, &second)
+		if second.Until == nil || *second.Until != "2030-01-31T23:59:59Z" || !isTime(second.GrantedAt, clock.Now()) {
+			t.Errorf("the grant until 2030-01-31 is answered %s, want until 2030-01-31T23:59:59Z, granted now", raw)
+		}
+		if names, _ := entitlements(t, svc, ""); !reflect.DeepEqual(names, []string{low + "/parking"}) {
+			t.Errorf("after two grants of one feature the list holds %v, want the one entitlement", names)
+		}
+
+		// A time is answered in UTC, null is no end, and the feature need
+		// not be one of any release.
+		status, raw = svc.Do(t, http.MethodPut, entitlement(low, "heated-seats"), writer, map[string]any{"until": "2030-01-31T12:00:00+02:00"})
+		if status != http.StatusOK {
+			t.Fatalf("grant a feature of no release until a time: status %d, want 200: %s", status, raw)
+		}
+		fleetdtest.Decode(t, raw, &third)
+		if third.Until == nil || *third.Until != "2030-01-31T10:00:00Z" {
+			t.Errorf("the grant until 2030-01-31T12:00:00+02:00 is answered %s, want until 2030-01-31T10:00:00Z", raw)
+		}
+		status, raw = svc.Do(t, http.MethodPut, entitlement(low, "heated-seats"), svc.AdminToken, map[string]any{"until": nil})
+		if status != http.StatusOK {
+			t.Fatalf("grant with the until null: status %d, want 200: %s", status, raw)
+		}
+		var byAdmin listedEntitlement
+		fleetdtest.Decode(t, raw, &byAdmin)
+		if byAdmin.Until != nil || byAdmin.GrantedBy != "admin-token" {
+			t.Errorf("the grant with the admin token and the until null is answered %s, want no until, granted by admin-token", raw)
+		}
+		on := "devices/" + low + "/entitlements/"
+		want := []string{on + "parking by " + granter, on + "parking by " + granter, on + "heated-seats by " + granter, on + "heated-seats by admin-token"}
+		if got := auditedAs(t, svc, "entitlement.grant"); !reflect.DeepEqual(got, want) {
+			t.Errorf("the audit log holds the grants %v, want %v", got, want)
+		}
+	})
+
+	t.Run("a revoke deletes the entitlement and is recorded, and one of no entitlement is refused", func(t *testing.T) {
+		defer revokeAll(t)
+		feats := svc.Server.Features()
+		if _, err := feats.Grant(ctx, high, "parking", nil, "tester"); err != nil {
+			t.Fatalf("grant parking: %v", err)
+		}
+		if _, err := feats.Grant(ctx, high, "trailer", nil, "tester"); err != nil {
+			t.Fatalf("grant trailer: %v", err)
+		}
+		if err := feats.AddToDevice(ctx, high, "parking", false); err != nil {
+			t.Fatalf("add parking: %v", err)
+		}
+		defer func() { _, _ = feats.RemoveFromDevice(ctx, high, "parking") }()
+		before := len(auditedAs(t, svc, "entitlement.revoke"))
+
+		status, raw := svc.Do(t, http.MethodDelete, entitlement(high, "parking"), writer, nil)
+		if status != http.StatusOK {
+			t.Fatalf("revoke parking: status %d, want 200: %s", status, raw)
+		}
+		var answer map[string]any
+		fleetdtest.Decode(t, raw, &answer)
+		if want := map[string]any{"did": high, "feature": "parking"}; !reflect.DeepEqual(answer, want) {
+			t.Errorf("the revoke is answered %s, want %v", raw, want)
+		}
+		if names, _ := entitlements(t, svc, ""); !reflect.DeepEqual(names, []string{high + "/trailer"}) {
+			t.Errorf("after the revoke the list holds %v, want the other entitlement alone", names)
+		}
+		d, _ := featuresOf(t, svc, high)
+		if !reflect.DeepEqual(d.names(), []string{"parking", "trailer"}) || d.Features[0]["entitled"] != false {
+			t.Errorf("after the revoke the desired features are %v, want the added parking, no longer entitled, and trailer", d.Features)
+		}
+		if got, want := auditedAs(t, svc, "entitlement.revoke")[before:], []string{"devices/" + high + "/entitlements/parking by " + granter}; !reflect.DeepEqual(got, want) {
+			t.Errorf("the audit log holds the revokes %v, want %v", got, want)
+		}
+
+		for name, path := range map[string]string{
+			"an entitlement that was revoked":  entitlement(high, "parking"),
+			"a feature that was never granted": entitlement(high, "lane-assist"),
+			"a device that was never granted":  entitlement(low, "trailer"),
+			"a DID of no device":               entitlement(neverEnrolled, "trailer"),
+		} {
+			status, raw := svc.Do(t, http.MethodDelete, path, writer, nil)
+			refusedAs(t, "the revoke of "+name, status, raw, http.StatusNotFound, "unknown-entitlement")
+		}
+		if got := len(auditedAs(t, svc, "entitlement.revoke")) - before; got != 1 {
+			t.Errorf("the audit log holds %d revokes, want the one that revoked", got)
+		}
+	})
+
+	t.Run("the list holds the entitlements in force by DID and feature, in pages", func(t *testing.T) {
+		defer revokeAll(t)
+		soon, later := clock.Now().Add(time.Hour), clock.Now().Add(3*time.Hour)
+		mustDo(t, svc, http.MethodPut, entitlement(high, "parking"), map[string]any{}, http.StatusOK)
+		mustDo(t, svc, http.MethodPut, entitlement(low, "trailer"), map[string]any{"until": rfc3339(later)}, http.StatusOK)
+		mustDo(t, svc, http.MethodPut, entitlement(low, "heated-seats"), map[string]any{"until": rfc3339(soon)}, http.StatusOK)
+		if names, _ := entitlements(t, svc, ""); !reflect.DeepEqual(names, []string{low + "/heated-seats", low + "/trailer", high + "/parking"}) {
+			t.Fatalf("the list holds %v, want the three entitlements by DID and feature", names)
+		}
+
+		// One ends: the list is without it at once, whenever the fleet
+		// service works its end in.
+		clock.Advance(2 * time.Hour)
+		want := []string{low + "/trailer", high + "/parking"}
+		names, next := entitlements(t, svc, "")
+		if !reflect.DeepEqual(names, want) || next != "" {
+			t.Errorf("after one ended the list holds %v with the cursor %q, want %v and none", names, next, want)
+		}
+		if names, _ := entitlements(t, svc, "?did="+high); !reflect.DeepEqual(names, want[1:]) {
+			t.Errorf("the list of %s holds %v, want %v", high, names, want[1:])
+		}
+		if names, _ := entitlements(t, svc, "?did="+neverEnrolled); len(names) != 0 {
+			t.Errorf("the list of a DID of no device holds %v, want none", names)
+		}
+		page, next := entitlements(t, svc, "?limit=1")
+		if !reflect.DeepEqual(page, want[:1]) || next == "" {
+			t.Fatalf("the first page of one holds %v with the cursor %q, want %v and a cursor", page, next, want[:1])
+		}
+		rest, last := entitlements(t, svc, "?limit=1&cursor="+next)
+		if !reflect.DeepEqual(rest, want[1:]) || last != "" {
+			t.Errorf("the second page of one holds %v with the cursor %q, want %v and none", rest, last, want[1:])
+		}
+		for _, query := range []string{"?cursor=nope", "?limit=0", "?limit=1001"} {
+			status, raw := svc.Do(t, http.MethodGet, "/api/v1/entitlements"+query, svc.AdminToken, nil)
+			refusedAs(t, "the list with "+query, status, raw, http.StatusBadRequest, "invalid-request")
+		}
+		// The entitlement that ended is one no more: it cannot be revoked.
+		status, raw := svc.Do(t, http.MethodDelete, entitlement(low, "heated-seats"), writer, nil)
+		refusedAs(t, "the revoke of an entitlement that ended", status, raw, http.StatusNotFound, "unknown-entitlement")
+	})
+
+	t.Run("a grant with an until that is past or no time, a feature that is no name or a DID of no device is refused", func(t *testing.T) {
+		defer revokeAll(t)
+		mustDo(t, svc, http.MethodPut, entitlement(high, "trailer"), map[string]any{}, http.StatusOK)
+		grants := len(auditedAs(t, svc, "entitlement.grant"))
+		now := clock.Now()
+		tests := []struct {
+			name      string
+			path      string
+			body      any
+			status    int
+			errorType string
+			named     string
+		}{
+			{"an until a day ago", entitlement(low, "parking"), map[string]any{"until": rfc3339(now.Add(-24 * time.Hour))}, 400, "invalid-request", "until"},
+			{"an until a second ago", entitlement(low, "parking"), map[string]any{"until": rfc3339(now.Add(-time.Second))}, 400, "invalid-request", "until"},
+			{"an until that is now", entitlement(low, "parking"), map[string]any{"until": rfc3339(now)}, 400, "invalid-request", "until"},
+			{"an until that is a day that ended", entitlement(low, "parking"), map[string]any{"until": now.UTC().Add(-48 * time.Hour).Format(time.DateOnly)}, 400, "invalid-request", "until"},
+			{"an until that is no time", entitlement(low, "parking"), map[string]any{"until": "soon"}, 400, "invalid-request", "until"},
+			{"an until that is a number", entitlement(low, "parking"), map[string]any{"until": 1893456000}, 400, "invalid-request", "until"},
+			{"an until that is a day no month has", entitlement(low, "parking"), map[string]any{"until": "2030-02-30"}, 400, "invalid-request", "until"},
+			{"a body with another key", entitlement(low, "parking"), map[string]any{"until": nil, "x": 1}, 400, "invalid-request", "x"},
+			{"a feature that is no name of the catalog", entitlement(low, "Bad%20Name"), map[string]any{}, 400, "invalid-request", "feature"},
+			{"a DID of no device", entitlement(neverEnrolled, "parking"), map[string]any{}, 404, "unknown-device", neverEnrolled},
+			{"what is no DID", entitlement("nope", "parking"), map[string]any{}, 404, "unknown-device", "nope"},
+		}
+		for _, tt := range tests {
+			status, raw := svc.Do(t, http.MethodPut, tt.path, writer, tt.body)
+			if message := refusedAs(t, tt.name, status, raw, tt.status, tt.errorType); !strings.Contains(message, tt.named) {
+				t.Errorf("%s: the message %q does not name %s", tt.name, message, tt.named)
+			}
+		}
+		if names, _ := entitlements(t, svc, ""); !reflect.DeepEqual(names, []string{high + "/trailer"}) {
+			t.Errorf("after the refusals the list holds %v, want it unchanged", names)
+		}
+		if got := len(auditedAs(t, svc, "entitlement.grant")); got != grants {
+			t.Errorf("the audit log holds %d grants after the refusals, want the %d before", got, grants)
+		}
+
+		status, raw := svc.Do(t, http.MethodPut, entitlement(low, "parking"), writer, map[string]any{"until": rfc3339(now.Add(time.Minute))})
+		if status != http.StatusOK {
+			t.Errorf("a grant until a minute from now: status %d, want 200: %s", status, raw)
+		}
+	})
+
+	t.Run("a credential without the permission is refused, the admin token and an API key are not", func(t *testing.T) {
+		defer revokeAll(t)
+		mustDo(t, svc, http.MethodPut, entitlement(high, "trailer"), map[string]any{}, http.StatusOK)
+		recorded := func() int {
+			return len(auditedAs(t, svc, "entitlement.grant")) + len(auditedAs(t, svc, "entitlement.revoke"))
+		}
+		before := recorded()
+		reader := svc.CreateToken(t, granter, "entitlements:read")
+		status, raw := svc.Do(t, http.MethodPut, entitlement(low, "parking"), deviceWriter, map[string]any{})
+		refusedAs(t, "a grant with devices:write", status, raw, http.StatusForbidden, "forbidden")
+		status, raw = svc.Do(t, http.MethodPut, entitlement(low, "parking"), reader, map[string]any{})
+		refusedAs(t, "a grant with entitlements:read", status, raw, http.StatusForbidden, "forbidden")
+		status, raw = svc.Do(t, http.MethodDelete, entitlement(high, "trailer"), deviceWriter, nil)
+		refusedAs(t, "a revoke with devices:write", status, raw, http.StatusForbidden, "forbidden")
+		status, raw = svc.Do(t, http.MethodGet, "/api/v1/entitlements", deviceWriter, nil)
+		refusedAs(t, "the list with devices:write", status, raw, http.StatusForbidden, "forbidden")
+		status, raw = svc.Do(t, http.MethodGet, "/api/v1/entitlements", writer, nil)
+		refusedAs(t, "the list with entitlements:write", status, raw, http.StatusForbidden, "forbidden")
+		// The permission is checked first: a refusal tells nothing of the
+		// devices.
+		status, raw = svc.Do(t, http.MethodPut, entitlement(neverEnrolled, "Bad%20Name"), deviceWriter, map[string]any{"until": "soon"})
+		refusedAs(t, "a grant nothing of which holds, with devices:write", status, raw, http.StatusForbidden, "forbidden")
+		if names, _ := entitlements(t, svc, ""); !reflect.DeepEqual(names, []string{high + "/trailer"}) || recorded() != before {
+			t.Errorf("after the refusals the list holds %v and the audit log %d grants and revokes, want the list unchanged and %d", names, recorded(), before)
+		}
+
+		if status, raw := svc.Do(t, http.MethodGet, "/api/v1/entitlements", reader, nil); status != http.StatusOK {
+			t.Errorf("the list with entitlements:read: status %d, want 200: %s", status, raw)
+		}
+		listed := []string{}
+		for _, p := range fleetd.Permissions() {
+			listed = append(listed, p.Resource+":"+p.Action)
+		}
+		for _, want := range []string{"entitlements:read", "entitlements:write"} {
+			if !slices.Contains(listed, want) {
+				t.Errorf("the fleet service's permissions are %v, want them to name %s", listed, want)
+			}
+		}
+		keyUser := svc.CreateLocalUser(t, "with-a-key")
+		key, err := apikit.GenerateAPIKey(svc.Server.DB().SqlDB, keyUser, 0, svc.Server.Echo().Logger)
+		if err != nil {
+			t.Fatalf("create an API key: %v", err)
+		}
+		for name, token := range map[string]string{"the admin token": svc.AdminToken, "an API key": key.FullKey} {
+			if status, raw := svc.Do(t, http.MethodPut, entitlement(low, "parking"), token, map[string]any{}); status != http.StatusOK {
+				t.Errorf("a grant with %s: status %d, want 200: %s", name, status, raw)
+			}
+			if status, raw := svc.Do(t, http.MethodGet, "/api/v1/entitlements", token, nil); status != http.StatusOK {
+				t.Errorf("the list with %s: status %d, want 200: %s", name, status, raw)
+			}
+			if status, raw := svc.Do(t, http.MethodDelete, entitlement(low, "parking"), token, nil); status != http.StatusOK {
+				t.Errorf("a revoke with %s: status %d, want 200: %s", name, status, raw)
+			}
+		}
+	})
 }

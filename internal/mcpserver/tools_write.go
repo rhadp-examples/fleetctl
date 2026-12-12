@@ -86,13 +86,14 @@ var forceArg = Arg{Name: "force", Kind: KindBoolean,
 // and delete of device types, releases and fleets; label, override set,
 // override clear, update and delete of devices; create and revoke of
 // enrollment tokens;
-// approve, deny and reopen of enrollment requests; and approve and deny of
-// the changes devices hold back. The create actions take
+// approve, deny and reopen of enrollment requests; approve and deny of
+// the changes devices hold back; and add and remove of features and grant
+// and revoke of entitlements. The create actions take
 // the object itself as their arguments, as the JSON file of fleetctl's create
 // commands holds it.
 func writeActions() []Action {
 	return slices.Concat(deviceTypeWriteActions(), releaseWriteActions(), fleetWriteActions(),
-		deviceWriteActions(), enrollmentWriteActions(), approvalWriteActions())
+		deviceWriteActions(), enrollmentWriteActions(), approvalWriteActions(), featureWriteActions())
 }
 
 // deviceTypeWriteActions create, set the default release of and delete
@@ -307,6 +308,70 @@ func enrollmentWriteActions() []Action {
 			Method:      http.MethodPost,
 			Path:        "/enrollments/:did/reopen",
 			Args:        []Arg{didArg},
+		},
+	}
+}
+
+// featureArg is the required name of the feature an action is on.
+var featureArg = Arg{Name: "feature", Kind: KindString, Required: true,
+	Description: "The name of the feature: an app of class feature-on-demand, as a release lists it."}
+
+// The two arguments of which a feature action takes exactly one: the fleet
+// or the device the feature is added to or removed from.
+var (
+	featureFleetArg  = Arg{Name: "fleet", Kind: KindString, Description: "The name of the fleet whose members the feature is for; give this or device, not both."}
+	featureDeviceArg = Arg{Name: "device", Kind: KindString, Description: "The DID of the one device the feature is for; give this or fleet, not both."}
+)
+
+// featureWriteActions add features on demand to a fleet or to a device,
+// remove them, and grant and revoke the devices' entitlements to them. A
+// remove and a revoke take back a setting, as device_override_clear does,
+// and need no confirmation.
+func featureWriteActions() []Action {
+	return []Action{
+		{
+			Name: "feature_add",
+			Description: "Add a feature on demand to the members of a fleet or to one device, in place of an earlier add of it there: " +
+				"the feature becomes part of the desired state of each device concerned. Takes exactly one of fleet and device. " +
+				"The release in force for the fleet or the device must list the feature. Returns feature and prestage. " +
+				"Needs fleets:write for a fleet, devices:write for a device.",
+			Method: http.MethodPut,
+			Path:   "/fleets/:fleet/features/:feature",
+			OrPath: "/devices/:device/features/:feature",
+			Args: []Arg{
+				featureArg, featureFleetArg, featureDeviceArg,
+				{Name: "prestage", Kind: KindBoolean, Description: "Install a feature with a signal before its signal turns on, so that it starts without a connection; false when left out."},
+			},
+		},
+		{
+			Name: "feature_remove",
+			Description: "Take back the add of a feature to a fleet or to one device; a device keeps a feature that another add or an " +
+				"entitlement still gives it. Takes exactly one of fleet and device. A feature that was not added there is answered the same way. " +
+				"Needs fleets:write for a fleet, devices:write for a device.",
+			Method: http.MethodDelete,
+			Path:   "/fleets/:fleet/features/:feature",
+			OrPath: "/devices/:device/features/:feature",
+			Args:   []Arg{featureArg, featureFleetArg, featureDeviceArg},
+		},
+		{
+			Name: "entitlement_grant",
+			Description: "Entitle a device to a feature on demand, for good or until a time, in place of the entitlement it holds for it: " +
+				"the feature is part of the device's desired state while the entitlement holds and a release of the device lists it. " +
+				"Returns did, feature, until, granted_by and granted_at. Needs entitlements:write.",
+			Method: http.MethodPut,
+			Path:   "/devices/:did/entitlements/:feature",
+			Args: []Arg{
+				didArg,
+				{Name: "feature", Kind: KindString, Required: true, Description: "The name of the feature; it need not be one of any release yet."},
+				{Name: "until", Kind: KindNullableString, Description: "When the entitlement ends: an RFC 3339 time, or a date such as 2030-01-31 for the end of that day in UTC; null or left out for no end."},
+			},
+		},
+		{
+			Name:        "entitlement_revoke",
+			Description: "Take a device's entitlement to a feature back; the device keeps the feature only if an operator added it. Needs entitlements:write.",
+			Method:      http.MethodDelete,
+			Path:        "/devices/:did/entitlements/:feature",
+			Args:        []Arg{didArg, featureArg},
 		},
 	}
 }

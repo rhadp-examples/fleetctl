@@ -146,6 +146,10 @@ func (a Action) handle(api http.Handler) mcp.ToolHandler {
 		if err != nil {
 			return toolError(http.StatusBadRequest, err.Error(), "invalid-request"), nil
 		}
+		a, err := a.chosen(args)
+		if err != nil {
+			return toolError(http.StatusBadRequest, err.Error(), "invalid-request"), nil
+		}
 		if !a.confirmed(args) {
 			return toolError(http.StatusBadRequest, a.unconfirmed(args), confirmRequired), nil
 		}

@@ -267,6 +267,44 @@ func (s *Store) Revoke(ctx context.Context, did, feature string) error {
 	})
 }
 
+// List returns at most limit entitlements in force at the clock's time,
+// those of the device did alone when did is not empty, that come after the
+// one of afterDID for afterFeature, in the order of their DIDs and then
+// their features; an empty afterDID starts at the first. One that has ended
+// is not among them, whether the pass has removed it or not.
+func (s *Store) List(ctx context.Context, did, afterDID, afterFeature string, limit int) ([]Entitlement, error) {
+	rows, err := s.db.SqlDB.QueryContext(ctx,
+		`SELECT did, feature, until_ns, granted_by, granted_ns FROM entitlements
+		 WHERE (until_ns IS NULL OR until_ns > ?) AND (? = '' OR did = ?) AND (did > ? OR (did = ? AND feature > ?))
+		 ORDER BY did, feature LIMIT ?`,
+		s.now().UnixNano(), did, did, afterDID, afterDID, afterFeature, limit)
+	if err != nil {
+		return nil, fmt.Errorf("listing entitlements: %w", err)
+	}
+	defer rows.Close()
+	entitlements := []Entitlement{}
+	for rows.Next() {
+		var (
+			e         Entitlement
+			untilNS   sql.NullInt64
+			grantedNS int64
+		)
+		if err := rows.Scan(&e.DID, &e.Feature, &untilNS, &e.GrantedBy, &grantedNS); err != nil {
+			return nil, fmt.Errorf("reading entitlement: %w", err)
+		}
+		if untilNS.Valid {
+			until := time.Unix(0, untilNS.Int64).UTC()
+			e.Until = &until
+		}
+		e.GrantedAt = time.Unix(0, grantedNS).UTC()
+		entitlements = append(entitlements, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("listing entitlements: %w", err)
+	}
+	return entitlements, nil
+}
+
 // EndEntitlements removes every entitlement whose end is at the clock's
 // time or before it, works the desired state of the devices that held one
 // out again, and returns how many ended. When none did, it reads one number

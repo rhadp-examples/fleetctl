@@ -157,6 +157,23 @@ func createRelease(t *testing.T, svc *fleetdtest.Service, name, deviceType strin
 	}, http.StatusCreated)
 }
 
+// createFeatureRelease creates the release name of deviceType, whose apps
+// are the features, each with a signal of its own name, with the admin
+// token.
+func createFeatureRelease(t *testing.T, svc *fleetdtest.Service, name, deviceType string, features ...string) {
+	t.Helper()
+	apps := []any{}
+	for _, feature := range features {
+		apps = append(apps, map[string]any{
+			"name": feature, "class": "feature-on-demand", "image": "quay.io/ns/" + feature + "@" + digest("b"),
+			"activation": "restart", "signal": feature + "=on",
+		})
+	}
+	mustDo(t, svc, http.MethodPost, "/api/v1/releases", map[string]any{
+		"name": name, "device_type": deviceType, "os_image_digest": digest("a"), "apps": apps,
+	}, http.StatusCreated)
+}
+
 // enrollDevice adds the device did of deviceType through an enrollment
 // request that the admin token approves.
 func enrollDevice(t *testing.T, svc *fleetdtest.Service, did, deviceType string) {
@@ -891,4 +908,138 @@ func TestTheApprovalToolsListAndDecideHeldChangesAndAForcedUpdateNeedsThePermiss
 	if got := forces(); len(got) != 1 || !strings.HasPrefix(got[0], forcer+" on approvals/"+did(1)+"/") {
 		t.Errorf("the audit log records the forces %v after device_update with force, want one by %s on the device's held changes", got, forcer)
 	}
+}
+
+func TestFeatureAndEntitlementToolsDoWhatTheirCommandsDoForTheCaller(t *testing.T) {
+	svc := fleetdtest.Start(t)
+	createDeviceType(t, svc, "demo-a")
+	createFeatureRelease(t, svc, "r1", "demo-a", "nav", "park")
+	mustDo(t, svc, http.MethodPatch, "/api/v1/device-types/demo-a", map[string]any{"default_release": "r1"}, http.StatusOK)
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{
+		"name": "prod", "device_type": "demo-a", "selector": map[string]any{"env": "prod"}, "release": "r1",
+	}, http.StatusCreated)
+	enrollDevice(t, svc, did(1), "demo-a")
+	agent := svc.CreateLocalUser(t, "agent")
+	session := connect(t, svc, svc.CreateToken(t, agent, everyPermissionBut("")...))
+	// added returns the features GET path shows as added, a fleet's or a
+	// device's, as JSON.
+	added := func(path string) string {
+		t.Helper()
+		var shown struct {
+			Features json.RawMessage `json:"features"`
+		}
+		fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, path, nil, http.StatusOK), &shown)
+		return string(shown.Features)
+	}
+	fleet, device := "/api/v1/fleets/prod", "/api/v1/devices/"+did(1)
+
+	t.Run("feature_add and feature_remove are one tool each, for a fleet or a device", func(t *testing.T) {
+		listed := toolsOf(t, session)
+		for _, name := range []string{"feature_add", "feature_remove"} {
+			tool, ok := listed[name]
+			if !ok {
+				t.Fatalf("tools/list offers no tool %s", name)
+			}
+			for _, arg := range []string{"feature", "fleet", "device"} {
+				if tool.InputSchema.Properties[arg]["type"] != "string" {
+					t.Errorf("%s: the argument %s is %v, want a string", name, arg, tool.InputSchema.Properties[arg])
+				}
+			}
+		}
+		if _, err := mcpserver.NewHandler(mcpserver.Config{}); err != nil {
+			t.Errorf("the registry's check of the package's own tools: %v", err)
+		}
+
+		got := resultJSON(t, callTool(t, session, "feature_add", map[string]any{"feature": "nav", "fleet": "prod", "prestage": true}))
+		if !jsonEqual(t, got, []byte(`{"feature":"nav","prestage":true}`)) {
+			t.Errorf("feature_add to a fleet returns %s, want the add as stored", got)
+		}
+		if got := added(fleet); !jsonEqual(t, []byte(got), []byte(`[{"feature":"nav","prestage":true}]`)) {
+			t.Errorf("after feature_add the fleet shows the features %s, want nav, pre-staged", got)
+		}
+		got = resultJSON(t, callTool(t, session, "feature_add", map[string]any{"feature": "park", "device": did(1)}))
+		if !jsonEqual(t, got, []byte(`{"feature":"park","prestage":false}`)) {
+			t.Errorf("feature_add to a device returns %s, want the add as stored", got)
+		}
+		if got := added(device); !jsonEqual(t, []byte(got), []byte(`[{"feature":"park","prestage":false}]`)) {
+			t.Errorf("after feature_add the device shows the features %s, want park", got)
+		}
+		if entries := entriesOn(t, svc, "fleets/prod/features/nav"); len(entries) != 1 || entries[0].Action != "feature.add" || entries[0].User != agent {
+			t.Errorf("the audit log holds %+v on the fleet's feature, want one feature.add by the agent", entries)
+		}
+
+		// Neither or both of fleet and device: nothing is sent.
+		before := fleetState(t, svc)
+		for _, tool := range []string{"feature_add", "feature_remove"} {
+			for name, arguments := range map[string]map[string]any{
+				"neither": {"feature": "park"},
+				"both":    {"feature": "park", "fleet": "prod", "device": did(1)},
+			} {
+				e := toolError(t, callTool(t, session, tool, arguments))
+				if e.Error.Code != http.StatusBadRequest || e.Error.ErrorType != "invalid-request" ||
+					!strings.Contains(e.Error.Message, "fleet") || !strings.Contains(e.Error.Message, "device") {
+					t.Errorf("%s with %s of fleet and device: error %+v, want 400 invalid-request naming fleet and device", tool, name, e.Error)
+				}
+			}
+		}
+		if after := fleetState(t, svc); after != before {
+			t.Errorf("the refused calls changed the fleet service:\n%s\nwas\n%s", after, before)
+		}
+
+		got = resultJSON(t, callTool(t, session, "feature_remove", map[string]any{"feature": "nav", "fleet": "prod"}))
+		if !jsonEqual(t, got, []byte(`{"feature":"nav"}`)) {
+			t.Errorf("feature_remove from a fleet returns %s, want the feature", got)
+		}
+		resultJSON(t, callTool(t, session, "feature_remove", map[string]any{"feature": "park", "device": did(1)}))
+		if f, d := added(fleet), added(device); f != "[]" || d != "[]" {
+			t.Errorf("after feature_remove the fleet shows the features %s and the device %s, want none", f, d)
+		}
+	})
+
+	t.Run("the entitlement tools grant as the caller, list and revoke", func(t *testing.T) {
+		listed := toolsOf(t, session)
+		for _, name := range []string{"entitlement_grant", "entitlement_revoke", "entitlement_list"} {
+			if _, ok := listed[name]; !ok {
+				t.Fatalf("tools/list offers no tool %s", name)
+			}
+		}
+		var granted struct {
+			DID       string  `json:"did"`
+			Feature   string  `json:"feature"`
+			Until     *string `json:"until"`
+			GrantedBy string  `json:"granted_by"`
+		}
+		got := resultJSON(t, callTool(t, session, "entitlement_grant", map[string]any{"did": did(1), "feature": "nav", "until": "2030-01-31"}))
+		fleetdtest.Decode(t, got, &granted)
+		if granted.DID != did(1) || granted.Feature != "nav" || granted.Until == nil || *granted.Until != "2030-01-31T23:59:59Z" || granted.GrantedBy != agent {
+			t.Errorf("entitlement_grant returns %s, want the entitlement of the device for nav until the end of 2030-01-31, granted by the agent %s", got, agent)
+		}
+		entries := entriesOn(t, svc, "devices/"+did(1)+"/entitlements/nav")
+		if len(entries) != 1 || entries[0].Action != "entitlement.grant" || entries[0].User != agent || entries[0].Credential.Kind != "pat" {
+			t.Errorf("the audit log holds %+v on the entitlement, want one entitlement.grant by the agent's token", entries)
+		}
+		list := resultJSON(t, callTool(t, session, "entitlement_list", map[string]any{"did": did(1)}))
+		if want := mustDo(t, svc, http.MethodGet, "/api/v1/entitlements?did="+did(1), nil, http.StatusOK); !jsonEqual(t, list, want) || !bytes.Contains(list, []byte(`"granted_by":"`+agent+`"`)) {
+			t.Errorf("entitlement_list returns %s, want what GET /api/v1/entitlements answers, %s, with the grant of the agent", list, want)
+		}
+		// A grant without until, or with null, has no end.
+		got = resultJSON(t, callTool(t, session, "entitlement_grant", map[string]any{"did": did(1), "feature": "nav", "until": nil}))
+		fleetdtest.Decode(t, got, &granted)
+		if !bytes.Contains(got, []byte(`"until":null`)) {
+			t.Errorf("entitlement_grant with the until null returns %s, want no until", got)
+		}
+
+		got = resultJSON(t, callTool(t, session, "entitlement_revoke", map[string]any{"did": did(1), "feature": "nav"}))
+		if !jsonEqual(t, got, []byte(`{"did":"`+did(1)+`","feature":"nav"}`)) {
+			t.Errorf("entitlement_revoke returns %s, want the device and the feature", got)
+		}
+		list = resultJSON(t, callTool(t, session, "entitlement_list", map[string]any{}))
+		if !jsonEqual(t, list, []byte(`{"entitlements":[]}`)) {
+			t.Errorf("after entitlement_revoke entitlement_list returns %s, want no entitlement", list)
+		}
+		e := toolError(t, callTool(t, session, "entitlement_revoke", map[string]any{"did": did(1), "feature": "nav"}))
+		if e.Error.Code != http.StatusNotFound || e.Error.ErrorType != "unknown-entitlement" {
+			t.Errorf("entitlement_revoke of no entitlement: error %+v, want 404 unknown-entitlement", e.Error)
+		}
+	})
 }

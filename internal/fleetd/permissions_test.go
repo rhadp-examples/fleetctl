@@ -15,6 +15,7 @@ var fleetPermissions = []string{
 	"enrollments:read", "enrollments:write",
 	"audit:read",
 	"approvals:read", "approvals:write", "approvals:force",
+	"entitlements:read", "entitlements:write",
 }
 
 func TestPermissionsNameReadingDecidingAndForcingApprovals(t *testing.T) {

@@ -124,6 +124,11 @@ func TestToolsRequireTheirArguments(t *testing.T) {
 		{"release_delete", []string{"confirm", "name"}},
 		{"fleet_delete", []string{"confirm", "name"}},
 		{"device_delete", []string{"confirm", "did"}},
+		{"feature_add", []string{"feature"}},
+		{"feature_remove", []string{"feature"}},
+		{"entitlement_grant", []string{"did", "feature"}},
+		{"entitlement_revoke", []string{"did", "feature"}},
+		{"entitlement_list", nil},
 	}
 	inTable := map[string]bool{}
 	for _, tt := range tests {
@@ -215,7 +220,8 @@ var apikitCommands = map[string]bool{
 // fleetctlCommands returns every command this repository adds to fleetctl,
 // by the name its tool has: the words of the command's path below the root
 // joined with underscores, a hyphen becoming an underscore. Each comes with
-// the REST method and path its annotations name.
+// the REST method and path its annotations name, and the path of its other
+// endpoint when it names two.
 func fleetctlCommands() map[string]mcpserver.Route {
 	commands := map[string]mcpserver.Route{}
 	var walk func(cmd *cobra.Command, words []string)
@@ -224,6 +230,7 @@ func fleetctlCommands() map[string]mcpserver.Route {
 			commands[strings.ReplaceAll(strings.Join(words, "_"), "-", "_")] = mcpserver.Route{
 				Method: cmd.Annotations["method"],
 				Path:   cmd.Annotations["path"],
+				OrPath: cmd.Annotations["or_path"],
 			}
 			return
 		}
@@ -259,7 +266,13 @@ func TestEveryFleetctlCommandHasExactlyOneToolOfItsNameAndNoToolIsWithoutOne(t *
 	}
 	for name, command := range commands {
 		if route, ok := routes[name]; ok && route != command {
-			t.Errorf("tool %s sends %s %s, its command %s %s", name, route.Method, route.Path, command.Method, command.Path)
+			t.Errorf("tool %s sends %s %s (or %q), its command %s %s (or %q)", name, route.Method, route.Path, route.OrPath, command.Method, command.Path, command.OrPath)
+		}
+	}
+	// A command over two endpoints is one tool over the same two.
+	for _, name := range []string{"feature_add", "feature_remove"} {
+		if route := routes[name]; route.Path == "" || route.OrPath == "" || route != commands[name] {
+			t.Errorf("tool %s sends %s %s (or %q), want the two endpoints of its command, %+v", name, route.Method, route.Path, route.OrPath, commands[name])
 		}
 	}
 }
@@ -277,7 +290,7 @@ type restRequest struct {
 // and the change numbers that each change takes.
 var variesByCall = map[string]bool{
 	"id": true, "token": true, "created_at": true, "expires_at": true, "requested_at": true,
-	"decided_at": true, "time": true, "request_id": true, "change": true,
+	"decided_at": true, "granted_at": true, "time": true, "request_id": true, "change": true,
 }
 
 // normalised returns the JSON raw with every value that differs by call
@@ -345,7 +358,8 @@ type parityFleet struct {
 }
 
 // seedParityFleet starts the fleet service and seeds it: the device type
-// demo-a, its releases r1 and r2, the fleet prod, the devices 1, labelled
+// demo-a, its releases r1 and r2, the fleet prod, the release r-feat with the
+// features nav and park and the fleet feat that runs it, the devices 1, labelled
 // env=prod and so a member of prod, and 2, two unused enrollment tokens, and enrollment requests in every state:
 // Approved for devices 1 and 2, Pending for 3 to 6, and Rejected for 7 and
 // 8. Devices 1 and 2 each hold back the changes parityWebChange and
@@ -359,6 +373,10 @@ func seedParityFleet(t *testing.T) parityFleet {
 	createRelease(t, svc, "r2", "demo-a")
 	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{
 		"name": "prod", "device_type": "demo-a", "selector": map[string]any{"env": "prod"},
+	}, http.StatusCreated)
+	createFeatureRelease(t, svc, "r-feat", "demo-a", "nav", "park")
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{
+		"name": "feat", "device_type": "demo-a", "selector": map[string]any{"env": "feat"}, "release": "r-feat",
 	}, http.StatusCreated)
 	enrollDevice(t, svc, did(1), "demo-a")
 	enrollDevice(t, svc, did(2), "demo-a")
@@ -464,6 +482,8 @@ func parityRows(f parityFleet) []parityRow {
 			refused: map[string]any{"state": "Gone"}, refusedREST: get("/enrollments?state=Gone")},
 		{tool: "approval_list", arguments: map[string]any{"did": did(1), "limit": 1}, rest: get("/approvals?did=" + did(1) + "&limit=1"),
 			refused: map[string]any{"cursor": "nope"}, refusedREST: get("/approvals?cursor=nope")},
+		{tool: "entitlement_list", arguments: map[string]any{"did": did(1), "limit": 1}, rest: get("/entitlements?did=" + did(1) + "&limit=1"),
+			refused: map[string]any{"cursor": "nope"}, refusedREST: get("/entitlements?cursor=nope")},
 
 		{tool: "device_type_create", arguments: deviceType("t-mcp"), rest: post("/device-types", deviceType("t-rest")),
 			names:   []string{"t-mcp", "t-rest"},
@@ -521,6 +541,24 @@ func parityRows(f parityFleet) []parityRow {
 			rest:    post("/approvals/"+did(2)+"/"+parityOSChange+"/deny", nil),
 			names:   []string{did(1), did(2)},
 			refused: map[string]any{"did": did(99), "change": parityOSChange}, refusedREST: post("/approvals/"+did(99)+"/"+parityOSChange+"/deny", nil)},
+		// The tool adds one feature of the fleet's release and removes it
+		// again, the REST requests the other.
+		{tool: "feature_add", arguments: map[string]any{"feature": "nav", "fleet": "feat", "prestage": true},
+			rest:    put("/fleets/feat/features/park", map[string]any{"prestage": true}),
+			names:   []string{"nav", "park"},
+			refused: map[string]any{"feature": "nope", "fleet": "feat"}, refusedREST: put("/fleets/feat/features/nope", map[string]any{})},
+		{tool: "feature_remove", arguments: map[string]any{"feature": "nav", "fleet": "feat"}, rest: del("/fleets/feat/features/park"),
+			names:   []string{"nav", "park"},
+			refused: map[string]any{"feature": "nav", "fleet": "nope"}, refusedREST: del("/fleets/nope/features/nav")},
+		// The tool entitles device 1 and takes that back, the REST requests
+		// device 2.
+		{tool: "entitlement_grant", arguments: map[string]any{"did": did(1), "feature": "nav", "until": "2030-01-31"},
+			rest:    put("/devices/"+did(2)+"/entitlements/nav", map[string]any{"until": "2030-01-31"}),
+			names:   []string{did(1), did(2)},
+			refused: map[string]any{"did": did(1), "feature": "nav", "until": "soon"}, refusedREST: put("/devices/"+did(1)+"/entitlements/nav", map[string]any{"until": "soon"})},
+		{tool: "entitlement_revoke", arguments: map[string]any{"did": did(1), "feature": "nav"}, rest: del("/devices/" + did(2) + "/entitlements/nav"),
+			names:   []string{did(1), did(2)},
+			refused: map[string]any{"did": did(1), "feature": "nope"}, refusedREST: del("/devices/" + did(1) + "/entitlements/nope")},
 
 		{tool: "device_type_delete", arguments: map[string]any{"name": "t-mcp", "confirm": true}, rest: del("/device-types/t-rest"),
 			refused: map[string]any{"name": "nope", "confirm": true}, refusedREST: del("/device-types/nope")},

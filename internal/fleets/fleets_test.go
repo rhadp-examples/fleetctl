@@ -136,6 +136,7 @@ func TestCreatedFleetTakesDefaultsAndIsShownTheSame(t *testing.T) {
 		"release":       "r1",
 		"update_mode":   "automatic",
 		"config_values": map[string]any{},
+		"features":      []any{},
 	}
 	for k, v := range want {
 		if !reflect.DeepEqual(created[k], v) {
@@ -145,8 +146,8 @@ func TestCreatedFleetTakesDefaultsAndIsShownTheSame(t *testing.T) {
 	if change, ok := created["change"].(float64); !ok || change < 1 || change != float64(int64(change)) {
 		t.Errorf("create answered change = %#v, want a positive integer", created["change"])
 	}
-	if len(created) != 8 {
-		t.Errorf("create answered %d fields, want 8: %s", len(created), raw)
+	if len(created) != 9 {
+		t.Errorf("create answered %d fields, want 9: %s", len(created), raw)
 	}
 	createdAt, _ := created["created_at"].(string)
 	at, err := time.Parse(time.RFC3339, createdAt)
