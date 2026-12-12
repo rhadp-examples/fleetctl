@@ -71,7 +71,12 @@
 //!   drop-in, and runs on as the OS image holds it. This is done first in a
 //!   reconcile, before the entries are told. A desired state without apps
 //!   removes every app; without a desired state nothing is reconciled, and
-//!   so nothing removed.
+//!   so nothing removed. A device in the update mode `safe` holds a removal
+//!   that would stop or restart what runs, that of an app with a revision
+//!   running and a unit or a drop-in of the agent's: nothing of the app is
+//!   touched, and it keeps an entry, after those of the desired state, in
+//!   `AwaitingApproval` for `removal`, until the mode is `automatic` or the
+//!   desired state names the app again.
 //!
 //! Each app is decided for itself: one that failed, is blocked or waits
 //! holds no other back. An app of another class is left alone and has no
@@ -206,6 +211,13 @@ const UNKNOWN: &str = "unknown";
 
 /// The class of an app that comes with the OS image.
 const PLATFORM_BOUND: &str = "platform-bound";
+
+/// The class of an app whose image is pulled and whose unit the agent
+/// writes.
+const INDEPENDENT: &str = "independent";
+
+/// Why an app that left the desired state waits in `AwaitingApproval`.
+const REMOVAL: &str = "removal";
 
 /// What `podman image inspect` prints of an image: its digest, a space, and
 /// its label `org.opencontainers.image.revision`.
@@ -382,7 +394,7 @@ pub struct Update {
     pub state: UpdateState,
     /// Why the update failed or waits.
     pub reason: Option<String>,
-    /// The revision the update is for.
+    /// The revision the update is for; none for a removal that waits.
     pub revision: Option<String>,
     /// The revision the app returned from.
     pub failed_revision: Option<String>,
@@ -656,8 +668,16 @@ impl Class {
     fn of(app: &App) -> Option<Class> {
         match app.class.as_str() {
             PLATFORM_BOUND => Some(Class::PlatformBound),
-            "independent" => Some(Class::Independent),
+            INDEPENDENT => Some(Class::Independent),
             _ => None,
+        }
+    }
+
+    /// The class as a desired state and the inventory name it.
+    fn name(self) -> &'static str {
+        match self {
+            Class::PlatformBound => PLATFORM_BOUND,
+            Class::Independent => INDEPENDENT,
         }
     }
 }
@@ -1205,7 +1225,9 @@ impl Reconciler {
     /// more, then brings every app of `desired` that the reconciler acts on
     /// to its revision, as far as the update mode and `booted_os_version`,
     /// the version of the OS image the device booted, allow, and returns
-    /// each app's entry, in the order of the desired state. It returns when
+    /// each app's entry, in the order of the desired state, and after them,
+    /// in the order of their names, the entries of the apps whose removal
+    /// the update mode holds. It returns when
     /// every app rests; until then the entries are told to [`reports`] as
     /// they change, the first time when the apps that left are removed and
     /// before anything is done for one that stays.
@@ -1216,8 +1238,12 @@ impl Reconciler {
         desired: &DesiredState,
         booted_os_version: Option<&str>,
     ) -> Vec<Entry> {
+        let mut held: Vec<Entry> = Vec::new();
         for name in self.left(desired) {
-            self.remove(&name);
+            match self.held_removal(&name, desired.update_mode) {
+                Some(entry) => held.push(entry),
+                None => self.remove(&name),
+            }
         }
         let mut apps: Vec<(&App, Class, Kept)> = desired
             .apps
@@ -1233,6 +1259,9 @@ impl Reconciler {
                 entry(app, *class, kept, standing(app, kept, booted_os_version))
             })
             .collect();
+        // After the apps of the desired state, so that an entry's place is
+        // its app's place there.
+        entries.extend(held);
         self.tell(desired.change, &entries);
         for (index, (app, class, kept)) in apps.iter_mut().enumerate() {
             if !kept.remove_images.is_empty() {
@@ -1637,6 +1666,39 @@ impl Reconciler {
             .collect();
         left.sort();
         left
+    }
+
+    /// The entry of the app `name`, which the desired state names no more,
+    /// when its removal waits: the update mode is `safe` and removing it
+    /// would stop or restart what runs, which is an app with a revision
+    /// running and a unit, or a drop-in, of the agent's. It is listed as it
+    /// runs, in `AwaitingApproval` for [`REMOVAL`], and nothing of it is
+    /// touched. `None` for a removal that is done now.
+    ///
+    /// An app with no revision running is never held: nothing of the
+    /// agent's runs of it, or a removal of it began and stopped it already.
+    fn held_removal(&self, name: &str, mode: UpdateMode) -> Option<Entry> {
+        if mode != UpdateMode::Safe {
+            return None;
+        }
+        let kept = self.kept(name);
+        let class = kept.class.unwrap_or_else(|| self.class_of(name, &kept));
+        let running = kept.running.as_ref()?;
+        if !ours(&self.unit_path(name, class)) {
+            return None;
+        }
+        Some(Entry {
+            name: name.into(),
+            class: class.name().into(),
+            revision: Some(running.revision.clone()),
+            config_digest: Some(running.config_digest.clone()),
+            update: Some(Update {
+                state: UpdateState::AwaitingApproval,
+                reason: Some(REMOVAL.into()),
+                revision: None,
+                failed_revision: None,
+            }),
+        })
     }
 
     /// Removes the app `name`, which the desired state names no more. An
