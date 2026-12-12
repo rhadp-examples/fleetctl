@@ -10,11 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -174,5 +178,68 @@ func DecodeOneJSON(t testing.TB, s string, v any) {
 	var extra json.RawMessage
 	if err := dec.Decode(&extra); err != io.EOF {
 		t.Fatalf("output holds more than one JSON value: %q", s)
+	}
+}
+
+// FirstClaimedPort and LastClaimedPort bound the ports ClaimPort gives. They
+// lie below the ports a system gives a listener on port 0 or a connection
+// that leaves: from 32768 on Linux and from 49152 on macOS, unless the host
+// was set up otherwise.
+const (
+	FirstClaimedPort = 20000
+	LastClaimedPort  = 29999
+)
+
+// ClaimPort gives a test a port of 127.0.0.1, as host:port, that is its own
+// until it ends, though nothing listens there: what a test needs for a
+// server that starts later, or that stops and starts again where it was. A
+// port found by listening on port 0 and closing the listener is the next
+// one the system hands to somebody else.
+//
+// Nothing can hold a TCP port and have connections to it refused, so the
+// port is kept in two other ways. The system does not hand it out, see
+// FirstClaimedPort. And no other test gets it, in this process or in the
+// one of another package: the claim is the UDP port of the same number,
+// which the test holds until it ends and which the system frees should the
+// process die.
+func ClaimPort(t testing.TB) string {
+	t.Helper()
+	const ports = LastClaimedPort - FirstClaimedPort + 1
+	first := rand.IntN(ports)
+	for i := range ports {
+		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(FirstClaimedPort+(first+i)%ports))
+		claim, err := net.ListenPacket("udp", addr)
+		if err != nil {
+			continue
+		}
+		// A program that is no test may listen there.
+		probe, err := net.Listen("tcp", addr)
+		if err != nil {
+			_ = claim.Close()
+			continue
+		}
+		_ = probe.Close()
+		t.Cleanup(func() { _ = claim.Close() })
+		return addr
+	}
+	t.Fatalf("none of the ports %d to %d of 127.0.0.1 is free", FirstClaimedPort, LastClaimedPort)
+	return ""
+}
+
+// portPatience is how long ListenWhenFree waits for an address in use.
+const portPatience = 10 * time.Second
+
+// ListenWhenFree calls listen, which binds an address, and calls it again
+// while it fails because the address is in use, for at most 10 s: a claimed
+// port that a program which is no test took for a moment. It returns what
+// the last call returned.
+func ListenWhenFree(listen func() error) error {
+	deadline := time.Now().Add(portPatience)
+	for {
+		err := listen()
+		if err == nil || !errors.Is(err, syscall.EADDRINUSE) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

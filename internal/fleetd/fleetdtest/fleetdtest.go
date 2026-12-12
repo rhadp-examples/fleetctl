@@ -52,6 +52,7 @@ import (
 	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/pki"
+	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
 // Service is a fleet service started for one test on a fresh database that
@@ -417,8 +418,8 @@ type Broker struct {
 }
 
 // NewBroker makes the CA, the broker's server certificate for 127.0.0.1 and
-// the fleet service's client certificate in a temporary directory, and picks
-// a free port. A fleet service that StartWith starts with the broker signs
+// the fleet service's client certificate in a temporary directory, and claims
+// a port, which is the broker's until the test ends. A fleet service that StartWith starts with the broker signs
 // device certificates under the CA, which the broker admits. The broker does
 // not run until Start.
 func NewBroker(t testing.TB) *Broker {
@@ -456,13 +457,8 @@ func NewBroker(t testing.TB) *Broker {
 		}
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("find a free port for the broker: %v", err)
-	}
-	b.Addr = ln.Addr().String()
+	b.Addr = testutil.ClaimPort(t)
 	b.URL = "tls://" + b.Addr
-	ln.Close()
 
 	t.Cleanup(func() { b.Stop(t) })
 	return b
@@ -476,7 +472,8 @@ func StartBroker(t testing.TB) *Broker {
 	return b
 }
 
-// Start starts the broker on Addr; it must not be running. A broker that is
+// Start starts the broker on Addr, once the port is free; it must not be
+// running. A broker that is
 // started again knows no device list until the fleet service publishes one.
 // The broker is stopped when the test ends, unless the test stopped it before.
 func (b *Broker) Start(t testing.TB) {
@@ -486,8 +483,12 @@ func (b *Broker) Start(t testing.TB) {
 	if b.running != nil {
 		t.Fatalf("the broker on %s is running already", b.Addr)
 	}
-	running, err := broker.Start(broker.Options{
-		Addr: b.Addr, CertFile: b.certFile, KeyFile: b.keyFile, CAFile: b.CAFile, Log: b.Log,
+	var running *broker.Broker
+	err := testutil.ListenWhenFree(func() (err error) {
+		running, err = broker.Start(broker.Options{
+			Addr: b.Addr, CertFile: b.certFile, KeyFile: b.keyFile, CAFile: b.CAFile, Log: b.Log,
+		})
+		return err
 	})
 	if err != nil {
 		t.Fatalf("start the broker on %s: %v", b.Addr, err)
