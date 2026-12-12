@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -92,6 +93,62 @@ func TestStatusSaysWhetherTheBrokerIsConnectedAndCountsTheDevicesOfEachState(t *
 			t.Fatalf("the status does not say connected %s after the broker was started again", listPatience)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestStatusSaysUnreachableUntilTheBrokerGrantsTheSubscriptionToWhatTheDevicesSend(t *testing.T) {
+	log := fleetdtest.CaptureLog(t)
+	b := startRefusingBroker(t)
+	b.refuseSubscriptions(true)
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b.Broker, BrokerRetryCap: time.Second, NoNudges: true})
+	createDeviceType(t, svc)
+	approve(t, svc, firstApproved)
+
+	// The connection is up, and stays up: the list is published over it.
+	log.Wait(t, listPatience, map[string]any{"event": "broker-connected"})
+	refused := log.Wait(t, listPatience, map[string]any{"event": "broker-not-subscribed"})
+	if refused["broker"] != b.URL || refused["error"] == nil {
+		t.Errorf("the line %v does not name the broker %s and why it was not subscribed", refused, b.URL)
+	}
+	log.Wait(t, listPatience, map[string]any{"event": "broker-list-published"})
+	if got := readStatus(t, svc); got.Broker != "unreachable" {
+		t.Errorf("the status says the broker is %s while the fleet service hears no device, want unreachable", got.Broker)
+	}
+	if lost := log.With(map[string]any{"event": "broker-unreachable"}); len(lost) != 0 {
+		t.Errorf("the connection the subscription was refused on did not stay up: %v", lost)
+	}
+
+	// A nudge's acknowledgement would not be heard: none is sent.
+	device := b.Connect(t, firstApproved)
+	device.Subscribe(t, "fleet/"+firstApproved)
+	nudges, took := updateNow(t, svc, devicePath(firstApproved), svc.AdminToken, map[string]any{"ttl_seconds": 60, "wait_seconds": 60})
+	if want := []nudgeOutcome{outcome(firstApproved, "Expired")}; !reflect.DeepEqual(nudges, want) || took > time.Second {
+		t.Errorf("an update answered %v after %s, want %v within 1 s", nudges, took, want)
+	}
+	if p := device.Within(300 * time.Millisecond); p != nil {
+		t.Errorf("the device was sent a message on %s, want nothing while the fleet service hears no device", p.Topic)
+	}
+
+	// The subscription is tried again, and counts once it is granted.
+	b.refuseSubscriptions(false)
+	deadline := time.Now().Add(listPatience)
+	for readStatus(t, svc).Broker != "connected" {
+		if time.Now().After(deadline) {
+			t.Fatalf("the status does not say connected %s after the broker grants the subscription", listPatience)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if connected := log.With(map[string]any{"event": "broker-connected"}); len(connected) != 1 {
+		t.Errorf("the log holds %d lines broker-connected, want the one connection alone: %v", len(connected), connected)
+	}
+	done := make(chan []nudgeOutcome, 1)
+	go func() {
+		nudges, _ := updateNow(t, svc, devicePath(firstApproved), svc.AdminToken, nil)
+		done <- nudges
+	}()
+	device.Publish(t, fleetdtest.NudgeResponse(nextNudge(t, device, nudgePatience)))
+	if nudges, want := <-done, []nudgeOutcome{outcome(firstApproved, "Acknowledged")}; !reflect.DeepEqual(nudges, want) {
+		t.Errorf("an update of the subscribed fleet service answered %v, want %v", nudges, want)
 	}
 }
 

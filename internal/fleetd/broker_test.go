@@ -2,20 +2,29 @@ package fleetd_test
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/eclipse/paho.golang/paho"
+	mqtt "github.com/mochi-mqtt/server/v2"
+	"github.com/mochi-mqtt/server/v2/listeners"
+	"github.com/mochi-mqtt/server/v2/packets"
 
 	"github.com/txsvc/fleetctl/internal/broker"
 	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/pki"
+	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
 // The DIDs of the tests' devices: the one approved first sorts last.
@@ -108,6 +117,98 @@ func (w *listWatch) expect(t *testing.T, want ...string) {
 			t.Fatalf("no list with %v within %s", want, listPatience)
 		}
 	}
+}
+
+// refusingBroker is a broker that admits every client and takes everything,
+// until the test has it refuse: what internal/broker never does to the fleet
+// service. Its connections stay up through a refusal.
+type refusingBroker struct {
+	// Broker names it for a fleet service and for the test's clients; the
+	// broker of internal/broker it would start is never started.
+	*fleetdtest.Broker
+	*refusals
+}
+
+// refusals are what a refusingBroker refuses, asked by its server.
+type refusals struct {
+	mqtt.HookBase
+
+	mu sync.Mutex
+	// subscriptions says that a subscription to what the devices send the
+	// fleet service is refused, and publications holds the topics a
+	// publication on which is.
+	subscriptions bool
+	publications  map[string]bool
+}
+
+// startRefusingBroker starts a refusingBroker that refuses nothing yet, under
+// a CA of its own, until the test ends.
+func startRefusingBroker(t *testing.T) *refusingBroker {
+	t.Helper()
+	r := &refusingBroker{Broker: fleetdtest.NewBroker(t), refusals: &refusals{publications: map[string]bool{}}}
+	cert, err := pki.NewServerCert(r.CA, time.Now(), nil, []net.IP{net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatalf("make the refusing broker's server certificate: %v", err)
+	}
+	server := mqtt.New(&mqtt.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err := server.AddHook(r.refusals, nil); err != nil {
+		t.Fatalf("add the refusing broker's hook: %v", err)
+	}
+	err = testutil.ListenWhenFree(func() error {
+		return server.AddListener(listeners.NewTCP(listeners.Config{ID: "tls", Address: r.Addr, TLSConfig: &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{{Certificate: [][]byte{cert.Cert.Raw}, PrivateKey: cert.Key}},
+		}}))
+	})
+	if err != nil {
+		t.Fatalf("start the refusing broker on %s: %v", r.Addr, err)
+	}
+	if err := server.Serve(); err != nil {
+		t.Fatalf("start the refusing broker on %s: %v", r.Addr, err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	return r
+}
+
+// refuseSubscriptions has the broker refuse, or grant again, a subscription
+// to what the devices send the fleet service.
+func (r *refusals) refuseSubscriptions(refuse bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.subscriptions = refuse
+}
+
+// refusePublications has the broker refuse every publication on topic from
+// now on.
+func (r *refusals) refusePublications(topic string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.publications[topic] = true
+}
+
+func (r *refusals) ID() string { return "refusing" }
+
+func (r *refusals) Provides(b byte) bool {
+	return b == mqtt.OnConnectAuthenticate || b == mqtt.OnACLCheck || b == mqtt.OnPublish
+}
+
+func (r *refusals) OnConnectAuthenticate(*mqtt.Client, packets.Packet) bool { return true }
+
+// OnACLCheck is asked with a subscription's filter, and with a message's
+// topic for every other reason.
+func (r *refusals) OnACLCheck(_ *mqtt.Client, topic string, write bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return write || topic != "+/fleet" || !r.subscriptions
+}
+
+func (r *refusals) OnPublish(_ *mqtt.Client, pk packets.Packet) (packets.Packet, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.publications[pk.TopicName] {
+		return pk, packets.ErrNotAuthorized
+	}
+	return pk, nil
 }
 
 // mustDo sends a request with the admin token and fails the test unless the

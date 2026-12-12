@@ -674,6 +674,60 @@ func TestDeviceAndFleetUpdateNowSendTheNudgesRequestWithTheTimesGivenAndPrintThe
 	}
 }
 
+func TestAnUpdateNowIsGivenItsWaitAndThirtySecondsMoreToBeAnswered(t *testing.T) {
+	t.Parallel()
+	nudges := `{"nudges":[{"did":"` + did1 + `","state":"Sent"}]}`
+	// With a wait of 2 s the fleet service has 32 s: a second more than any
+	// other request gets, and a second less than the answer below takes.
+	update := func(flags []string) []string {
+		return append([]string{"device", "update", did1, "--now", "--wait", "2"}, flags...)
+	}
+
+	t.Run("an answer after 31 s is printed", func(t *testing.T) {
+		t.Parallel()
+		ca := newTestCA(t)
+		srv := startTLSServer(t, ca, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case <-time.After(31 * time.Second):
+				writeJSON(w, http.StatusOK, json.RawMessage(nudges))
+			case <-r.Context().Done():
+			}
+		}))
+		stdout, stderr, exit := runFleetctl(t, nil, update(connFlags(srv, ca))...)
+		var printed, want any
+		if exit != 0 {
+			t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
+		}
+		testutil.DecodeOneJSON(t, stdout, &printed)
+		testutil.DecodeOneJSON(t, nudges, &want)
+		if fmt.Sprint(printed) != fmt.Sprint(want) {
+			t.Errorf("printed %s, want the answer that came after 31 s, %s", stdout, nudges)
+		}
+	})
+
+	t.Run("a fleet service that does not answer is given up after 32 s", func(t *testing.T) {
+		t.Parallel()
+		ca := newTestCA(t)
+		srv := startTLSServer(t, ca, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			// The server tells of a caller that is gone once the request
+			// is read to its end.
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+		}))
+		start := time.Now()
+		stdout, stderr, exit := runFleetctl(t, nil, update(connFlags(srv, ca))...)
+		if elapsed := time.Since(start); elapsed < 32*time.Second || elapsed > 40*time.Second {
+			t.Errorf("returned after %s, want after the wait of 2 s and 30 s more", elapsed)
+		}
+		var env errorEnvelope
+		testutil.DecodeOneJSON(t, stdout, &env)
+		if exit != 2 || env.Error == nil || env.Error.ErrorType != "unreachable" {
+			t.Errorf("exit = %d, stdout: %s stderr: %s; want exit 2 and the error unreachable", exit, stdout, stderr)
+		}
+	})
+}
+
 func TestDeviceAndFleetUpdateWithoutNowOrWithTimesOutOfRangeSendNoRequest(t *testing.T) {
 	t.Parallel()
 	type refusal struct {

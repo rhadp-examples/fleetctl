@@ -5,6 +5,7 @@ package fleetd_test
 // devices' side is played by clients of the test's broker.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/txsvc/fleetctl/internal/broker"
 	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/fleets"
 )
 
 // promptly is how long an update on demand may take beyond the time it has
@@ -337,6 +339,157 @@ func TestAnUpdateOnDemandOfAFleetServiceWithoutABrokerListsEveryDeviceAsExpired(
 		if want := []nudgeOutcome{outcome(firstApproved, "Expired")}; !reflect.DeepEqual(nudges, want) || took > time.Second {
 			t.Errorf("POST %s answered %v after %s, want %v within 1 s", path, nudges, took, want)
 		}
+	}
+}
+
+func TestAnUpdateOnDemandListsADeviceWhoseNudgeTheBrokerRefusedAsExpiredWithoutWaiting(t *testing.T) {
+	log := fleetdtest.CaptureLog(t)
+	b := startRefusingBroker(t)
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b.Broker, NoNudges: true})
+	createDeviceType(t, svc)
+	approve(t, svc, firstApproved)
+	approve(t, svc, secondApproved)
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{"name": "f", "device_type": "demo-a"}, http.StatusCreated)
+	deadline := time.Now().Add(listPatience)
+	for readStatus(t, svc).Broker != "connected" {
+		if time.Now().After(deadline) {
+			t.Fatalf("the status does not say connected %s after the fleet service was started", listPatience)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	firstNudged := b.Connect(t, firstApproved).AnswerNudges(t, 0)
+	second := b.Connect(t, secondApproved)
+	second.Subscribe(t, "fleet/"+secondApproved)
+	b.refusePublications("fleet/" + secondApproved)
+
+	// Neither the time-to-live nor the wait is waited for: one nudge is
+	// acknowledged, and the other never left.
+	nudges, took := updateNow(t, svc, fleetPath("f"), svc.AdminToken, map[string]any{"ttl_seconds": 60, "wait_seconds": 30})
+	if want := []nudgeOutcome{outcome(secondApproved, "Expired"), outcome(firstApproved, "Acknowledged")}; !reflect.DeepEqual(nudges, want) {
+		t.Errorf("the nudges are %v, want %v", nudges, want)
+	}
+	if took > promptly {
+		t.Errorf("the answer took %s, want it at once: no nudge is on its way", took)
+	}
+	if firstNudged() != 1 {
+		t.Errorf("the device whose nudge the broker took was nudged %d times, want once", firstNudged())
+	}
+	if p := second.Within(300 * time.Millisecond); p != nil {
+		t.Errorf("the device whose nudge the broker refused was sent a message on %s", p.Topic)
+	}
+	notSent := log.With(map[string]any{"event": "message-not-sent"})
+	if len(notSent) != 1 || notSent[0]["topic"] != "fleet/"+secondApproved || notSent[0]["error"] == nil || notSent[0]["broker"] != b.URL {
+		t.Errorf("the log holds the lines message-not-sent %v, want one for fleet/%s with the broker's refusal", notSent, secondApproved)
+	}
+	// The refusal is of the one message, not of the connection.
+	if lost := log.With(map[string]any{"event": "broker-unreachable"}); len(lost) != 0 || readStatus(t, svc).Broker != "connected" {
+		t.Errorf("the connection did not stay up over the refused nudge: %v", lost)
+	}
+}
+
+func TestAnUpdateOnDemandWhoseDeviceOrFleetTheDatabaseDoesNotGiveAnswersInternalAndNudgesNobody(t *testing.T) {
+	log := fleetdtest.CaptureLog(t)
+	b, svc, _ := startForUpdates(t)
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{"name": "f", "device_type": "demo-a"}, http.StatusCreated)
+	watch := watchFleetSide(t, b)
+
+	tests := []struct {
+		name, lost, path string
+	}{
+		{"the device", "devices", devicePath(firstApproved)},
+		{"the fleet", "fleets", fleetPath("f")},
+		{"the members of the fleet", "devices", fleetPath("f")},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			restore := loseTable(t, svc, tt.lost)
+			status, raw := svc.Do(t, http.MethodPost, tt.path, svc.AdminToken, map[string]any{"ttl_seconds": 5, "wait_seconds": 1})
+			restore()
+			e := fleetdtest.DecodeError(t, raw)
+			if status != http.StatusInternalServerError || e.Error.ErrorType != "internal" || e.Error.Message != "internal server error" {
+				t.Errorf("POST %s: status %d, error type %q, message %q; want 500 internal and nothing of the database",
+					tt.path, status, e.Error.ErrorType, e.Error.Message)
+			}
+			if failed := log.With(map[string]any{"msg": "update read failed"}); len(failed) != i+1 || failed[i]["error"] == nil {
+				t.Errorf("the log holds the lines of failed reads %v, want one more, with the error of the read", failed)
+			}
+		})
+	}
+	expectNoneSent(t, watch, "after the updates that failed")
+}
+
+func TestUpdatingAFleetOfMoreMembersThanOneReadTakesNudgesEachMemberOnce(t *testing.T) {
+	// Not set at all, whatever the environment of the test run holds.
+	t.Setenv(fleetd.BrokerURLEnv, "")
+	if err := os.Unsetenv(fleetd.BrokerURLEnv); err != nil {
+		t.Fatalf("unset %s: %v", fleetd.BrokerURLEnv, err)
+	}
+	svc := fleetdtest.Start(t)
+	createDeviceType(t, svc)
+	// Two reads of members and a device beyond them.
+	const members = 2001
+	want := make([]nudgeOutcome, members)
+	for i := range want {
+		did := fmt.Sprintf("%032x", i)
+		if _, err := svc.Server.Fleets().AddDevice(context.Background(), fleets.Device{DID: did, DeviceType: "demo-a"}); err != nil {
+			t.Fatalf("add the device %s: %v", did, err)
+		}
+		want[i] = outcome(did, "Expired")
+	}
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{"name": "f", "device_type": "demo-a"}, http.StatusCreated)
+
+	nudges, _ := updateNow(t, svc, fleetPath("f"), svc.AdminToken, nil)
+	if len(nudges) != members {
+		t.Fatalf("the answer lists %d nudges, want one for each of the %d members", len(nudges), members)
+	}
+	for i := range want {
+		if nudges[i] != want[i] {
+			t.Fatalf("the nudge %d of the answer is %v, want %v: each member once, in the order of the DIDs", i, nudges[i], want[i])
+		}
+	}
+}
+
+func TestAnUpdateOnDemandWhoseCallerHangsUpStopsWaitingAndLeavesTheNudgeOnItsWay(t *testing.T) {
+	log := fleetdtest.CaptureLog(t)
+	_, svc, device := startForUpdates(t)
+
+	ctx, hangUp := context.WithCancel(context.Background())
+	defer hangUp()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, svc.URL+devicePath(firstApproved),
+		strings.NewReader(`{"ttl_seconds": 60, "wait_seconds": 60}`))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+svc.AdminToken)
+	hungUp := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		hungUp <- err
+	}()
+	nudge := nextNudge(t, device, nudgePatience)
+	hangUp()
+	if err := <-hungUp; err == nil {
+		t.Fatal("the update was answered before the caller hung up")
+	}
+
+	// The update ends with its caller, long before its wait of 60 s does.
+	deadline := time.Now().Add(promptly)
+	for len(audited(t, svc, "device.update")) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the update has not ended %s after its caller hung up", promptly)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The nudge is with the device still, and its response is taken without
+	// a word, as that of any nudge that is on its way.
+	device.Publish(t, fleetdtest.NudgeResponse(nudge))
+	time.Sleep(300 * time.Millisecond)
+	if dropped := log.With(map[string]any{"event": "message-dropped"}); len(dropped) != 0 {
+		t.Errorf("the fleet service dropped %v, want the response to the nudge taken", dropped)
 	}
 }
 
