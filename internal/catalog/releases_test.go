@@ -231,6 +231,48 @@ func TestInvalidReleaseIsRefusedNamingTheFieldAndCreatesNothing(t *testing.T) {
 		{"config file with an empty path", changedRelease(func(_ map[string]any, a []any) {
 			app(a, 2)["config_files"].([]any)[0].(map[string]any)["path"] = ""
 		}), "apps[2].config_files[0].path"},
+		{"app name that begins with a hyphen", changedRelease(func(_ map[string]any, a []any) { app(a, 1)["name"] = "-rf" }), "apps[1].name"},
+		{"app name that begins with a dot", changedRelease(func(_ map[string]any, a []any) { app(a, 1)["name"] = ".hidden" }), "apps[1].name"},
+		{"app name with a slash", changedRelease(func(_ map[string]any, a []any) { app(a, 1)["name"] = "a/b" }), "apps[1].name"},
+		{"app name with a space", changedRelease(func(_ map[string]any, a []any) { app(a, 1)["name"] = "a b" }), "apps[1].name"},
+		{"app name with a line feed", changedRelease(func(_ map[string]any, a []any) { app(a, 1)["name"] = "a\nb" }), "apps[1].name"},
+		{"app name with a letter outside ASCII", changedRelease(func(_ map[string]any, a []any) { app(a, 1)["name"] = "tïcker" }), "apps[1].name"},
+		{"config file path that is not absolute", changedRelease(func(_ map[string]any, a []any) {
+			app(a, 2)["config_files"].([]any)[0].(map[string]any)["path"] = "etc/radio.conf"
+		}), "apps[2].config_files[0].path"},
+		{"config file path that names nothing", changedRelease(func(_ map[string]any, a []any) {
+			app(a, 2)["config_files"].([]any)[0].(map[string]any)["path"] = "/"
+		}), "apps[2].config_files[0].path"},
+		{"config file path through the directory above", changedRelease(func(_ map[string]any, a []any) {
+			app(a, 2)["config_files"].([]any)[0].(map[string]any)["path"] = "/etc/../passwd"
+		}), "apps[2].config_files[0].path"},
+		{"config file path through the directory itself", changedRelease(func(_ map[string]any, a []any) {
+			app(a, 2)["config_files"].([]any)[0].(map[string]any)["path"] = "/etc/./radio.conf"
+		}), "apps[2].config_files[0].path"},
+		{"config file path with a space", changedRelease(func(_ map[string]any, a []any) {
+			app(a, 2)["config_files"].([]any)[0].(map[string]any)["path"] = "/etc/radio b.conf"
+		}), "apps[2].config_files[0].path"},
+		{"config file path with a line feed", changedRelease(func(_ map[string]any, a []any) {
+			app(a, 2)["config_files"].([]any)[0].(map[string]any)["path"] = "/etc/radio.conf\nVolume=/:/host"
+		}), "apps[2].config_files[0].path"},
+		{"config file path with a colon", changedRelease(func(_ map[string]any, a []any) {
+			app(a, 2)["config_files"].([]any)[0].(map[string]any)["path"] = "/etc/radio.conf:ro"
+		}), "apps[2].config_files[0].path"},
+		{"config file path with a percent sign", changedRelease(func(_ map[string]any, a []any) {
+			app(a, 2)["config_files"].([]any)[0].(map[string]any)["path"] = "/etc/%n.conf"
+		}), "apps[2].config_files[0].path"},
+		{"config file path with a dollar sign", changedRelease(func(_ map[string]any, a []any) {
+			app(a, 2)["config_files"].([]any)[0].(map[string]any)["path"] = "/etc/$HOME.conf"
+		}), "apps[2].config_files[0].path"},
+		{"config file path with a double quote", changedRelease(func(_ map[string]any, a []any) {
+			app(a, 2)["config_files"].([]any)[0].(map[string]any)["path"] = "/etc/ra\"dio.conf"
+		}), "apps[2].config_files[0].path"},
+		{"config file path with a single quote", changedRelease(func(_ map[string]any, a []any) {
+			app(a, 2)["config_files"].([]any)[0].(map[string]any)["path"] = "/etc/ra'dio.conf"
+		}), "apps[2].config_files[0].path"},
+		{"config file path with a backslash", changedRelease(func(_ map[string]any, a []any) {
+			app(a, 2)["config_files"].([]any)[0].(map[string]any)["path"] = "/etc/ra\\dio.conf"
+		}), "apps[2].config_files[0].path"},
 		{"empty minimum OS version", changedRelease(func(_ map[string]any, a []any) { app(a, 2)["min_os_version"] = "" }), "apps[2].min_os_version"},
 		{"unknown field of an app", changedRelease(func(_ map[string]any, a []any) { app(a, 1)["priority"] = 1 }), "priority"},
 	}
@@ -251,6 +293,23 @@ func TestInvalidReleaseIsRefusedNamingTheFieldAndCreatesNothing(t *testing.T) {
 				t.Errorf("%d releases after the refusal, want 1", n)
 			}
 		})
+	}
+}
+
+func TestReleaseWithNamesAndPathsADeviceCanUseIsCreated(t *testing.T) {
+	svc := fleetdtest.Start(t)
+	mustCreateDeviceType(t, svc, demoA())
+
+	body := changedRelease(func(_ map[string]any, a []any) {
+		app(a, 0)["name"] = "9lives"
+		app(a, 1)["name"] = "Ticker_extra-2.x"
+		files := app(a, 2)["config_files"].([]any)
+		files[0].(map[string]any)["path"] = "/etc//radio.d/"
+		files[1].(map[string]any)["path"] = "/etc/radio/..stations,v2@a=b+c~.json"
+	})
+	status, raw := svc.Do(t, http.MethodPost, "/api/v1/releases", svc.AdminToken, body)
+	if status != http.StatusCreated {
+		t.Fatalf("status %d, want 201: %s", status, raw)
 	}
 }
 

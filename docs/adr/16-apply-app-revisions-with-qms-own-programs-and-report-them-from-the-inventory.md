@@ -206,6 +206,9 @@ when the crate has a `src/lib.rs`, so the identifiers recorded for package
   such a removal now waits.
 - Characters that systemd or quadlet may read specially in a `Volume=`
   (`%`, `$`, quotes, a backslash) are let through in a config path.
+  Changed by
+  [ADR 18](18-refuse-in-the-catalog-app-names-and-config-paths-a-device-cannot-use.md):
+  the catalog refuses a release that holds one.
 - A reconcile that panics on the same desired state every time is tried at
   each trigger, and the report may meanwhile show an app on its way, so a
   wait does not rest.
