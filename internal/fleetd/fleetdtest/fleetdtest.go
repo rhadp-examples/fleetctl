@@ -6,8 +6,9 @@
 // service, both under one CA, CaptureLog what the fleet service logs and
 // Broker.FollowLog what it logs about one broker, ConnectMQTT a client of a
 // broker, and Broker.Connect one that publishes as a device does, such as an
-// InventoryPublication or a DesiredStateRequest, and reads what the broker
-// sends it.
+// InventoryPublication or a DesiredStateRequest, reads what the broker sends
+// it, and acknowledges the fleet service's nudges (AnswerNudges,
+// NudgeResponse).
 //
 // A test that starts the fleet service with a broker may run in parallel
 // with others that do: the fleet service is given the CA and the broker's
@@ -38,6 +39,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -711,6 +713,90 @@ func DesiredStateRequest(did string) (*paho.Publish, uuid.UUID) {
 			},
 		},
 	}, id
+}
+
+// IsNudge reports whether the publication p is a nudge for the device did: a
+// request of the fleet service to the device's method 1, on fleet/<did>.
+func IsNudge(p *paho.Publish, did string) bool {
+	return p.Topic == "fleet/"+did && UserProperty(p, "2") == "up-req.v1" && UserProperty(p, "4") == "//"+did+"/2/1/1"
+}
+
+// NudgeResponse is the publication the QM agent of a device acknowledges the
+// nudge with: what up-transport-mqtt5 writes for the response to that
+// request, from the method the nudge was for to where it came from, under a
+// new message id, with the nudge's id as its correlation data and the
+// nudge's priority and time-to-live. Like InventoryPublication it is written
+// out here.
+func NudgeResponse(nudge *paho.Publish) *paho.Publish {
+	id, err := uuid.NewV7()
+	if err != nil {
+		panic(fmt.Sprintf("make a message id: %v", err))
+	}
+	request, err := uuid.Parse(UserProperty(nudge, "1"))
+	if err != nil {
+		panic(fmt.Sprintf("the nudge's id %q: %v", UserProperty(nudge, "1"), err))
+	}
+	did := strings.TrimPrefix(nudge.Topic, "fleet/")
+	props := &paho.PublishProperties{
+		CorrelationData: request[:],
+		User: paho.UserProperties{
+			{Key: "uP", Value: "1"},
+			{Key: "1", Value: id.String()},
+			{Key: "2", Value: "up-res.v1"},
+			{Key: "3", Value: UserProperty(nudge, "4")},
+			{Key: "4", Value: UserProperty(nudge, "3")},
+			{Key: "5", Value: "CS4"},
+		},
+	}
+	if nudge.Properties != nil && nudge.Properties.MessageExpiry != nil {
+		expiry := *nudge.Properties.MessageExpiry
+		props.MessageExpiry = &expiry
+	}
+	return &paho.Publish{QoS: 1, Topic: did + "/fleet", Properties: props}
+}
+
+// AnswerNudges subscribes the client, a device's, to what the fleet service
+// sends the device, and has it acknowledge every nudge from now to the end
+// of the test, each after delay, as the device's QM agent does at once. It
+// returns how many nudges the client has been sent so far. The client's
+// publications are taken by it: a test that calls it does not call Next or
+// Within.
+func (c *Client) AnswerNudges(t testing.TB, delay time.Duration) (nudged func() int) {
+	t.Helper()
+	c.Subscribe(t, "fleet/"+c.CommonName)
+	var count atomic.Int64
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case p := <-c.received:
+				if !IsNudge(p, c.CommonName) {
+					continue
+				}
+				count.Add(1)
+				go func() {
+					select {
+					case <-done:
+						return
+					case <-time.After(delay):
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), connectPatience)
+					defer cancel()
+					if _, err := c.client.Publish(ctx, NudgeResponse(p)); err != nil {
+						select {
+						case <-done:
+						default:
+							t.Errorf("%s acknowledges a nudge: %v", c.CommonName, err)
+						}
+					}
+				}()
+			}
+		}
+	}()
+	return func() int { return int(count.Load()) }
 }
 
 // InventoryPublication is the publication the QM agent of the device did

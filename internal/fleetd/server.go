@@ -149,7 +149,10 @@ type Server struct {
 // that asks for its desired state, and nudges a device whose desired state
 // changed; GET
 // /api/v1/status says whether the broker is connected and counts the devices
-// of each state. Nothing it answers waits for the broker or needs it. A tool registered twice,
+// of each state, and POST /api/v1/devices/<did>/update and POST
+// /api/v1/fleets/<name>/update nudge a device or a fleet's members on demand
+// and answer what became of each nudge. Nothing else it answers waits for the
+// broker, and nothing needs it. A tool registered twice,
 // or without a fleetctl command of its name, is an error naming it, and the
 // fleet service does not start.
 func New(opts Options) (*Server, error) {
@@ -256,6 +259,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	// Routes added after MountHandlers run behind apikit's auth middleware.
 	registerCA(api.APIGroup(), settings)
 	registerStatus(api.APIGroup(), fl, broker)
+	registerUpdates(api.APIGroup(), fl, broker)
 	registerAudit(api.APIGroup(), store)
 	catalog.Register(api.APIGroup(), cat)
 	fleets.Register(api.APIGroup(), fl)

@@ -115,6 +115,8 @@ func TestToolsRequireTheirArguments(t *testing.T) {
 		{"enrollment_token_create", nil},
 		{"enrollment_token_revoke", []string{"id"}},
 		{"device_override_clear", []string{"did"}},
+		{"device_update", []string{"did", "now"}},
+		{"fleet_update", []string{"name", "now"}},
 		{"device_type_delete", []string{"confirm", "name"}},
 		{"release_delete", []string{"confirm", "name"}},
 		{"fleet_delete", []string{"confirm", "name"}},
@@ -468,6 +470,14 @@ func parityRows(f parityFleet) []parityRow {
 			refused: map[string]any{"did": did(99), "release": "r2"}, refusedREST: put("/devices/"+did(99)+"/override", map[string]any{"release": "r2"})},
 		{tool: "device_override_clear", arguments: map[string]any{"did": did(1)}, rest: del("/devices/" + did(1) + "/override"),
 			refused: map[string]any{"did": did(99)}, refusedREST: del("/devices/" + did(99) + "/override")},
+		// The fleet service of the table has no broker, so every nudge is
+		// expired at once: the answers hold the devices, each Expired.
+		{tool: "device_update", arguments: map[string]any{"did": did(1), "now": true, "ttl_seconds": 60, "wait_seconds": json.RawMessage("5.0")},
+			rest:    post("/devices/"+did(1)+"/update", map[string]any{"ttl_seconds": 60, "wait_seconds": 5}),
+			refused: map[string]any{"did": did(99), "now": true}, refusedREST: post("/devices/"+did(99)+"/update", map[string]any{})},
+		{tool: "fleet_update", arguments: map[string]any{"name": "prod", "now": true},
+			rest:    post("/fleets/prod/update", map[string]any{}),
+			refused: map[string]any{"name": "nope", "now": true, "wait_seconds": 1}, refusedREST: post("/fleets/nope/update", map[string]any{"wait_seconds": 1})},
 		{tool: "enrollment_token_create", arguments: map[string]any{"count": json.RawMessage("1.0"), "ttl": "1h"},
 			rest:    post("/enrollment-tokens", map[string]any{"count": 1, "ttl": "1h"}),
 			refused: map[string]any{"ttl": "soon"}, refusedREST: post("/enrollment-tokens", map[string]any{"ttl": "soon"})},

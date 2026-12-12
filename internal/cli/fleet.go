@@ -32,6 +32,8 @@ func newFleetCmd() *cobra.Command {
 		newCatalogListCmd("/fleets", "List fleets in the order of their names"),
 		newCatalogShowCmd("/fleets", "Show a fleet"),
 		newFleetSetCmd(),
+		newUpdateNowCmd("fleet", "name", "/fleets",
+			"Nudge every member of a fleet to reconcile now, and print what became of each nudge"),
 		newCatalogDeleteCmd("/fleets", "fleet", "Delete a fleet; its members are left in no fleet"),
 	)
 	return cmd

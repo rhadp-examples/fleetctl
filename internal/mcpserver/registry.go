@@ -62,6 +62,10 @@ const (
 // object needs, set to true, before it deletes anything.
 const confirmName = "confirm"
 
+// nowName is the name of the boolean argument a tool that acts only at once
+// needs, set to true, before it sends anything.
+const nowName = "now"
+
 // Arg is one argument of an action, as its tool's input schema names it. An
 // argument whose name is a segment ":name" of the action's path goes into the
 // path; the others go into the query of a GET and into the JSON body of a
@@ -121,6 +125,10 @@ type Action struct {
 	// carries wait_seconds and release waits until every member of the fleet
 	// has taken the change in (waitForFleet).
 	waitsForRelease bool
+	// sendsNow is set for an action that only does something at once, as its
+	// fleetctl command does only with --now: its tool also takes now, and
+	// sends the action's REST request only when now is true.
+	sendsNow bool
 }
 
 // actions are the actions the MCP server offers a tool for.
@@ -252,14 +260,23 @@ func (a Action) checkSendable() error {
 }
 
 // arguments are every argument of the action's tool: the action's own,
-// confirm for an action that deletes only when confirmed, and wait_seconds
-// for an action that can wait for a fleet's members. The tool's own
-// arguments are not sent with the REST request.
+// confirm for an action that deletes only when confirmed, wait_seconds for
+// an action that can wait for a fleet's members, and now for an action that
+// is sent only at once. The tool's own arguments are not sent with the REST
+// request.
 func (a Action) arguments() []Arg {
-	if a.Confirms == "" && !a.waitsForRelease {
+	if a.Confirms == "" && !a.waitsForRelease && !a.sendsNow {
 		return a.Args
 	}
 	args := append([]Arg(nil), a.Args...)
+	if a.sendsNow {
+		args = append(args, Arg{
+			Name:        nowName,
+			Kind:        KindBoolean,
+			Required:    true,
+			Description: "Must be true: the nudges are sent at once, and only then.",
+		})
+	}
 	if a.Confirms != "" {
 		args = append(args, Arg{
 			Name:        confirmName,
@@ -384,7 +401,8 @@ func (e *argumentError) Error() string { return e.message }
 // there, and each has its type. It returns the arguments by name, each
 // integer in its canonical form, or an *argumentError naming the first
 // argument that does not match. A missing confirm is left to the confirm
-// rule, which refuses it as such.
+// rule, and a missing now to the rule of now, each of which refuses it as
+// such.
 func (a Action) checkArguments(raw json.RawMessage) (map[string]json.RawMessage, error) {
 	args := map[string]json.RawMessage{}
 	if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
@@ -411,7 +429,7 @@ func (a Action) checkArguments(raw json.RawMessage) (map[string]json.RawMessage,
 	for _, ar := range a.arguments() {
 		value, ok := args[ar.Name]
 		if !ok {
-			if ar.Required && ar.Name != confirmName {
+			if ar.Required && ar.Name != confirmName && ar.Name != nowName {
 				return nil, &argumentError{fmt.Sprintf("missing required argument %q", ar.Name)}
 			}
 			continue
@@ -434,6 +452,17 @@ func (a Action) confirmed(args map[string]json.RawMessage) bool {
 	}
 	var confirm bool
 	return json.Unmarshal(args[confirmName], &confirm) == nil && confirm
+}
+
+// immediate reports whether args, checked by checkArguments, let the action
+// be sent: always for an action that needs no now, and for one that does
+// only when now is true.
+func (a Action) immediate(args map[string]json.RawMessage) bool {
+	if !a.sendsNow {
+		return true
+	}
+	var now bool
+	return json.Unmarshal(args[nowName], &now) == nil && now
 }
 
 // unconfirmed is the message of the refusal of a call of the action without

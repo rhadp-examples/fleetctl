@@ -298,8 +298,8 @@ func TestGroupHelpJSONListsTheGroupsCommands(t *testing.T) {
 	groups := map[string][]string{
 		"device-type": {"create", "list", "show", "set", "delete"},
 		"release":     {"create", "list", "show", "delete"},
-		"fleet":       {"create", "list", "show", "set", "delete"},
-		"device":      {"list", "show", "label", "override set", "override clear", "delete"},
+		"fleet":       {"create", "list", "show", "set", "update", "delete"},
+		"device":      {"list", "show", "label", "override set", "override clear", "update", "delete"},
 		"enrollment":  {"token create", "token list", "token revoke", "list", "approve", "deny", "reopen"},
 	}
 	for group, commands := range groups {

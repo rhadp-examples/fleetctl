@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/mcpserver"
 )
 
 // callTool calls the tool name with arguments over session and fails the
@@ -547,5 +550,126 @@ func TestDeviceShowReturnsTheDevicesLastReportAndWhenItArrivedBesideItsDesiredSt
 	if !bytes.Equal(shown["actual"], rest["actual"]) || !bytes.Equal(shown["last_seen"], rest["last_seen"]) {
 		t.Errorf("device_show returned actual %s seen at %s, want what the REST API answers, %s at %s",
 			shown["actual"], shown["last_seen"], rest["actual"], rest["last_seen"])
+	}
+}
+
+func TestStatusAndTheTwoUpdatesAreToolsOfTheirCommandsAndAnUpdateReturnsTheNudgesOfTheRESTAnswer(t *testing.T) {
+	b := fleetdtest.StartBroker(t)
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, NoNudges: true})
+	createDeviceType(t, svc, "demo-a")
+	enrollDevice(t, svc, did(1), "demo-a")
+	enrollDevice(t, svc, did(2), "demo-a")
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{"name": "prod", "device_type": "demo-a"}, http.StatusCreated)
+	session := connect(t, svc, svc.AdminToken)
+
+	// Each of the three is a tool, with a fleetctl command of its name, and
+	// an update takes the command's arguments.
+	tools := toolsOf(t, session)
+	commands := mcpserver.FleetctlCommands()
+	for name, arguments := range map[string][]string{
+		"status":        {},
+		"device_update": {"did", "now", "ttl_seconds", "wait_seconds"},
+		"fleet_update":  {"name", "now", "ttl_seconds", "wait_seconds"},
+	} {
+		tool, ok := tools[name]
+		if !ok {
+			t.Errorf("no tool %s", name)
+			continue
+		}
+		if !slices.Contains(commands, name) {
+			t.Errorf("the tool %s has no fleetctl command among %v", name, commands)
+		}
+		got := slices.Sorted(maps.Keys(tool.InputSchema.Properties))
+		if !slices.Equal(got, arguments) {
+			t.Errorf("the tool %s takes %v, want %v", name, got, arguments)
+		}
+	}
+	for name, tool := range tools {
+		if !strings.HasSuffix(name, "_update") {
+			continue
+		}
+		props := tool.InputSchema.Properties
+		if props["now"]["type"] != "boolean" || props["ttl_seconds"]["type"] != "integer" || props["wait_seconds"]["type"] != "integer" {
+			t.Errorf("%s: now, ttl_seconds and wait_seconds are %v, %v and %v; want a boolean and two integers",
+				name, props["now"]["type"], props["ttl_seconds"]["type"], props["wait_seconds"]["type"])
+		}
+		if props["ttl_seconds"]["minimum"] != float64(1) || props["ttl_seconds"]["maximum"] != float64(86400) ||
+			props["wait_seconds"]["minimum"] != float64(1) || props["wait_seconds"]["maximum"] != float64(300) {
+			t.Errorf("%s: ttl_seconds is %v and wait_seconds %v, want 1 to 86400 and 1 to 300", name, props["ttl_seconds"], props["wait_seconds"])
+		}
+	}
+
+	// Device 1 answers its nudges as a device's QM agent does; device 2 is
+	// not connected.
+	nudged := b.Connect(t, did(1)).AnswerNudges(t, 0)
+	type nudge struct {
+		DID   string `json:"did"`
+		State string `json:"state"`
+	}
+	var updated struct {
+		Nudges []nudge `json:"nudges"`
+	}
+	raw := resultJSON(t, callTool(t, session, "device_update", map[string]any{"did": did(1), "now": true}))
+	fleetdtest.Decode(t, raw, &updated)
+	if want := []nudge{{did(1), "Acknowledged"}}; !slices.Equal(updated.Nudges, want) || nudged() != 1 {
+		t.Errorf("device_update returned %s after %d nudges, want %v after one", raw, nudged(), want)
+	}
+	if rest := mustDo(t, svc, http.MethodPost, "/api/v1/devices/"+did(1)+"/update", map[string]any{}, http.StatusOK); !jsonEqual(t, raw, rest) {
+		t.Errorf("device_update returned %s, want what the REST API answers, %s", raw, rest)
+	}
+
+	began := time.Now()
+	raw = resultJSON(t, callTool(t, session, "fleet_update", map[string]any{"name": "prod", "now": true, "ttl_seconds": 60, "wait_seconds": 1}))
+	took := time.Since(began)
+	fleetdtest.Decode(t, raw, &updated)
+	if want := []nudge{{did(1), "Acknowledged"}, {did(2), "Sent"}}; !slices.Equal(updated.Nudges, want) {
+		t.Errorf("fleet_update returned %s, want %v", raw, want)
+	}
+	if took < time.Second || took > 3*time.Second {
+		t.Errorf("fleet_update with wait_seconds 1 returned after %s, want after about 1 s", took)
+	}
+	if rest := mustDo(t, svc, http.MethodPost, "/api/v1/fleets/prod/update", map[string]any{"ttl_seconds": 60, "wait_seconds": 1}, http.StatusOK); !jsonEqual(t, raw, rest) {
+		t.Errorf("fleet_update returned %s, want what the REST API answers, %s", raw, rest)
+	}
+	for resource, action := range map[string]string{"devices/" + did(1): "device.update", "fleets/prod": "fleet.update"} {
+		var actions []string
+		for _, e := range entriesOn(t, svc, resource) {
+			if strings.HasSuffix(e.Action, ".update") {
+				actions = append(actions, e.Action)
+			}
+		}
+		if !slices.Equal(actions, []string{action, action}) {
+			t.Errorf("the audit log holds %v on %s, want %s for the tool's call and for the REST request", actions, resource, action)
+		}
+	}
+
+	// An update is sent only when now is true, as the command needs --now,
+	// and with times the endpoint takes.
+	before, sent := len(auditEntries(t, svc)), nudged()
+	for _, refused := range []struct {
+		tool      string
+		arguments map[string]any
+		named     string
+	}{
+		{"device_update", map[string]any{"did": did(1)}, "now"},
+		{"device_update", map[string]any{"did": did(1), "now": false}, "now"},
+		{"device_update", map[string]any{"did": did(1), "now": "yes"}, "now"},
+		{"fleet_update", map[string]any{"name": "prod"}, "now"},
+		{"fleet_update", map[string]any{"name": "prod", "now": false, "wait_seconds": 1}, "now"},
+		{"device_update", map[string]any{"did": did(1), "now": true, "ttl_seconds": 0}, "ttl_seconds"},
+		{"device_update", map[string]any{"did": did(1), "now": true, "ttl_seconds": 86401}, "ttl_seconds"},
+		{"device_update", map[string]any{"did": did(1), "now": true, "ttl_seconds": 1.5}, "ttl_seconds"},
+		{"fleet_update", map[string]any{"name": "prod", "now": true, "wait_seconds": 0}, "wait_seconds"},
+		{"fleet_update", map[string]any{"name": "prod", "now": true, "wait_seconds": 301}, "wait_seconds"},
+		{"fleet_update", map[string]any{"name": "prod", "now": true, "force": true}, "force"},
+	} {
+		e := toolError(t, callTool(t, session, refused.tool, refused.arguments))
+		if e.Error.Code != http.StatusBadRequest || e.Error.ErrorType != "invalid-request" || !strings.Contains(e.Error.Message, refused.named) {
+			t.Errorf("%s with %v: error %+v, want 400 invalid-request naming %s", refused.tool, refused.arguments, e.Error, refused.named)
+		}
+	}
+	time.Sleep(300 * time.Millisecond)
+	if after := len(auditEntries(t, svc)); after != before || nudged() != sent {
+		t.Errorf("after the refused calls the audit log holds %d entries and the device got %d nudges, want %d and %d as before", after, nudged(), before, sent)
 	}
 }

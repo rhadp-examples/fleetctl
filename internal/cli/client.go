@@ -68,7 +68,14 @@ func ClientFromCmd(cmd *cobra.Command) (*Client, error) {
 // untrusted-certificate when the server's certificate was refused (nothing was
 // sent then), usage otherwise.
 func (c *Client) Do(ctx context.Context, method, path string, query url.Values, body any) (any, error) {
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	return c.DoWithin(ctx, requestTimeout, method, path, query, body)
+}
+
+// DoWithin is Do with limit in place of the 30 s a request gets: for the
+// request of a command that has the fleet service wait, which is answered
+// only when the wait is over.
+func (c *Client) DoWithin(ctx context.Context, limit time.Duration, method, path string, query url.Values, body any) (any, error) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 
 	u := strings.TrimRight(c.endpointURL, "/") + "/api/v1" + path

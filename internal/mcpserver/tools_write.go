@@ -52,9 +52,29 @@ var appSchema = map[string]any{
 	},
 }
 
-// writeActions are the actions that change something: create, set and
-// delete of device types, releases and fleets; label, override set, override
-// clear and delete of devices; create and revoke of enrollment tokens; and
+// The arguments of an update on demand, of a device or of a fleet's members.
+var (
+	nudgeTTLArg = Arg{Name: "ttl_seconds", Kind: KindInteger, Minimum: int64Ptr(1), Maximum: int64Ptr(86400),
+		Description: "How many seconds each nudge lives, 1 to 86400; 300 when left out."}
+	nudgeWaitArg = Arg{Name: "wait_seconds", Kind: KindInteger, Minimum: int64Ptr(1), Maximum: int64Ptr(300),
+		Description: "The longest the fleet service waits for the devices to acknowledge, in seconds, 1 to 300; 10 when left out. A device that has not answered a nudge that still lives by then is returned as Sent."}
+)
+
+// int64Ptr returns a pointer to n, for an argument's bounds.
+func int64Ptr(n int64) *int64 { return &n }
+
+// updateDescription is what the tool of an update on demand of whom says.
+func updateDescription(whom, permission string) string {
+	return "Nudge " + whom + " to reconcile now: to fetch the desired state and take it in. Returns nudges, " +
+		"each with a device's did and what became of its nudge: Acknowledged when the device answered within the " +
+		"nudge's time-to-live, Expired when the time-to-live ended without an answer or the fleet service is not " +
+		"connected to the broker, Sent when wait_seconds ended first. The devices' desired state stays as it is. Needs " + permission + "."
+}
+
+// writeActions are the actions that change something: create, set, update
+// and delete of device types, releases and fleets; label, override set,
+// override clear, update and delete of devices; create and revoke of
+// enrollment tokens; and
 // approve, deny and reopen of enrollment requests. The create actions take
 // the object itself as their arguments, as the JSON file of fleetctl's create
 // commands holds it.
@@ -125,7 +145,7 @@ func releaseWriteActions() []Action {
 	}
 }
 
-// fleetWriteActions create, change and delete fleets.
+// fleetWriteActions create, change, update on demand and delete fleets.
 func fleetWriteActions() []Action {
 	return []Action{
 		{
@@ -157,6 +177,14 @@ func fleetWriteActions() []Action {
 			waitsForRelease: true,
 		},
 		{
+			Name:        "fleet_update",
+			Description: updateDescription("every member of a fleet", "fleets:write"),
+			Method:      http.MethodPost,
+			Path:        "/fleets/:name/update",
+			Args:        []Arg{nameArg("fleet"), nudgeTTLArg, nudgeWaitArg},
+			sendsNow:    true,
+		},
+		{
 			Name:        "fleet_delete",
 			Description: "Delete a fleet; its members are left in no fleet. Needs fleets:write.",
 			Method:      http.MethodDelete,
@@ -167,8 +195,8 @@ func fleetWriteActions() []Action {
 	}
 }
 
-// deviceWriteActions label devices, set and clear their overrides, and
-// delete them.
+// deviceWriteActions label devices, set and clear their overrides, update
+// them on demand, and delete them.
 func deviceWriteActions() []Action {
 	return []Action{
 		{
@@ -198,6 +226,14 @@ func deviceWriteActions() []Action {
 			Method:      http.MethodDelete,
 			Path:        "/devices/:did/override",
 			Args:        []Arg{didArg},
+		},
+		{
+			Name:        "device_update",
+			Description: updateDescription("a device", "devices:write"),
+			Method:      http.MethodPost,
+			Path:        "/devices/:did/update",
+			Args:        []Arg{didArg, nudgeTTLArg, nudgeWaitArg},
+			sendsNow:    true,
 		},
 		{
 			Name:        "device_delete",

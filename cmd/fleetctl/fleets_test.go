@@ -646,3 +646,80 @@ func TestStatusPrintsWhetherTheBrokerIsConnectedAndTheDevicesOfEachState(t *test
 		t.Errorf("status without devices:read: exit %d, stdout %s, stderr %s; want exit 1 and the refusal forbidden alone", exit, refused, stderr)
 	}
 }
+
+func TestDeviceAndFleetUpdateNowSendTheNudgesRequestWithTheTimesGivenAndPrintTheAnswer(t *testing.T) {
+	t.Parallel()
+	nudges := `{"nudges":[{"did":"` + did1 + `","state":"Acknowledged"},{"did":"` + did2 + `","state":"Expired"}]}`
+	tests := []oneRequestCase{
+		{"device update now", args("device", "update", did1, "--now"),
+			http.StatusOK, nudges, http.MethodPost, "/api/v1/devices/" + did1 + "/update", url.Values{}, `{}`, nudges},
+		{"device update now with a time-to-live", args("device", "update", did1, "--now", "--ttl", "86400"),
+			http.StatusOK, nudges, http.MethodPost, "/api/v1/devices/" + did1 + "/update", url.Values{}, `{"ttl_seconds":86400}`, nudges},
+		{"device update now with a wait", args("device", "update", did1, "--now", "--wait", "1"),
+			http.StatusOK, nudges, http.MethodPost, "/api/v1/devices/" + did1 + "/update", url.Values{}, `{"wait_seconds":1}`, nudges},
+		{"device update now with both", args("device", "update", did1, "--now", "--ttl", "1", "--wait", "300"),
+			http.StatusOK, nudges, http.MethodPost, "/api/v1/devices/" + did1 + "/update", url.Values{}, `{"ttl_seconds":1,"wait_seconds":300}`, nudges},
+		{"fleet update now", args("fleet", "update", "f1", "--now"),
+			http.StatusOK, nudges, http.MethodPost, "/api/v1/fleets/f1/update", url.Values{}, `{}`, nudges},
+		{"fleet update now with both", args("fleet", "update", "f1", "--now", "--ttl", "60", "--wait", "5"),
+			http.StatusOK, nudges, http.MethodPost, "/api/v1/fleets/f1/update", url.Values{}, `{"ttl_seconds":60,"wait_seconds":5}`, nudges},
+		{"fleet update now of a fleet without members", args("fleet", "update", "f1", "--now"),
+			http.StatusOK, `{"nudges":[]}`, http.MethodPost, "/api/v1/fleets/f1/update", url.Values{}, `{}`, `{"nudges":[]}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tt.check(t)
+		})
+	}
+}
+
+func TestDeviceAndFleetUpdateWithoutNowOrWithTimesOutOfRangeSendNoRequest(t *testing.T) {
+	t.Parallel()
+	type refusal struct {
+		name  string
+		args  []string
+		named string // what the message must name
+	}
+	var tests []refusal
+	for _, target := range [][]string{{"device", "update", did1}, {"fleet", "update", "f1"}} {
+		command := strings.Join(target[:2], " ")
+		with := func(more ...string) []string { return append(append([]string(nil), target...), more...) }
+		tests = append(tests,
+			refusal{command + " without --now", with(), "--now"},
+			refusal{command + " with the times and without --now", with("--ttl", "60", "--wait", "5"), "--now"},
+			refusal{command + " with --now=false", with("--now=false"), "--now"},
+		)
+		for _, ttl := range []string{"0", "86401", "-1", "1.5", "x"} {
+			tests = append(tests, refusal{command + " --ttl " + ttl, with("--now", "--ttl", ttl), "--ttl"})
+		}
+		for _, wait := range []string{"0", "301", "-1", "1.5", "x"} {
+			tests = append(tests, refusal{command + " --wait " + wait, with("--now", "--wait", wait), "--wait"})
+		}
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s, flags := startCatalogServer(t, http.StatusOK, `{"nudges":[]}`)
+			stdout, stderr, exit := runFleetctl(t, nil, append(tt.args, flags...)...)
+			if exit != 2 {
+				t.Errorf("exit = %d, want 2; stdout: %s stderr: %s", exit, stdout, stderr)
+			}
+			var env errorEnvelope
+			testutil.DecodeOneJSON(t, stdout, &env)
+			if env.Error == nil {
+				t.Fatalf("stdout is not an error envelope: %s", stdout)
+			}
+			if env.Error.ErrorType != "usage" || env.Error.Code != 2 {
+				t.Errorf("error = {code %d, error_type %q, message %q}, want {code 2, error_type \"usage\"}",
+					env.Error.Code, env.Error.ErrorType, env.Error.Message)
+			}
+			if !strings.Contains(env.Error.Message, tt.named) {
+				t.Errorf("message %q does not name %s", env.Error.Message, tt.named)
+			}
+			if n := len(s.received()); n != 0 {
+				t.Errorf("test server got %d requests, want 0", n)
+			}
+		})
+	}
+}
