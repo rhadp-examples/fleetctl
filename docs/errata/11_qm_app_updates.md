@@ -10,11 +10,18 @@ agent builds the inventory's app entries and sends an inventory when one
 changes; the fleet service keeps and shows it. `fleetctl` and the MCP tool
 `fleet_set` wait, not the fleet service.
 
-**Nothing was run against a QM.** Every `podman` and `systemctl` call is the
-package's own assumption, tested with stand-ins. The device image shows the
-agent's container neither program nor the units directory, so on a booted
-device no app is updated yet: a pull fails, and a config change is written
-where QM does not read it and ends `Failed`, reason `health-check-failed`.
+**What a QM showed.** The package's calls of `podman` and `systemctl` were
+its own assumption, tested with stand-ins. Run on a booted device
+([ADR 19](../adr/19-show-the-qm-agent-qms-podman-and-systemd-and-signal-the-container.md)),
+three things differ from the package's text. The agent's container needs
+Podman's client, `systemctl`, QM's PID namespace and three more mounts to
+make any call, which the device image now gives it. A `reload` is `podman
+kill --signal=SIGHUP <name>`, not `systemctl kill`: the signal to the unit
+ends conmon and restarts the app. And the drop-in of a platform-bound app
+whose baked unit mounts a config file's path, as `ticker`'s does, clears
+the unit's volumes and names the others again, because Podman refuses two
+mounts at one path. Units the agent writes do not outlast a restart of the
+device: QM's `/etc` is not kept.
 
 **A first config restarts.** The package has a config change with the
 activation mode `reload` or `none` reach the app without a restart. That

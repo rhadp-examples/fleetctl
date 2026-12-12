@@ -180,12 +180,17 @@ when the crate has a `src/lib.rs`, so the identifiers recorded for package
   container is shown neither QM's `podman` and `systemctl` nor
   `/etc/containers/systemd`. A pull then fails three times and the app is
   `Failed`, reason `pull-failed`; no unit is listed. Wiring the image is a
-  change of `device/`, which this package does not make.
+  change of `device/`, which this package does not make. Changed by
+  [ADR 19](19-show-the-qm-agent-qms-podman-and-systemd-and-signal-the-container.md):
+  the image gives the agent QM's Podman, systemd and units directory.
 - A config file in place is written into, so that a container that was
   shown it sees the change; its test stands a second name of the file in
   for the mount. That a running container on a QM sees it, and whether
   Podman takes a drop-in's `Volume=` for a path the baked unit already
-  mounts, was not tried on a QM.
+  mounts, was not tried on a QM. Tried for
+  [ADR 19](19-show-the-qm-agent-qms-podman-and-systemd-and-signal-the-container.md):
+  a running container sees it, and Podman refuses the second mount, so the
+  drop-in now clears the baked one.
 - An app with the activation mode `none` can read a config file while it
   is written, and then reads part of the old content and part of the new.
 - A platform-bound app gets its first fleet config with a restart, also

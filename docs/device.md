@@ -438,10 +438,27 @@ latest only. Each app is decided without regard to the others.
 
 It acts on QM by running `podman` and `systemctl` as it finds them on its
 `PATH`, and by writing units into `--units-dir` (default
-`/etc/containers/systemd`). The device image does not yet show the agent's
-container QM's `podman`, `systemctl` and units directory, and none of the
-calls below was tried against a QM
-([errata](errata/11_qm_app_updates.md)).
+`/etc/containers/systemd`). On a device the agent is a container of QM, and
+its image and unit give it all three
+([ADR 19](adr/19-show-the-qm-agent-qms-podman-and-systemd-and-signal-the-container.md)):
+
+- The image `fleet-qm-agent` holds both programs, as one layer, which is
+  what the image builder can copy into QM.
+- `podman` is Podman's client (`podman-remote`), which reaches QM's Podman
+  at `CONTAINER_HOST=unix:///run/podman/podman.sock`. The unit mounts
+  `/run/podman` and needs `podman.socket`.
+- `systemctl` reaches QM's systemd over `/run/systemd`, which the unit
+  mounts, from QM's PID namespace (`PodmanArgs=--pid=host`): systemd
+  answers no caller of another.
+- The unit mounts `/etc/containers/systemd`. The state directory is at the
+  same path inside the container and in QM, so the files a unit names are
+  where QM's Podman looks for them.
+
+The calls below were run on a device booted from the image, and `make
+e2e-device` holds a check of them (see [Checks on booted devices](#checks-on-booted-devices)).
+QM's `/etc` is an overlay that is lost when QM stops: a unit the agent wrote
+is gone after the device restarts, and nothing writes it again yet. QM's
+containers share QM's network, so two apps cannot listen on one port.
 
 | Flag | Default | |
 |---|---|---|
@@ -457,7 +474,7 @@ What the agent keeps and writes:
 | `<state-dir>/apps/<name>/revisions/<revision>/<path>` | the config files of the running revision, the one before and a staged one (`:` of the revision written as `_`) |
 | `<state-dir>/apps/<name>/config/<path>` | the config files in place: what the app's unit shows the container at `<path>`, read-only |
 | `<units-dir>/<name>.container` | the unit of an independent app: `ContainerName=<name>`, `Image=` by digest, `Pull=never`, one `Volume=` per config file |
-| `<units-dir>/<name>.container.d/10-fleet.conf` | the drop-in of a platform-bound app's baked unit, with one `Volume=` per config file; the baked unit and config are never changed |
+| `<units-dir>/<name>.container.d/10-fleet.conf` | the drop-in of a platform-bound app's baked unit, with one `Volume=` per config file; the baked unit and config are never changed. Where the baked unit mounts something at a config file's path, as `ticker`'s does, the drop-in begins with an empty `Volume=`, which clears the unit's volumes, and names the unit's others again: Podman refuses two mounts at one path |
 
 The agent writes, stops and deletes only units of its own, which begin with
 its header. An independent app whose name is that of a unit the agent did
@@ -505,7 +522,8 @@ that stays:
    platform-bound app, which adds the drop-in) takes `systemctl
    daemon-reload` and `systemctl restart <name>.service`. A change of the
    files' content alone follows the app's activation mode: `restart`
-   restarts, `reload` runs `systemctl kill --signal=SIGHUP <name>.service`,
+   restarts, `reload` runs `podman kill --signal=SIGHUP <name>`, which
+   signals the container's first process and not conmon beside it,
    `none` does nothing more. In update mode `safe`, whatever would restart
    the app is staged and held in `AwaitingApproval`; nothing approves it in
    this version, and it is activated once the mode is `automatic`. A held
@@ -648,7 +666,7 @@ under `device/units/`:
 | host | `fleet-device-id.service`: at every boot it writes `fleet-device did=<machine id>` to every console of the kernel, so to the serial console |
 | host | `fleet-seed.service`: copies the device's seed to `/var/lib/fleet/seed`, once (see [Devices in QEMU](#devices-in-qemu)) |
 | host | `sshd` with root login, and `chronyd`: a QEMU device has no clock the kernel reads, and without the time of day it trusts no certificate |
-| QM | the container images `localhost/fleet-ticker` and `localhost/fleet-qm-agent`, started by the quadlets `ticker.container` (config `/etc/ticker/config.toml`, health check `ticker health`) and `qm-agent.container` |
+| QM | the container images `localhost/fleet-ticker` and `localhost/fleet-qm-agent`, started by the quadlets `ticker.container` (config `/etc/ticker/config.toml`, health check `ticker health`) and `qm-agent.container`, which shows the agent QM's Podman socket, QM's systemd and `/etc/containers/systemd` (see [The apps](#the-apps)) |
 | QM | of the host, `/run/hostlink` and, read-only at `/etc/fleet/seed`, `/var/lib/fleet/seed`, through `/etc/qmc.conf.d/fleet.conf`; nothing else of the host's `/run` |
 
 The image ships no `/etc/machine-id`: every copy of the disk gets one of its
@@ -825,10 +843,13 @@ refused with exit 2 and `devkit: invalid-wait: ...`. The tests of
 A state directory made before 10.0.2.2 was in the server certificate gets a
 new certificate, under the same CA, at the next `make cloud-up`.
 
+### Checks on booted devices
+
 `make e2e-device DEVICE_TYPE=<type>` runs `make build` and then the tests of
 `./test/e2e/` with `FLEETD_E2E_DEVICE_TYPE="<type>"`, `go test ./test/e2e/
 -count=1 -v -timeout 120m`. Of these, the check that builds the image and
-boots two devices (`test/e2e/device_test.go`) runs with that variable. The
+boots two devices (`test/e2e/device_test.go`) and the check of the apps on
+booted devices (`test/e2e/apps_test.go`) run with that variable. The
 OpenShift checks of the same directory that need a cluster read
 `FLEETD_E2E_NAMESPACE` and are skipped without it
 ([docs/openshift.md](openshift.md)); the tests there that need neither run
@@ -839,6 +860,28 @@ device type of the build. It
 needs rootful Podman, QEMU, the ports 8080, 8443, 8883,
 2222 and 2223, an empty or missing `.vms/`, and network access for the build
 and for the devices' clocks.
+
+The check of the apps boots two devices of its own and has the QM agent of
+each apply releases with QM's own Podman and systemd. It runs a registry
+(`docker.io/library/registry:2`) as a container of the machine's Podman on a
+port of its own, builds two images from `localhost/fleet-ticker:latest`, one
+whose health check answers and one whose health check fails, and pushes
+them there. The devices reach the registry at `10.0.2.2`, without TLS, which
+the check allows in QM of each device with a file in
+`/etc/containers/registries.conf.d`. Then, as the operator:
+
+1. The fleet's first release gives `ticker` a config file; both approved
+   devices show `ticker` `Updated`.
+2. `fleetctl fleet set --release ... --wait` of a release with the app
+   `clock` from the first image and another config for `ticker` prints both
+   apps `Updated` on both devices. QM runs `clock` from that image, the
+   inventory names its digest, its revision label, `active` and `healthy`,
+   and `ticker` writes its new message without having been started again.
+3. A release with the second image ends with `clock` `RolledBack`, reason
+   `health-check-failed`, after the agent's 120 s, and QM runs the first
+   image again.
+
+It takes about six minutes beside the build of the image.
 
 Two more checks of that file run `make device-images` against a registry,
 and only when `FLEETD_E2E_REGISTRY` and `FLEETD_E2E_REGISTRY_NAMESPACE` name
