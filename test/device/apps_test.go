@@ -15,6 +15,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/txsvc/fleetctl/internal/catalog"
+	"github.com/txsvc/fleetctl/internal/fleets"
+	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
 // appImage is the image of the app name pinned by a digest of 64 times the
@@ -268,4 +272,144 @@ func TestTheFleetServiceShowsAnAppsUpdateStateWithin5sOfEachChangeOnTheDevice(t 
 	if checks == 0 {
 		t.Errorf("the stand-ins' record holds no health check of %s: %v", app, d.StandInCalls(t))
 	}
+}
+
+// waited is what `fleetctl fleet set --wait` prints once every member rests.
+type waited struct {
+	Devices []struct {
+		DID            string  `json:"did"`
+		State          string  `json:"state"`
+		DesiredRelease *string `json:"desired_release"`
+		Done           bool    `json:"done"`
+		Updates        []struct {
+			Target string  `json:"target"`
+			State  string  `json:"state"`
+			Reason *string `json:"reason"`
+		} `json:"updates"`
+	} `json:"devices"`
+}
+
+// SetAndWait has the operator set release for the fleet and wait up to 30 s
+// for its members to rest, and returns the updates the wait printed for the
+// device did, each app's state by its name. A wait that does not exit 0, or
+// that prints anything but that one device as done at the release, fails the
+// test.
+func (c *cloud) SetAndWait(t *testing.T, release, did string) map[string]string {
+	t.Helper()
+	var printed waited
+	testutil.DecodeOneJSON(t, c.Fleetctl(t, "fleet", "set", fleetName, "--release", release, "--wait", "30"), &printed)
+	if len(printed.Devices) != 1 || printed.Devices[0].DID != did || !printed.Devices[0].Done || text(printed.Devices[0].DesiredRelease) != release {
+		t.Fatalf("fleet set --release %s --wait printed the devices %+v, want %s alone, done, at %s", release, printed.Devices, did, release)
+	}
+	updates := map[string]string{}
+	for _, update := range printed.Devices[0].Updates {
+		updates[update.Target] = update.State
+	}
+	return updates
+}
+
+// desiredRevisions returns, for a device as `fleetctl device show` prints it,
+// the revision and the config digest the fleet service works out for each app
+// of its desired state, by the app's name.
+func desiredRevisions(t *testing.T, shown string) (revisions, configDigests map[string]string) {
+	t.Helper()
+	var device struct {
+		Desired struct {
+			Apps []catalog.App `json:"apps"`
+		} `json:"desired"`
+	}
+	testutil.DecodeOneJSON(t, shown, &device)
+	revisions, configDigests = map[string]string{}, map[string]string{}
+	for _, app := range device.Desired.Apps {
+		revisions[app.Name], configDigests[app.Name] = fleets.AppRevision(app)
+	}
+	return revisions, configDigests
+}
+
+// count returns how many of calls are call.
+func count(calls []string, call string) int {
+	n := 0
+	for _, c := range calls {
+		if c == call {
+			n++
+		}
+	}
+	return n
+}
+
+func TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigAndSeesItUpdatedThenAnUnhealthyOneRolledBack(t *testing.T) {
+	const app = "ticker-extra"
+	good := appImage(app, "a")
+	goodDigest := "sha256:" + strings.Repeat("a", 64)
+	bad := "quay.io/ns/" + app + "@sha256:" + strings.Repeat("0", 61) + "bad"
+	c := startCloud(t)
+	// The fleet's release so far gives ticker a config file already: the
+	// first one is shown to the app by a new drop-in of its unit, which takes
+	// a restart whatever the activation mode says. From then on a change of
+	// the file's content alone is a reload.
+	c.CreateReleaseOf(t, "r0", "a", bakedApp("ticker", "reload", "message = \"zero\"\n"))
+	c.CreateFleet(t, "r0")
+	d, qm, _ := connectedDevice(t, c, "--health-timeout-seconds", "3")
+	qm.Wait(t, 20*time.Second, "app-update", map[string]any{"app": "ticker", "state": "Updated"})
+	eventually(t, 10*time.Second, func() string {
+		stored := c.Stored(t, d.DID)
+		if ticker, _ := stored.App(t, "ticker"); ticker.state() != "Updated" || stored.Actual["desired_change"] != float64(stored.Desired.Change) {
+			return fmt.Sprintf("the fleet service shows the apps %v at the change %v, want ticker Updated at %d", stored.Actual["apps"], stored.Actual["desired_change"], stored.Desired.Change)
+		}
+		return ""
+	})
+	before := len(d.StandInCalls(t))
+	d.AnswerStandIn(t, inspectCall(good), 0, goodDigest+" 1f0e9d2")
+	d.FailHealthOf(t, bad)
+
+	// The operator creates a release with a new app and another config for
+	// ticker, sets it and waits: both apps end Updated.
+	c.CreateReleaseOf(t, "r1", "a", independentApp(app, good, "message = \"one\"\n"), bakedApp("ticker", "reload", "message = \"one\"\n"))
+	updates := c.SetAndWait(t, "r1", d.DID)
+	if want := map[string]string{"ticker": "Updated", app: "Updated"}; !reflect.DeepEqual(updates, want) {
+		t.Fatalf("fleet set --release r1 --wait printed the updates %v, want %v; the agent's log:\n%s", updates, want, qm.Log())
+	}
+	shown := c.Fleetctl(t, "device", "show", d.DID)
+	revisions, configDigests := desiredRevisions(t, shown)
+	var first shownDevice
+	testutil.DecodeOneJSON(t, shown, &first)
+	extra, listed := first.App(t, app)
+	if !listed || text(extra.Revision) != revisions[app] || revisions[app] == "" || text(extra.ImageDigest) != goodDigest {
+		t.Errorf("fleetctl device show prints %s as %+v (listed: %v), want at the desired revision %s with the image digest %s",
+			app, extra, listed, revisions[app], goodDigest)
+	}
+	if ticker, listed := first.App(t, "ticker"); !listed || text(ticker.ConfigDigest) != configDigests["ticker"] || configDigests["ticker"] == "" {
+		t.Errorf("fleetctl device show prints ticker as %+v (listed: %v), want with the desired config digest %s", ticker, listed, configDigests["ticker"])
+	}
+	calls := d.StandInCalls(t)[before:]
+	for call, want := range map[string]int{
+		"podman pull " + good:                           1,
+		"systemctl restart " + app + ".service":         1,
+		"systemctl kill --signal=SIGHUP ticker.service": 1,
+		"systemctl restart ticker.service":              0,
+	} {
+		if got := count(calls, call); got != want {
+			t.Errorf("the stand-ins' record holds %q %d times since r1 was set, want %d: %v", call, got, want, calls)
+		}
+	}
+	revisionOne := revisions[app]
+
+	// A release whose image is not healthy: the wait ends with the app
+	// rolled back, and the first revision runs again.
+	c.CreateReleaseOf(t, "r2", "a", independentApp(app, bad, "message = \"two\"\n"), bakedApp("ticker", "reload", "message = \"one\"\n"))
+	updates = c.SetAndWait(t, "r2", d.DID)
+	if want := map[string]string{"ticker": "Updated", app: "RolledBack"}; !reflect.DeepEqual(updates, want) {
+		t.Fatalf("fleet set --release r2 --wait printed the updates %v, want %v; the agent's log:\n%s", updates, want, qm.Log())
+	}
+	shown = c.Fleetctl(t, "device", "show", d.DID)
+	revisions, _ = desiredRevisions(t, shown)
+	var second shownDevice
+	testutil.DecodeOneJSON(t, shown, &second)
+	extra, _ = second.App(t, app)
+	if extra.Update == nil || extra.Update.State != "RolledBack" || text(extra.Update.Reason) != "health-check-failed" ||
+		text(extra.Update.FailedRevision) != revisions[app] || revisions[app] == revisionOne || text(extra.Revision) != revisionOne {
+		t.Errorf("fleetctl device show prints %s as %+v, want RolledBack for health-check-failed of the failed revision %s, at the revision %s",
+			app, extra, revisions[app], revisionOne)
+	}
+	noneDropped(t, c, qm)
 }

@@ -3,7 +3,7 @@
   "spec_id": "11",
   "spec_name": "qm_app_updates",
   "schema_version": 3,
-  "updated_at": "2026-12-12T05:19:32Z",
+  "updated_at": "2026-12-12T05:23:25Z",
   "tasks": [
     {
       "id": 1,
@@ -436,7 +436,21 @@
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "tests": [
+            {
+              "test": "./test/device:TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigAndSeesItUpdatedThenAnUnhealthyOneRolledBack",
+              "passed": {
+                "at": "2026-12-12T05:23:16Z",
+                "tree": "37269e641ac5e15883005fb108a972c22a1eb283"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
