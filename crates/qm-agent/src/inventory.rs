@@ -6,7 +6,9 @@
 //! last took in), `os`, `qm` and `signals` (what the host agent last
 //! answered, see [`Reading`]), `changes`, which holds one entry while the
 //! fleet service's last answer was no desired state the device could take
-//! in, and `apps` and `features`, which are empty lists. It is a uProtocol notification from the device's
+//! in, `apps`, which holds an entry for each app the agent brings to a
+//! revision (see [`crate::apps`]), and `features`, which is an empty list.
+//! It is a uProtocol notification from the device's
 //! resource [`INVENTORY`] to the fleet service's resource [`REPORTS`], sent
 //! over whatever connection to the broker the agent holds: see [`run`].
 
@@ -19,6 +21,7 @@ use tokio::sync::watch;
 use tokio::time::{sleep_until, Instant};
 use up_rust::{UMessageBuilder, UPayloadFormat};
 
+use crate::apps::{Entry, Report};
 use crate::broker::{self, Unsent, Uplink};
 use crate::host::Reading;
 
@@ -57,14 +60,14 @@ impl Default for Desired {
 }
 
 /// The inventory of the device `did` apart from the time it is sent at: the
-/// desired state it took in, what the host agent last answered, whether the
-/// last desired state could be taken in, and the lists that nothing fills
-/// yet.
+/// desired state it took in, what the host agent last answered, where each
+/// app stands, whether the last desired state could be taken in, and the
+/// list that nothing fills yet.
 ///
 /// Whatever the device holds is named as it holds it: a signal is a name and
 /// a value under `signals.values`, and nothing here knows one signal from
 /// another.
-pub fn content(did: &str, desired: &Desired, host: &Reading) -> Value {
+pub fn content(did: &str, desired: &Desired, host: &Reading, apps: &[Entry]) -> Value {
     json!({
         "did": did,
         "desired_change": desired.change,
@@ -72,7 +75,7 @@ pub fn content(did: &str, desired: &Desired, host: &Reading) -> Value {
         "os": host.os,
         "qm": host.qm,
         "signals": host.signals,
-        "apps": [],
+        "apps": apps,
         "changes": changes(desired),
         "features": [],
     })
@@ -99,13 +102,15 @@ pub fn stamped(content: &Value, sent_at: &str) -> Value {
 /// agent runs: when a connection to the broker begins, whenever its content
 /// differs from the one last sent over the connection, and whenever
 /// `interval` has passed since the last one. `host` holds what the host
-/// agent last answered and `desired` the desired state last taken in.
+/// agent last answered, `desired` the desired state last taken in and `apps`
+/// where each app stands.
 pub async fn run(
     did: &str,
     interval: Duration,
     uplink: &Uplink,
     mut host: watch::Receiver<Reading>,
     mut desired: watch::Receiver<Desired>,
+    mut apps: watch::Receiver<Report>,
 ) {
     let mut connections = uplink.connections();
     // The content last sent over the connection of now, and when it is sent
@@ -120,9 +125,10 @@ pub async fn run(
             }
             () = changed(&mut host) => "changed",
             () = changed(&mut desired) => "changed",
+            () = changed(&mut apps) => "changed",
             () = at(again) => "interval",
         };
-        let now = content(did, &desired.borrow(), &host.borrow());
+        let now = content(did, &desired.borrow(), &host.borrow(), &apps.borrow().apps);
         if why == "changed" && sent.as_ref() == Some(&now) {
             continue;
         }
@@ -236,7 +242,7 @@ mod tests {
         let told = signals(&[("a", "1"), ("safe-to-update", "true"), ("x-y", "z")]);
         let host = Reading::answered(&status(), Some(&told));
         let inventory = stamped(
-            &content(DID, &Desired::default(), &host),
+            &content(DID, &Desired::default(), &host, &[]),
             "2026-12-12T10:00:00.5Z",
         );
 
@@ -294,7 +300,7 @@ mod tests {
             signals(&[("did", "x"), ("os", "y"), ("apps", "z")]),
         ] {
             let host = Reading::answered(&status(), Some(&told));
-            let other = stamped(&content(DID, &Desired::default(), &host), "t");
+            let other = stamped(&content(DID, &Desired::default(), &host, &[]), "t");
             let mut other_keys = keys(&other.to_string());
             other_keys.sort();
             assert_eq!(other_keys, named);
@@ -314,14 +320,14 @@ mod tests {
             update_mode: "manual".into(),
             invalid: false,
         };
-        let taken = stamped(&content(DID, &desired, &host), "t");
+        let taken = stamped(&content(DID, &desired, &host, &[]), "t");
         assert_eq!(taken["desired_change"], 7);
         assert_eq!(taken["update_mode"], "manual");
     }
 
     #[test]
     fn an_inventory_marks_what_the_host_agent_did_not_tell_as_unknown_with_the_reason() {
-        let silent = content(DID, &Desired::default(), &Reading::unreachable());
+        let silent = content(DID, &Desired::default(), &Reading::unreachable(), &[]);
         let unknown = json!({"state": "Unknown", "reason": "host-agent-unreachable"});
         assert_eq!(silent["os"], unknown);
         assert_eq!(silent["signals"], unknown);
@@ -332,6 +338,7 @@ mod tests {
             DID,
             &Desired::default(),
             &Reading::answered(&status(), None),
+            &[],
         );
         assert_eq!(
             without_signals["signals"],
@@ -349,7 +356,7 @@ mod tests {
             update_mode: "safe".into(),
             invalid: true,
         };
-        let failed = content(DID, &held, &host);
+        let failed = content(DID, &held, &host, &[]);
         assert_eq!(
             failed["changes"],
             json!([{"kind": "desired-state", "state": "Failed", "reason": "invalid-desired-state"}])
@@ -363,7 +370,7 @@ mod tests {
             invalid: false,
             ..held
         };
-        let whole = content(DID, &taken, &host);
+        let whole = content(DID, &taken, &host, &[]);
         assert_eq!(whole["changes"], json!([]));
         assert_eq!(whole["desired_change"], 8);
     }

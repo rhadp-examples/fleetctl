@@ -1,0 +1,1052 @@
+//! The apps in QM, brought to the revisions the desired state names.
+//!
+//! An app's revision is its image together with its config files. For each
+//! app of the class `platform-bound` or `independent` whose desired revision
+//! is not the one running, the [`Reconciler`] stages the revision, which
+//! touches nothing that runs, and then activates it:
+//!
+//! - **Staging** pulls the image of an independent app unless QM's storage
+//!   holds it, [`PULLS`] times at most with a wait of `--pull-retry-seconds`
+//!   and then twice that between the attempts, and writes the config files
+//!   beside those of the running revision. An app that comes with the OS
+//!   image is never pulled, and an image the desired state names for it is
+//!   ignored.
+//! - **Activating** puts the config files in place, each replaced in one
+//!   step, writes the app's unit when it differs from the one there, and
+//!   then tells systemd: `daemon-reload` and `restart` when the unit
+//!   changed, and otherwise what the app's activation mode says, `restart`,
+//!   `reload` (SIGHUP, after every file is written) or `none`. A device in
+//!   the update mode `safe` activates what restarts nothing and holds every
+//!   other staged revision in `AwaitingApproval` until its mode is
+//!   `automatic`.
+//!
+//! Each app is decided for itself: one that failed, is blocked or waits
+//! holds no other back. An app of another class is left alone and has no
+//! entry.
+//!
+//! # Where things are
+//!
+//! - `<state-dir>/apps/<name>/state.json`: the revision running, the one
+//!   before it, the one staged, the ones that failed and the images still to
+//!   remove.
+//! - `<state-dir>/apps/<name>/revisions/<revision>/<path>`: the config files
+//!   of the running revision, the one before it and a staged one.
+//! - `<state-dir>/apps/<name>/config/<path>`: the config files in place,
+//!   which the app's unit shows the container at `<path>`, read-only.
+//! - `<units-dir>/<name>.container`: the unit of an independent app, with
+//!   its image by digest.
+//! - `<units-dir>/<name>.container.d/10-fleet.conf`: the drop-in for the
+//!   unit of an app that comes with the OS image. The unit itself is never
+//!   written.
+//!
+//! # The programs
+//!
+//! QM is acted on with `podman` and `systemctl`, as [`Programs`] names them.
+//! Every command line is in [`call`]. A program that cannot be run is a call
+//! that failed.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::watch;
+
+use crate::desired::{App, DesiredState, UpdateMode};
+use crate::host::Reading;
+use crate::inventory::changed;
+use crate::state::State;
+
+/// How long an activated revision has to be running and healthy, unless
+/// `--health-timeout-seconds` says otherwise.
+pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The wait before an image that could not be pulled is pulled again, unless
+/// `--pull-retry-seconds` says otherwise. The wait after that is twice it.
+pub const PULL_RETRY: Duration = Duration::from_secs(5);
+
+/// Where QM's quadlet units are, unless `--units-dir` says otherwise.
+pub const UNITS_DIR: &str = "/etc/containers/systemd";
+
+/// How often an image is pulled before the agent gives its revision up.
+pub const PULLS: u32 = 3;
+
+/// The directory of the state directory that holds a directory per app.
+const APPS: &str = "apps";
+
+/// The file of an app's directory that holds its [`Kept`].
+const STATE: &str = "state.json";
+
+/// The directory of an app's directory with the config files in place.
+const CONFIG: &str = "config";
+
+/// The directory of an app's directory with a directory per kept revision.
+const REVISIONS: &str = "revisions";
+
+/// The drop-in of a baked unit's `.container.d` directory.
+const DROP_IN: &str = "10-fleet.conf";
+
+/// The revision of an app that runs as the OS image holds it.
+const BAKED: &str = "baked";
+
+/// The command lines of `podman` and `systemctl`, without the program.
+mod call {
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(ToString::to_string).collect()
+    }
+
+    /// Exits 0 when QM's storage holds the image, and 1 when it does not.
+    pub fn image_exists(image: &str) -> Vec<String> {
+        args(&["image", "exists", image])
+    }
+
+    /// Pulls the image, by the reference the desired state gives.
+    pub fn pull(image: &str) -> Vec<String> {
+        args(&["pull", image])
+    }
+
+    /// Removes the image from QM's storage.
+    pub fn remove_image(image: &str) -> Vec<String> {
+        args(&["rmi", image])
+    }
+
+    /// Has systemd read the units again.
+    pub fn daemon_reload() -> Vec<String> {
+        args(&["daemon-reload"])
+    }
+
+    /// Restarts a unit, or starts one that does not run.
+    pub fn restart(unit: &str) -> Vec<String> {
+        args(&["restart", unit])
+    }
+
+    /// Tells a unit's processes to read their config again.
+    pub fn reload(unit: &str) -> Vec<String> {
+        args(&["kill", "--signal=SIGHUP", unit])
+    }
+}
+
+/// The programs the reconciler acts on QM with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Programs {
+    pub podman: PathBuf,
+    pub systemctl: PathBuf,
+}
+
+impl Default for Programs {
+    /// The programs by their names, which the system finds on `PATH`.
+    fn default() -> Programs {
+        Programs {
+            podman: "podman".into(),
+            systemctl: "systemctl".into(),
+        }
+    }
+}
+
+/// Where and how the reconciler works.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// The agent's state directory.
+    pub state_dir: PathBuf,
+    /// The directory of QM's quadlet units.
+    pub units_dir: PathBuf,
+    pub programs: Programs,
+    /// How long an activated revision has to be running and healthy.
+    pub health_timeout: Duration,
+    /// The wait before the second pull of an image; the wait before the
+    /// third is twice it.
+    pub pull_retry: Duration,
+}
+
+impl Config {
+    /// A reconciler's config with these directories, the programs as the
+    /// system finds them and the waits of a device.
+    #[must_use]
+    pub fn new(state_dir: &Path, units_dir: &Path) -> Config {
+        Config {
+            state_dir: state_dir.into(),
+            units_dir: units_dir.into(),
+            programs: Programs::default(),
+            health_timeout: HEALTH_TIMEOUT,
+            pull_retry: PULL_RETRY,
+        }
+    }
+}
+
+/// Where an app's update stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateState {
+    Staging,
+    Activating,
+    Updated,
+    RolledBack,
+    Failed,
+    Blocked,
+    AwaitingApproval,
+}
+
+/// What the inventory says of an app's update.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Update {
+    pub state: UpdateState,
+    /// Why the update failed or waits.
+    pub reason: Option<String>,
+    /// The revision the update is for.
+    pub revision: Option<String>,
+    /// The revision the app returned from.
+    pub failed_revision: Option<String>,
+}
+
+impl Update {
+    /// The update of the revision `revision` in `state`.
+    fn of(state: UpdateState, revision: &str) -> Update {
+        Update {
+            state,
+            reason: None,
+            revision: Some(revision.into()),
+            failed_revision: None,
+        }
+    }
+
+    /// The update of the revision `revision` in `state` for `reason`.
+    fn because(state: UpdateState, reason: &str, revision: &str) -> Update {
+        Update {
+            reason: Some(reason.into()),
+            ..Update::of(state, revision)
+        }
+    }
+}
+
+/// An app's entry in the inventory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Entry {
+    pub name: String,
+    pub class: String,
+    /// The revision that runs: `baked` for an app that runs as the OS image
+    /// holds it, and none for an independent app that does not run yet.
+    pub revision: Option<String>,
+    /// The digest of the running revision's config files.
+    pub config_digest: Option<String>,
+    pub update: Option<Update>,
+}
+
+/// The apps' entries, and the change of the desired state they were worked
+/// out for: 0 before any.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub change: u64,
+    pub apps: Vec<Entry>,
+}
+
+/// The classes of apps the reconciler brings to their revisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    /// The app's image and unit come with the OS image.
+    PlatformBound,
+    /// The app's image is pulled and its unit written.
+    Independent,
+}
+
+impl Class {
+    /// The class of an app the reconciler acts on; `None` for any other.
+    fn of(app: &App) -> Option<Class> {
+        match app.class.as_str() {
+            "platform-bound" => Some(Class::PlatformBound),
+            "independent" => Some(Class::Independent),
+            _ => None,
+        }
+    }
+}
+
+/// A revision of an app as the agent keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Revision {
+    revision: String,
+    /// The image the unit runs; none for an app that comes with the OS
+    /// image.
+    image: Option<String>,
+    config_digest: String,
+    /// The paths of its config files, as the app reads them.
+    paths: Vec<String>,
+}
+
+impl Revision {
+    /// The revision the desired state names for `app`.
+    fn of(app: &App, class: Class) -> Revision {
+        Revision {
+            revision: app.revision.clone(),
+            image: match class {
+                Class::Independent => app.image.clone(),
+                Class::PlatformBound => None,
+            },
+            config_digest: app.config_digest.clone(),
+            paths: app
+                .config_files
+                .iter()
+                .map(|file| file.path.clone())
+                .collect(),
+        }
+    }
+
+    /// The name of the revision's directory under [`REVISIONS`].
+    fn id(&self) -> String {
+        self.revision
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+}
+
+/// A revision that failed, which is not tried again while the desired state
+/// names it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Failed {
+    revision: String,
+    state: UpdateState,
+    reason: String,
+}
+
+/// What the agent keeps of an app, in [`STATE`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Kept {
+    /// The revision that runs; none while the app runs as the OS image
+    /// holds it, or not at all.
+    running: Option<Revision>,
+    /// The revision that ran before it.
+    previous: Option<Revision>,
+    /// A revision that is staged and not activated.
+    staged: Option<Revision>,
+    failed: Vec<Failed>,
+    /// Images of revisions that are gone, still to remove from the storage.
+    remove_images: Vec<String>,
+}
+
+impl Kept {
+    /// Whether a revision the agent keeps runs this image, so that QM's
+    /// storage holds it.
+    fn holds_image(&self, image: &str) -> bool {
+        [&self.running, &self.previous, &self.staged]
+            .into_iter()
+            .flatten()
+            .any(|revision| revision.image.as_deref() == Some(image))
+    }
+
+    /// Notes the image of a revision that is gone for removal, unless a
+    /// kept revision runs it.
+    fn discard_image(&mut self, gone: &Revision) {
+        if let Some(image) = &gone.image {
+            if !self.holds_image(image) && !self.remove_images.contains(image) {
+                self.remove_images.push(image.clone());
+            }
+        }
+    }
+}
+
+/// How a staged revision reaches the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Activation {
+    /// The app is restarted, after systemd has read a changed unit.
+    Restart,
+    /// The app is told to read its config again.
+    Reload,
+    /// The app is told nothing.
+    Nothing,
+}
+
+/// The file that makes an app's unit what a revision needs, and its content:
+/// `None` when the revision needs no such file.
+struct Unit {
+    path: PathBuf,
+    content: Option<String>,
+}
+
+impl Unit {
+    /// Whether the file is not what the revision needs.
+    fn differs(&self) -> bool {
+        fs::read_to_string(&self.path).ok() != self.content
+    }
+}
+
+/// What a program that ran left; no exit code when it could not be run or a
+/// signal ended it.
+struct Ran {
+    code: Option<i32>,
+}
+
+impl Ran {
+    fn succeeded(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+/// Runs a program to its end. What it prints is read and dropped.
+fn execute(program: &Path, args: &[String]) -> Ran {
+    let ran = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output();
+    let code = match &ran {
+        Ok(output) => output.status.code(),
+        Err(_) => None,
+    };
+    if code != Some(0) {
+        let reason = match &ran {
+            Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            Err(err) => err.to_string(),
+        };
+        hostlink::log(
+            "warn",
+            "app-call-failed",
+            json!({"program": program.display().to_string(), "args": args, "code": code, "reason": reason}),
+        );
+    }
+    Ran { code }
+}
+
+/// The systemd service of an app's unit.
+fn service(name: &str) -> String {
+    format!("{name}.service")
+}
+
+/// Whether an app's name can be a directory's and a unit's.
+fn usable_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// A config file's path below a directory of the agent's: the path as the
+/// app reads it, without its root.
+///
+/// # Errors
+///
+/// A path that is none, or that leads out of the directory.
+fn below(path: &str) -> Result<PathBuf, String> {
+    let mut relative = PathBuf::new();
+    for part in Path::new(path).components() {
+        match part {
+            Component::RootDir => {}
+            Component::Normal(name) => relative.push(name),
+            _ => return Err(format!("{path}: not the path of a config file")),
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return Err(format!("{path:?}: not the path of a config file"));
+    }
+    Ok(relative)
+}
+
+/// Writes a file that appears at `path` only when it is whole, and replaces
+/// the one there in one step: a reader has the old content or the new.
+fn write_whole(path: &Path, content: &[u8]) -> Result<(), String> {
+    let failed = |err: std::io::Error| format!("{}: {err}", path.display());
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(format!("{}: not the path of a file", path.display()));
+    };
+    fs::create_dir_all(dir).map_err(failed)?;
+    let unfinished = dir.join(format!(".{}.new", name.to_string_lossy()));
+    // One that an earlier, interrupted write left.
+    let _ = fs::remove_file(&unfinished);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        // The app in its container reads it as whoever it runs as.
+        .mode(0o644)
+        .open(&unfinished)
+        .map_err(failed)?;
+    file.write_all(content)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&unfinished, path))
+        .map_err(failed)
+}
+
+/// The files below `dir`, each by its path from there.
+fn files_below(dir: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, from: &Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, from, found);
+            } else if let Ok(relative) = path.strip_prefix(from) {
+                found.push(relative.into());
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(dir, dir, &mut found);
+    found
+}
+
+/// A version as dot-separated whole numbers; `None` for any other text.
+fn version(text: &str) -> Option<Vec<u64>> {
+    text.split('.').map(|field| field.parse().ok()).collect()
+}
+
+/// Whether the version `booted` is lower than `min`, field by field, a
+/// missing field counting as 0; `None` when one of them is no version.
+fn older(booted: &str, min: &str) -> Option<bool> {
+    let (booted, min) = (version(booted)?, version(min)?);
+    let fields = booted.len().max(min.len());
+    let field = |version: &[u64], index: usize| version.get(index).copied().unwrap_or(0);
+    for index in 0..fields {
+        if field(&booted, index) != field(&min, index) {
+            return Some(field(&booted, index) < field(&min, index));
+        }
+    }
+    Some(false)
+}
+
+/// Why an app cannot be brought to its desired revision on the booted OS
+/// image, if it cannot.
+fn blocked(app: &App, booted_os_version: Option<&str>) -> Option<&'static str> {
+    let min = app.min_os_version.as_deref()?;
+    match booted_os_version.and_then(|booted| older(booted, min)) {
+        Some(false) => None,
+        Some(true) => Some("os-too-old"),
+        None => Some("os-version-unknown"),
+    }
+}
+
+/// The entry of an app with what is kept of it.
+fn entry(app: &App, class: Class, kept: &Kept, update: Update) -> Entry {
+    let running = kept.running.as_ref();
+    Entry {
+        name: app.name.clone(),
+        class: app.class.clone(),
+        revision: match (running, class) {
+            (Some(running), _) => Some(running.revision.clone()),
+            (None, Class::PlatformBound) => Some(BAKED.into()),
+            (None, Class::Independent) => None,
+        },
+        config_digest: running.map(|running| running.config_digest.clone()),
+        update: Some(update),
+    }
+}
+
+/// Brings the apps in QM to the revisions a desired state names, and says
+/// where each stands. It keeps what it knows in the state directory, so one
+/// that starts on a directory another left goes on where that one was.
+pub struct Reconciler {
+    config: Config,
+    reports: watch::Sender<Report>,
+}
+
+impl Reconciler {
+    /// A reconciler that has reported no app yet.
+    #[must_use]
+    pub fn new(config: Config) -> Reconciler {
+        Reconciler {
+            config,
+            reports: watch::Sender::new(Report::default()),
+        }
+    }
+
+    /// Where the apps' entries are read as they change, also while a
+    /// reconcile runs.
+    #[must_use]
+    pub fn reports(&self) -> watch::Receiver<Report> {
+        self.reports.subscribe()
+    }
+
+    /// Brings every app of `desired` that the reconciler acts on to its
+    /// revision, as far as the update mode and `booted_os_version`, the
+    /// version of the OS image the device booted, allow, and returns each
+    /// app's entry, in the order of the desired state. It returns when
+    /// every app rests; until then the entries are told to [`reports`] as
+    /// they change, the first time before anything is done.
+    ///
+    /// [`reports`]: Reconciler::reports
+    pub fn reconcile(
+        &mut self,
+        desired: &DesiredState,
+        booted_os_version: Option<&str>,
+    ) -> Vec<Entry> {
+        let mut apps: Vec<(&App, Class, Kept)> = desired
+            .apps
+            .iter()
+            .filter_map(|app| Some((app, Class::of(app)?, self.kept(&app.name))))
+            .collect();
+        let mut entries: Vec<Entry> = apps
+            .iter()
+            .map(|(app, class, kept)| {
+                entry(app, *class, kept, standing(app, kept, booted_os_version))
+            })
+            .collect();
+        self.tell(desired.change, &entries);
+        for (index, (app, class, kept)) in apps.iter_mut().enumerate() {
+            if !kept.remove_images.is_empty() {
+                self.remove_images(kept);
+                self.keep(&app.name, kept);
+            }
+            let staging = Update::of(UpdateState::Staging, &app.revision);
+            if entries[index].update.as_ref() != Some(&staging) {
+                continue;
+            }
+            let update = self.bring(app, *class, desired.update_mode, kept, &mut |state| {
+                entries[index].update = Some(Update::of(state, &app.revision));
+                self.tell(desired.change, &entries);
+            });
+            hostlink::log(
+                "info",
+                "app-update",
+                json!({
+                    "app": app.name,
+                    "revision": app.revision,
+                    "state": update.state,
+                    "reason": update.reason,
+                }),
+            );
+            entries[index] = entry(app, *class, kept, update);
+            self.tell(desired.change, &entries);
+        }
+        entries
+    }
+
+    /// Tells the entries to whoever reads the reports, when they changed.
+    fn tell(&self, change: u64, entries: &[Entry]) {
+        self.reports.send_if_modified(|report| {
+            if report.change == change && report.apps == entries {
+                return false;
+            }
+            *report = Report {
+                change,
+                apps: entries.to_vec(),
+            };
+            true
+        });
+    }
+
+    /// The directory of the app `name` in the state directory.
+    fn app_dir(&self, name: &str) -> PathBuf {
+        self.config.state_dir.join(APPS).join(name)
+    }
+
+    /// What is kept of the app `name`: nothing for an app the agent never
+    /// brought anywhere.
+    fn kept(&self, name: &str) -> Kept {
+        if !usable_name(name) {
+            return Kept::default();
+        }
+        let Some(text) = State::new(&self.app_dir(name)).read(STATE) else {
+            return Kept::default();
+        };
+        serde_json::from_str(&text).unwrap_or_else(|err| {
+            hostlink::log(
+                "warn",
+                "app-state-unreadable",
+                json!({"app": name, "reason": err.to_string()}),
+            );
+            Kept::default()
+        })
+    }
+
+    /// Keeps what is known of the app `name`.
+    fn keep(&self, name: &str, kept: &Kept) {
+        let written = serde_json::to_string_pretty(kept)
+            .map_err(|err| err.to_string())
+            .and_then(|text| State::new(&self.app_dir(name)).write(STATE, &text));
+        if let Err(reason) = written {
+            hostlink::log(
+                "warn",
+                "app-state-not-kept",
+                json!({"app": name, "reason": reason}),
+            );
+        }
+    }
+
+    /// Brings one app to its desired revision: stages it, and activates it
+    /// unless the device's update mode holds it. `told` hears of each state
+    /// the update passes before the one returned, in which it rests.
+    fn bring(
+        &self,
+        app: &App,
+        class: Class,
+        mode: UpdateMode,
+        kept: &mut Kept,
+        told: &mut dyn FnMut(UpdateState),
+    ) -> Update {
+        let failed =
+            |reason: &str| Update::because(UpdateState::Failed, reason, app.revision.as_str());
+        let wanted = Revision::of(app, class);
+        if !usable_name(&app.name) || (class == Class::Independent && wanted.image.is_none()) {
+            return failed("stage-failed");
+        }
+        // The desired state names another revision than the ones that
+        // failed: they may be tried again when it names them again.
+        kept.failed.clear();
+
+        if kept.staged.as_ref().map(|staged| &staged.revision) != Some(&wanted.revision) {
+            if let Some(stale) = kept.staged.take() {
+                kept.discard_image(&stale);
+            }
+            if let Some(image) = &wanted.image {
+                if !kept.holds_image(image) && !self.in_storage(image) && !self.pull(image) {
+                    kept.failed.push(Failed {
+                        revision: wanted.revision.clone(),
+                        state: UpdateState::Failed,
+                        reason: "pull-failed".into(),
+                    });
+                    self.keep(&app.name, kept);
+                    return failed("pull-failed");
+                }
+            }
+            if let Err(reason) = self.write_revision(app, &wanted) {
+                hostlink::log(
+                    "warn",
+                    "app-not-staged",
+                    json!({"app": app.name, "revision": app.revision, "reason": reason}),
+                );
+                return failed("stage-failed");
+            }
+            kept.staged = Some(wanted.clone());
+            self.keep(&app.name, kept);
+        }
+
+        let unit = match self.unit(&app.name, class, &wanted) {
+            Ok(unit) => unit,
+            Err(reason) => {
+                hostlink::log(
+                    "warn",
+                    "app-not-activated",
+                    json!({"app": app.name, "revision": app.revision, "reason": reason}),
+                );
+                return failed("activation-failed");
+            }
+        };
+        let unit_differs = unit.differs();
+        // A unit that changed reaches the app only with a restart, whatever
+        // the app's activation mode says of its config files.
+        let activation = match app.activation.as_str() {
+            "reload" if !unit_differs => Activation::Reload,
+            "none" if !unit_differs => Activation::Nothing,
+            _ => Activation::Restart,
+        };
+        if mode == UpdateMode::Safe && activation == Activation::Restart {
+            return Update::of(UpdateState::AwaitingApproval, &app.revision);
+        }
+
+        told(UpdateState::Activating);
+        let unit = unit_differs.then_some(&unit);
+        if let Err(reason) = self.activate(&app.name, &wanted, unit, activation) {
+            hostlink::log(
+                "warn",
+                "app-not-activated",
+                json!({"app": app.name, "revision": app.revision, "reason": reason}),
+            );
+            return failed("activation-failed");
+        }
+
+        self.settle(&app.name, kept);
+        Update::of(UpdateState::Updated, &app.revision)
+    }
+
+    /// Whether QM's storage holds the image.
+    fn in_storage(&self, image: &str) -> bool {
+        execute(&self.config.programs.podman, &call::image_exists(image)).succeeded()
+    }
+
+    /// Pulls the image, [`PULLS`] times at most, and says whether QM's
+    /// storage holds it then.
+    fn pull(&self, image: &str) -> bool {
+        let mut wait = self.config.pull_retry;
+        for attempt in 1..=PULLS {
+            if execute(&self.config.programs.podman, &call::pull(image)).succeeded() {
+                return true;
+            }
+            if attempt < PULLS {
+                std::thread::sleep(wait);
+                wait *= 2;
+            }
+        }
+        false
+    }
+
+    /// The directory of a revision's config files.
+    fn revision_dir(&self, name: &str, revision: &Revision) -> PathBuf {
+        self.app_dir(name).join(REVISIONS).join(revision.id())
+    }
+
+    /// Where a config file of the app `name` is in place.
+    fn in_place(&self, name: &str, path: &str) -> Result<PathBuf, String> {
+        Ok(self.app_dir(name).join(CONFIG).join(below(path)?))
+    }
+
+    /// Writes a revision's config files into its directory, which holds
+    /// nothing else then.
+    fn write_revision(&self, app: &App, revision: &Revision) -> Result<(), String> {
+        let dir = self.revision_dir(&app.name, revision);
+        let mut written = BTreeSet::new();
+        for file in &app.config_files {
+            let relative = below(&file.path)?;
+            write_whole(&dir.join(&relative), file.content.as_bytes())?;
+            written.insert(relative);
+        }
+        for other in files_below(&dir) {
+            if !written.contains(&other) {
+                let _ = fs::remove_file(dir.join(other));
+            }
+        }
+        Ok(())
+    }
+
+    /// The file that makes the unit of the app `name` what `revision`
+    /// needs: the unit of an independent app, and the drop-in of the baked
+    /// unit of an app that comes with the OS image, which exists only while
+    /// the app has config files of the agent's.
+    fn unit(&self, name: &str, class: Class, revision: &Revision) -> Result<Unit, String> {
+        const WRITER: &str =
+            "# Written by the QM agent for the revision the fleet service names:\n\
+                              # a change made here is overwritten.\n";
+        let mut volumes = String::new();
+        for path in &revision.paths {
+            let shown = self.in_place(name, path)?;
+            volumes.push_str(&format!("Volume={}:{path}:ro\n", shown.display()));
+        }
+        let container = self.config.units_dir.join(format!("{name}.container"));
+        Ok(match class {
+            Class::Independent => {
+                let image = revision.image.as_deref().unwrap_or_default();
+                Unit {
+                    path: container,
+                    content: Some(format!(
+                        "{WRITER}\n[Unit]\nDescription={name}, as the fleet service names it\n\n\
+                         [Container]\nContainerName={name}\nImage={image}\nPull=never\n{volumes}\n\
+                         [Service]\nRestart=always\nRestartSec=5\n\n\
+                         [Install]\nWantedBy=default.target\n"
+                    )),
+                }
+            }
+            Class::PlatformBound => Unit {
+                path: container.with_extension("container.d").join(DROP_IN),
+                content: (!volumes.is_empty()).then(|| format!("{WRITER}\n[Container]\n{volumes}")),
+            },
+        })
+    }
+
+    /// Activates a staged revision: puts its config files in place, each
+    /// in one step, writes `unit` if there is one to write, and then tells
+    /// systemd what `activation` says.
+    fn activate(
+        &self,
+        name: &str,
+        revision: &Revision,
+        unit: Option<&Unit>,
+        activation: Activation,
+    ) -> Result<(), String> {
+        let staged = self.revision_dir(name, revision);
+        let mut placed = BTreeSet::new();
+        for path in &revision.paths {
+            let relative = below(path)?;
+            let from = staged.join(&relative);
+            let content = fs::read(&from).map_err(|err| format!("{}: {err}", from.display()))?;
+            write_whole(&self.in_place(name, path)?, &content)?;
+            placed.insert(relative);
+        }
+        let config = self.app_dir(name).join(CONFIG);
+        for other in files_below(&config) {
+            if !placed.contains(&other) {
+                let _ = fs::remove_file(config.join(other));
+            }
+        }
+        if let Some(unit) = unit {
+            match &unit.content {
+                Some(content) => write_whole(&unit.path, content.as_bytes())?,
+                None => {
+                    let _ = fs::remove_file(&unit.path);
+                }
+            }
+        }
+        // Whether systemd did as it was told shows in the app's state, not
+        // in these calls' exit codes.
+        let systemctl = &self.config.programs.systemctl;
+        match activation {
+            Activation::Restart => {
+                if unit.is_some() {
+                    execute(systemctl, &call::daemon_reload());
+                }
+                execute(systemctl, &call::restart(&service(name)));
+            }
+            Activation::Reload => {
+                execute(systemctl, &call::reload(&service(name)));
+            }
+            Activation::Nothing => {}
+        }
+        Ok(())
+    }
+
+    /// Makes the staged revision the running one and the running one the
+    /// one before, and removes what is older than that: its config files
+    /// and its image.
+    fn settle(&self, name: &str, kept: &mut Kept) {
+        let gone = kept.previous.take();
+        kept.previous = kept.running.take();
+        kept.running = kept.staged.take();
+        if let Some(gone) = gone {
+            kept.discard_image(&gone);
+        }
+        let ids: BTreeSet<String> = [&kept.running, &kept.previous]
+            .into_iter()
+            .flatten()
+            .map(Revision::id)
+            .collect();
+        let revisions = self.app_dir(name).join(REVISIONS);
+        for entry in fs::read_dir(&revisions).into_iter().flatten().flatten() {
+            if !ids.contains(entry.file_name().to_string_lossy().as_ref()) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        self.remove_images(kept);
+        self.keep(name, kept);
+    }
+
+    /// Removes the images that are noted for removal from QM's storage. One
+    /// that cannot be removed stays noted.
+    fn remove_images(&self, kept: &mut Kept) {
+        let noted = std::mem::take(&mut kept.remove_images);
+        for image in noted {
+            if kept.holds_image(&image) {
+                continue;
+            }
+            if !execute(&self.config.programs.podman, &call::remove_image(&image)).succeeded() {
+                kept.remove_images.push(image);
+            }
+        }
+    }
+}
+
+/// Where an app's update stands before anything is done for it: `Updated`
+/// when its desired revision runs, the state of a desired revision that
+/// failed, `Blocked` on an OS image that is too old for it, and `Staging`
+/// for one that is to be brought to its revision now.
+fn standing(app: &App, kept: &Kept, booted_os_version: Option<&str>) -> Update {
+    let revision = app.revision.as_str();
+    if kept
+        .running
+        .as_ref()
+        .map(|running| running.revision.as_str())
+        == Some(revision)
+    {
+        return Update::of(UpdateState::Updated, revision);
+    }
+    if let Some(failed) = kept
+        .failed
+        .iter()
+        .find(|failed| failed.revision == revision)
+    {
+        return Update::because(failed.state, &failed.reason, revision);
+    }
+    if let Some(reason) = blocked(app, booted_os_version) {
+        return Update::because(UpdateState::Blocked, reason, revision);
+    }
+    Update::of(UpdateState::Staging, revision)
+}
+
+/// The version of the OS image the device booted, as the host agent last
+/// told it.
+fn booted_version(host: &Reading) -> Option<String> {
+    host.os["booted"]["version"].as_str().map(Into::into)
+}
+
+/// Reconciles the apps for as long as the agent runs: with the desired
+/// state the agent holds when it starts, with every one it takes in after
+/// that, and again when the version of the booted OS image changes. A
+/// reconcile runs off the threads that serve the broker; a desired state
+/// that arrives while one runs is next, and of several the latest only.
+pub async fn run(
+    mut reconciler: Reconciler,
+    mut desired: watch::Receiver<Option<DesiredState>>,
+    mut host: watch::Receiver<Reading>,
+) {
+    let mut booted = booted_version(&host.borrow_and_update());
+    loop {
+        let wanted = desired.borrow_and_update().clone();
+        if let Some(wanted) = wanted {
+            let version = booted.clone();
+            let worked = tokio::task::spawn_blocking(move || {
+                reconciler.reconcile(&wanted, version.as_deref());
+                reconciler
+            })
+            .await;
+            reconciler = match worked {
+                Ok(reconciler) => reconciler,
+                Err(err) => {
+                    hostlink::log(
+                        "error",
+                        "apps-not-reconciled",
+                        json!({"reason": err.to_string()}),
+                    );
+                    return std::future::pending().await;
+                }
+            };
+        }
+        loop {
+            tokio::select! {
+                () = changed(&mut desired) => break,
+                () = changed(&mut host) => {
+                    let now = booted_version(&host.borrow_and_update());
+                    if now != booted {
+                        booted = now;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_versions_field_by_field_as_whole_numbers() {
+        for (booted, min, is_older) in [
+            ("1.2", "1.10", Some(true)),
+            ("2.0", "1.9.9", Some(false)),
+            ("1.0.0", "1.0", Some(false)),
+            ("1.0", "1.0.1", Some(true)),
+            ("10", "9", Some(false)),
+            ("latest", "1.0", None),
+            ("1.x", "1.0", None),
+            ("1.0", "", None),
+            ("1..0", "1.0", None),
+        ] {
+            assert_eq!(older(booted, min), is_older, "{booted} before {min}");
+        }
+    }
+
+    #[test]
+    fn keeps_config_files_below_the_directory_they_are_written_to() {
+        assert_eq!(
+            below("/etc/ticker/config.toml"),
+            Ok(PathBuf::from("etc/ticker/config.toml"))
+        );
+        assert_eq!(below("config.toml"), Ok(PathBuf::from("config.toml")));
+        for outside in ["", "/", "/etc/../../passwd", "../x", "./x"] {
+            assert!(below(outside).is_err(), "{outside:?}");
+        }
+        for (name, usable) in [
+            ("ticker-extra", true),
+            ("a_b.c", true),
+            ("", false),
+            ("..", false),
+            ("a/b", false),
+            (".hidden", false),
+        ] {
+            assert_eq!(usable_name(name), usable, "{name:?}");
+        }
+    }
+}

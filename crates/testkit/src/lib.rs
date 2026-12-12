@@ -1,6 +1,7 @@
 //! What the tests of the device programs share: building another crate's
 //! program, starting a program, reading what it writes line by line with the
-//! time each line arrived, sending it a signal and waiting for its end.
+//! time each line arrived, sending it a signal and waiting for its end, and
+//! stand-ins for the programs a device program runs.
 //!
 //! A test finds the programs of its own crate in `CARGO_BIN_EXE_<name>`;
 //! [`program`] builds and finds those of the other crates.
@@ -15,15 +16,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-pub use libc::{SIGINT, SIGKILL, SIGTERM};
+pub use libc::{SIGHUP, SIGINT, SIGKILL, SIGTERM};
 
 mod device;
+mod standins;
 
 pub use device::{
     bootc_slot, bootc_status, event, network_sockets, printing, wait_started, Device,
     BOOTED_DIGEST, BOOTED_IMAGE, BOOTED_VERSION, DID, ROLLBACK_DIGEST, ROLLBACK_IMAGE,
     ROLLBACK_VERSION,
 };
+pub use standins::StandIns;
 
 /// How often a wait looks again.
 const POLL: Duration = Duration::from_millis(20);

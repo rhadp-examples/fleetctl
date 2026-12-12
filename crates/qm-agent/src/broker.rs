@@ -624,6 +624,9 @@ mod tests {
             retry_cap: Duration::from_secs(300),
             inventory_interval: Duration::from_secs(60),
             reconcile_interval: Duration::from_secs(900),
+            units_dir: dir.path().join("units"),
+            health_timeout: Duration::from_secs(120),
+            pull_retry: Duration::from_secs(5),
         };
         std::fs::create_dir(&options.seed_dir).expect("the seed's directory");
         for (name, content) in [

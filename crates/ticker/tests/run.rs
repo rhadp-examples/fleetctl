@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use testkit::{free_port, run, Program, SIGINT, SIGTERM};
+use testkit::{free_port, run, Program, SIGHUP, SIGINT, SIGTERM};
 
 const TICKER: &str = env!("CARGO_BIN_EXE_ticker");
 
@@ -80,6 +80,121 @@ fn logs_its_line_at_start_and_once_per_interval() {
         "{} lines in 3.5 s at one per second",
         lines.len()
     );
+}
+
+/// The config of the app `ticker` that says `message` every second, with its
+/// health check on `port`.
+fn saying(message: &str, port: u16) -> String {
+    format!(
+        "name = \"ticker\"\nmessage = \"{message}\"\ninterval_seconds = 1\nhealth_listen = \"127.0.0.1:{port}\"\n"
+    )
+}
+
+/// Replaces the config file in one step, as the QM agent does.
+fn rewrite(path: &Path, text: &str) {
+    let new = path.with_extension("new");
+    std::fs::write(&new, text).expect("the new config file");
+    std::fs::rename(&new, path).expect("the config file in its place");
+}
+
+#[test]
+fn reads_its_config_again_on_sighup_and_goes_on_as_the_same_process() {
+    let (port, other_port) = (free_port(), free_port());
+    let (_dir, path) = config(&saying("a", port));
+    let mut ticker = start(&path);
+    ticker
+        .wait_stdout(Duration::from_secs(2), |line| line == "ticker: a")
+        .expect("a first line");
+    let id = ticker.id();
+
+    // A new name, message and interval, and an address the health check
+    // does not move to.
+    rewrite(
+        &path,
+        &format!(
+            "name = \"tocker\"\nmessage = \"b\"\ninterval_seconds = 2\nhealth_listen = \"127.0.0.1:{other_port}\"\n"
+        ),
+    );
+    let signalled = ticker.elapsed();
+    ticker.signal(SIGHUP);
+
+    let first = ticker
+        .wait_stdout(Duration::from_secs(2), |line| line == "tocker: b")
+        .unwrap_or_else(|| panic!("no line with the new message: {:?}", ticker.stdout()));
+    // Within one interval of the config it had.
+    assert!(
+        first.at - signalled <= Duration::from_millis(1200),
+        "the new message came {:?} after the signal",
+        first.at - signalled
+    );
+    thread::sleep(Duration::from_millis(4500));
+    let after: Vec<_> = ticker
+        .stdout()
+        .into_iter()
+        .filter(|line| line.at >= first.at)
+        .collect();
+    for line in &after {
+        assert_eq!(line.text, "tocker: b");
+    }
+    assert!(
+        (3..=4).contains(&after.len()),
+        "{} lines in 4.5 s at one every 2 s",
+        after.len()
+    );
+
+    assert!(ticker.is_running(), "ticker ended");
+    assert_eq!(ticker.id(), id);
+    let (status, _) = get_healthz(port);
+    assert!(status.starts_with("HTTP/1.1 200"), "status line {status:?}");
+    assert!(
+        refuses_connections(other_port),
+        "the health check moved to the new address"
+    );
+}
+
+#[test]
+fn keeps_the_config_it_has_when_the_one_it_is_told_to_read_cannot_be_used() {
+    let port = free_port();
+    let (_dir, path) = config(&saying("a", port));
+    let mut ticker = start(&path);
+    ticker
+        .wait_stdout(Duration::from_secs(2), |line| line == "ticker: a")
+        .expect("a first line");
+
+    rewrite(
+        &path,
+        &format!(
+            "name = \"ticker\"\nmessage = \"b\"\ninterval_seconds = 0\nhealth_listen = \"127.0.0.1:{port}\"\n"
+        ),
+    );
+    ticker.signal(SIGHUP);
+
+    let refused = ticker
+        .wait_stderr(Duration::from_secs(2), |_| true)
+        .unwrap_or_else(|| panic!("nothing on stderr; stdout: {:?}", ticker.stdout()));
+    let file = path.to_str().expect("a path");
+    assert!(refused.text.contains(file), "{}", refused.text);
+    assert!(
+        refused.text.contains("interval_seconds"),
+        "{}",
+        refused.text
+    );
+
+    thread::sleep(Duration::from_millis(2500));
+    assert!(ticker.is_running(), "ticker ended");
+    assert_eq!(ticker.stderr().len(), 1, "{:?}", ticker.stderr());
+    let lines = ticker.stdout();
+    for line in &lines {
+        assert_eq!(line.text, "ticker: a");
+    }
+    let since: Vec<_> = lines.iter().filter(|line| line.at > refused.at).collect();
+    assert!(
+        (2..=3).contains(&since.len()),
+        "{} lines in 2.5 s after the signal at one per second",
+        since.len()
+    );
+    let (status, _) = get_healthz(port);
+    assert!(status.starts_with("HTTP/1.1 200"), "status line {status:?}");
 }
 
 #[test]

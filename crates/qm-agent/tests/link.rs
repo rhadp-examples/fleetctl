@@ -30,7 +30,7 @@ fn logs_a_silent_host_agent_keeps_running_and_recovers_when_one_starts() {
             "--ask-again-seconds",
             "2",
         ],
-        &[],
+        &[("PATH", &device.qm_agent_path())],
     );
 
     // The second round would log at the earliest after both waits and the
@@ -61,7 +61,12 @@ fn takes_the_socket_from_the_flag_then_from_the_variable() {
     let socket = device.socket();
     let socket = socket.to_str().expect("a path");
 
-    let by_env = Program::start(QM_AGENT, [""; 0], &[("HOSTLINK_SOCKET", socket)]);
+    let path = device.qm_agent_path();
+    let by_env = Program::start(
+        QM_AGENT,
+        [""; 0],
+        &[("HOSTLINK_SOCKET", socket), ("PATH", &path)],
+    );
     assert!(
         event(&by_env, "host-status", Duration::from_secs(5)).is_some(),
         "HOSTLINK_SOCKET was not used: {:?}",
@@ -72,7 +77,10 @@ fn takes_the_socket_from_the_flag_then_from_the_variable() {
     let by_flag = Program::start(
         QM_AGENT,
         ["--socket", socket],
-        &[("HOSTLINK_SOCKET", nowhere.to_str().expect("a path"))],
+        &[
+            ("HOSTLINK_SOCKET", nowhere.to_str().expect("a path")),
+            ("PATH", &path),
+        ],
     );
     assert!(
         event(&by_flag, "host-status", Duration::from_secs(5)).is_some(),

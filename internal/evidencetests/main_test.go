@@ -23,17 +23,32 @@ func TestParseCargoID(t *testing.T) {
 
 func TestCargoArgsSelectTheTarget(t *testing.T) {
 	cases := []struct {
-		target string
-		want   []string
+		target  string
+		library bool
+		want    []string
 	}{
-		{"lib", []string{"test", "-p", "c", "--lib", "--", "--exact", "a::b"}},
-		{"bin", []string{"test", "-p", "c", "--bins", "--", "--exact", "a::b"}},
-		{"run", []string{"test", "-p", "c", "--test", "run", "--", "--exact", "a::b"}},
+		{"lib", true, []string{"test", "-p", "c", "--lib", "--", "--exact", "a::b"}},
+		{"bin", false, []string{"test", "-p", "c", "--bins", "--", "--exact", "a::b"}},
+		// A program's unit test is in the crate's library once its modules
+		// are there.
+		{"bin", true, []string{"test", "-p", "c", "--lib", "--bins", "--", "--exact", "a::b"}},
+		{"run", false, []string{"test", "-p", "c", "--test", "run", "--", "--exact", "a::b"}},
+		{"run", true, []string{"test", "-p", "c", "--test", "run", "--", "--exact", "a::b"}},
 	}
 	for _, c := range cases {
-		got := cargoTest{crate: "c", target: c.target, test: "a::b"}.args()
+		got := cargoTest{crate: "c", target: c.target, test: "a::b"}.args(c.library)
 		if !slices.Equal(got, c.want) {
-			t.Errorf("target %s: args = %v, want %v", c.target, got, c.want)
+			t.Errorf("target %s, library %t: args = %v, want %v", c.target, c.library, got, c.want)
+		}
+	}
+}
+
+func TestHasLibraryReadsTheCratesOfTheWorkspace(t *testing.T) {
+	// The test runs in this package's directory, the command at the root.
+	t.Chdir("../..")
+	for crate, want := range map[string]bool{"qm-agent": true, "testkit": true, "host-agent": false, "ticker": false, "nope": false} {
+		if got := hasLibrary(crate); got != want {
+			t.Errorf("hasLibrary(%q) = %t, want %t", crate, got, want)
 		}
 	}
 }
