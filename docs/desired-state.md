@@ -126,6 +126,66 @@ change number; when none does, no number is taken.
 Working out a desired state is not an operator's change and makes no audit
 entry.
 
+## Delivering it to the device
+
+A device learns its desired state by asking: the QM agent sends a uProtocol
+request to the fleet service's method `//fleet/1/1/1` over the broker
+([device.md](device.md#the-desired-state)), and the fleet service answers
+the desired state of the DID the request came from, which the broker
+vouches for. A device cannot ask for another's.
+
+```json
+{"change": 7,
+ "release": "r1",
+ "update_mode": "automatic",
+ "os_image": "quay.io/ns/demo-a-os@sha256:22…",
+ "apps": [{"name": "radio", "class": "qm", "image": "quay.io/ns/radio@sha256:…",
+           "config_files": [{"path": "/etc/radio.conf", "content": "…"}],
+           "activation": "…", "min_os_version": null,
+           "revision": "sha256:…", "config_digest": "sha256:…"}]}
+```
+
+It is the stored desired state, worked out for the answer and stored
+nowhere, with two additions. `os_image` is the OS image of the release as
+one reference, `<the device type's OS image repository>@<digest>`, and null
+without a release. Each app carries `revision` and `config_digest`, each
+`sha256:` and the SHA-256, in lowercase hexadecimal, of these bytes:
+
+| Digest | Bytes |
+|---|---|
+| `config_digest` | `[{"path":"<path>","content":"<content>"},...]` |
+| `revision` | `{"image":"<image>","config_files":<the same array>}` |
+
+with the files in the byte order of their paths, `[]` for none, and
+`"image":null` for an app without an image. The bytes are JSON without white
+space, as Go's `encoding/json` writes it when it does not escape for HTML:
+in a string, `"` and `\` have a backslash before them; a line feed, a
+carriage return and a tab are `\n`, `\r` and `\t`; the other characters
+below U+0020 are `\u00XX` in lowercase hexadecimal; U+2028 and U+2029 are
+`\u2028` and `\u2029`; everything else, `<`, `>` and `&` included, is its
+UTF-8. A change of an app's image or of one of its config files is a new
+revision, and nothing else of an app is.
+
+A request from a DID no device has is answered with the status `NOT_FOUND`,
+and one the database cannot answer with `INTERNAL`; neither carries a
+desired state.
+
+**Nudges.** Whenever a change gives a device's desired state another change
+number, the fleet service sends that device a nudge once the change is
+committed: a request to the device's method `//<did>/2/1/1` that lives
+300 s, to which the device responds and then asks for its desired state. A
+device that keeps its desired state through a change (one in
+`fleet-conflict`, or with a `render-error`) gets none, and neither does a
+device that was just added. A nudge is not waited for by the change: the
+change is answered as before, and a device that is not connected asks when
+it connects, and every 900 s by itself. `fleetctl device update --now` and
+`fleet update --now` send the same nudge on demand and say what became of it
+([api.md](api.md#updating-on-demand)).
+
+What a device reports back, with the change number of the desired state it
+took in as `desired_change`, is its inventory, shown as the device's
+`actual` ([api.md](api.md#devices)).
+
 ## Change numbers
 
 Every change that can alter a desired state takes a number from one counter

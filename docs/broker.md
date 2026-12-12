@@ -104,6 +104,16 @@ verifies the broker under the CAs of `FLEETD_CA_CERT_FILE`. It publishes the
 list whenever it connects and within 5 s of an approval or a deletion; a
 change made while it is not connected is in the list of the next connection.
 
+On every connection it subscribes to `+/fleet`, before it publishes the
+list, and takes the uProtocol messages the devices send there: a device's
+inventory, a device's request for its desired state, and a device's response
+to a nudge ([device.md](device.md#the-inventory),
+[desired-state.md](desired-state.md#delivering-it-to-the-device)). It writes
+and reads them as `up-transport-mqtt5` 0.4.0 does in its off-vehicle mode
+(`internal/uplink`). A publication that is none of these is dropped: nothing
+is stored, nothing is answered, and the device's next message is taken as
+any other.
+
 The fleet service does not depend on the broker. While the broker cannot be
 reached it answers its REST API, the MCP server and `/readyz` as always, and
 tries again after 1 s, 2 s, 4 s and so on, at most every 60 s. Its log says
@@ -116,6 +126,25 @@ in `broker`:
 | `broker-unreachable` | warning | an attempt failed or the connection was lost; `error` says why |
 | `broker-list-published` | info | the list was published; `devices` is how many it names |
 | `broker-list-not-published` | warning | the list could not be published and is tried again; `error` says why |
+| `broker-not-subscribed` | warning | the subscription to `+/fleet` failed; `error` says why |
+| `message-dropped` | warning | a publication was dropped; `topic` is where it arrived, `reason` why, and `error` what was wrong |
+| `message-not-sent` | warning | a message to a device could not be published; `topic` and `error` say which and why |
+
+The reasons of `message-dropped`:
+
+| `reason` | The publication |
+|---|---|
+| `not-uprotocol` | has no user property `uP` = `1` |
+| `invalid-id`, `invalid-type`, `invalid-source`, `invalid-sink`, `invalid-attributes` | lacks that attribute, or holds one that is malformed or that its message type does not allow |
+| `source-mismatch`, `sink-mismatch` | names a source or a sink authority other than the one its topic names |
+| `unknown-sink` | is for a resource the fleet service does not have |
+| `unexpected-type` | is of a type its sink does not take, or a response nothing waits for, as one to a nudge that expired |
+| `unknown-source` | is from a resource of the device that does not send such a message |
+| `too-large` | is an inventory of more than 256 KiB |
+| `not-an-object` | is an inventory that is no JSON object |
+| `did-mismatch` | is an inventory whose `did` is not the DID it was sent under |
+| `unknown-device` | is an inventory of a DID no device has |
+| `not-stored`, `not-read` | could not be worked in: the database did not take the inventory, or did not give the desired state |
 
 `FLEETD_BROKER_PUBLIC_URL` is the broker's address as devices reach it. The
 fleet service tells it to a device in the approved outcome of its enrollment
@@ -124,7 +153,10 @@ request, as `broker_url` ([enrollment.md](enrollment.md)).
 ## The device's side
 
 The QM agent connects with the certificate it was issued, once it has one
-([device.md](device.md#the-connection-to-the-broker)).
+([device.md](device.md#the-connection-to-the-broker)). It publishes its
+inventory, its requests for the desired state and its responses to nudges on
+`<did>/fleet`, and subscribes to `fleet/<did>` for the fleet service's
+answers and nudges.
 
 ## The log
 
