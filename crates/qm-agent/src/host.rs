@@ -3,22 +3,33 @@
 //! in the answers, and keeps the last ones as a [`Reading`] for the
 //! inventory.
 //!
-//! A host agent that answers is asked every `--poll-interval-seconds`. One
-//! that does not answer within the limit is silent: the agent says so, holds
-//! nothing of the host for known, and asks again over a new connection after
+//! A host agent that answers is asked every `--poll-interval-seconds`, and
+//! at once when the agent takes a desired state in. One that does not answer
+//! within the limit is silent: the agent says so, holds nothing of the host
+//! for known, and asks again over a new connection after
 //! `--ask-again-seconds`. A host agent whose device-state service is
 //! unavailable answers its status all the same, and only the signals are
 //! unknown.
+//!
+//! Every request for the status tells the host agent the platform-bound
+//! apps of QM and whether each is healthy, which it reads for its check
+//! after a reboot into a new OS image. And with every status that is
+//! answered the agent looks at the OS image the desired state names, and
+//! asks the host agent for what is due: see [`crate::os`].
 
 use std::path::Path;
 use std::time::Duration;
 
-use hostlink::{Link, Signals, Status, DEVICE_STATE_UNAVAILABLE, UNKNOWN};
+use hostlink::{Link, PlatformApp, Signals, Status, DEVICE_STATE_UNAVAILABLE, UNKNOWN};
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, watch};
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{sleep, sleep_until, timeout, Instant};
 use up_rust::communication::ServiceInvocationError;
 
+use crate::apps::{Observer, Report};
+use crate::desired::DesiredState;
+use crate::inventory::changed;
+use crate::os::Driver;
 use crate::Options;
 
 /// The `state` of a part of the inventory that the host agent told.
@@ -91,6 +102,8 @@ impl Said {
                     "device_type": status.device_type,
                     "os": status.os,
                     "qm": status.qm,
+                    "os_update": status.os_update,
+                    "rolled_back_digest": status.rolled_back_digest,
                 }),
             );
             self.status = Some(status.clone());
@@ -109,32 +122,92 @@ impl Said {
     }
 }
 
+/// What the rounds need of QM beside the link: what the agent wants of the
+/// OS image, and what it tells the host agent of QM's apps.
+pub struct Qm {
+    /// Asks the host agent for the OS image of the desired state.
+    pub driver: Driver,
+    /// The desired state the agent holds, told anew each time one is taken
+    /// in.
+    pub desired: watch::Receiver<Option<DesiredState>>,
+    /// Where the apps' reconciler says each app stands.
+    pub apps: watch::Receiver<Report>,
+    /// Reads of QM whether the platform-bound apps are healthy.
+    pub observer: Observer,
+    /// The platform-bound apps as the host agent was last told them, for
+    /// whoever else asks it for its status.
+    pub told_apps: watch::Sender<Vec<PlatformApp>>,
+}
+
+impl Qm {
+    /// The platform-bound apps with their health as QM tells them now,
+    /// read off the threads that serve the link. When that fails, which is
+    /// logged, no app is named.
+    async fn platform_apps(&self) -> Vec<PlatformApp> {
+        let observer = self.observer.clone();
+        let entries = self.apps.borrow().apps.clone();
+        let read = tokio::task::spawn_blocking(move || observer.platform_apps(&entries)).await;
+        let apps = read.unwrap_or_else(|err| {
+            hostlink::log(
+                "error",
+                "platform-apps-not-read",
+                json!({"reason": err.to_string()}),
+            );
+            Vec::new()
+        });
+        self.told_apps.send_if_modified(|told| {
+            let differs = *told != apps;
+            if differs {
+                told.clone_from(&apps);
+            }
+            differs
+        });
+        apps
+    }
+}
+
 /// Asks the host agent for its status and its signals, round after round,
 /// and keeps what it answered in `reading`. The status goes to `told` when
-/// it is first read. It ends only with the process.
+/// it is first read. With every request for the status the host agent is
+/// told the platform-bound apps of `qm`, and with every status it answers
+/// the OS image of the desired state is looked at, and asked for when that
+/// is due. A desired state that is taken in begins a round at once. It ends
+/// only with the process.
 pub async fn run(
     socket: &Path,
     options: &Options,
     told: oneshot::Sender<Status>,
     reading: &watch::Sender<Reading>,
+    mut qm: Qm,
 ) {
     let mut told = Some(told);
     let mut said = Said::default();
     let mut link: Option<Link> = None;
+    // The desired state the agent kept is taken in when the agent starts.
+    let mut taken_in = true;
     loop {
         if link.is_none() {
             link = connect(socket, options.answer_limit).await;
         }
+        taken_in |= qm.desired.has_changed().unwrap_or(false);
+        let wanted = qm.desired.borrow_and_update().clone();
+        if std::mem::take(&mut taken_in) {
+            qm.driver.taken_in();
+        }
+        let apps = qm.platform_apps().await;
         let round = match &link {
-            Some(link) => ask(link).await,
+            Some(link) => ask(link, &apps).await,
             None => Round::Silent(None, "no connection to the shared socket".into()),
         };
-        let pause = match round {
+        let (pause, answered) = match round {
             Round::Answered(status, signals) => {
                 said.answers(&status, signals.as_ref());
                 keep(reading, Reading::answered(&status, signals.as_ref()));
+                if let Some(link) = &link {
+                    qm.driver.drive(link, &status, wanted.as_ref()).await;
+                }
                 tell(&mut told, *status);
-                options.poll_interval
+                (options.poll_interval, true)
             }
             Round::Silent(status, reason) => {
                 hostlink::log("warn", "host-agent-unreachable", json!({"reason": reason}));
@@ -143,13 +216,31 @@ pub async fn run(
                 link = None;
                 said = Said::default();
                 keep(reading, Reading::unreachable());
+                qm.driver.silent(wanted.as_ref());
                 if let Some(status) = status {
                     tell(&mut told, *status);
                 }
-                options.ask_again
+                (options.ask_again, false)
             }
         };
-        sleep(pause).await;
+        // A desired state that is taken in meanwhile is looked at at once
+        // by a host agent that answers. A silent one is asked again when
+        // its time has come, and until then the agent says of the new
+        // desired state what it can say without it.
+        let next = Instant::now() + pause;
+        loop {
+            tokio::select! {
+                () = sleep_until(next) => break,
+                () = changed(&mut qm.desired) => {
+                    taken_in = true;
+                    if answered {
+                        break;
+                    }
+                    let wanted = qm.desired.borrow().clone();
+                    qm.driver.silent(wanted.as_ref());
+                }
+            }
+        }
     }
 }
 
@@ -162,9 +253,10 @@ enum Round {
     Silent(Option<Box<Status>>, String),
 }
 
-/// One round over a link: the status, then the signals.
-async fn ask(link: &Link) -> Round {
-    let status = match link.read_status().await {
+/// One round over a link: the status, for which the host agent is told the
+/// platform-bound apps `apps`, then the signals.
+async fn ask(link: &Link, apps: &[PlatformApp]) -> Round {
+    let status = match link.read_status_with(apps).await {
         Ok(status) => Box::new(status),
         Err(err) => return Round::Silent(None, err.to_string()),
     };
@@ -196,11 +288,12 @@ fn tell(told: &mut Option<oneshot::Sender<Status>>, status: Status) {
 }
 
 /// Asks the host agent for its status once more, over a connection of its
-/// own that ends with the answer. `None` when it does not answer within the
-/// limit.
-pub async fn status(socket: &Path, answer_limit: Duration) -> Option<Status> {
+/// own that ends with the answer, and tells it the platform-bound apps
+/// `apps` as every request for the status does. `None` when it does not
+/// answer within the limit.
+pub async fn status(socket: &Path, answer_limit: Duration, apps: &[PlatformApp]) -> Option<Status> {
     let link = connect(socket, answer_limit).await?;
-    link.read_status().await.ok()
+    link.read_status_with(apps).await.ok()
 }
 
 /// Connects to the shared socket, trying again until the answer limit has

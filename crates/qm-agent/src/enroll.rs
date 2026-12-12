@@ -28,10 +28,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hostlink::Status;
+use hostlink::{PlatformApp, Status};
 use serde_json::json;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use tokio::sync::watch;
 use tokio::time::{sleep_until, Instant};
 
 use crate::fleet::{outcome_message, Answer, EnrollmentRequest, FleetService, Unreachable};
@@ -63,6 +64,9 @@ pub struct Enrollment<'a> {
     state: State,
     /// What the host agent last said of the device.
     status: Status,
+    /// The platform-bound apps of QM as the host agent was last told them:
+    /// a request for its status tells them again.
+    platform_apps: watch::Receiver<Vec<PlatformApp>>,
     /// The fleet service of the seed last read, with the endpoint and the
     /// CA it was made for.
     fleet: Option<(String, String, Arc<FleetService>)>,
@@ -85,13 +89,20 @@ pub struct Enrollment<'a> {
 impl<'a> Enrollment<'a> {
     /// The enrollment of the device `status` describes, with the seed, the
     /// state directory and the waits of `options`; `socket` is where the
-    /// host agent is asked again for a device type it did not know.
-    pub fn new(options: &'a Options, socket: PathBuf, status: Status) -> Enrollment<'a> {
+    /// host agent is asked again for a device type it did not know, and is
+    /// told `platform_apps` with that request.
+    pub fn new(
+        options: &'a Options,
+        socket: PathBuf,
+        status: Status,
+        platform_apps: watch::Receiver<Vec<PlatformApp>>,
+    ) -> Enrollment<'a> {
         Enrollment {
             options,
             socket,
             state: State::new(&options.state_dir),
             status,
+            platform_apps,
             fleet: None,
             not_enrolled: None,
             unanswered: None,
@@ -126,7 +137,9 @@ impl<'a> Enrollment<'a> {
         if self.status.device_type.is_none() && self.not_enrolled.is_some() {
             // The host agent reads the device type when it starts: one that
             // was started again since may know it now.
-            if let Some(status) = host::status(&self.socket, self.options.answer_limit).await {
+            let apps = self.platform_apps.borrow().clone();
+            let asked = host::status(&self.socket, self.options.answer_limit, &apps).await;
+            if let Some(status) = asked {
                 self.status = status;
             }
         }

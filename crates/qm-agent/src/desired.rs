@@ -9,7 +9,8 @@
 //! was taken in is kept in memory and, as it was answered, in the file
 //! [`DESIRED`] of the state directory; from then on the inventory names its
 //! change number and its update mode, and the agent brings the apps to the
-//! revisions it names: see [`crate::apps`].
+//! revisions it names (see [`crate::apps`]) and asks the host agent for the
+//! OS image it names (see [`crate::os`]).
 //!
 //! An answer that is no desired state of the whole shape is taken in in no
 //! part: the device keeps the one it had, and its inventory says so until a
@@ -86,6 +87,9 @@ pub struct DesiredState {
     /// The number of the change that made it.
     pub change: u64,
     pub update_mode: UpdateMode,
+    /// The OS image the device should run, as the fleet service names it:
+    /// a reference pinned by digest. None for a device without a release.
+    pub os_image: Option<String>,
     /// The apps the device should run, in the order the fleet service names
     /// them.
     pub apps: Vec<App>,
@@ -104,8 +108,8 @@ impl DesiredState {
 
 /// The desired state as the fleet service answers it. An answer with a key
 /// that is not here, without one that is, or with a value of another type is
-/// none. Nothing reads the parts the agent does not act on yet: they are
-/// here so that an answer is held to its whole shape.
+/// none. Nothing reads the release's name, which the agent does not act
+/// on: it is here so that an answer is held to its whole shape.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
@@ -170,6 +174,7 @@ pub fn parse(payload: &[u8]) -> Result<DesiredState, String> {
     Ok(DesiredState {
         change: answer.change,
         update_mode: answer.update_mode,
+        os_image: answer.os_image,
         apps: answer.apps,
     })
 }
@@ -553,6 +558,7 @@ mod tests {
             Ok(DesiredState {
                 change: 12,
                 update_mode: UpdateMode::Safe,
+                os_image: Some(format!("quay.io/ns/os@sha256:{}", "a".repeat(64))),
                 apps: vec![App {
                     name: "gateway".into(),
                     class: "independent".into(),

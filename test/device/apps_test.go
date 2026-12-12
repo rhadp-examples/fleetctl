@@ -48,12 +48,12 @@ func bakedApp(name, activation, config string) map[string]any {
 }
 
 // CreateReleaseOf has the operator create a release of deviceType with these
-// apps, each an independentApp or a bakedApp, whose OS image has a digest of
-// the character of.
-func (c *cloud) CreateReleaseOf(t *testing.T, name, of string, apps ...map[string]any) {
+// apps, each an independentApp or a bakedApp. Its OS image is the one the
+// device has booted, so that the release asks for nothing but its apps.
+func (c *cloud) CreateReleaseOf(t *testing.T, name string, apps ...map[string]any) {
 	t.Helper()
 	c.create(t, "release", map[string]any{
-		"name": name, "device_type": deviceType, "os_image_digest": "sha256:" + strings.Repeat(of, 64), "apps": apps,
+		"name": name, "device_type": deviceType, "os_image_digest": bootedDigest, "apps": apps,
 	})
 }
 
@@ -260,9 +260,9 @@ func TestTheFleetServiceShowsAnAppsUpdateStateWithin5sOfEachChangeOnTheDevice(t 
 	one, two, bad := appImage(app, "a"), appImage(app, "b"), appImage(app, "c")
 	c := startCloud(t)
 	baked := bakedApp("ticker", "reload", "message = \"fleet\"\n")
-	c.CreateReleaseOf(t, "r1", "a", independentApp(app, one, "message = \"one\"\n"), baked)
-	c.CreateReleaseOf(t, "r2", "a", independentApp(app, two, "message = \"two\"\n"), baked)
-	c.CreateReleaseOf(t, "r3", "a", independentApp(app, bad, "message = \"three\"\n"), baked)
+	c.CreateReleaseOf(t, "r1", independentApp(app, one, "message = \"one\"\n"), baked)
+	c.CreateReleaseOf(t, "r2", independentApp(app, two, "message = \"two\"\n"), baked)
+	c.CreateReleaseOf(t, "r3", independentApp(app, bad, "message = \"three\"\n"), baked)
 	c.CreateFleet(t, "r1")
 	d, qm, _ := connectedDevice(t, c, "--health-timeout-seconds", "3")
 	w := appWatch{c: c, d: d, qm: qm, app: app}
@@ -385,7 +385,7 @@ func TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigAndSeesItUpdatedThenA
 	// first one is shown to the app by a new drop-in of its unit, which takes
 	// a restart whatever the activation mode says. From then on a change of
 	// the file's content alone is a reload.
-	c.CreateReleaseOf(t, "r0", "a", bakedApp("ticker", "reload", "message = \"zero\"\n"))
+	c.CreateReleaseOf(t, "r0", bakedApp("ticker", "reload", "message = \"zero\"\n"))
 	c.CreateFleet(t, "r0")
 	d, qm, _ := connectedDevice(t, c, "--health-timeout-seconds", "3")
 	qm.Wait(t, 20*time.Second, "app-update", map[string]any{"app": "ticker", "state": "Updated"})
@@ -402,7 +402,7 @@ func TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigAndSeesItUpdatedThenA
 
 	// The operator creates a release with a new app and another config for
 	// ticker, sets it and waits: both apps end Updated.
-	c.CreateReleaseOf(t, "r1", "a", independentApp(app, good, "message = \"one\"\n"), bakedApp("ticker", "reload", "message = \"one\"\n"))
+	c.CreateReleaseOf(t, "r1", independentApp(app, good, "message = \"one\"\n"), bakedApp("ticker", "reload", "message = \"one\"\n"))
 	updates := c.SetAndWait(t, "r1", d.DID)
 	if want := map[string]string{"ticker": "Updated", app: "Updated"}; !reflect.DeepEqual(updates, want) {
 		t.Fatalf("fleet set --release r1 --wait printed the updates %v, want %v; the agent's log:\n%s", updates, want, qm.Log())
@@ -434,7 +434,7 @@ func TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigAndSeesItUpdatedThenA
 
 	// A release whose image is not healthy: the wait ends with the app
 	// rolled back, and the first revision runs again.
-	c.CreateReleaseOf(t, "r2", "a", independentApp(app, bad, "message = \"two\"\n"), bakedApp("ticker", "reload", "message = \"one\"\n"))
+	c.CreateReleaseOf(t, "r2", independentApp(app, bad, "message = \"two\"\n"), bakedApp("ticker", "reload", "message = \"one\"\n"))
 	updates = c.SetAndWait(t, "r2", d.DID)
 	if want := map[string]string{"ticker": "Updated", app: "RolledBack"}; !reflect.DeepEqual(updates, want) {
 		t.Fatalf("fleet set --release r2 --wait printed the updates %v, want %v; the agent's log:\n%s", updates, want, qm.Log())

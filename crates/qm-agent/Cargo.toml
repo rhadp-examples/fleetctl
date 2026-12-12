@@ -29,3 +29,6 @@ tempfile.workspace = true
 # Tests of the agent's waits run on a clock they move themselves.
 tokio = { workspace = true, features = ["test-util"] }
 testkit = { path = "../testkit" }
+# A test listens on the shared socket in the host agent's place, to record
+# what the QM agent asks.
+up-transport-zenoh.workspace = true

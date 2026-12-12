@@ -52,9 +52,11 @@ func newFleetSetCmd() *cobra.Command {
 			"--selector and --value are repeatable, and the pairs given are the whole new selector or\n" +
 			"the whole new config values. With --wait <seconds> and --release, wait at most that long\n" +
 			"until every member of the fleet has taken the change in and rests: it is Offline or never\n" +
-			"reported, or its report names the change of its desired state and every app's update in it\n" +
-			"is Updated, RolledBack, Failed, Blocked or AwaitingApproval. Each member is printed with\n" +
-			"did, state, desired_release, done and updates, its apps' updates as {target, state, reason}.",
+			"reported, or its report names the change of its desired state, every app's update in it\n" +
+			"is Updated, RolledBack, Failed, Blocked or AwaitingApproval, and its OS update is one of\n" +
+			"these but Blocked. Each member is printed with did, state, desired_release, done and\n" +
+			"updates: the updates of its OS image, as the target os, and of its apps, each as\n" +
+			"{target, state, reason}.",
 		Args: cobra.ExactArgs(1),
 		Annotations: map[string]string{
 			"auth":   "api_key",

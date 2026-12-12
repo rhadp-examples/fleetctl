@@ -134,6 +134,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use hostlink::PlatformApp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::watch;
@@ -550,6 +551,37 @@ impl Observer {
             .cloned()
             .chain(baked)
             .map(|entry| self.look(entry))
+            .collect()
+    }
+
+    /// The platform-bound apps of QM with whether each is healthy, as the
+    /// host agent is told them with every status it is asked for: the
+    /// platform-bound ones of `entries`, in their order, and after them, in
+    /// the order of their names, the apps of the OS image that no entry
+    /// names. An app is healthy when its unit is active and the health check
+    /// of its container does not fail; one without a health check is healthy
+    /// while it runs.
+    ///
+    /// For each of them this runs `systemctl is-active` and, for one that is
+    /// active, `podman healthcheck run`.
+    #[must_use]
+    pub fn platform_apps(&self, entries: &[Entry]) -> Vec<PlatformApp> {
+        let named = entries
+            .iter()
+            .filter(|entry| entry.class == PLATFORM_BOUND)
+            .map(|entry| entry.name.clone());
+        let baked = self
+            .baked()
+            .into_iter()
+            .filter(|name| entries.iter().all(|entry| &entry.name != name));
+        named
+            .chain(baked)
+            .map(|name| {
+                let healthy = usable_name(&name)
+                    && unit_state(&self.config, &name) == ACTIVE
+                    && health(&self.config, &name) != Health::Unhealthy;
+                PlatformApp { name, healthy }
+            })
             .collect()
     }
 
