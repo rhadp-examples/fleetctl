@@ -25,7 +25,7 @@ way.
 | `fleet create <file>` | `POST /api/v1/fleets` with the JSON object of the file, or of stdin for `-` |
 | `fleet list [--limit <n>] [--cursor <c>]` | `GET /api/v1/fleets`: a page of fleets, in the order of their names |
 | `fleet show <name>` | `GET /api/v1/fleets/<name>` |
-| `fleet set <name> [--release <r>\|none] [--update-mode automatic\|safe] [--selector k=v …\|--no-selector] [--value k=v …\|--no-values] [--wait <seconds>]` | `PATCH /api/v1/fleets/<name>` with the parts the flags name; with `--wait` and `--release`, waits until every member has taken the change in |
+| `fleet set <name> [--release <r>\|none] [--update-mode automatic\|safe] [--selector k=v …\|--no-selector] [--value k=v …\|--no-values] [--wait <seconds>]` | `PATCH /api/v1/fleets/<name>` with the parts the flags name; with `--wait` and `--release`, waits until every member has taken the change in and rests |
 | `fleet update <name> --now [--ttl <seconds>] [--wait <seconds>]` | `POST /api/v1/fleets/<name>/update`: nudges every member of the fleet and prints what became of each nudge |
 | `fleet delete <name> --confirm` | `DELETE /api/v1/fleets/<name>`; prints `{}` |
 | `device list [--fleet <name>] [--type <device type>] [--label k=v …] [--state <state>] [--limit <n>] [--cursor <c>]` | `GET /api/v1/devices`: a page of devices, in the order of their DIDs, that match every filter given |
@@ -91,7 +91,7 @@ client side carries one of these:
 
 Each request of the fleet service's own commands gives up after 30 s.
 `fleet set --wait <seconds>` that runs out before every member has taken the
-change in prints the envelope `{"error": {"code": 1, "message": "…",
+change in and come to rest prints the envelope `{"error": {"code": 1, "message": "…",
 "error_type": "timeout"}, "devices": [ … ]}` and exits 1 (see [Fleets and
 devices](#fleets-and-devices)).
 
@@ -188,13 +188,25 @@ with `--no-values`, or a pair without `=` or with an empty key is `usage`
 With `--wait <seconds>` (a whole number from 1 to 3600, else `usage` naming
 `--wait`, and nothing sent) and `--release`, it reads the change's number
 from the answer and lists the fleet's devices (`GET
-/api/v1/devices?fleet=<name>`, every page) once a second until each shows a
-desired state worked out under that number or a later one ([Change
-numbers](desired-state.md#change-numbers)), then prints:
+/api/v1/devices?fleet=<name>`, every page) once a second until each is done:
+it shows a desired state worked out under that number or a later one
+([Change numbers](desired-state.md#change-numbers)), and it rests. A device
+rests when its state is `Offline` or `Enrolled` (it never reported), or when
+its last report names the change of its desired state or a later one
+(`actual.desired_change`) and every app's `update` in it is null, `Updated`,
+`RolledBack`, `Failed`, `Blocked` or `AwaitingApproval`
+([device.md](device.md#the-apps)). An app in `Staging` or `Activating`, and
+a report that is no inventory, keep the wait going. It then prints:
 
 ```json
-{"fleet": { … }, "devices": [{"did": "…", "state": "Enrolled", "desired_release": "r1", "done": true}]}
+{"fleet": { … }, "devices": [{"did": "…", "state": "Online", "desired_release": "r1", "done": true,
+  "updates": [{"target": "ticker-extra", "state": "Updated", "reason": null}]}]}
 ```
+
+`updates` holds one entry for each app of the device's last report that has
+an update, with the app's name as `target`, and is `[]` for a device without
+one. A wait that ends says that nothing more will happen by itself, not that
+every update succeeded: read the states.
 
 A fleet without members returns at once with `"devices": []`. With `--wait`
 and flags that do not change the release, `fleet set` sends its one request
@@ -204,13 +216,16 @@ request of the wait ends when it runs out. When it runs out first,
 error and exits 1; the change itself stays accepted:
 
 ```json
-{"error": {"code": 1, "message": "1 of 2 members of fleet \"f1\", as last listed, had taken change 9 in when 60 s ran out; the change stays accepted", "error_type": "timeout"},
- "devices": [{"did": "…", "state": "Enrolled", "desired_release": "r0", "done": false}, …]}
+{"error": {"code": 1, "message": "1 of 2 members of fleet \"f1\", as last listed, had taken change 9 in and come to rest when 60 s ran out; the change stays accepted", "error_type": "timeout"},
+ "devices": [{"did": "…", "state": "Online", "desired_release": "r1", "done": false,
+   "updates": [{"target": "ticker-extra", "state": "Activating", "reason": null}]}, …]}
 ```
 
 A device in `fleet-conflict` is no member and is not waited for; a member
 with a `render-error` keeps its earlier change number, so a wait for it runs
-out.
+out. So does a wait for an `Online` device whose reports name no
+`desired_change`, as those of an agent of an earlier version. `device
+override set` has no `--wait`.
 
 **Updating now.** A change of a device's desired state reaches a connected
 device by itself. `device update <did> --now` and `fleet update <name> --now`

@@ -69,6 +69,14 @@ A config file that is missing, is not TOML, holds another key, has no
 before anything is written or bound. A `health_listen` that cannot be bound
 ends it with exit 1 naming the address.
 
+On SIGHUP `ticker` reads its config file again and goes on, as the same
+process, with the new `name`, `message` and `interval_seconds` from its next
+line, which it writes within one old interval of the signal. `health_listen`
+is not read again: the health check keeps the address, and the name in its
+answer, that `ticker` started with. A config that cannot be used changes
+nothing: `ticker` writes one line on stderr naming the file and the key
+(`ticker: <path>: <what is wrong>`) and keeps running with the config it has.
+
 ## The device-state service
 
 The service holds the device's signals in memory. A signal has no meaning
@@ -209,12 +217,14 @@ qm-agent [--socket <path>] [--answer-limit-seconds <n>] [--ask-again-seconds <n>
          [--seed-dir <path>] [--state-dir <path>]
          [--outcome-interval-seconds <n>] [--rejected-interval-seconds <n>] [--retry-cap-seconds <n>]
          [--inventory-interval-seconds <n>] [--reconcile-interval-seconds <n>]
+         [--units-dir <path>] [--health-timeout-seconds <n>] [--pull-retry-seconds <n>]
 ```
 
 The QM agent reads the host agent's status and signals, enrolls the device
 with the seed it was given, and from the approval on holds the device's one
 connection to the cloud, to the MQTT broker. Over that connection it sends
-the device's inventory and asks for the device's desired state. It listens
+the device's inventory and asks for the device's desired state, and it
+brings the apps in QM to the revisions that desired state names. It listens
 on nothing, and opens no network connection but to the seed's endpoint and
 to the broker.
 
@@ -340,7 +350,10 @@ keeps the last one whole and shows it as the device's `actual`
  "os": {"booted": {"image": "quay.io/ns/demo-a-os:2", "digest": "sha256:22…", "version": "2.0"}, "staged": null, "rollback": null},
  "qm": "Running",
  "signals": {"state": "Known", "values": {"safe-to-update": "true"}},
- "apps": [],
+ "apps": [{"name": "ticker-extra", "class": "independent", "revision": "sha256:5c…",
+           "image_digest": "sha256:aa…", "image_revision": "1f0e9d2", "config_digest": "sha256:9d…",
+           "unit_state": "active", "health": "healthy",
+           "update": {"state": "Updated", "reason": null, "revision": "sha256:5c…", "failed_revision": null}}],
  "changes": [],
  "features": []}
 ```
@@ -349,12 +362,13 @@ keeps the last one whole and shows it as the device's `actual`
 |---|---|
 | `did` | the device's DID |
 | `sent_at` | when it was sent, RFC 3339 in UTC |
-| `desired_change`, `update_mode` | the change number and the update mode of the desired state the device last took in; `0` and `automatic` before the first |
+| `desired_change`, `update_mode` | the change number and the update mode of the desired state the device last took in; `0` and `automatic` before the first. `desired_change` is never later than the change `apps` was worked out for: a desired state the device took in is named once its reconcile has reported, so an inventory that names change N lists the apps of N |
 | `os` | the host agent's `os`, as it answered it |
 | `qm` | `Running`, `Stopped`, or `Unknown` |
 | `signals` | `{"state":"Known","values":{...}}` with every signal the device-state service holds, by name, or `{"state":"Unknown","reason":"device-state-unavailable"}` |
 | `changes` | empty, or the one entry `{"kind":"desired-state","state":"Failed","reason":"invalid-desired-state"}` while the fleet service's last answer was no desired state the device could take in |
-| `apps`, `features` | empty lists in this version |
+| `apps` | one entry for each app of class platform-bound or independent that the desired state names or that QM runs from a unit of the OS image: see [The apps](#the-apps) |
+| `features` | an empty list in this version |
 
 While the host agent is silent, `os` and `signals` are
 `{"state":"Unknown","reason":"host-agent-unreachable"}` and `qm` is
@@ -390,8 +404,9 @@ directory (mode 0600), and the next inventory names its `change` and its
 until a later answer is taken in. An agent that starts reads `desired.json`
 and names that desired state until the fleet service answers.
 
-Nothing of a desired state is applied in this version: the agent stages no
-OS image and starts no app.
+The apps of a desired state are applied: see [The apps](#the-apps). An
+agent that starts applies the desired state it kept. The OS image of a
+desired state is not staged in this version.
 
 A nudge is a request to the device's method `//<did>/2/1/1`. The agent
 responds at once, before it asks for anything: the response is what tells
@@ -411,6 +426,129 @@ requests from the nudges itself
 | `desired-state-not-kept` | warn | `desired.json` could not be written; the desired state is held in memory all the same | `did`, `reason` |
 | `nudge-not-acknowledged` | warn | the response to a nudge could not be sent | `did`, `reason` |
 | `message-dropped` | warn | the fleet service sent something that is neither a nudge nor an answer the agent waits for | `did`, `reason` (`unexpected-message`), `source`, `sink` |
+
+### The apps
+
+The agent brings each app of class `platform-bound` or `independent` to the
+`revision` its desired state names: the app's image together with its config
+files. It leaves an app of class `feature-on-demand` alone. It does so on a
+thread of its own, so nudges are answered while an app is on its way; a
+desired state that arrives meanwhile is applied next, and of several the
+latest only. Each app is decided without regard to the others.
+
+It acts on QM by running `podman` and `systemctl` as it finds them on its
+`PATH`, and by writing units into `--units-dir` (default
+`/etc/containers/systemd`). The device image does not yet show the agent's
+container QM's `podman`, `systemctl` and units directory, and none of the
+calls below was tried against a QM
+([errata](errata/11_qm_app_updates.md)).
+
+| Flag | Default | |
+|---|---|---|
+| `--units-dir` | `/etc/containers/systemd` | where QM's quadlet units are |
+| `--health-timeout-seconds` | `120` | how long an activated revision has to be running and healthy |
+| `--pull-retry-seconds` | `5` | the wait before the second pull of an image; the wait before the third is twice that |
+
+What the agent keeps and writes:
+
+| Path | Content |
+|---|---|
+| `<state-dir>/apps/<name>/state.json` | the app's `class`, its `running` revision, the `previous` one and a `staged` one (each with `revision`, `image`, `config_digest` and the `paths` of its config files, or null), the `failed` revisions with their `state` and `reason`, and `remove_images`, images still to remove |
+| `<state-dir>/apps/<name>/revisions/<revision>/<path>` | the config files of the running revision, the one before and a staged one (`:` of the revision written as `_`) |
+| `<state-dir>/apps/<name>/config/<path>` | the config files in place: what the app's unit shows the container at `<path>`, read-only |
+| `<units-dir>/<name>.container` | the unit of an independent app: `ContainerName=<name>`, `Image=` by digest, `Pull=never`, one `Volume=` per config file |
+| `<units-dir>/<name>.container.d/10-fleet.conf` | the drop-in of a platform-bound app's baked unit, with one `Volume=` per config file; the baked unit and config are never changed |
+
+A reconcile first removes what left the desired state, then brings each app
+that stays:
+
+1. **Hold.** An app with a `min_os_version` higher than the booted OS
+   image's `version` is `Blocked`, reason `os-too-old`; when either is not
+   dot-separated whole numbers (digits only), or the booted version is not
+   known, `Blocked`, reason `os-version-unknown`. Fields are compared as
+   numbers and missing ones count as 0, so `1.10` is above `1.9.9` and
+   `1.0.0` equals `1.0`. Nothing is staged, and the app is applied at the
+   first reconcile after the booted version is high enough; a change of the
+   booted version starts one.
+2. **Stage.** An independent app's image is pulled when `podman image exists
+   <image>` says QM's storage lacks it: `podman pull <image>`, 3 attempts
+   with waits of `--pull-retry-seconds` and twice that. After the third the
+   app is `Failed`, reason `pull-failed`; nothing running was touched, and
+   the revision is not tried again until the desired state names another. A
+   platform-bound app is never pulled and an image in its desired state is
+   ignored. The config files are written beside the running revision's.
+3. **Activate.** The config files are put in place, each replaced in one
+   step, and the unit or drop-in is written when it differs. A changed unit
+   (another image, another set of config paths, or the first config of a
+   platform-bound app, which adds the drop-in) takes `systemctl
+   daemon-reload` and `systemctl restart <name>.service`. A change of the
+   files' content alone follows the app's activation mode: `restart`
+   restarts, `reload` runs `systemctl kill --signal=SIGHUP <name>.service`,
+   `none` does nothing more. In update mode `safe`, whatever would restart
+   the app is staged and held in `AwaitingApproval`; nothing approves it in
+   this version, and it is activated once the mode is `automatic`.
+4. **Check.** The app has `--health-timeout-seconds` to be running and
+   healthy: `systemctl is-active <name>.service` prints `active`, and
+   `podman healthcheck run <name>` exits 0 or says the container has no
+   health check (exit code 125, or a message that holds `no healthcheck`,
+   `no defined healthcheck` or `no health check`). The agent asks at once
+   and then every 2 s; the app is `Activating` meanwhile, and `Updated` with
+   the new revision when both pass.
+5. **Return.** An app that is not healthy in time gets its previous
+   revision's unit and config back and is restarted, in either update mode
+   and whatever activated the revision. Healthy within the time, it is
+   `RolledBack`, reason `health-check-failed`, with `failed_revision`, and
+   its `revision` is the previous one. Not healthy either, or without a
+   previous revision: a platform-bound app loses its drop-in and its config
+   and is restarted with what the OS image holds; an independent app is
+   stopped and its unit removed; the state is `Failed`, reason
+   `health-check-failed`, and the agent keeps no revision of the app. A
+   revision that failed is not tried again while the desired state names
+   it, also after the agent restarted.
+
+The agent keeps the running revision and the one before, and removes the
+images (`podman rmi`) and config of older ones.
+
+An independent app the agent installed that the desired state names no more
+is stopped (`systemctl stop <name>.service`), and its unit, its config, its
+images (`podman rmi`) and its data, the volume `<name>-data` (`podman volume
+rm`), are deleted, the state directory last; it leaves the inventory. An
+image or volume that cannot be removed is not tried again. A platform-bound
+app that left loses its drop-in and config, is restarted when it had a
+drop-in, and keeps running from its baked unit. A desired state without apps
+removes every installed app; a device that holds no desired state removes
+nothing.
+
+An entry of the inventory's `apps`:
+
+| Key | Content |
+|---|---|
+| `name`, `class` | the app's name and `platform-bound` or `independent` |
+| `revision` | the revision that runs; `baked` for a platform-bound app the fleet gave no revision; null for an independent app that does not run |
+| `image_digest`, `image_revision` | of the image the app's unit names: its digest and its label `org.opencontainers.image.revision`, read with `podman image inspect`; null when there is no unit, the image cannot be inspected, or it has no such label |
+| `config_digest` | the `config_digest` of the revision that runs, or null |
+| `unit_state` | what `systemctl is-active <name>.service` prints; `unknown` when it prints nothing or cannot be run |
+| `health` | `healthy`, `unhealthy`, or `none` for a container without a health check and for a unit that is not `active` |
+| `update` | null, or `{"state", "reason", "revision", "failed_revision"}`: `state` is `Staging`, `Activating`, `Updated`, `RolledBack`, `Failed`, `Blocked` or `AwaitingApproval`; `revision` is the one the update is for |
+
+Every unit of the units directory that the agent did not write and that no
+desired state names is listed as a platform-bound app at revision `baked`
+with `update` null. An inventory is sent whenever an entry's `update` or
+`revision` changes; `image_digest`, `image_revision`, `unit_state` and
+`health` are read when an inventory is made, so a change of those alone
+shows with the next inventory, after `--inventory-interval-seconds` at the
+latest.
+
+| Event | Level | When | Fields |
+|---|---|---|---|
+| `app-update` | info | an app's update ended, in whatever state | `app`, `revision`, `state`, `reason` |
+| `app-removed` | info | an app that left the desired state was removed; warn, with a `reason`, when its state directory could not be deleted, and it is then removed again at the next reconcile | `app`, `class`, `reason` |
+| `app-not-healthy` | warn | an app was not running and healthy within the time | `app`, `seconds` |
+| `app-call-failed` | warn | `podman` or `systemctl` exited non-zero or could not be run (the health polls are not logged) | `program`, `args`, `code`, `reason` |
+| `app-not-staged`, `app-not-activated` | warn | a revision's files or unit could not be written; the app is `Failed`, reason `stage-failed` or `activation-failed`, and the revision is tried again at the next reconcile | `app`, `revision`, `reason` |
+| `app-not-restored` | warn | the previous revision's files or unit could not be put back | `app`, `revision`, `reason` |
+| `app-state-unreadable`, `app-state-not-kept` | warn | `state.json` could not be read or written | `app`, `reason` |
+| `apps-not-reconciled` | error | a reconcile ended abnormally | `reason` |
 
 ## Running the three programs by hand
 
