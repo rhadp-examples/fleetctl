@@ -13,7 +13,9 @@
 //! connection of its own, and each learns from [`Uplink::connections`] that
 //! there is a new one, which knows no listener of the one before. The broker
 //! lets a device subscribe to `fleet/<its DID>` alone, so that is the one
-//! thing a listener can be registered for: see [`Uplink::listen`].
+//! thing a listener can be registered for: see [`Uplink::listen`]. A
+//! connection on which that could not be done in time is given up and
+//! replaced, as one that was lost is.
 //!
 //! [`hold`] connects, and connects again whenever the broker cannot be
 //! reached or the connection is lost, after 1 s, 2 s, 4 s and so on, up to
@@ -39,7 +41,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use tokio::runtime::{Builder, Handle, Runtime};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 use up_rust::{UListener, UMessage, UStatus, UTransport, UUri, UUriError};
 use up_transport_mqtt5::{
@@ -112,11 +114,30 @@ pub struct Uplink {
     connections: watch::Sender<u64>,
 }
 
-/// The connection of the moment: its transport, and the runtime the
-/// transport's work runs on.
+/// The connection of the moment: its transport, the runtime the
+/// transport's work runs on, and where [`hold`] is told to give it up.
 struct Live {
     transport: Arc<Mqtt5Transport>,
     runtime: Handle,
+    given_up: Arc<Notify>,
+}
+
+/// Why work over a connection was not done.
+enum Undone {
+    Unsent(Unsent),
+    /// The work was cut off at [`SEND_LIMIT`]: where the connection it ran
+    /// on is given up.
+    CutOff(Arc<Notify>),
+}
+
+impl Undone {
+    /// What the caller is told of a message that was cut off.
+    fn unsent(self) -> Unsent {
+        match self {
+            Undone::Unsent(unsent) => unsent,
+            Undone::CutOff(_) => Unsent::Failed("the broker did not take it in time".into()),
+        }
+    }
 }
 
 impl Uplink {
@@ -145,12 +166,20 @@ impl Uplink {
     pub async fn send(&self, message: UMessage) -> Result<(), Unsent> {
         self.over(|transport| async move { transport.send(message).await })
             .await
+            .map_err(Undone::unsent)
     }
 
     /// Registers `listener` on the connection of the moment for the
     /// messages from `source` to `sink`, and returns when the broker has
     /// taken the subscription. A listener is registered for one connection:
     /// the next one knows nothing of it.
+    ///
+    /// A connection whose broker did not take the subscription in time is
+    /// given up, and [`hold`] makes another. The transport notes a listener
+    /// before the broker has acknowledged the subscription, and a
+    /// registration that is cut off leaves that note behind: the transport
+    /// would take the next registration for done without subscribing, and
+    /// the agent would hear nothing on a connection it counts as good.
     ///
     /// # Errors
     ///
@@ -169,44 +198,59 @@ impl Uplink {
                 .await
         })
         .await
+        .map_err(|undone| {
+            if let Undone::CutOff(given_up) = &undone {
+                // Kept until `hold` looks, should it not be looking now.
+                given_up.notify_one();
+            }
+            undone.unsent()
+        })
     }
 
     /// Runs `work` with the transport of the connection of the moment, and
     /// returns what it did within [`SEND_LIMIT`].
-    async fn over<W, F>(&self, work: W) -> Result<(), Unsent>
+    async fn over<W, F>(&self, work: W) -> Result<(), Undone>
     where
         W: FnOnce(Arc<Mqtt5Transport>) -> F,
         F: Future<Output = Result<(), UStatus>> + Send + 'static,
     {
-        let mut working = {
+        let (mut working, given_up) = {
             let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(live) = live.as_ref() else {
-                return Err(Unsent::NotConnected);
+                return Err(Undone::Unsent(Unsent::NotConnected));
             };
             // On the connection's own runtime: work that is under way when
             // the connection is retired ends with that runtime, and with
             // it the work's hold on the transport.
-            live.runtime.spawn(work(live.transport.clone()))
+            (
+                live.runtime.spawn(work(live.transport.clone())),
+                live.given_up.clone(),
+            )
         };
+        let failed = |reason: String| Err(Undone::Unsent(Unsent::Failed(reason)));
         match timeout(SEND_LIMIT, &mut working).await {
             Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(status))) => Err(Unsent::Failed(status.get_message())),
-            Ok(Err(_)) => Err(Unsent::Failed("the connection ended".into())),
+            Ok(Ok(Err(status))) => failed(status.get_message()),
+            Ok(Err(_)) => failed("the connection ended".into()),
             Err(_) => {
                 working.abort();
-                Err(Unsent::Failed("the broker did not take it in time".into()))
+                Err(Undone::CutOff(given_up))
             }
         }
     }
 
     /// Makes `connection` the connection of the moment, and tells who
-    /// follows [`Uplink::connections`].
-    fn open(&self, connection: &Connection) {
+    /// follows [`Uplink::connections`]. Returns where the caller is told
+    /// that this connection is to be given up: see [`Uplink::listen`].
+    fn open(&self, connection: &Connection) -> Arc<Notify> {
+        let given_up = Arc::new(Notify::new());
         *self.live.lock().unwrap_or_else(PoisonError::into_inner) = Some(Live {
             transport: connection.transport.clone(),
             runtime: connection.handle.clone(),
+            given_up: given_up.clone(),
         });
         self.connections.send_modify(|count| *count += 1);
+        given_up
     }
 
     /// Lets go of the connection of the moment, before it is retired.
@@ -342,7 +386,7 @@ impl Connection {
     }
 
     /// Ends what the transport does, and frees the transport later: after a
-    /// connection was lost, and after an attempt that failed.
+    /// connection was lost or given up, and after an attempt that failed.
     ///
     /// The MQTT client under the transport is freed with the last reference
     /// to it, and each of its attempts to connect holds one until the
@@ -356,7 +400,9 @@ impl Connection {
     /// it. Kept until every attempt has ended, the client is freed here
     /// instead. Should the transport's own attempt connect, the broker has
     /// two connections of the device until then, and closes the older one
-    /// whenever the other connects.
+    /// whenever the other connects. So it does with a connection that was
+    /// given up while it was up: nothing of the transport is left running
+    /// that would connect again.
     ///
     /// The transport is shared with the [`Uplink`], which let go of it
     /// before, and with the sends over it, which run on the connection's
@@ -438,11 +484,14 @@ pub async fn hold(options: &Options, did: &str, uplink: &Uplink) {
                 back_off.reset();
                 look_at_seed = None;
                 hostlink::log("info", "connected", json!({"did": did, "broker": address}));
-                uplink.open(&connection);
-                connection.lost().await;
+                let given_up = uplink.open(&connection);
+                let reason = tokio::select! {
+                    () = connection.lost() => "connection-lost",
+                    () = given_up.notified() => "not-listening",
+                };
                 uplink.close();
                 connection.retire();
-                unreachable(&mut back_off, "connection-lost", "")
+                unreachable(&mut back_off, reason, "")
             }
             Err(Failure::Refused) => {
                 let wait = back_off.wait();

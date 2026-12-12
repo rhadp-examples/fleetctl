@@ -309,7 +309,7 @@ there is the inventory and the desired state, below.
 | Event | Level | When | Fields |
 |---|---|---|---|
 | `connected` | info | the broker admitted the device | `did`, `broker` |
-| `broker-unreachable` | warn | the broker cannot be reached or the connection was lost; the agent tries again after 1 s, 2 s, 4 s and so on up to `--retry-cap-seconds` | `reason` (`connect`, `connection-lost`, `invalid-address` or `client`), `retry_seconds`, `error` |
+| `broker-unreachable` | warn | the broker cannot be reached, the connection was lost, or the broker did not take the agent's subscription within 5 s and the agent gave the connection up; the agent tries again after 1 s, 2 s, 4 s and so on up to `--retry-cap-seconds` | `reason` (`connect`, `connection-lost`, `not-listening`, `invalid-address` or `client`), `retry_seconds`, `error` |
 | `broker-refused` | warn | the broker answered and refused the connection: the device counts as not enrolled. The agent keeps its key and certificate, keeps trying with the same waits, sends nothing to the fleet service, and looks at its seed's token every 10 s | `broker`, `retry_seconds` |
 | `broker-unknown` | warn | the device is enrolled and its approval named no broker; logged once. The agent connects to nothing and looks at its seed's token every 10 s | `did` |
 
@@ -407,7 +407,7 @@ requests from the nudges itself
 | `nudged` | info | a nudge arrived | `did` |
 | `desired-state-taken` | info | an answer was taken in | `did`, `why` (`connected`, `nudge` or `interval`), `change`, `update_mode` |
 | `invalid-desired-state` | warn | an answer was no desired state | `did`, `why`, `reason` |
-| `desired-state-unavailable` | warn | the request could not be sent, was answered with a status that is not OK (`status-<name>`, as `status-INTERNAL`), or was not answered within 5 s (`no-answer`), and the next nudge, connection or interval is the next try; or the agent could not listen on a new connection, which it tries again after 5 s | `did`, `why`, `reason` |
+| `desired-state-unavailable` | warn | the request could not be sent, was answered with a status that is not OK (`status-<name>`, as `status-INTERNAL`), or was not answered within 5 s (`no-answer`), and the next nudge, connection or interval is the next try; or the agent could not listen on a new connection: one whose broker did not take the subscription within 5 s is replaced (`broker-unreachable` with `not-listening`), and any other is tried again after 5 s | `did`, `why`, `reason` |
 | `desired-state-not-kept` | warn | `desired.json` could not be written; the desired state is held in memory all the same | `did`, `reason` |
 | `nudge-not-acknowledged` | warn | the response to a nudge could not be sent | `did`, `reason` |
 | `message-dropped` | warn | the fleet service sent something that is neither a nudge nor an answer the agent waits for | `did`, `reason` (`unexpected-message`), `source`, `sink` |
