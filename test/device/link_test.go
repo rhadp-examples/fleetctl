@@ -6,11 +6,14 @@ package device_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -20,7 +23,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eclipse/paho.golang/packets"
+	"github.com/eclipse/paho.golang/paho"
+	"github.com/txsvc/fleetctl/internal/broker"
 	"github.com/txsvc/fleetctl/internal/pki"
+	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
 const (
@@ -393,5 +400,114 @@ func TestAConnectedDeviceHoldsNoSocketButToTheBrokerAndListensOnNone(t *testing.
 	}
 	if toBroker != 1 {
 		t.Errorf("the QM agent holds %d connections to the broker, want one; its sockets: %+v", toBroker, sockets)
+	}
+}
+
+// retainedList returns what the broker holds as the retained list of
+// enrolled devices: what a client with the fleet service's name is sent when
+// it subscribes to the list's topic.
+func retainedList(t *testing.T, c *cloud) []string {
+	t.Helper()
+	const patience = 5 * time.Second
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: patience}, "tcp", c.Broker.Addr,
+		c.Broker.ClientTLS(c.Broker.ClientCert(t, broker.FleetService)))
+	if err != nil {
+		t.Fatalf("connect to the broker: %v", err)
+	}
+	retained := make(chan []byte, 1)
+	client := paho.NewClient(paho.ClientConfig{
+		// The client's keep-alive writes beside the test's calls.
+		Conn:          packets.NewThreadSafeConn(conn),
+		PacketTimeout: patience,
+		OnPublishReceived: []func(paho.PublishReceived) (bool, error){
+			func(r paho.PublishReceived) (bool, error) {
+				if r.Packet.Topic == broker.ListTopic && r.Packet.Retain {
+					select {
+					case retained <- r.Packet.Payload:
+					default:
+					}
+				}
+				return true, nil
+			},
+		},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	defer cancel()
+	if _, err := client.Connect(ctx, &paho.Connect{ClientID: "retained-list", KeepAlive: 30, CleanStart: true}); err != nil {
+		conn.Close()
+		t.Fatalf("connect to the broker as %s: %v", broker.FleetService, err)
+	}
+	defer func() { _ = client.Disconnect(&paho.Disconnect{}) }()
+	if _, err := client.Subscribe(ctx, &paho.Subscribe{Subscriptions: []paho.SubscribeOptions{
+		{Topic: broker.ListTopic, QoS: 1},
+	}}); err != nil {
+		t.Fatalf("subscribe to %s: %v", broker.ListTopic, err)
+	}
+	select {
+	case payload := <-retained:
+		var list struct {
+			Devices []string `json:"devices"`
+		}
+		if err := json.Unmarshal(payload, &list); err != nil {
+			t.Fatalf("the retained message on %s is %q, no list of devices: %v", broker.ListTopic, payload, err)
+		}
+		return list.Devices
+	case <-time.After(patience):
+		t.Fatalf("the broker holds no retained message on %s", broker.ListTopic)
+		return nil
+	}
+}
+
+// The whole way of a device into the fleet, with nothing stood in for: the
+// operator's token and approval through the built fleetctl, the three device
+// programs with the link between the agents, the fleet service behind TLS,
+// and the broker that admits the device by the certificate it was issued.
+func TestADeviceEnrollsWithItsSeedAndConnectsToTheBrokerOnceTheOperatorApproves(t *testing.T) {
+	c := startCloud(t)
+	var issued struct {
+		Items []enrollmentToken `json:"items"`
+	}
+	testutil.DecodeOneJSON(t, c.Fleetctl(t, "enrollment", "token", "create"), &issued)
+	if len(issued.Items) != 1 || issued.Items[0].Token == "" {
+		t.Fatalf("fleetctl enrollment token create printed %d tokens, want one with its plaintext", len(issued.Items))
+	}
+
+	d := newDevice(t)
+	d.WriteSeed(t, c.Endpoint, c.CAFile, issued.Items[0].Token)
+	state, host := d.StartHost(t)
+	qm := d.StartQM(t, "--outcome-interval-seconds", "1")
+
+	eventually(t, 15*time.Second, func() string {
+		r, ok := c.Enrollment(t, d.DID)
+		if !ok || r.State != "Pending" {
+			return fmt.Sprintf("fleetctl enrollment list shows the request of %s as %+v, want it Pending", d.DID, r)
+		}
+		return ""
+	})
+
+	c.Fleetctl(t, "enrollment", "approve", d.DID)
+	approved := time.Now()
+	qm.Wait(t, connectLimit, "enrolled", map[string]any{"did": d.DID})
+	qm.Wait(t, connectLimit-time.Since(approved), "connected", map[string]any{"did": d.DID})
+	c.Broker.Log.Wait(t, connectLimit-time.Since(approved), map[string]any{"event": "connected", "did": d.DID})
+
+	var listed struct {
+		Items []struct {
+			DID        string `json:"did"`
+			DeviceType string `json:"device_type"`
+		} `json:"items"`
+	}
+	testutil.DecodeOneJSON(t, c.Fleetctl(t, "device", "list"), &listed)
+	if len(listed.Items) != 1 || listed.Items[0].DID != d.DID || listed.Items[0].DeviceType != deviceType {
+		t.Errorf("fleetctl device list shows %+v, want the device %s with the device type %s", listed.Items, d.DID, deviceType)
+	}
+	if devices := retainedList(t, c); len(devices) != 1 || devices[0] != d.DID {
+		t.Errorf("the retained list of enrolled devices is %v, want [%s]", devices, d.DID)
+	}
+
+	for _, p := range []*process{qm, host, state} {
+		if code := p.Stop(t); code != 0 {
+			t.Errorf("%s ended on SIGTERM with the exit code %d, want 0; its log:\n%s", p.name, code, p.Log())
+		}
 	}
 }

@@ -113,18 +113,19 @@ func (d *device) HasState(name string) bool {
 }
 
 // StartHost starts the device's host side, the device-state service and the
-// host agent, and waits until both have logged their start. They stop when
-// the test ends.
-func (d *device) StartHost(t *testing.T) {
+// host agent, waits until both have logged their start, and returns them.
+// They stop when the test ends, unless the test stopped them before.
+func (d *device) StartHost(t *testing.T) (state, host *process) {
 	t.Helper()
-	state := start(t, "device-state", "serve", "--socket", d.path("d.sock"))
+	state = start(t, "device-state", "serve", "--socket", d.path("d.sock"))
 	state.Wait(t, startLimit, "started", nil)
-	host := start(t, "host-agent",
+	host = start(t, "host-agent",
 		"--socket", d.path("l.sock"),
 		"--device-state-socket", d.path("d.sock"),
 		"--machine-id-file", d.path("machine-id"),
 		"--device-type-file", d.path("device-type"))
 	host.Wait(t, startLimit, "started", nil)
+	return state, host
 }
 
 // StartQM starts the QM agent on the device's socket, seed and state

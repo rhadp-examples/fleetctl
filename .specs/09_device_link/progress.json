@@ -3,7 +3,7 @@
   "spec_id": "09",
   "spec_name": "device_link",
   "schema_version": 3,
-  "updated_at": "2026-12-12T00:46:42Z",
+  "updated_at": "2026-12-12T00:49:53Z",
   "tasks": [
     {
       "id": 1,
@@ -623,7 +623,21 @@
     },
     {
       "id": 6,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "tests": [
+            {
+              "test": "./test/device:TestADeviceEnrollsWithItsSeedAndConnectsToTheBrokerOnceTheOperatorApproves",
+              "passed": {
+                "at": "2026-12-12T00:49:44Z",
+                "tree": "a7a59cb4c7c49e0d3eca5ca0c1f1a087fb5663b3"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
