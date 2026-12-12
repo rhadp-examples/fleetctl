@@ -426,6 +426,11 @@ body. Both lists
 answer newest first, paged as every list is (see [Lists](#lists)). A change
 the database does not take is 503 `unavailable`.
 
+An approval and the deletion of a device change whom the MQTT broker admits:
+with `FLEETD_BROKER_URL` set, the fleet service publishes the DIDs of all its
+devices to the broker within 5 s of either
+([broker.md](broker.md#the-fleet-services-side)).
+
 Every change is in the audit log with its own action and resource; the
 device's requests are never recorded, whatever their answer:
 

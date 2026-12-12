@@ -44,7 +44,7 @@ writable path.
 ## The overlay
 
 `deploy/openshift/base` holds the manifests; an operator copies
-`deploy/openshift/overlays/example` and edits its four values:
+`deploy/openshift/overlays/example` and edits its five values:
 
 - `namespace`: the namespace to run in, which must exist.
 - `images`: the image `make images` pushed, under both names, `fleetd` (the
@@ -53,8 +53,15 @@ writable path.
   07](adr/07-give-the-bootstrap-job-an-image-of-its-own.md)).
 - `ADMIN_EMAIL` in the ConfigMap `fleetd-bootstrap`: the admin's email for
   the first start.
-- The route's host, in the patch of the Route `fleetd`; a replacement copies
-  it into the server certificate's `dnsNames`.
+- The route's host, in the patch of the Route `fleetd`; the route's
+  certificate is issued for it.
+- The host of the broker's route, in the patch of the Route `fleetd-broker`:
+  another name under the cluster's apps domain, which devices connect to on
+  port 443. The overlay's `replacements` block copies it into the broker's
+  certificate (`spec.dnsNames`) and into the address the fleet service tells
+  the devices. The block has to be in the overlay, since kustomize runs a
+  replacement of the base before the overlay's patches; an overlay copied
+  before the broker was added needs the patch and the block added.
 
 Then:
 
@@ -74,6 +81,11 @@ oc apply -k <copy of the overlay>
 | `Deployment` | `fleetd` | One pod running `fleetd serve` on plain HTTP, port 8080, strategy `Recreate`. |
 | `Service` | `fleetd` | `ClusterIP`, port 8080. |
 | `Route` | `fleetd` | Edge termination with no insecure policy; its `cert-manager.io/issuer-name: fleetd-ca` annotation asks for its certificate (below). |
+| `Certificate`, `Secret` | `fleetd-broker`, `fleetd-broker-tls` | The broker's server certificate under `fleetd-ca`, for the Service's name and the host of the broker's route. |
+| `Certificate`, `Secret` | `fleetd-broker-client` | The fleet service's client certificate under `fleetd-ca`, common name `fleet-service`. |
+| `Deployment` | `fleetd-broker` | One pod running `fleetd broker` from the fleet service's image, port 8883, strategy `Recreate`, without a service account token. |
+| `Service` | `fleetd-broker` | `ClusterIP`, port 8883: how the fleet service reaches the broker. |
+| `Route` | `fleetd-broker` | Passthrough termination: how devices reach the broker, on port 443 of its host. |
 | `ServiceAccount`, `Role`, `RoleBinding` | `fleetd`, `fleetd-bootstrap` | The rights below. |
 
 The fleet service's pod mounts the Secret `fleetd-admin-token` and the
@@ -84,12 +96,25 @@ when the database can be written. The Job's pod has a required pod affinity
 to the fleet service's pod's node, so that a `ReadWriteOnce` volume serves
 both.
 
-Both pods run under `restricted-v2`: no user id set, `runAsNonRoot`, every
-capability dropped, no privilege escalation, `seccompProfile: RuntimeDefault`,
-a read-only root filesystem with the volume as the only writable path
-(`TMPDIR` points at it), and requests and limits.
+The broker's pod reads its server certificate and the CA's `ca.crt` from
+Secret volumes (`FLEETD_BROKER_CERT_FILE`, `FLEETD_BROKER_KEY_FILE`,
+`FLEETD_CA_CERT_FILE`). TLS to the broker ends at the broker, not at the
+route: the router passes the connection through by its server name, so the
+broker sees a device's client certificate. The fleet service's pod has
+`FLEETD_BROKER_URL=tls://fleetd-broker:8883`, its client certificate under
+`/etc/fleetd/broker-client`, and
+`FLEETD_BROKER_PUBLIC_URL=tls://<host of the broker's route>:443`, which an
+approved device is told. The Job has none of these settings. The broker
+loads its server certificate at its start: after cert-manager renews it, the
+pod has to be started again to serve the new one.
 
-The manifests hold no server certificate. The route's annotations ask
+The three pods run under `restricted-v2`: no user id set, `runAsNonRoot`, every
+capability dropped, no privilege escalation, `seccompProfile: RuntimeDefault`,
+a read-only root filesystem, and requests and limits. The fleet service's
+pod and the Job's have the volume as their only writable path (`TMPDIR`
+points at it); the broker's pod writes nothing.
+
+The manifests hold no server certificate for the fleet service's route. Its annotations ask
 cert-manager's `openshift-routes` controller for one: it has the issuer
 `fleetd-ca` sign a certificate for the route's host (ECDSA P-256, valid for
 90 days), writes the certificate and its key into the route's
@@ -206,7 +231,9 @@ runs the checks and deletes what it applied. Without `FLEETD_E2E_NAMESPACE`
 it exits non-zero naming it and runs nothing. The overlay's other values come
 from `FLEETD_E2E_BOOTSTRAP_IMAGE` (default: the image),
 `FLEETD_E2E_ROUTE_HOST` (default `fleetd-<namespace>.<the cluster's apps
-domain>`) and `FLEETD_E2E_ADMIN_EMAIL` (default `fleetd-e2e@example.com`);
+domain>`), `FLEETD_E2E_BROKER_ROUTE_HOST` (default
+`fleetd-broker-<namespace>.<the cluster's apps domain>`) and
+`FLEETD_E2E_ADMIN_EMAIL` (default `fleetd-e2e@example.com`);
 `FLEETD_E2E_NO_CERT_MANAGER_KUBECONFIG` names a second cluster without
 cert-manager for the check of that case. `make check` skips the cluster
 checks; it renders the overlays offline and checks their structure wherever
