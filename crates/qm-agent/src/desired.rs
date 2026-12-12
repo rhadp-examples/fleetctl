@@ -9,7 +9,8 @@
 //! was taken in is kept in memory and, as it was answered, in the file
 //! [`DESIRED`] of the state directory; from then on the inventory names its
 //! change number and its update mode, and the agent brings the apps to the
-//! revisions it names (see [`crate::apps`]) and asks the host agent for the
+//! revisions it names and installs the features it names (see
+//! [`crate::apps`] and [`crate::features`]) and asks the host agent for the
 //! OS image it names (see [`crate::os`]).
 //!
 //! An answer that is no desired state of the whole shape is taken in in no
@@ -101,6 +102,13 @@ pub struct DesiredState {
     /// that disturbs the device is activated without an approval, except
     /// one an operator denied. False in an answer without the key.
     pub force: bool,
+    /// The features the device should have, in the order the fleet service
+    /// names them; none in an answer without the key. None of them is among
+    /// `apps`.
+    pub features: Vec<Feature>,
+    /// The other features of the device's release, which it could ask for;
+    /// none in an answer without the key.
+    pub available_features: Vec<AvailableFeature>,
 }
 
 impl DesiredState {
@@ -133,13 +141,13 @@ struct Answer {
     /// does a desired state the device kept from one.
     #[serde(default)]
     approvals: Vec<Approval>,
-    /// The features the device should have and those it could ask for. The
-    /// agent holds them to being lists and does not act on them yet; a
-    /// fleet service from before there were features names neither.
+    /// The features the device should have and those it could ask for. A
+    /// fleet service from before there were features names neither, and
+    /// neither does a desired state the device kept from one.
     #[serde(default)]
-    features: Vec<serde_json::Value>,
+    features: Vec<Feature>,
     #[serde(default)]
-    available_features: Vec<serde_json::Value>,
+    available_features: Vec<AvailableFeature>,
     /// The fleet service names the key only while it is true, for the
     /// change number an operator forced.
     #[serde(default)]
@@ -166,6 +174,76 @@ pub struct App {
     /// The name of the image together with the config files.
     pub revision: String,
     pub config_digest: String,
+}
+
+/// A feature of the desired state: an app the device gets when something
+/// calls for it. An entry with a key that is not an app's or one of the
+/// three below, or without one of them, is none.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(from = "FeatureAnswer")]
+pub struct Feature {
+    /// What is installed, as an app of the desired state is named.
+    pub app: App,
+    /// The signal that starts the feature, `<name>=<value>`: it runs while
+    /// the device holds that name with that value. None for a feature that
+    /// runs whenever it is installed.
+    pub signal: Option<String>,
+    /// Whether an operator asked for the feature to be installed before its
+    /// signal turns on.
+    pub prestage: bool,
+    /// Whether the device holds an entitlement for the feature.
+    pub entitled: bool,
+}
+
+/// A feature as the fleet service answers it: the keys of an app, and
+/// among them those of a feature.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeatureAnswer {
+    name: String,
+    class: String,
+    #[serde(deserialize_with = "nullable")]
+    image: Option<String>,
+    config_files: Vec<ConfigFile>,
+    activation: String,
+    #[serde(deserialize_with = "nullable")]
+    min_os_version: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    signal: Option<String>,
+    revision: String,
+    config_digest: String,
+    prestage: bool,
+    entitled: bool,
+}
+
+impl From<FeatureAnswer> for Feature {
+    fn from(answer: FeatureAnswer) -> Feature {
+        Feature {
+            app: App {
+                name: answer.name,
+                class: answer.class,
+                image: answer.image,
+                config_files: answer.config_files,
+                activation: answer.activation,
+                min_os_version: answer.min_os_version,
+                revision: answer.revision,
+                config_digest: answer.config_digest,
+            },
+            signal: answer.signal,
+            prestage: answer.prestage,
+            entitled: answer.entitled,
+        }
+    }
+}
+
+/// A feature of the device's release that is not in its desired state: its
+/// name and the signal that would call for it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AvailableFeature {
+    pub name: String,
+    #[serde(deserialize_with = "nullable")]
+    pub signal: Option<String>,
 }
 
 /// A config file of an app.
@@ -201,6 +279,8 @@ pub fn parse(payload: &[u8]) -> Result<DesiredState, String> {
         apps: answer.apps,
         approvals: answer.approvals,
         force: answer.force,
+        features: answer.features,
+        available_features: answer.available_features,
     })
 }
 
@@ -549,6 +629,46 @@ mod tests {
         whole
     }
 
+    /// `answered` with one feature and one feature the device could ask
+    /// for.
+    fn with_features() -> Value {
+        let mut whole = answered();
+        whole["features"] = json!([{
+            "name": "radio",
+            "class": "feature-on-demand",
+            "image": format!("quay.io/ns/radio@sha256:{}", "e".repeat(64)),
+            "config_files": [],
+            "activation": "restart",
+            "min_os_version": null,
+            "signal": "band=fm",
+            "revision": format!("sha256:{}", "f".repeat(64)),
+            "config_digest": format!("sha256:{}", "0".repeat(64)),
+            "prestage": true,
+            "entitled": false,
+        }]);
+        whole["available_features"] = json!([{"name": "parking", "signal": null}]);
+        whole
+    }
+
+    /// `with_features` with the key `key` of its feature replaced, or
+    /// removed for `None`.
+    fn with_feature(key: &str, value: Option<Value>) -> Value {
+        let mut whole = with_features();
+        let feature = whole["features"][0].as_object_mut().expect("an object");
+        match value {
+            Some(value) => feature.insert(key.to_string(), value),
+            None => feature.remove(key),
+        };
+        whole
+    }
+
+    /// `with_features` with these features the device could ask for.
+    fn with_available(available: Value) -> Value {
+        let mut whole = with_features();
+        whole["available_features"] = available;
+        whole
+    }
+
     fn read(value: &Value) -> Result<DesiredState, String> {
         parse(value.to_string().as_bytes())
     }
@@ -600,6 +720,8 @@ mod tests {
                 }],
                 approvals: vec![],
                 force: false,
+                features: vec![],
+                available_features: vec![],
             })
         );
         // An operator's decisions come as a list, each for the id of a
@@ -639,11 +761,45 @@ mod tests {
             read(&answered())
         );
         // The features of a desired state and those the device could ask
-        // for are taken with it, and change nothing of what the agent reads.
-        let mut with_features = answered();
-        with_features["features"] = json!([{"name": "radio", "signal": "band=fm"}]);
-        with_features["available_features"] = json!([{"name": "parking", "signal": null}]);
-        assert_eq!(read(&with_features), read(&answered()));
+        // for are taken with it; without the keys, and with empty lists,
+        // there are none.
+        let taken = read(&with_features()).expect("a desired state");
+        assert_eq!(
+            taken.features,
+            vec![Feature {
+                app: App {
+                    name: "radio".into(),
+                    class: "feature-on-demand".into(),
+                    image: Some(format!("quay.io/ns/radio@sha256:{}", "e".repeat(64))),
+                    config_files: vec![],
+                    activation: "restart".into(),
+                    min_os_version: None,
+                    revision: format!("sha256:{}", "f".repeat(64)),
+                    config_digest: format!("sha256:{}", "0".repeat(64)),
+                },
+                signal: Some("band=fm".into()),
+                prestage: true,
+                entitled: false,
+            }]
+        );
+        assert_eq!(
+            taken.available_features,
+            vec![AvailableFeature {
+                name: "parking".into(),
+                signal: None,
+            }]
+        );
+        assert_eq!(read(&answered()).map(|state| state.features), Ok(vec![]));
+        let mut without = with_features();
+        without["features"] = json!([]);
+        without["available_features"] = json!([]);
+        assert_eq!(read(&without), read(&answered()));
+        let mut unsignalled = with_features();
+        unsignalled["features"][0]["signal"] = Value::Null;
+        assert_eq!(
+            read(&unsignalled).map(|state| state.features[0].signal.clone()),
+            Ok(None)
+        );
         // A device without a release has no OS image and no apps, and an
         // app that comes with the OS image has no image of its own.
         for whole in [
@@ -695,6 +851,71 @@ mod tests {
             (
                 "available features that are null",
                 with(&["available_features"], Some(Value::Null)),
+            ),
+            (
+                "a feature that is a text",
+                with(&["features"], Some(json!(["radio"]))),
+            ),
+            (
+                "a feature that is an app alone",
+                with(&["features"], Some(json!([answered()["apps"][0]]))),
+            ),
+            ("a feature without a name", with_feature("name", None)),
+            (
+                "a feature without the image key",
+                with_feature("image", None),
+            ),
+            (
+                "a feature without the signal key",
+                with_feature("signal", None),
+            ),
+            (
+                "a feature whose signal is a number",
+                with_feature("signal", Some(json!(1))),
+            ),
+            (
+                "a feature without a revision",
+                with_feature("revision", None),
+            ),
+            (
+                "a feature without a config digest",
+                with_feature("config_digest", None),
+            ),
+            (
+                "a feature that does not say whether it is pre-staged",
+                with_feature("prestage", None),
+            ),
+            (
+                "a feature whose pre-staging is a text",
+                with_feature("prestage", Some("true".into())),
+            ),
+            (
+                "a feature that does not say whether the device is entitled",
+                with_feature("entitled", None),
+            ),
+            (
+                "a feature whose entitlement is null",
+                with_feature("entitled", Some(Value::Null)),
+            ),
+            (
+                "a feature with a key nobody knows",
+                with_feature("until", Some("2030-01-31".into())),
+            ),
+            (
+                "an available feature that is a text",
+                with_available(json!(["parking"])),
+            ),
+            (
+                "an available feature without a name",
+                with_available(json!([{"signal": null}])),
+            ),
+            (
+                "an available feature without the signal key",
+                with_available(json!([{"name": "parking"}])),
+            ),
+            (
+                "an available feature with a key nobody knows",
+                with_available(json!([{"name": "parking", "signal": null, "revision": "r"}])),
             ),
             (
                 "a force that is a text",

@@ -76,6 +76,7 @@ pub mod apps;
 mod broker;
 pub mod desired;
 mod enroll;
+pub mod features;
 mod fleet;
 pub mod host;
 pub mod inventory;

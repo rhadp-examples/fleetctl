@@ -39,9 +39,64 @@ is 400 `invalid-request` naming both, and nothing is sent. The registry
 refuses an action whose two paths do not differ so. The command's
 annotations carry `or_path` beside `path`, and the parity test compares both.
 
+**A feature is kept as an app is, with a class of its own, and the app
+reconciler installs it.** What the QM agent keeps of a feature is in
+`<state-dir>/apps/<name>/`, its unit is `<units-dir>/<name>.container`, and
+`state.json` names the class `feature-on-demand`. `crate::features` decides
+for each feature of the desired state whether it is installed and started (no
+signal), installed without a start (a signal, and pre-staged, entitled or
+installed already) or left alone, and `apps::Reconciler` brings it to its
+revision after the apps, with the staging, the activation, the health check
+and the return an independent app has. A directory kept as a feature's is
+never "an app that left": the desired state's `apps` do not name features, and
+only the removal of features, which looks at the desired state's `features`,
+deletes one.
+
+**The unit of a feature with a signal has no `[Install]` section.** It is
+otherwise the unit of an independent app (`Restart=always`). systemd reads it
+(`daemon-reload`) when it is written and does not start it, at boot or
+otherwise: only a `systemctl start` does. A feature without a signal has the
+unit of an independent app, `WantedBy=default.target` included, and is started
+with `systemctl restart` as one is. Which of the two units a revision has is
+kept with the revision (`by_signal`), because a signal is no part of a
+revision's name: a desired state that gives a feature a signal, or takes it,
+brings the feature to the other unit.
+
+**"Installed, not started" is kept, not read.** `state.json` holds `stopped`
+for a feature whose revision is in place and was not started. `Active` and
+`Staged` in the inventory say what the agent did; `unit_state` beside them
+says what systemd answers when the inventory is made.
+
+**Only what runs is held for an approval.** The first revision of a feature,
+and every revision that is put in place without a start, is activated in
+either update mode without one. A later revision of a feature that runs
+restarts it, and is held in the update mode `safe` as an app's restart is,
+under the id `app-<name>-<revision>` and the kind `app`: for the approvals it
+is the restart of a container, whatever class it has.
+
+**An entry of the inventory's `features` has five keys, and three more while
+the feature is installed.** `name`, `state`, `reason`, `signal` (as the
+desired state names it, null for none) and `revision` are always there;
+`update`, `unit_state` and `health`, as an app's entry has them, are there
+only for a feature of which a revision is in place, and are left out, not
+null, for any other. `revision` is the one in place, and for a feature without
+one the revision the desired state names, which for `Failed` is the one that
+failed. A feature that is not installed is `Pending` with the reason
+`installing` while the agent installs it and with `os-too-old` or
+`os-version-unknown` while the booted OS image keeps it from that, and
+`Failed` with the reason an app's update has (`health-check-failed`,
+`pull-failed`, `stage-failed`, `activation-failed`, `unit-not-ours`). An
+installed feature whose later revision failed or waits stays `Active` or
+`Staged`, and its `update` says so.
+
 ## Consequences
 
 - The audit log holds an entry for a remove of a feature that was not added.
   It is told from a remove that removed one by its action.
 - `feature_add` and `feature_remove` name their target `fleet` or `device`,
   where the other tools of a fleet or a device say `name` or `did`.
+- A QM that starts again does not start a feature that has a signal: whoever
+  starts features by their signals has to do it after every start of QM.
+- A feature with a signal that was installed stays installed, and is kept at
+  the revision the desired state names, also once it is neither pre-staged
+  nor entitled, for as long as the desired state names it.

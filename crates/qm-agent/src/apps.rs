@@ -90,6 +90,19 @@
 //! holds no other back. An app of another class is left alone and has no
 //! entry.
 //!
+//! # Features
+//!
+//! The features of the desired state are brought to their revisions after
+//! its apps, each as an independent app is, with what [`crate::features`]
+//! says differs: which of them are installed at all, that the first
+//! revision of one waits for no approval, and that one with a signal gets a
+//! unit systemd does not start by itself and is put in place without being
+//! started, checked or held. A feature is kept as an app is, under its name
+//! in the same directories and with the class `feature-on-demand`, and has
+//! its entry among the report's features, never among its apps. One that is
+//! installed is not an app that left the desired state: nothing here
+//! removes a feature.
+//!
 //! # What the inventory lists
 //!
 //! The reconciler says of each app of the desired state where its update
@@ -107,14 +120,15 @@
 //!
 //! - `<state-dir>/apps/<name>/state.json`: the app's class, the revision
 //!   running, the one before it, the one staged, the ones that failed, the
-//!   images still to remove, and the revision whose activation began and
-//!   has not settled (`activating`).
+//!   images still to remove, the revision whose activation began and
+//!   has not settled (`activating`), and for a feature whether what is in
+//!   place was not started (`stopped`).
 //! - `<state-dir>/apps/<name>/revisions/<revision>/<path>`: the config files
 //!   of the running revision, the one before it and a staged one.
 //! - `<state-dir>/apps/<name>/config/<path>`: the config files in place,
 //!   which the app's unit shows the container at `<path>`, read-only.
-//! - `<units-dir>/<name>.container`: the unit of an independent app, with
-//!   its image by digest.
+//! - `<units-dir>/<name>.container`: the unit of an independent app or of
+//!   a feature, with its image by digest.
 //! - `<units-dir>/<name>.container.d/10-fleet.conf`: the drop-in for the
 //!   unit of an app that comes with the OS image. The unit itself is never
 //!   written. Where the unit mounts something at the path of a config file,
@@ -147,7 +161,8 @@ use serde_json::json;
 use tokio::sync::watch;
 
 use crate::approval::{self, Approval, Approvals, Change, Device};
-use crate::desired::{App, DesiredState, UpdateMode};
+use crate::desired::{App, DesiredState, Feature, UpdateMode};
+use crate::features::{self, Plan};
 use crate::host::Reading;
 use crate::inventory::changed;
 use crate::state::{self, State};
@@ -219,7 +234,7 @@ const UNHEALTHY: &str = "health-check-failed";
 const ACTIVE: &str = "active";
 
 /// The state of a unit that `systemctl` did not tell.
-const UNKNOWN: &str = "unknown";
+pub(crate) const UNKNOWN: &str = "unknown";
 
 /// The class of an app that comes with the OS image.
 const PLATFORM_BOUND: &str = "platform-bound";
@@ -227,6 +242,10 @@ const PLATFORM_BOUND: &str = "platform-bound";
 /// The class of an app whose image is pulled and whose unit the agent
 /// writes.
 const INDEPENDENT: &str = "independent";
+
+/// The class of a feature: its image is pulled and its unit written, as an
+/// independent app's are.
+const FEATURE_ON_DEMAND: &str = "feature-on-demand";
 
 /// Why the update of an app that left the desired state waits.
 const REMOVAL: &str = "removal";
@@ -474,15 +493,20 @@ pub struct Entry {
     pub update: Option<Update>,
 }
 
-/// The apps' entries, the changes of them that the device holds back, and
-/// the change of the desired state they were worked out for: 0 before any.
+/// The apps' entries, the features' entries, the changes of them that the
+/// device holds back, and the change of the desired state they were worked
+/// out for: 0 before any.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub change: u64,
     pub apps: Vec<Entry>,
     /// The restarts and the removals the device holds back, in the order of
-    /// the entries they are of.
+    /// the entries they are of: the apps' first, then the features'.
     pub pending: Vec<Change>,
+    /// The features of the desired state that are installed, are being
+    /// installed or failed, in the order of the desired state. None of them
+    /// is among `apps`.
+    pub features: Vec<features::Entry>,
 }
 
 /// Whether an app is healthy, as the inventory says it.
@@ -580,6 +604,35 @@ impl Observer {
             .cloned()
             .chain(baked)
             .map(|entry| self.look(entry))
+            .collect()
+    }
+
+    /// The features as an inventory lists them now: one for each of
+    /// `entries`, in their order.
+    ///
+    /// For each feature that is installed this runs `systemctl is-active`
+    /// and, for one that is active, `podman healthcheck run`.
+    #[must_use]
+    pub fn features(&self, entries: &[features::Entry]) -> Vec<features::Listed> {
+        entries
+            .iter()
+            .cloned()
+            .map(|entry| {
+                let name = entry.name.clone();
+                features::Listed::of(entry, || {
+                    // A name that can be no unit's has no unit to ask for.
+                    if !usable_name(&name) {
+                        return (UNKNOWN.into(), Health::None);
+                    }
+                    let unit_state = unit_state(&self.config, &name);
+                    let health = if unit_state == ACTIVE {
+                        health(&self.config, &name)
+                    } else {
+                        Health::None
+                    };
+                    (unit_state, health)
+                })
+            })
             .collect()
     }
 
@@ -727,10 +780,16 @@ enum Class {
     PlatformBound,
     /// The app's image is pulled and its unit written.
     Independent,
+    /// A feature of the desired state: its image is pulled and its unit
+    /// written, and it is no app that left when the desired state's apps do
+    /// not name it.
+    FeatureOnDemand,
 }
 
 impl Class {
-    /// The class of an app the reconciler acts on; `None` for any other.
+    /// The class of an app of the desired state's apps that the reconciler
+    /// acts on; `None` for any other, as for a feature that is named among
+    /// the apps.
     fn of(app: &App) -> Option<Class> {
         match app.class.as_str() {
             PLATFORM_BOUND => Some(Class::PlatformBound),
@@ -744,6 +803,17 @@ impl Class {
         match self {
             Class::PlatformBound => PLATFORM_BOUND,
             Class::Independent => INDEPENDENT,
+            Class::FeatureOnDemand => FEATURE_ON_DEMAND,
+        }
+    }
+
+    /// Whether the agent pulls the image and writes the unit of an app of
+    /// the class: not for one that comes with the OS image, which gets a
+    /// drop-in at most.
+    fn written(self) -> bool {
+        match self {
+            Class::PlatformBound => false,
+            Class::Independent | Class::FeatureOnDemand => true,
         }
     }
 }
@@ -758,23 +828,28 @@ struct Revision {
     config_digest: String,
     /// The paths of its config files, as the app reads them.
     paths: Vec<String>,
+    /// Whether its unit is one that systemd does not start by itself: that
+    /// of a feature with a signal. It is part of what is in place, so a
+    /// feature whose desired state gives or takes its signal is brought to
+    /// the other unit though the revision's name stays.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    by_signal: bool,
 }
 
 impl Revision {
-    /// The revision the desired state names for `app`.
-    fn of(app: &App, class: Class) -> Revision {
+    /// The revision the desired state names for `app`, with a unit that
+    /// systemd starts by itself unless it is `by_signal`.
+    fn of(app: &App, class: Class, by_signal: bool) -> Revision {
         Revision {
             revision: app.revision.clone(),
-            image: match class {
-                Class::Independent => app.image.clone(),
-                Class::PlatformBound => None,
-            },
+            image: app.image.clone().filter(|_| class.written()),
             config_digest: app.config_digest.clone(),
             paths: app
                 .config_files
                 .iter()
                 .map(|file| file.path.clone())
                 .collect(),
+            by_signal,
         }
     }
 
@@ -831,9 +906,23 @@ struct Kept {
     /// the inventory says so whichever agent makes it.
     #[serde(default)]
     forced: Option<String>,
+    /// Whether the revision that `running` names is in place and was not
+    /// started: a feature that waits for its signal. False for an app, and
+    /// for a feature that was started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stopped: bool,
 }
 
 impl Kept {
+    /// What is in place of a feature, as its entry says it: the revision,
+    /// and whether it was started. None while none is.
+    fn in_place(&self) -> Option<features::InPlace<'_>> {
+        self.running.as_ref().map(|running| features::InPlace {
+            revision: &running.revision,
+            started: !self.stopped,
+        })
+    }
+
     /// Whether a revision the agent keeps runs this image, so that QM's
     /// storage holds it.
     fn holds_image(&self, image: &str) -> bool {
@@ -880,6 +969,32 @@ enum Activation {
     Reload,
     /// The app is told nothing.
     Nothing,
+}
+
+/// How a revision is put in place where a feature differs from an app, which
+/// is put in place as the default says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Manner {
+    /// Whether the unit is one that systemd does not start by itself.
+    by_signal: bool,
+    /// Whether the revision is put in place without being started: systemd
+    /// reads a unit that changed, and nothing is restarted, signalled, held
+    /// or checked.
+    stopped: bool,
+}
+
+impl Manner {
+    /// How the reconciler puts a revision of `feature` in place to do what
+    /// `plan` says, with what is `kept` of it: without a start when the
+    /// plan is to stage it, unless a revision of it is in place and was
+    /// started, which is then brought to the next one as it runs.
+    fn of(feature: &Feature, plan: Plan, kept: &Kept) -> Manner {
+        let runs = kept.running.is_some() && !kept.stopped;
+        Manner {
+            by_signal: feature.signal.is_some(),
+            stopped: plan == Plan::Stage && !runs,
+        }
+    }
 }
 
 /// The file that makes an app's unit what a revision needs, and its content:
@@ -1142,9 +1257,9 @@ fn unfit(app: &App, class: Class, wanted: &Revision) -> Option<String> {
     if !usable_name(&app.name) {
         return Some(format!("{:?}: not the name of a unit", app.name));
     }
-    match (class, &wanted.image) {
-        (Class::Independent, None) => return Some("no image".into()),
-        (Class::Independent, Some(image)) if !usable_image(image) => {
+    match (class.written(), &wanted.image) {
+        (true, None) => return Some("no image".into()),
+        (true, Some(image)) if !usable_image(image) => {
             return Some(format!("{image:?}: not the reference of an image"));
         }
         _ => {}
@@ -1275,21 +1390,31 @@ fn blocked(app: &App, booted_os_version: Option<&str>) -> Option<&'static str> {
 /// forced when it is for the revision kept as that.
 fn entry(app: &App, class: Class, kept: &Kept, update: Update) -> Entry {
     let running = kept.running.as_ref();
-    let update = Update {
-        forced: kept.forced.is_some() && kept.forced == update.revision,
-        ..update
-    };
     Entry {
         name: app.name.clone(),
         class: app.class.clone(),
-        revision: match (running, class) {
-            (Some(running), _) => Some(running.revision.clone()),
-            (None, Class::PlatformBound) => Some(BAKED.into()),
-            (None, Class::Independent) => None,
+        revision: match running {
+            Some(running) => Some(running.revision.clone()),
+            None => (!class.written()).then(|| BAKED.into()),
         },
         config_digest: running.map(|running| running.config_digest.clone()),
-        update: Some(update),
+        update: Some(told(kept, update)),
     }
+}
+
+/// `update` as it is told with what is kept of its app or its feature: as
+/// forced when it is for the revision kept as that.
+fn told(kept: &Kept, update: Update) -> Update {
+    Update {
+        forced: kept.forced.is_some() && kept.forced == update.revision,
+        ..update
+    }
+}
+
+/// The entry of a feature with what is kept of it and where its update
+/// stands.
+fn feature_entry(feature: &Feature, kept: &Kept, update: Update) -> features::Entry {
+    features::Entry::of(feature, kept.in_place(), told(kept, update))
 }
 
 /// What decides whether a change that disturbs what runs is held back: the
@@ -1324,9 +1449,16 @@ fn activation(app: &App, unit_changes: bool) -> Activation {
 }
 
 /// The changes that are held back as a report lists them: those of the
-/// desired state's apps, in their order, and then the removals.
-fn pending(waiting: &[Option<Change>], removals: &[Change]) -> Vec<Change> {
-    waiting.iter().flatten().chain(removals).cloned().collect()
+/// desired state's apps, in their order, then the removals, and then those
+/// of its features, in their order.
+fn pending(
+    waiting: &[Option<Change>],
+    removals: &[Change],
+    features: &[Option<Change>],
+) -> Vec<Change> {
+    let features = features.iter().flatten();
+    let apps = waiting.iter().flatten().chain(removals);
+    apps.chain(features).cloned().collect()
 }
 
 /// Brings the apps in QM to the revisions a desired state names, and says
@@ -1385,6 +1517,12 @@ impl Reconciler {
     /// that is staged later; only a change the operator denied stays held.
     /// A revision that is restarted so is kept, and told, as forced.
     ///
+    /// After the apps, each feature of `desired` that [`features::plan`]
+    /// has installed is brought to its revision the same way, started or
+    /// not as the plan says. Their entries are not among those returned:
+    /// they are told to [`reports`] with the apps', from the first time on,
+    /// and a feature the desired state names no more is left as it is.
+    ///
     /// [`reports`]: Reconciler::reports
     pub fn reconcile(
         &mut self,
@@ -1439,6 +1577,32 @@ impl Reconciler {
                     .is_some_and(|update| update.state == UpdateState::Staging)
             })
             .collect();
+        // The features the device is to have something of, each with what
+        // is done for it and what is kept of it, where each stands, and
+        // which of them are to be brought to their revisions now.
+        let mut wanted: Vec<(&Feature, Plan, Kept)> = desired
+            .features
+            .iter()
+            .filter_map(|feature| {
+                // What an app of the same name left in place is no feature.
+                let found = self.kept(&feature.app.name);
+                let installed =
+                    found.class == Some(Class::FeatureOnDemand) && found.running.is_some();
+                let plan = features::plan(feature, installed);
+                let kept = || self.kept_for(&feature.app, Class::FeatureOnDemand);
+                (plan != Plan::Nothing).then(|| (feature, plan, kept()))
+            })
+            .collect();
+        let mut installing: Vec<bool> = Vec::new();
+        let mut listed: Vec<features::Entry> = Vec::new();
+        for (feature, plan, kept) in &wanted {
+            let manner = Manner::of(feature, *plan, kept);
+            let update = feature_standing(feature, manner, kept, booted_os_version);
+            installing.push(update.state == UpdateState::Staging);
+            listed.push(feature_entry(feature, kept, update));
+        }
+        // The restart each feature waits for, if any.
+        let mut feature_waiting: Vec<Option<Change>> = vec![None; wanted.len()];
         // A restart that is staged and still held is told as held from the
         // first report on, not only when its app's turn comes: until then
         // the apps before it may take long.
@@ -1446,13 +1610,31 @@ impl Reconciler {
             if !staging[index] {
                 continue;
             }
-            if let Some(change) = self.staged_and_held(app, *class, &hold, kept) {
+            let manner = Manner::default();
+            if let Some(change) = self.staged_and_held(app, *class, manner, &hold, kept) {
                 let update = Update::of(change.state.into(), &app.revision);
                 entries[index] = entry(app, *class, kept, update);
                 waiting[index] = Some(change);
             }
         }
-        self.tell(desired.change, &entries, &pending(&waiting, &removals));
+        for (index, (feature, plan, kept)) in wanted.iter().enumerate() {
+            if !installing[index] {
+                continue;
+            }
+            let (app, manner) = (&feature.app, Manner::of(feature, *plan, kept));
+            let class = Class::FeatureOnDemand;
+            if let Some(change) = self.staged_and_held(app, class, manner, &hold, kept) {
+                let update = Update::of(change.state.into(), &app.revision);
+                listed[index] = feature_entry(feature, kept, update);
+                feature_waiting[index] = Some(change);
+            }
+        }
+        self.tell(
+            desired.change,
+            &entries,
+            &pending(&waiting, &removals, &feature_waiting),
+            &listed,
+        );
         for (index, (app, class, kept)) in apps.iter_mut().enumerate() {
             if !kept.remove_images.is_empty() {
                 self.remove_images(kept);
@@ -1466,10 +1648,24 @@ impl Reconciler {
             // that is staged already.
             waiting[index] = None;
             let mut restart = None;
-            let update = self.bring(app, *class, &hold, kept, &mut restart, &mut |update| {
-                entries[index].update = Some(update);
-                self.tell(desired.change, &entries, &pending(&waiting, &removals));
-            });
+            let manner = Manner::default();
+            let update = self.bring(
+                app,
+                *class,
+                manner,
+                &hold,
+                kept,
+                &mut restart,
+                &mut |update| {
+                    entries[index].update = Some(update);
+                    self.tell(
+                        desired.change,
+                        &entries,
+                        &pending(&waiting, &removals, &feature_waiting),
+                        &listed,
+                    );
+                },
+            );
             waiting[index] = restart;
             hostlink::log(
                 "info",
@@ -1482,7 +1678,61 @@ impl Reconciler {
                 }),
             );
             entries[index] = entry(app, *class, kept, update);
-            self.tell(desired.change, &entries, &pending(&waiting, &removals));
+            self.tell(
+                desired.change,
+                &entries,
+                &pending(&waiting, &removals, &feature_waiting),
+                &listed,
+            );
+        }
+        for (index, (feature, plan, kept)) in wanted.iter_mut().enumerate() {
+            let app = &feature.app;
+            if !kept.remove_images.is_empty() {
+                self.remove_images(kept);
+                self.keep(&app.name, kept);
+            }
+            if !installing[index] {
+                continue;
+            }
+            // Decided again in the feature's turn, as an app's restart is.
+            feature_waiting[index] = None;
+            let mut restart = None;
+            let manner = Manner::of(feature, *plan, kept);
+            let update = self.bring(
+                app,
+                Class::FeatureOnDemand,
+                manner,
+                &hold,
+                kept,
+                &mut restart,
+                &mut |update| {
+                    listed[index].passing(update);
+                    self.tell(
+                        desired.change,
+                        &entries,
+                        &pending(&waiting, &removals, &feature_waiting),
+                        &listed,
+                    );
+                },
+            );
+            feature_waiting[index] = restart;
+            hostlink::log(
+                "info",
+                "feature-update",
+                json!({
+                    "feature": app.name,
+                    "revision": app.revision,
+                    "state": update.state,
+                    "reason": update.reason,
+                }),
+            );
+            listed[index] = feature_entry(feature, kept, update);
+            self.tell(
+                desired.change,
+                &entries,
+                &pending(&waiting, &removals, &feature_waiting),
+                &listed,
+            );
         }
         entries
     }
@@ -1491,20 +1741,31 @@ impl Reconciler {
     /// change. What was told before was worked out for a desired state the
     /// device has discarded.
     pub fn forget(&self) {
-        self.tell(0, &[], &[]);
+        self.tell(0, &[], &[], &[]);
     }
 
-    /// Tells the entries and the changes that are held to whoever reads the
-    /// reports, when they changed.
-    fn tell(&self, change: u64, entries: &[Entry], pending: &[Change]) {
+    /// Tells the apps' entries, the changes that are held and the features'
+    /// entries to whoever reads the reports, when they changed.
+    fn tell(
+        &self,
+        change: u64,
+        entries: &[Entry],
+        pending: &[Change],
+        features: &[features::Entry],
+    ) {
         self.reports.send_if_modified(|report| {
-            if report.change == change && report.apps == entries && report.pending == pending {
+            if report.change == change
+                && report.apps == entries
+                && report.pending == pending
+                && report.features == features
+            {
                 return false;
             }
             *report = Report {
                 change,
                 apps: entries.to_vec(),
                 pending: pending.to_vec(),
+                features: features.to_vec(),
             };
             true
         });
@@ -1575,13 +1836,24 @@ impl Reconciler {
 
     /// The restart of `app` as a change that is held back, when its desired
     /// revision is staged already and all that is left of it is a restart
-    /// `hold` holds. None for an app [`bring`] has anything else to do for.
-    /// It changes nothing.
+    /// `hold` holds. None for an app [`bring`] has anything else to do for,
+    /// and for a feature whose restart disturbs nothing. It changes
+    /// nothing.
     ///
     /// [`bring`]: Reconciler::bring
-    fn staged_and_held(&self, app: &App, class: Class, hold: &Hold, kept: &Kept) -> Option<Change> {
-        let wanted = Revision::of(app, class);
+    fn staged_and_held(
+        &self,
+        app: &App,
+        class: Class,
+        manner: Manner,
+        hold: &Hold,
+        kept: &Kept,
+    ) -> Option<Change> {
+        let wanted = Revision::of(app, class, manner.by_signal);
         if kept.staged.as_ref() != Some(&wanted) || kept.activating.is_some() {
+            return None;
+        }
+        if !disturbs(class, manner, kept) {
             return None;
         }
         if unfit(app, class, &wanted).is_some() || foreign(&self.unit_path(&app.name, class)) {
@@ -1613,10 +1885,18 @@ impl Reconciler {
     /// file in place is the running one at once: nothing is restarted,
     /// signalled, held or asked. An activation that began before, and did
     /// not settle, is finished with a restart in either update mode.
+    ///
+    /// A feature is brought to its revision in the `manner` of its plan:
+    /// a revision of one of which nothing runs is held by nothing, and a
+    /// revision that is put in place without a start is neither held
+    /// nor restarted nor checked, and kept as stopped. systemd reads its
+    /// unit when that changed, so that it can be told to start it.
+    #[allow(clippy::too_many_arguments)]
     fn bring(
         &self,
         app: &App,
         class: Class,
+        manner: Manner,
         hold: &Hold,
         kept: &mut Kept,
         held: &mut Option<Change>,
@@ -1631,7 +1911,7 @@ impl Reconciler {
                 json!({"app": app.name, "revision": app.revision, "reason": reason}),
             );
         };
-        let wanted = Revision::of(app, class);
+        let wanted = Revision::of(app, class, manner.by_signal);
         if let Some(reason) = unfit(app, class, &wanted) {
             refused("app-not-staged", reason);
             return failed("stage-failed");
@@ -1676,7 +1956,7 @@ impl Reconciler {
             return Update::of(UpdateState::Updated, &app.revision);
         }
         let activation = activation(app, unit_changes);
-        if activation == Activation::Restart && !interrupted {
+        if activation == Activation::Restart && !interrupted && disturbs(class, manner, kept) {
             // Asked only now that the revision is staged: what the device
             // said while its image was pulled may be true no more.
             if let Some(approvals) = hold.approvals() {
@@ -1707,9 +1987,20 @@ impl Reconciler {
             self.put_back(&app.name, class, kept, interrupted);
             return failed("activation-failed");
         }
+        if manner.stopped {
+            // Nothing of it runs, and nothing is to: systemd learns of the
+            // unit, and whoever starts the feature finds it in place.
+            if unit_changes {
+                self.config.systemctl(&call::daemon_reload());
+            }
+            kept.stopped = true;
+            self.settle(&app.name, kept);
+            return Update::of(UpdateState::Updated, &app.revision);
+        }
         self.signal(&app.name, activation, unit_changes);
 
         if self.healthy_in_time(&app.name) {
+            kept.stopped = false;
             self.settle(&app.name, kept);
             return Update::of(UpdateState::Updated, &app.revision);
         }
@@ -1752,7 +2043,9 @@ impl Reconciler {
     /// app rests then: on the revision that ran before, when there is one
     /// and it is healthy in time after a restart with its unit and config
     /// files, and else on what the OS image holds of it, which is nothing
-    /// for an independent app. The revision is kept as failed.
+    /// for an independent app and for a feature. The revision is kept as
+    /// failed. Either way the app was restarted or nothing of it is in
+    /// place: it is not one that is in place and stopped.
     fn fall_back(&self, name: &str, class: Class, kept: &mut Kept, unhealthy: &Revision) -> Update {
         let restored = kept.running.clone().is_some_and(|before| {
             let put_back = self.unit(name, class, &before).and_then(|unit| {
@@ -1800,6 +2093,7 @@ impl Reconciler {
         let update = Update::of_failed(&failed);
         kept.failed.push(failed);
         kept.activating = None;
+        kept.stopped = false;
         self.forget_revisions(name, kept);
         self.remove_images(kept);
         self.keep(name, kept);
@@ -1841,10 +2135,10 @@ impl Reconciler {
 
     /// Leaves the app `name` with nothing of the agent's: one that comes
     /// with the OS image loses its drop-in and its config files and is
-    /// restarted as the OS image holds it, and an independent one is
-    /// stopped and its unit removed. Only a unit or a drop-in the agent
-    /// wrote is touched: an independent app without one is not stopped, as
-    /// a unit of its name is somebody else's.
+    /// restarted as the OS image holds it, and an independent one, or a
+    /// feature, is stopped and its unit removed. Only a unit or a drop-in
+    /// the agent wrote is touched: an independent app without one is not
+    /// stopped, as a unit of its name is somebody else's.
     ///
     /// # Errors
     ///
@@ -1856,7 +2150,7 @@ impl Reconciler {
                 self.unbind(name);
                 self.config.systemctl(&call::restart(&service(name)));
             }
-            Class::Independent => {
+            Class::Independent | Class::FeatureOnDemand => {
                 let written = ours(&unit);
                 if written {
                     self.config.systemctl(&call::stop(&service(name)));
@@ -1895,7 +2189,8 @@ impl Reconciler {
 
     /// The apps the agent keeps something of that `desired` does not name,
     /// in the order of their names. An app the desired state names stays,
-    /// whatever its class there.
+    /// whatever its class there, and so does what is kept as a feature: the
+    /// desired state's apps never name one, and it has not left for that.
     fn left(&self, desired: &DesiredState) -> Vec<String> {
         let apps = self.config.state_dir.join(APPS);
         let mut left: Vec<String> = fs::read_dir(apps)
@@ -1905,6 +2200,7 @@ impl Reconciler {
             .filter(|entry| entry.path().is_dir())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| usable_name(name) && desired.apps.iter().all(|app| &app.name != name))
+            .filter(|name| self.kept(name).class != Some(Class::FeatureOnDemand))
             .collect();
         left.sort();
         left
@@ -1971,7 +2267,7 @@ impl Reconciler {
                     self.config.systemctl(&call::restart(&service(name)));
                 }
             }
-            Class::Independent => {
+            Class::Independent | Class::FeatureOnDemand => {
                 let _ = self.leave(name, class);
                 for image in kept.images() {
                     self.config.podman(&call::remove_image(&image));
@@ -2089,16 +2385,19 @@ impl Reconciler {
     /// revision needs.
     fn unit_path(&self, name: &str, class: Class) -> PathBuf {
         let container = self.config.units_dir.join(format!("{name}.container"));
-        match class {
-            Class::Independent => container,
-            Class::PlatformBound => container.with_extension("container.d").join(DROP_IN),
+        if class.written() {
+            container
+        } else {
+            container.with_extension("container.d").join(DROP_IN)
         }
     }
 
     /// The file that makes the unit of the app `name` what `revision`
-    /// needs: the unit of an independent app, and the drop-in of the baked
-    /// unit of an app that comes with the OS image, which exists only while
-    /// the app has config files of the agent's.
+    /// needs: the unit of an independent app or of a feature, and the
+    /// drop-in of the baked unit of an app that comes with the OS image,
+    /// which exists only while the app has config files of the agent's. The
+    /// unit of a revision that a signal starts has no `[Install]` section:
+    /// systemd starts it only when it is told to.
     ///
     /// # Errors
     ///
@@ -2118,18 +2417,22 @@ impl Reconciler {
         }
         let path = self.unit_path(name, class);
         Ok(match class {
-            Class::Independent => {
+            Class::Independent | Class::FeatureOnDemand => {
                 let image = revision.image.as_deref().unwrap_or_default();
                 if !usable_image(image) {
                     return Err(format!("{image:?}: not the reference of an image"));
                 }
+                let install = if revision.by_signal {
+                    ""
+                } else {
+                    "\n[Install]\nWantedBy=default.target\n"
+                };
                 Unit {
                     path,
                     content: Some(format!(
                         "{WRITER}\n[Unit]\nDescription={name}, as the fleet service names it\n\n\
                          [Container]\nContainerName={name}\nImage={image}\nPull=never\n{volumes}\n\
-                         [Service]\nRestart=always\nRestartSec=5\n\n\
-                         [Install]\nWantedBy=default.target\n"
+                         [Service]\nRestart=always\nRestartSec=5\n{install}"
                     )),
                 }
             }
@@ -2298,6 +2601,37 @@ fn standing(app: &App, kept: &Kept, booted_os_version: Option<&str>) -> Update {
         return Update::because(UpdateState::Blocked, reason, revision);
     }
     Update::of(UpdateState::Staging, revision)
+}
+
+/// Where a feature's update stands before anything is done for it: as an
+/// app's ([`standing`]), and `Staging` too for one whose revision is in
+/// place with the other unit than `manner` asks for, as when the desired
+/// state gave the feature a signal or took it.
+fn feature_standing(
+    feature: &Feature,
+    manner: Manner,
+    kept: &Kept,
+    booted_os_version: Option<&str>,
+) -> Update {
+    let update = standing(&feature.app, kept, booted_os_version);
+    let other_unit = kept
+        .running
+        .as_ref()
+        .is_some_and(|running| running.by_signal != manner.by_signal);
+    if update.state == UpdateState::Updated && other_unit {
+        return Update::of(UpdateState::Staging, &feature.app.revision);
+    }
+    update
+}
+
+/// Whether activating a revision with a restart disturbs something that
+/// runs, which a device in the update mode `safe` holds back: always for an
+/// app, and for a feature unless nothing of it runs, because nothing of it
+/// is in place yet or what is was not started, or its revision is put in
+/// place without a start.
+fn disturbs(class: Class, manner: Manner, kept: &Kept) -> bool {
+    let runs = kept.running.is_some() && !kept.stopped;
+    !(manner.stopped || class == Class::FeatureOnDemand && !runs)
 }
 
 /// The version of the OS image the device booted, as the host agent last
@@ -2565,7 +2899,7 @@ mod tests {
                 .into_iter()
                 .filter(|_| desired.change == 1)
                 .collect();
-            reconciler.tell(desired.change, &[], &held);
+            reconciler.tell(desired.change, &[], &held, &[]);
         };
         let dir = tempfile::tempdir().expect("a directory");
         let config = Config::new(&dir.path().join("state"), &dir.path().join("units"));

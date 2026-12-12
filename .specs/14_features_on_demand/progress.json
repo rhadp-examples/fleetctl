@@ -3,7 +3,7 @@
   "spec_id": "14",
   "spec_name": "features_on_demand",
   "schema_version": 3,
-  "updated_at": "2026-12-12T23:11:57Z",
+  "updated_at": "2026-12-12T23:28:57Z",
   "tasks": [
     {
       "id": 1,
@@ -369,7 +369,73 @@
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:features:installs_and_starts_a_feature_without_a_signal_in_either_mode_and_holds_nothing",
+              "failed": {
+                "at": "2026-12-12T23:19:28Z",
+                "tree": "ad6bb66ed3613dfa13fe16a09b6ac6f45aa945cf"
+              },
+              "passed": {
+                "at": "2026-12-12T23:28:52Z",
+                "tree": "499bc751c5628ee47a7c284a40c6545586223369"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:features:installs_a_feature_with_a_signal_that_is_prestaged_or_entitled_without_starting_it",
+              "failed": {
+                "at": "2026-12-12T23:19:28Z",
+                "tree": "ad6bb66ed3613dfa13fe16a09b6ac6f45aa945cf"
+              },
+              "passed": {
+                "at": "2026-12-12T23:28:52Z",
+                "tree": "499bc751c5628ee47a7c284a40c6545586223369"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.3",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:features:lists_each_feature_in_the_inventory_as_the_desired_state_names_it_and_none_among_the_apps",
+              "failed": {
+                "at": "2026-12-12T23:19:28Z",
+                "tree": "ad6bb66ed3613dfa13fe16a09b6ac6f45aa945cf"
+              },
+              "passed": {
+                "at": "2026-12-12T23:28:52Z",
+                "tree": "499bc751c5628ee47a7c284a40c6545586223369"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.4",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:features:stops_a_feature_whose_first_revision_is_not_healthy_in_time_and_does_not_try_it_again",
+              "failed": {
+                "at": "2026-12-12T23:19:28Z",
+                "tree": "ad6bb66ed3613dfa13fe16a09b6ac6f45aa945cf"
+              },
+              "passed": {
+                "at": "2026-12-12T23:28:52Z",
+                "tree": "499bc751c5628ee47a7c284a40c6545586223369"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,

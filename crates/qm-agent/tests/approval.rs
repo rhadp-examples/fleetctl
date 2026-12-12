@@ -140,6 +140,7 @@ impl Agent {
             &self.reading.borrow().clone(),
             os.os_update.as_ref(),
             &self.observer.list(&apps.apps),
+            &self.observer.features(&apps.features),
             &inventory::pending(&apps, &os),
         )
     }
