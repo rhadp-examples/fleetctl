@@ -131,7 +131,7 @@ link.
 ## The host agent
 
 ```sh
-host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>]
+host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>] [--device-type-file <path>]
 ```
 
 The host agent answers these requests, the resources 1 to 5 of its entity,
@@ -139,7 +139,7 @@ and nothing else. Answers carry JSON.
 
 | Resource | Operation | Answer |
 |---|---|---|
-| 1 | read status | `{"did":"<machine id>","architecture":"aarch64"}` (or `x86_64`) |
+| 1 | read status | `{"did":"<machine id>","architecture":"aarch64","device_type":"demo-a"}` (or `x86_64`; `device_type` is `null` without a device-type file) |
 | 2 | stage | status `UNIMPLEMENTED`, message `not-implemented` |
 | 3 | activate | status `UNIMPLEMENTED`, message `not-implemented` |
 | 4 | roll back | status `UNIMPLEMENTED`, message `not-implemented` |
@@ -155,6 +155,14 @@ The DID is the content of the machine-id file (`--machine-id-file`, default
 missing or holds anything else ends the host agent with exit 1 naming the
 file, before it creates the socket.
 
+The device type is the one line of the device-type file
+(`--device-type-file`, default `/usr/lib/fleet/device-type`, which the device
+image holds), read once at the start. Without the file the answer's
+`device_type` is `null`. A file that exists and does not hold one name of the
+catalog on one line (1 to 63 characters of `a-z`, `0-9`, `.`, `_` and `-`,
+starting with a letter or a digit) ends the host agent with exit 1 naming the
+file, before it creates the socket.
+
 Read signals asks the device-state service (`--device-state-socket`, else
 `$DEVICE_STATE_SOCKET`, else its default). When the service does not answer
 within 2 s, the answer is the status `UNAVAILABLE` with the message
@@ -166,13 +174,21 @@ At its end the host agent removes the socket file.
 
 ```sh
 qm-agent [--socket <path>] [--answer-limit-seconds <n>] [--ask-again-seconds <n>]
+         [--seed-dir <path>] [--state-dir <path>]
+         [--outcome-interval-seconds <n>] [--rejected-interval-seconds <n>] [--retry-cap-seconds <n>]
 ```
 
-In this version the QM agent proves the link. At start it asks the host
-agent for its status and its signals and logs both:
+The QM agent reads the host agent's status and signals, enrolls the device
+with the seed it was given, and from the approval on holds the device's one
+connection to the cloud, to the MQTT broker. It listens on nothing, and opens
+no network connection but to the seed's endpoint and to the broker.
+
+### The link to the host agent
+
+At start it asks the host agent for its status and its signals and logs both:
 
 ```json
-{"architecture":"aarch64","did":"0123456789abcdef0123456789abcdef","event":"host-status","level":"info"}
+{"architecture":"aarch64","device_type":"demo-a","did":"0123456789abcdef0123456789abcdef","event":"host-status","level":"info"}
 {"event":"signals","level":"info","signals":{"accessory":"connected","safe-to-update":"true"}}
 ```
 
@@ -186,6 +202,84 @@ The two waits are options, whole seconds of at least 1:
 `--answer-limit-seconds` (default 5) and `--ask-again-seconds` (default 10).
 The agent's own tests shorten them; a device keeps the defaults.
 
+### Enrolling
+
+The seed is the three files `endpoint` (an `https://` URL), `ca.crt` and
+`token` in `--seed-dir` (default `/etc/fleet/seed`). With a seed, a device
+type in the host agent's status and no certificate of its own, the agent
+makes an ECDSA P-256 key, stores it, and sends `POST <endpoint>/enroll/requests`
+with the token, the DID, the device type, the architecture and a certificate
+request for the key ([enrollment.md](enrollment.md)). It trusts only the
+seed's `ca.crt`, and sends nothing to a server whose certificate does not
+verify under it. Then it asks for the outcome with the signed
+`GET <endpoint>/enroll/requests/<did>` every `--outcome-interval-seconds`
+(default 10) until the request is approved.
+
+| Event | Level | When | Fields |
+|---|---|---|---|
+| `enrollment-requested` | info | the fleet service took the request | `did` |
+| `enrolled` | info | the outcome is `Approved` and what it holds is stored | `did`, `broker` |
+| `enrollment-rejected` | warn | the outcome is `Rejected`; logged once per rejection, and the agent asks again every `--rejected-interval-seconds` (default 300), so a reopened and approved request still reaches it | `reason` |
+| `enrollment-refused` | error | the request was refused, as a revoked or used token is with 401 `invalid-enrollment-token`; logged once, and nothing more is sent until the seed holds another token, by an agent that is started again either | `status`, `error_type`, `message` |
+| `fleet-service-unreachable` | warn | no connection, a certificate that does not verify, or an answer the agent retries; the waits are 1 s, 2 s, 4 s and so on up to `--retry-cap-seconds` (default 300) | `reason` (`connect`, `untrusted-certificate`, `status-<code>` or `invalid-answer`), `retry_seconds`, `error` |
+| `not-enrolled` | info | the agent cannot enroll; it looks again every 10 s and logs when the reason changes | `reason`: `no-seed`, `incomplete-seed` with the `file`, or `device-type-unknown` |
+
+A device that cannot enroll behaves as one without the fleet: it reads the
+host agent's status and signals and holds no network socket.
+
+The agent keeps what it got in `--state-dir` (default `/var/lib/qm-agent`,
+mode 0700), each file with mode 0600:
+
+| File | Content |
+|---|---|
+| `device.key` | the device's key, PKCS#8 PEM; written before the request is sent |
+| `device.csr` | the certificate request for the key, PEM, as it is sent; written before the request is sent |
+| `request.sha256` | the SHA-256 of the token the certificate request is sent with, 64 hexadecimal characters; written before the request is sent |
+| `device.crt` | the device's certificate, PEM; its common name is the DID |
+| `ca.crt` | the CA certificates of the approved outcome, PEM |
+| `broker` | the broker's address as the fleet service gave it, `tls://host:port` |
+| `token.sha256` | the SHA-256 of the token the request was sent with, 64 hexadecimal characters; written when the fleet service has taken the request |
+| `refused.sha256` | the SHA-256 of the token the fleet service refused, 64 hexadecimal characters |
+
+What the state directory holds counts for one token. Until the fleet service
+has answered the request, the agent sends the stored request again
+unchanged, after a restart as well: the fleet service takes a request for a
+token that is used up only as a repeat of the one that used it, so a request
+whose answer was lost is not refused. Started with a key, no certificate and
+the token whose request was taken, the agent asks for the outcome and sends
+no new request. When the seed holds another token, at the start or when the
+broker refuses the device, it discards the files and enrolls with a new key:
+that is how a deleted device joins again.
+
+On a device the state directory is QM's `/var/lib/qm-agent`, mounted into
+the agent's container, so it outlasts the container and an update of the OS
+image.
+
+### The connection to the broker
+
+With a certificate and a broker address, the agent connects to the broker as
+a uProtocol MQTT 5 transport (`up-transport-mqtt5`, off-vehicle mode) whose
+authority and MQTT client id are the DID, with `device.crt` and `device.key`,
+trusting the certificates of the stored `ca.crt` and no others. The
+connection is up within 30 s of the operator's approval and within 10 s of a
+start with a stored certificate. Nothing is sent over it in this version; a
+device may publish on `<did>/fleet` and subscribe to `fleet/<did>`
+([broker.md](broker.md)).
+
+| Event | Level | When | Fields |
+|---|---|---|---|
+| `connected` | info | the broker admitted the device | `did`, `broker` |
+| `broker-unreachable` | warn | the broker cannot be reached or the connection was lost; the agent tries again after 1 s, 2 s, 4 s and so on up to `--retry-cap-seconds` | `reason` (`connect`, `connection-lost`, `invalid-address` or `client`), `retry_seconds`, `error` |
+| `broker-refused` | warn | the broker answered and refused the connection: the device counts as not enrolled. The agent keeps its key and certificate, keeps trying with the same waits, sends nothing to the fleet service, and looks at its seed's token every 10 s | `broker`, `retry_seconds` |
+| `broker-unknown` | warn | the device is enrolled and its approval named no broker; logged once. The agent connects to nothing and looks at its seed's token every 10 s | `did` |
+
+Three things differ from what one might expect
+([ADR 12](adr/12-reconnect-to-the-broker-in-the-qm-agent-not-in-the-mqtt-transport.md)):
+every refusal of the broker is `broker-refused`, since the MQTT client does
+not tell the reason; a loss the transport repairs by itself within 250 ms is
+not logged; and the broker's certificate is checked under the stored CA but
+its names are not compared with the broker's address.
+
 ## Running the three programs by hand
 
 ```sh
@@ -194,9 +288,10 @@ mkdir -p /tmp/dev && printf '0123456789abcdef0123456789abcdef\n' > /tmp/dev/mach
 
 target/release/device-state serve --socket /tmp/dev/state.sock &
 target/release/host-agent --socket /tmp/dev/link.sock \
-    --device-state-socket /tmp/dev/state.sock --machine-id-file /tmp/dev/machine-id &
+    --device-state-socket /tmp/dev/state.sock --machine-id-file /tmp/dev/machine-id \
+    --device-type-file /tmp/dev/device-type &
 target/release/device-state set safe-to-update=true accessory=connected --socket /tmp/dev/state.sock
-target/release/qm-agent --socket /tmp/dev/link.sock
+target/release/qm-agent --socket /tmp/dev/link.sock --seed-dir /tmp/dev/seed --state-dir /tmp/dev/state
 ```
 
 Keep socket paths short: a Unix socket's path is limited to about 100
@@ -419,7 +514,10 @@ OpenShift checks of the same directory that need a cluster read
 `FLEETD_E2E_NAMESPACE` and are skipped without it
 ([docs/openshift.md](openshift.md)); the tests there that need neither run
 as well. `make check` sets neither variable, so it skips both. The device
-check needs rootful Podman, QEMU, the ports 8080, 8443,
+check also waits, for at most 180 s after `make vm-up` returned, until
+`fleetctl enrollment list` shows both devices' requests `Pending` with the
+device type of the build. It
+needs rootful Podman, QEMU, the ports 8080, 8443, 8883,
 2222 and 2223, an empty or missing `.vms/`, and network access for the build
 and for the devices' clocks.
 

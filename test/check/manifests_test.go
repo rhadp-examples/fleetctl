@@ -1,0 +1,428 @@
+package check_test
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/txsvc/fleetctl/internal/testutil"
+)
+
+// manifest is one object of deploy/openshift/base, with the fields the check
+// of the broker's manifests reads.
+type manifest struct {
+	Kind     string `yaml:"kind"`
+	Metadata struct {
+		Name string `yaml:"name"`
+	} `yaml:"metadata"`
+	Spec struct {
+		// A Deployment's and a Job's.
+		Replicas *int `yaml:"replicas"`
+		Selector struct {
+			MatchLabels map[string]string `yaml:"matchLabels"`
+		} `yaml:"selector"`
+		Template struct {
+			Metadata struct {
+				Labels map[string]string `yaml:"labels"`
+			} `yaml:"metadata"`
+			Spec manifestPod `yaml:"spec"`
+		} `yaml:"template"`
+
+		// A Service's. Its selector is read as raw YAML, since a
+		// Deployment's selector is another shape under the same key.
+		Ports []struct {
+			Port       int    `yaml:"port"`
+			TargetPort string `yaml:"targetPort"`
+		} `yaml:"ports"`
+
+		// A Certificate's.
+		IsCA       bool     `yaml:"isCA"`
+		CommonName string   `yaml:"commonName"`
+		SecretName string   `yaml:"secretName"`
+		DNSNames   []string `yaml:"dnsNames"`
+		Usages     []string `yaml:"usages"`
+		IssuerRef  struct {
+			Name string `yaml:"name"`
+			Kind string `yaml:"kind"`
+		} `yaml:"issuerRef"`
+
+		// An Issuer's.
+		CA *struct {
+			SecretName string `yaml:"secretName"`
+		} `yaml:"ca"`
+
+		// A Route's.
+		Host string `yaml:"host"`
+		To   struct {
+			Kind string `yaml:"kind"`
+			Name string `yaml:"name"`
+		} `yaml:"to"`
+		Port struct {
+			TargetPort string `yaml:"targetPort"`
+		} `yaml:"port"`
+		TLS struct {
+			Termination                   string `yaml:"termination"`
+			InsecureEdgeTerminationPolicy string `yaml:"insecureEdgeTerminationPolicy"`
+		} `yaml:"tls"`
+	} `yaml:"spec"`
+
+	// serviceSelector is a Service's spec.selector.
+	serviceSelector map[string]string
+}
+
+type manifestPod struct {
+	SecurityContext struct {
+		RunAsNonRoot   *bool  `yaml:"runAsNonRoot"`
+		RunAsUser      *int64 `yaml:"runAsUser"`
+		SeccompProfile struct {
+			Type string `yaml:"type"`
+		} `yaml:"seccompProfile"`
+	} `yaml:"securityContext"`
+	Containers []manifestContainer `yaml:"containers"`
+	Volumes    []struct {
+		Name   string `yaml:"name"`
+		Secret *struct {
+			SecretName string `yaml:"secretName"`
+			Items      []struct {
+				Key  string `yaml:"key"`
+				Path string `yaml:"path"`
+			} `yaml:"items"`
+		} `yaml:"secret"`
+	} `yaml:"volumes"`
+}
+
+type manifestContainer struct {
+	Name    string   `yaml:"name"`
+	Image   string   `yaml:"image"`
+	Command []string `yaml:"command"`
+	Args    []string `yaml:"args"`
+	Env     []struct {
+		Name  string `yaml:"name"`
+		Value string `yaml:"value"`
+	} `yaml:"env"`
+	Ports []struct {
+		Name          string `yaml:"name"`
+		ContainerPort int    `yaml:"containerPort"`
+	} `yaml:"ports"`
+	SecurityContext struct {
+		AllowPrivilegeEscalation *bool  `yaml:"allowPrivilegeEscalation"`
+		Privileged               *bool  `yaml:"privileged"`
+		RunAsUser                *int64 `yaml:"runAsUser"`
+		Capabilities             struct {
+			Add  []string `yaml:"add"`
+			Drop []string `yaml:"drop"`
+		} `yaml:"capabilities"`
+	} `yaml:"securityContext"`
+	VolumeMounts []struct {
+		Name      string `yaml:"name"`
+		MountPath string `yaml:"mountPath"`
+		ReadOnly  bool   `yaml:"readOnly"`
+	} `yaml:"volumeMounts"`
+}
+
+// baseManifests reads the objects of the files that the kustomization of
+// deploy/openshift/base lists as its resources.
+func baseManifests(t *testing.T) []manifest {
+	t.Helper()
+	dir := filepath.Join(testutil.RepoRoot(t), "deploy", "openshift", "base")
+	raw, err := os.ReadFile(filepath.Join(dir, "kustomization.yaml"))
+	if err != nil {
+		t.Fatalf("read the base's kustomization: %v", err)
+	}
+	var kustomization struct {
+		Resources []string `yaml:"resources"`
+	}
+	if err := yaml.Unmarshal(raw, &kustomization); err != nil {
+		t.Fatalf("the base's kustomization: %v", err)
+	}
+	var objs []manifest
+	for _, name := range kustomization.Resources {
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("the base lists %s: %v", name, err)
+		}
+		dec := yaml.NewDecoder(bytes.NewReader(raw))
+		for {
+			var node yaml.Node
+			if err := dec.Decode(&node); errors.Is(err, io.EOF) {
+				break
+			} else if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			var m manifest
+			if err := node.Decode(&m); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if m.Kind == "" {
+				continue
+			}
+			if m.Kind == "Service" {
+				var service struct {
+					Spec struct {
+						Selector map[string]string `yaml:"selector"`
+					} `yaml:"spec"`
+				}
+				if err := node.Decode(&service); err != nil {
+					t.Fatalf("%s: Service %s: %v", name, m.Metadata.Name, err)
+				}
+				m.serviceSelector = service.Spec.Selector
+			}
+			objs = append(objs, m)
+		}
+	}
+	return objs
+}
+
+// manifestOf returns the object of a kind and name, and fails the test when
+// the base does not hold it.
+func manifestOf(t *testing.T, objs []manifest, kind, name string) manifest {
+	t.Helper()
+	for _, o := range objs {
+		if o.Kind == kind && o.Metadata.Name == name {
+			return o
+		}
+	}
+	t.Fatalf("deploy/openshift/base holds no %s %s", kind, name)
+	return manifest{}
+}
+
+// onlyContainer returns the one container of a pod.
+func onlyContainer(t *testing.T, owner string, pod manifestPod) manifestContainer {
+	t.Helper()
+	if len(pod.Containers) != 1 {
+		t.Fatalf("%s has %d containers, want 1", owner, len(pod.Containers))
+	}
+	return pod.Containers[0]
+}
+
+// setting returns the value of a container's variable, with the references
+// $(NAME) to variables listed ahead of it filled in, as the kubelet does.
+func setting(c manifestContainer, name string) string {
+	var pairs []string
+	for _, e := range c.Env {
+		value := strings.NewReplacer(pairs...).Replace(e.Value)
+		if e.Name == name {
+			return value
+		}
+		pairs = append(pairs, "$("+e.Name+")", value)
+	}
+	return ""
+}
+
+// secretFile says which key of which Secret the container reads at file: the
+// volume the file is mounted from must be a Secret mounted read-only.
+func secretFile(t *testing.T, owner string, pod manifestPod, c manifestContainer, file string) (secret, key string) {
+	t.Helper()
+	for _, m := range c.VolumeMounts {
+		if path.Dir(file) != path.Clean(m.MountPath) {
+			continue
+		}
+		for _, v := range pod.Volumes {
+			if v.Name != m.Name {
+				continue
+			}
+			if v.Secret == nil {
+				t.Fatalf("%s: %s is on the volume %s, which is no Secret", owner, file, v.Name)
+			}
+			if !m.ReadOnly {
+				t.Errorf("%s mounts the Secret %s writable", owner, v.Secret.SecretName)
+			}
+			key = path.Base(file)
+			for _, item := range v.Secret.Items {
+				if item.Path == key {
+					return v.Secret.SecretName, item.Key
+				}
+			}
+			if len(v.Secret.Items) > 0 {
+				t.Fatalf("%s: the volume %s holds no file %s", owner, v.Name, key)
+			}
+			return v.Secret.SecretName, key
+		}
+	}
+	t.Fatalf("%s: %q is in no mounted volume", owner, file)
+	return "", ""
+}
+
+// subsetOf reports whether every label of sub is in labels with its value.
+func subsetOf(sub, labels map[string]string) bool {
+	for k, v := range sub {
+		if labels[k] != v {
+			return false
+		}
+	}
+	return len(sub) > 0
+}
+
+func TestTheBaseManifestsDeployTheBrokerBesideTheFleetService(t *testing.T) {
+	objs := baseManifests(t)
+	fleetd := manifestOf(t, objs, "Deployment", "fleetd")
+	fleetdPod := fleetd.Spec.Template.Spec
+	fleetdContainer := onlyContainer(t, "the Deployment fleetd", fleetdPod)
+
+	// The fleet service's issuer: the one that signs the device certificates.
+	issuer := manifestOf(t, objs, "Issuer", setting(fleetdContainer, "FLEETD_SIGNER_ISSUER"))
+	if issuer.Spec.CA == nil {
+		t.Fatalf("the fleet service's issuer %s is no CA issuer", issuer.Metadata.Name)
+	}
+
+	// The Deployment: `fleetd broker` from the fleet service's image, as
+	// restricted-v2 admits it, with its three files from Secrets.
+	broker := manifestOf(t, objs, "Deployment", "fleetd-broker")
+	pod := broker.Spec.Template.Spec
+	c := onlyContainer(t, "the Deployment fleetd-broker", pod)
+	if c.Image != fleetdContainer.Image {
+		t.Errorf("the broker runs the image %q, want the fleet service's %q", c.Image, fleetdContainer.Image)
+	}
+	if !slices.Equal(c.Args, []string{"broker"}) || len(c.Command) > 0 {
+		t.Errorf("the broker runs command %v args %v, want the image's fleetd with broker", c.Command, c.Args)
+	}
+	if broker.Spec.Replicas == nil || *broker.Spec.Replicas != 1 {
+		t.Errorf("the broker's replicas = %v, want 1: the list of devices is in one broker's memory", broker.Spec.Replicas)
+	}
+	if sc := pod.SecurityContext; sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot || sc.RunAsUser != nil || sc.SeccompProfile.Type != "RuntimeDefault" {
+		t.Errorf("the broker's pod securityContext is %+v, want runAsNonRoot, no user id and seccomp RuntimeDefault", sc)
+	}
+	if sc := c.SecurityContext; sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation ||
+		(sc.Privileged != nil && *sc.Privileged) || sc.RunAsUser != nil ||
+		!slices.Contains(sc.Capabilities.Drop, "ALL") || len(sc.Capabilities.Add) > 0 {
+		t.Errorf("the broker's container securityContext is %+v, want no privilege escalation, no user id and every capability dropped", sc)
+	}
+	const brokerPort = 8883
+	if addr := setting(c, "FLEETD_BROKER_ADDR"); addr != "" && addr != ":8883" && addr != "0.0.0.0:8883" {
+		t.Errorf("FLEETD_BROKER_ADDR = %q, want port 8883 of every interface", addr)
+	}
+	portName := ""
+	for _, p := range c.Ports {
+		if p.ContainerPort == brokerPort {
+			portName = p.Name
+		}
+	}
+	if portName == "" {
+		t.Errorf("the broker's container declares no named port %d: %+v", brokerPort, c.Ports)
+	}
+
+	certSecret, certKey := secretFile(t, "the broker", pod, c, setting(c, "FLEETD_BROKER_CERT_FILE"))
+	keySecret, keyKey := secretFile(t, "the broker", pod, c, setting(c, "FLEETD_BROKER_KEY_FILE"))
+	caSecret, caKey := secretFile(t, "the broker", pod, c, setting(c, "FLEETD_CA_CERT_FILE"))
+	if certSecret != keySecret || certKey != "tls.crt" || keyKey != "tls.key" {
+		t.Errorf("the broker reads its certificate from %s of %s and its key from %s of %s, want tls.crt and tls.key of one Secret",
+			certKey, certSecret, keyKey, keySecret)
+	}
+	if caSecret != issuer.Spec.CA.SecretName || caKey != "ca.crt" {
+		t.Errorf("the broker trusts %s of the Secret %s, want ca.crt of the CA's Secret %s", caKey, caSecret, issuer.Spec.CA.SecretName)
+	}
+	for _, v := range pod.Volumes {
+		if v.Secret == nil || v.Secret.SecretName != issuer.Spec.CA.SecretName {
+			continue
+		}
+		if len(v.Secret.Items) != 1 || v.Secret.Items[0].Key != "ca.crt" {
+			t.Errorf("the broker mounts %+v of the CA's Secret, want its ca.crt alone: never the CA's key", v.Secret.Items)
+		}
+	}
+
+	// The Service: the broker's pods, and no others, on 8883.
+	service := manifestOf(t, objs, "Service", "fleetd-broker")
+	if !subsetOf(service.serviceSelector, broker.Spec.Template.Metadata.Labels) {
+		t.Errorf("the Service selects %v, which the broker's pod (%v) does not carry", service.serviceSelector, broker.Spec.Template.Metadata.Labels)
+	}
+	if subsetOf(service.serviceSelector, fleetd.Spec.Template.Metadata.Labels) {
+		t.Errorf("the Service's selector %v takes the fleet service's pod as well", service.serviceSelector)
+	}
+	if subsetOf(manifestOf(t, objs, "Service", "fleetd").serviceSelector, broker.Spec.Template.Metadata.Labels) ||
+		subsetOf(fleetd.Spec.Selector.MatchLabels, broker.Spec.Template.Metadata.Labels) {
+		t.Errorf("the fleet service's Service or Deployment selects the broker's pod (%v)", broker.Spec.Template.Metadata.Labels)
+	}
+	if len(service.Spec.Ports) != 1 || service.Spec.Ports[0].Port != brokerPort ||
+		(service.Spec.Ports[0].TargetPort != portName && service.Spec.Ports[0].TargetPort != "8883") {
+		t.Errorf("the Service's ports are %+v, want 8883 alone, leading to the broker's port", service.Spec.Ports)
+	}
+
+	// The Route: TLS passes through the router to that Service, so that the
+	// broker sees the device's certificate.
+	route := manifestOf(t, objs, "Route", "fleetd-broker")
+	if route.Spec.To.Kind != "Service" || route.Spec.To.Name != service.Metadata.Name {
+		t.Errorf("the Route leads to %s %s, want the Service %s", route.Spec.To.Kind, route.Spec.To.Name, service.Metadata.Name)
+	}
+	if route.Spec.TLS.Termination != "passthrough" {
+		t.Errorf("the Route's TLS termination is %q, want passthrough", route.Spec.TLS.Termination)
+	}
+	if p := route.Spec.TLS.InsecureEdgeTerminationPolicy; p != "" && p != "None" {
+		t.Errorf("the Route's insecureEdgeTerminationPolicy is %q, want none", p)
+	}
+	if route.Spec.Host == "" || route.Spec.Host == manifestOf(t, objs, "Route", "fleetd").Spec.Host {
+		t.Errorf("the Route's host is %q, want one of its own: the router tells the two routes apart by it", route.Spec.Host)
+	}
+
+	// The two Certificates, under the fleet service's issuer.
+	var server, client *manifest
+	for i, o := range objs {
+		if o.Kind != "Certificate" || o.Spec.IsCA {
+			continue
+		}
+		if o.Spec.IssuerRef.Name != issuer.Metadata.Name || o.Spec.IssuerRef.Kind != "Issuer" {
+			t.Errorf("the Certificate %s is issued by %s %s, want the fleet service's Issuer %s",
+				o.Metadata.Name, o.Spec.IssuerRef.Kind, o.Spec.IssuerRef.Name, issuer.Metadata.Name)
+		}
+		switch o.Spec.SecretName {
+		case certSecret:
+			server = &objs[i]
+		default:
+			if o.Spec.CommonName == "fleet-service" {
+				client = &objs[i]
+			}
+		}
+	}
+	if server == nil {
+		t.Fatalf("no Certificate writes the Secret %s the broker reads its certificate from", certSecret)
+	}
+	if client == nil {
+		t.Fatal("no Certificate has the common name fleet-service")
+	}
+	for _, name := range []string{service.Metadata.Name, route.Spec.Host} {
+		if !slices.Contains(server.Spec.DNSNames, name) {
+			t.Errorf("the broker's certificate names %v, want %s among them", server.Spec.DNSNames, name)
+		}
+	}
+	if !slices.Contains(server.Spec.Usages, "server auth") || slices.Contains(server.Spec.Usages, "client auth") {
+		t.Errorf("the broker's certificate has the usages %v, want server auth and not client auth", server.Spec.Usages)
+	}
+	if !slices.Contains(client.Spec.Usages, "client auth") || slices.Contains(client.Spec.Usages, "server auth") {
+		t.Errorf("the fleet service's client certificate has the usages %v, want client auth and not server auth", client.Spec.Usages)
+	}
+	if client.Spec.SecretName == certSecret || client.Spec.SecretName == issuer.Spec.CA.SecretName {
+		t.Errorf("the fleet service's client certificate writes the Secret %s, want one of its own", client.Spec.SecretName)
+	}
+
+	// The fleet service: the broker through the Service under a name of the
+	// broker's certificate, its client certificate, and the route's host as
+	// the address it tells the devices.
+	if got, want := setting(fleetdContainer, "FLEETD_BROKER_URL"), "tls://"+service.Metadata.Name+":8883"; got != want {
+		t.Errorf("FLEETD_BROKER_URL = %q, want %q", got, want)
+	}
+	if got, want := setting(fleetdContainer, "FLEETD_BROKER_PUBLIC_URL"), "tls://"+route.Spec.Host+":443"; got != want {
+		t.Errorf("FLEETD_BROKER_PUBLIC_URL = %q, want %q: the route's host on the router's port", got, want)
+	}
+	for name, wantKey := range map[string]string{"FLEETD_BROKER_CLIENT_CERT_FILE": "tls.crt", "FLEETD_BROKER_CLIENT_KEY_FILE": "tls.key"} {
+		secret, key := secretFile(t, "the fleet service", fleetdPod, fleetdContainer, setting(fleetdContainer, name))
+		if secret != client.Spec.SecretName || key != wantKey {
+			t.Errorf("%s is %s of the Secret %s, want %s of the client certificate's Secret %s", name, key, secret, wantKey, client.Spec.SecretName)
+		}
+	}
+
+	// The one-time Job cannot change once it exists: the broker's settings
+	// are the Deployment's alone.
+	job := manifestOf(t, objs, "Job", "fleetd-bootstrap")
+	for _, e := range onlyContainer(t, "the Job", job.Spec.Template.Spec).Env {
+		if strings.HasPrefix(e.Name, "FLEETD_BROKER_") {
+			t.Errorf("the Job fleetd-bootstrap is given %s", e.Name)
+		}
+	}
+}

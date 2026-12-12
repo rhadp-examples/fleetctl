@@ -2,6 +2,7 @@ package fleets_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -422,6 +423,48 @@ func TestClearedOverrideIsGoneAndClearingAgainIsAnswered(t *testing.T) {
 	}
 	if again.Change <= d.Change {
 		t.Errorf("change %d, want more than the last %d", again.Change, d.Change)
+	}
+}
+
+func TestTellsThatTheDevicesChangedOnceADeviceIsAddedOrDeletedAndNotAfterARefusal(t *testing.T) {
+	svc := startWithCatalog(t)
+	store := svc.Server.Fleets()
+	ctx := context.Background()
+	// What a reader of the store finds each time it is told: it is told
+	// after the change is committed, so it finds the change.
+	var seen [][]string
+	store.OnDevicesChanged(func() {
+		devices, err := store.ListDevices(ctx, fleets.DeviceFilter{}, "", 10)
+		if err != nil {
+			t.Errorf("list the devices: %v", err)
+		}
+		dids := []string{}
+		for _, d := range devices {
+			dids = append(dids, d.DID)
+		}
+		seen = append(seen, dids)
+	})
+
+	mustAddDevice(t, svc, didOf(1), "demo-a", nil)
+	if _, err := store.AddDevice(ctx, fleets.Device{DID: didOf(1), DeviceType: "demo-a"}); !errors.Is(err, fleets.ErrDeviceExists) {
+		t.Fatalf("add the device again: %v, want ErrDeviceExists", err)
+	}
+	if err := store.DeleteDevice(ctx, didOf(1)); err != nil {
+		t.Fatalf("delete the device: %v", err)
+	}
+	if err := store.DeleteDevice(ctx, didOf(1)); !errors.Is(err, fleets.ErrUnknownDevice) {
+		t.Fatalf("delete the device again: %v, want ErrUnknownDevice", err)
+	}
+	mustAddDevice(t, svc, didOf(2), "demo-a", nil)
+	// A deletion that what goes with the device undoes is none.
+	undone := errors.New("kept")
+	store.OnDeviceDelete(func(context.Context, *sql.Tx, string) error { return undone })
+	if err := store.DeleteDevice(ctx, didOf(2)); !errors.Is(err, undone) {
+		t.Fatalf("delete a device whose deletion is undone: %v, want the error that undid it", err)
+	}
+
+	if want := [][]string{{didOf(1)}, {}, {didOf(2)}}; !reflect.DeepEqual(seen, want) {
+		t.Errorf("told of the devices %v, want after the two additions and the one deletion: %v", seen, want)
 	}
 }
 

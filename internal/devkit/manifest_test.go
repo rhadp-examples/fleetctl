@@ -367,8 +367,13 @@ func TestManifestSharesOnlyTheHostLinkDirectoryOfRunIntoQM(t *testing.T) {
 		hostPaths = append(hostPaths, strings.Split(v, ":")[0])
 	}
 	slices.Sort(hostPaths)
-	if want := []string{"/etc/fleet/seed", "/run/hostlink"}; !slices.Equal(hostPaths, want) {
+	// Besides the socket's directory and the seed, the agent has one
+	// directory of QM's own /var, where its key outlives the container.
+	if want := []string{"/etc/fleet/seed", "/run/hostlink", "/var/lib/qm-agent"}; !slices.Equal(hostPaths, want) {
 		t.Errorf("qm-agent.container mounts %q, want %q and nothing else", hostPaths, want)
+	}
+	if got := values(agent, "Service", "StateDirectory"); !slices.Equal(got, []string{"qm-agent"}) {
+		t.Errorf("qm-agent.container sets StateDirectory=%q, want qm-agent: nothing else makes /var/lib/qm-agent before the container mounts it", got)
 	}
 	for _, key := range []string{"Mount", "AddDevice", "PodmanArgs"} {
 		if got := values(agent, "Container", key); len(got) != 0 {

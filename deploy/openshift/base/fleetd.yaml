@@ -3,9 +3,10 @@
 # edge route only.
 #
 # The pod mounts the Secret fleetd-admin-token, which the one-time Job makes,
-# and the CA's certificate from the Secret fleetd-ca, which cert-manager
-# makes, so it starts only after both. It mounts the CA's certificate, never
-# its key.
+# the CA's certificate from the Secret fleetd-ca, which cert-manager makes,
+# and its client certificate for the broker from the Secret
+# fleetd-broker-client, which cert-manager makes too, so it starts only after
+# the three. It mounts the CA's certificate, never its key.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -68,6 +69,23 @@ spec:
               value: fleetd-ca
             - name: FLEETD_CA_CERT_FILE
               value: /etc/fleetd/ca/ca.crt
+            # The broker (broker.yaml), through its Service, under a name of
+            # its certificate, and the certificate the fleet service is its
+            # client fleet-service with.
+            - name: FLEETD_BROKER_URL
+              value: tls://fleetd-broker:8883
+            - name: FLEETD_BROKER_CLIENT_CERT_FILE
+              value: /etc/fleetd/broker-client/tls.crt
+            - name: FLEETD_BROKER_CLIENT_KEY_FILE
+              value: /etc/fleetd/broker-client/tls.key
+            # The broker's address as a device is told it: the host of the
+            # broker's route on the router's port. BROKER_ROUTE_HOST is no
+            # setting of the fleet service; it holds the host, which an
+            # overlay sets at the route, and the kubelet fills it in below.
+            - name: BROKER_ROUTE_HOST
+              value: fleetd-broker.apps.example.com
+            - name: FLEETD_BROKER_PUBLIC_URL
+              value: tls://$(BROKER_ROUTE_HOST):443
           ports:
             - name: http
               containerPort: 8080
@@ -106,6 +124,9 @@ spec:
             - name: admin-token
               mountPath: /etc/fleetd/admin-token
               readOnly: true
+            - name: broker-client
+              mountPath: /etc/fleetd/broker-client
+              readOnly: true
       volumes:
         - name: data
           persistentVolumeClaim:
@@ -119,6 +140,14 @@ spec:
         - name: admin-token
           secret:
             secretName: fleetd-admin-token
+        - name: broker-client
+          secret:
+            secretName: fleetd-broker-client
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
 ---
 apiVersion: v1
 kind: Service

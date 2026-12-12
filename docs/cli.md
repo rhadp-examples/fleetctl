@@ -239,7 +239,8 @@ unchanged with exit 1.
 fleetd serve [--addr host:port] [--db path] [--admin-email email]
 fleetd bootstrap [--db path] [--admin-email email]
 fleetd proxy --listen [host]:port --upstream host:port --cert file --key file
-fleetd local up [--state-dir dir] [--port port] [--tls-port port]
+fleetd broker
+fleetd local up [--state-dir dir] [--port port] [--tls-port port] [--broker-port port] [--device-address host]
 fleetd local down [--state-dir dir]
 ```
 
@@ -261,6 +262,17 @@ fleetd local down [--state-dir dir]
   `FLEETD_CA_CERT_FILE`, both read at each approval; the cert-manager signer
   asks the cert-manager `Issuer` `FLEETD_SIGNER_ISSUER` names for each
   certificate ([enrollment.md](enrollment.md#approval-and-the-signer)).
+  With `FLEETD_BROKER_URL` (`tls://host:port`) it holds a connection to the
+  MQTT broker, with the client certificate and key of
+  `FLEETD_BROKER_CLIENT_CERT_FILE` and `FLEETD_BROKER_CLIENT_KEY_FILE`,
+  trusting the CAs of `FLEETD_CA_CERT_FILE`, and publishes the list of
+  enrolled devices there ([broker.md](broker.md#the-fleet-services-side)).
+  When the URL is set and it is not `tls://host:port`, or one of the two
+  files is not set or cannot be read, `serve` exits 1 naming the setting and
+  listens on nothing. A broker that cannot be reached stops nothing: the REST
+  API, the MCP server and `/readyz` answer as without one.
+  `FLEETD_BROKER_PUBLIC_URL` is the broker's address as devices reach it,
+  which an approved device is told.
 - `bootstrap` is the first start on OpenShift, run by a one-time Job: it does
   apikit's first start on the database (`--db`, else `FLEETD_DB`) with
   `--admin-email`, else `ADMIN_EMAIL`, and stores the admin token in the
@@ -273,26 +285,48 @@ fleetd local down [--state-dir dir]
   answered 400 by the TLS listener and never passed on. When the upstream
   does not answer, the proxy answers 502 with the error envelope and
   `error_type` `unavailable`.
+- `broker` runs the MQTT 5 broker between the devices and the fleet service
+  until SIGTERM or SIGINT, which end it with exit 0. It listens on
+  `FLEETD_BROKER_ADDR` (default `:8883`) with the server certificate and key
+  of `FLEETD_BROKER_CERT_FILE` and `FLEETD_BROKER_KEY_FILE`, and admits only
+  clients with a certificate under a CA of the file `FLEETD_CA_CERT_FILE`
+  names, read anew for each connection. Without one of the three files it
+  exits 2 naming the setting; with a file that is not PEM, or an address it
+  cannot listen on, it exits 1 with one line on stderr. It logs one JSON
+  object per line on stderr ([broker.md](broker.md)).
 - `local up` runs the fleet service on this machine (`make cloud-up`, state
-  directory `.fleetd`, ports 8080 and 8443). On the first run, which
+  directory `.fleetd`, ports 8080, 8443 and 8883). On the first run, which
   `ADMIN_EMAIL` must be set for, it does the first start and moves the admin
   token to `admin-token` (mode 0600), and creates `ca.crt`/`ca.key` (ECDSA
   P-256, 10 years) and `server.crt`/`server.key` for `localhost`,
   `127.0.0.1`, `::1`, the machine's addresses and `10.0.2.2`, under which a
   device in QEMU reaches this machine; keys are mode 0600. It
-  checks both ports are free before starting anything, starts `serve` on
+  also creates `broker.crt`/`broker.key`, the broker's server certificate
+  for the same names and addresses, and `fleet-service.crt`/`fleet-service.key`,
+  the fleet service's client certificate with the common name
+  `fleet-service`. It
+  checks the three ports are free before starting anything, starts `broker`
+  on `:<broker-port>` (default 8883), `serve` on
   `127.0.0.1:<port>` with `FLEETD_CA_CERT_FILE` and `FLEETD_CA_KEY_FILE` naming
-  `ca.crt` and `ca.key`, and `proxy` on `:<tls-port>` in the background (process
-  ids in `fleetd.pid` and `proxy.pid`, each locked by its process while it
-  runs, logs in `fleetd.log` and `proxy.log`),
-  waits up to 30 s for `/readyz` through the proxy, and prints
-  `{"endpoint_url","admin_token_file","ca_file"}`. Later runs reuse the CA,
-  the admin token and the database; the server certificate is reused unless
-  it expires within 30 days or misses one of those names and addresses
+  `ca.crt` and `ca.key`, `FLEETD_BROKER_URL=tls://127.0.0.1:<broker-port>`,
+  the client certificate's two files and
+  `FLEETD_BROKER_PUBLIC_URL=tls://<device address>:<broker-port>`, and `proxy`
+  on `:<tls-port>` in the background (process
+  ids in `broker.pid`, `fleetd.pid` and `proxy.pid`, each locked by its process while it
+  runs, logs in `broker.log`, `fleetd.log` and `proxy.log`),
+  waits for a TLS connection to the broker and up to 30 s for `/readyz`
+  through the proxy, and prints
+  `{"endpoint_url","admin_token_file","ca_file","broker_url"}`, the last
+  `tls://localhost:<broker-port>`. `--device-address` (default `10.0.2.2`, a
+  host name or an IP address) is the address devices reach this machine by;
+  both server certificates name it. `FLEETD_BROKER_*` variables of the
+  caller's environment are not passed on. Later runs reuse the CA,
+  the admin token and the database; each certificate is reused unless
+  it is not under the CA, expires within 30 days or misses one of those names and addresses
   ([ADR 04](adr/04-renew-the-local-server-certificate-under-the-same-ca.md)).
   The state directory is kept at mode 0700.
   When a step fails it stops what it started and exits non-zero.
-- `local down` (`make cloud-down`) stops both processes and keeps the state
+- `local down` (`make cloud-down`) stops the three processes and keeps the state
   directory; it exits 0 when nothing runs. It signals a recorded process id
   only while its file is locked, so never a later process that reused the
   id.

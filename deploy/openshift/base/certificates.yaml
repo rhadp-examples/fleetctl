@@ -1,7 +1,8 @@
 # cert-manager makes the fleet's CA and signs under it. The CA's key stays in
-# the Secret fleetd-ca, which only cert-manager reads: the fleet service
-# mounts the CA's certificate alone and asks cert-manager, with
-# CertificateRequests to the issuer fleetd-ca, to sign device certificates.
+# the Secret fleetd-ca, which only cert-manager reads: the fleet service and
+# the broker mount the CA's certificate alone, and the fleet service asks
+# cert-manager, with CertificateRequests to the issuer fleetd-ca, to sign
+# device certificates.
 
 # Signs the CA's own certificate.
 apiVersion: cert-manager.io/v1
@@ -36,8 +37,9 @@ spec:
     name: fleetd-selfsigned
 ---
 # Signs under the CA: the route's server certificate, which cert-manager's
-# openshift-routes controller asks for (route.yaml), and the device
-# certificates the fleet service asks for (FLEETD_SIGNER_ISSUER).
+# openshift-routes controller asks for (route.yaml), the device certificates
+# the fleet service asks for (FLEETD_SIGNER_ISSUER), and the two certificates
+# of the broker's connections below.
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
@@ -47,3 +49,53 @@ metadata:
 spec:
   ca:
     secretName: fleetd-ca
+---
+# The broker's server certificate (broker.yaml), for the two names its
+# clients call it by: the Service's, as the fleet service does, and the host
+# of the broker's route, as a device does. The second name is the route's
+# host: an overlay that sets the host sets it here as well.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: fleetd-broker
+  labels:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: broker
+spec:
+  secretName: fleetd-broker-tls
+  dnsNames:
+    - fleetd-broker
+    - fleetd-broker.apps.example.com
+  usages:
+    - digital signature
+    - server auth
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    group: cert-manager.io
+    kind: Issuer
+    name: fleetd-ca
+---
+# The certificate the fleet service connects to the broker with. The broker
+# knows the fleet service by this common name.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: fleetd-broker-client
+  labels:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: server
+spec:
+  secretName: fleetd-broker-client
+  commonName: fleet-service
+  usages:
+    - digital signature
+    - client auth
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    group: cert-manager.io
+    kind: Issuer
+    name: fleetd-ca

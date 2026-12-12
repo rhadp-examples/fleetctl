@@ -530,6 +530,9 @@ func (s *Store) Approve(ctx context.Context, did string, labels map[string]strin
 	if err != nil {
 		return Request{}, err
 	}
+	// The device was added inside the transaction above; what follows the
+	// devices is told now that it is committed.
+	s.fleets.DevicesChanged()
 	return stored, nil
 }
 

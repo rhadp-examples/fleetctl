@@ -74,7 +74,8 @@ impl Link {
         })
     }
 
-    /// Asks the host agent for the device's DID and architecture.
+    /// Asks the host agent for the device's DID, architecture and device
+    /// type.
     ///
     /// # Errors
     ///

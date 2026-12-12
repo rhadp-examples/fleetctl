@@ -11,22 +11,27 @@ use serde_json::json;
 use up_rust::communication::ServiceInvocationError;
 use up_rust::{UListener, UMessage, UMessageBuilder, UPayloadFormat, UStatus, UTransport};
 
+/// What the host agent knows of its device when it starts.
+pub struct Device {
+    /// The device's id.
+    pub did: String,
+    /// The device type of the booted image, if the host holds one.
+    pub device_type: Option<String>,
+    /// The socket of the device-state service, which holds the signals.
+    pub device_state: PathBuf,
+}
+
 /// The listener for every request addressed to the host agent.
 pub struct Requests {
     transport: Arc<dyn UTransport>,
-    did: String,
-    device_state: PathBuf,
+    device: Device,
 }
 
 impl Requests {
-    /// A listener that answers over `transport` for the device `did`, and
-    /// reads the signals from the device-state service at `device_state`.
-    pub fn new(transport: Arc<dyn UTransport>, did: String, device_state: PathBuf) -> Requests {
-        Requests {
-            transport,
-            did,
-            device_state,
-        }
+    /// A listener that answers over `transport` for `device`, and reads the
+    /// signals from its device-state service.
+    pub fn new(transport: Arc<dyn UTransport>, device: Device) -> Requests {
+        Requests { transport, device }
     }
 
     /// The answer to a request for the resource `resource_id`: a JSON
@@ -47,11 +52,12 @@ impl Requests {
         };
         match operation {
             Operation::ReadStatus => Ok(json!(Status {
-                did: self.did.clone(),
+                did: self.device.did.clone(),
                 architecture: std::env::consts::ARCH.into(),
+                device_type: self.device.device_type.clone(),
             })),
             Operation::ReadSignals => {
-                let socket = self.device_state.clone();
+                let socket = self.device.device_state.clone();
                 // The client blocks for up to two seconds.
                 let asked = tokio::task::spawn_blocking(move || device_state::client::get(&socket));
                 match asked.await {
@@ -60,7 +66,7 @@ impl Requests {
                         hostlink::log(
                             "warn",
                             DEVICE_STATE_UNAVAILABLE,
-                            json!({"socket": self.device_state}),
+                            json!({"socket": self.device.device_state}),
                         );
                         Err(ServiceInvocationError::Unavailable(
                             DEVICE_STATE_UNAVAILABLE.into(),

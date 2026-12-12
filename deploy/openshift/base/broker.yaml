@@ -1,0 +1,149 @@
+# The broker: one pod running `fleetd broker` from the fleet service's image,
+# the MQTT 5 broker between the devices and the fleet service. It ends TLS
+# itself, with its server certificate under the fleet's CA, because who a
+# client is, is what its client certificate says: the fleet service reaches
+# it through the Service, a device through the passthrough route.
+#
+# The pod mounts the Secret fleetd-broker-tls, which cert-manager makes for
+# the Certificate fleetd-broker (certificates.yaml), and the CA's certificate
+# from the Secret fleetd-ca, never its key, so it starts only after both.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fleetd-broker
+  labels:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: broker
+spec:
+  # The broker keeps the list of enrolled devices in memory, as the fleet
+  # service last published it on its one connection: a second broker would
+  # have none and admit no device.
+  replicas: 1
+  # For the same reason the old pod is gone before the new one starts.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fleetd
+      app.kubernetes.io/component: broker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fleetd
+        app.kubernetes.io/component: broker
+    spec:
+      # The broker asks nothing of the cluster's API.
+      automountServiceAccountToken: false
+      # The Services would otherwise put FLEETD_BROKER_PORT and the like into
+      # the environment, where the broker's own settings are.
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: fleetd
+          image: fleetd
+          args: ["broker"]
+          env:
+            - name: FLEETD_BROKER_ADDR
+              value: ":8883"
+            - name: FLEETD_BROKER_CERT_FILE
+              value: /etc/fleetd/broker/tls.crt
+            - name: FLEETD_BROKER_KEY_FILE
+              value: /etc/fleetd/broker/tls.key
+            - name: FLEETD_CA_CERT_FILE
+              value: /etc/fleetd/ca/ca.crt
+          ports:
+            - name: mqtts
+              containerPort: 8883
+              protocol: TCP
+          # A connection that is opened and closed: the broker logs nothing
+          # for a client that never said hello.
+          readinessProbe:
+            tcpSocket:
+              port: mqtts
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket:
+              port: mqtts
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/fleetd/broker
+              readOnly: true
+            - name: ca
+              mountPath: /etc/fleetd/ca
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: fleetd-broker-tls
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: ca
+          secret:
+            secretName: fleetd-ca
+            items:
+              - key: ca.crt
+                path: ca.crt
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fleetd-broker
+  labels:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: broker
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: broker
+  ports:
+    - name: mqtts
+      port: 8883
+      targetPort: mqtts
+      protocol: TCP
+---
+# The devices' way to the broker from outside the cluster: the router passes
+# TLS through, picking the broker by the host a device asks for, so that the
+# broker itself reads the device's certificate. A device connects to this
+# host on port 443. The overlay sets the host; the broker's certificate and
+# the address the fleet service tells the devices follow it there.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: fleetd-broker
+  labels:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: broker
+spec:
+  host: fleetd-broker.apps.example.com
+  to:
+    kind: Service
+    name: fleetd-broker
+    weight: 100
+  port:
+    targetPort: mqtts
+  tls:
+    termination: passthrough
+    insecureEdgeTerminationPolicy: None

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use hostlink::{Link, Operation, Signals};
 use serde_json::json;
-use testkit::{network_sockets, run, wait_started, Device, Program, DID, SIGTERM};
+use testkit::{event, network_sockets, run, wait_started, Device, Program, DID, SIGTERM};
 use up_rust::communication::ServiceInvocationError;
 
 const HOST_AGENT: &str = env!("CARGO_BIN_EXE_host-agent");
@@ -35,12 +35,27 @@ fn signals(pairs: &[(&str, &str)]) -> Signals {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn answers_read_status_with_the_did_and_the_architecture() {
-    let host = Device::new();
-    let _agent = host.host_agent();
-    let status = link(&host).await.read_status().await.expect("a status");
-    assert_eq!(status.did, DID);
-    assert_eq!(status.architecture, architecture());
+async fn answers_read_status_with_the_did_the_architecture_and_the_device_type() {
+    // An image holds the device type it was built for; a host without the
+    // file has none to tell.
+    for device_type in [Some("demo-a"), None] {
+        let host = Device::new();
+        if let Some(name) = device_type {
+            host.set_device_type(name);
+        }
+        let _agent = host.host_agent();
+        let status = link(&host).await.read_status().await.expect("a status");
+        assert_eq!(status.did, DID);
+        assert_eq!(status.architecture, architecture());
+        assert_eq!(status.device_type.as_deref(), device_type);
+
+        // The QM agent logs what it was told, the device type included.
+        let qm = host.qm_agent();
+        let (_, logged) = event(&qm, "host-status", Duration::from_secs(5))
+            .unwrap_or_else(|| panic!("no host-status in {:?}", qm.stderr()));
+        assert_eq!(logged["did"], DID);
+        assert_eq!(logged["device_type"], json!(device_type));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -231,6 +246,43 @@ fn refuses_to_start_on_a_machine_id_file_it_cannot_use() {
             "{case}: took {:?}",
             refused.took
         );
+        assert!(
+            refused.stderr.contains(file.to_str().expect("a path")),
+            "{case}: stderr does not name the file: {}",
+            refused.stderr
+        );
+        assert_eq!(
+            refused.stderr.lines().count(),
+            1,
+            "{case}: {}",
+            refused.stderr
+        );
+        assert!(!host.socket().exists(), "{case}: a socket was created");
+    }
+}
+
+#[test]
+fn refuses_to_start_on_a_device_type_file_that_does_not_hold_one_name() {
+    let too_long = "a".repeat(64);
+    let cases = [
+        ("an empty file", ""),
+        ("a name the catalog does not take", "Demo A\n"),
+        ("two lines", "demo-a\ndemo-b\n"),
+        ("an empty line before the name", "\ndemo-a\n"),
+        ("a name that starts with a hyphen", "-demo\n"),
+        ("a name of 64 characters", too_long.as_str()),
+    ];
+    for (case, content) in cases {
+        let host = Device::new();
+        let file = host.device_type_file();
+        std::fs::write(&file, content).expect("the device type");
+        let refused = run(
+            HOST_AGENT,
+            host.host_agent_args(),
+            &[],
+            Duration::from_secs(5),
+        );
+        assert_eq!(refused.code, Some(1), "{case}: {}", refused.stderr);
         assert!(
             refused.stderr.contains(file.to_str().expect("a path")),
             "{case}: stderr does not name the file: {}",

@@ -1,6 +1,6 @@
 [package]
 name = "qm-agent"
-description = "The OTA agent in QM: in this version it reads the host agent's status and signals over the shared socket"
+description = "The OTA agent in QM: it reads the host agent's status and signals over the shared socket enrolls the device with the fleet service, and holds its connection to the MQTT broker"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,10 +8,20 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
 hostlink = { path = "../hostlink" }
+rcgen.workspace = true
+ring.workspace = true
+rustls.workspace = true
 serde_json.workspace = true
+time.workspace = true
 tokio.workspace = true
 up-rust.workspace = true
+up-transport-mqtt5.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
+# Tests of the agent's waits run on a clock they move themselves.
+tokio = { workspace = true, features = ["test-util"] }
 testkit = { path = "../testkit" }

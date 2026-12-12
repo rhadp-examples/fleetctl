@@ -74,9 +74,11 @@ type Store struct {
 	now func() time.Time
 
 	// mu guards deleteHooks, what DeleteDevice tells of every device it
-	// removes.
+	// removes, and changeHooks, what is told once a device was added or
+	// deleted.
 	mu          sync.RWMutex
 	deleteHooks []DeviceDeleteHook
+	changeHooks []func()
 
 	// held is set while HoldWorkingOut holds the working-out of desired
 	// state back.
@@ -94,6 +96,27 @@ func (s *Store) OnDeviceDelete(fn DeviceDeleteHook) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.deleteHooks = append(s.deleteHooks, fn)
+}
+
+// OnDevicesChanged adds fn to what is told once a device was added or
+// deleted and the change is committed, so that fn reads the devices as they
+// are now. fn must not block.
+func (s *Store) OnDevicesChanged(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.changeHooks = append(s.changeHooks, fn)
+}
+
+// DevicesChanged tells every function registered with OnDevicesChanged. It is
+// for a caller that added a device with AddDeviceIn in a transaction of its
+// own, after that transaction is committed.
+func (s *Store) DevicesChanged() {
+	s.mu.RLock()
+	hooks := slices.Clone(s.changeHooks)
+	s.mu.RUnlock()
+	for _, fn := range hooks {
+		fn()
+	}
 }
 
 // NewStore returns the fleets and the devices in db, creating their tables
@@ -460,13 +483,15 @@ func (s *Store) AddDevice(ctx context.Context, d Device) (Device, error) {
 	if err != nil {
 		return Device{}, err
 	}
+	s.DevicesChanged()
 	return dev, nil
 }
 
 // AddDeviceIn adds the device d as AddDevice does, inside tx, so that a
 // caller can add it in one transaction with a change of its own: an
 // approved enrollment request adds its device so. Its errors are those of
-// AddDevice; on one, the caller rolls tx back.
+// AddDevice; on one, the caller rolls tx back. Once tx is committed, the
+// caller calls DevicesChanged.
 func (s *Store) AddDeviceIn(ctx context.Context, tx *sql.Tx, d Device) (Device, error) {
 	if !validDID(d.DID) {
 		return Device{}, invalidDevice(fmt.Errorf("invalid did: %q is not 32 lowercase hexadecimal characters", d.DID))
@@ -643,12 +668,13 @@ func (s *Store) ClearOverride(ctx context.Context, did string) (Device, error) {
 // DeleteDevice removes the device did, and tells every hook registered with
 // OnDeviceDelete in the same transaction; the error of one undoes the
 // deletion and is returned. A device that does not exist is
-// ErrUnknownDevice.
+// ErrUnknownDevice. Once the deletion is committed, it tells what
+// OnDevicesChanged registered.
 func (s *Store) DeleteDevice(ctx context.Context, did string) error {
 	s.mu.RLock()
 	hooks := slices.Clone(s.deleteHooks)
 	s.mu.RUnlock()
-	return s.db.WithTx(ctx, func(tx *sql.Tx) error {
+	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `DELETE FROM devices WHERE did = ?`, did)
 		if err != nil {
 			return fmt.Errorf("deleting device %s: %w", did, err)
@@ -667,6 +693,11 @@ func (s *Store) DeleteDevice(ctx context.Context, did string) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	s.DevicesChanged()
+	return nil
 }
 
 // changeDevice reads the device did in one transaction, lets change alter its

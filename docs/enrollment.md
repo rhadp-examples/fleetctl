@@ -28,7 +28,12 @@ fleetctl enrollment approve <did> --label region=eu
    an operator reopens it (`…/reopen`), which puts it back to `Pending` with no
    new token.
 4. The device asks for the outcome with a signed `GET /enroll/requests/<did>`
-   and, once approved, receives its certificate and the CA certificates.
+   and, once approved, receives its certificate, the CA certificates and
+   the address of the MQTT broker it connects to with that certificate
+   ([broker.md](broker.md)).
+
+The device's side of this flow is the QM agent's
+([device.md](device.md#the-qm-agent)).
 
 An approved device is listed by `GET /api/v1/devices` in state `Enrolled`,
 with the request's device type and the approval's labels, and its desired
@@ -93,8 +98,12 @@ The answer is 200 with one of:
 ```json
 {"did": "…", "state": "Pending"}
 {"did": "…", "state": "Rejected", "reason": "not one of ours"}
-{"did": "…", "state": "Approved", "certificate": "-----BEGIN CERTIFICATE-----…", "ca_certificates": "-----BEGIN CERTIFICATE-----…"}
+{"did": "…", "state": "Approved", "certificate": "-----BEGIN CERTIFICATE-----…", "ca_certificates": "-----BEGIN CERTIFICATE-----…", "broker_url": "tls://broker.example:8883"}
 ```
+
+`broker_url` is the value of `FLEETD_BROKER_PUBLIC_URL`, read at each
+request, and is left out when that is not set; only an `Approved` answer
+carries it.
 
 `ca_certificates` is every certificate of the file `FLEETD_CA_CERT_FILE`
 names, read at each request; when it cannot be read the answer is 503

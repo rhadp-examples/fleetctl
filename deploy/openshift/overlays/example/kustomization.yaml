@@ -1,6 +1,6 @@
 # The overlay an operator copies and edits: the namespace, the images, the
-# admin email and the route's host. `oc apply -k` on the copy brings the
-# fleet service up.
+# admin email and the hosts of the two routes. `oc apply -k` on the copy
+# brings the fleet service and its broker up.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
@@ -10,8 +10,8 @@ namespace: fleet
 resources:
   - ../../base
 
-# The image `make images NAMESPACE=<namespace>` pushed, as fleetd. An upgrade
-# changes fleetd only. fleetd-bootstrap is the one-time Job's image: set it to
+# The image `make images NAMESPACE=<namespace>` pushed, as fleetd: the fleet
+# service and the broker run it. An upgrade changes fleetd only. fleetd-bootstrap is the one-time Job's image: set it to
 # the same image at the first apply and leave it as it is afterwards, since a
 # Job cannot change (docs/adr/07-give-the-bootstrap-job-an-image-of-its-own.md).
 images:
@@ -29,7 +29,9 @@ configMapGenerator:
     literals:
       - ADMIN_EMAIL=admin@example.com
 
-# The route's host; the server certificate is issued for it.
+# The route's host; the server certificate is issued for it. And the host of
+# the broker's route, which devices connect to on port 443: another name
+# under the cluster's apps domain.
 patches:
   - target:
       kind: Route
@@ -38,3 +40,29 @@ patches:
       - op: replace
         path: /spec/host
         value: fleetd.apps.cluster.example.com
+  - target:
+      kind: Route
+      name: fleetd-broker
+    patch: |-
+      - op: replace
+        path: /spec/host
+        value: fleetd-broker.apps.cluster.example.com
+
+# The broker's certificate and the address the fleet service tells the
+# devices follow the host of the broker's route, set above.
+replacements:
+  - source:
+      kind: Route
+      name: fleetd-broker
+      fieldPath: spec.host
+    targets:
+      - select:
+          kind: Certificate
+          name: fleetd-broker
+        fieldPaths:
+          - spec.dnsNames.1
+      - select:
+          kind: Deployment
+          name: fleetd
+        fieldPaths:
+          - spec.template.spec.containers.[name=fleetd].env.[name=BROKER_ROUTE_HOST].value

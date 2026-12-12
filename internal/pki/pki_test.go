@@ -172,3 +172,47 @@ func containsString(values []string, v string) bool {
 	}
 	return false
 }
+
+func TestClientCertVerifiesUnderItsCAForClientAuthenticationOnly(t *testing.T) {
+	now := time.Now()
+	ca := newTestCA(t, now)
+
+	cert, err := NewClientCert(ca, now, "fleet-service")
+	if err != nil {
+		t.Fatalf("NewClientCert: %v", err)
+	}
+
+	if cn := cert.Cert.Subject.CommonName; cn != "fleet-service" {
+		t.Errorf("common name = %q, want fleet-service", cn)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca.Cert)
+	verify := func(c *x509.Certificate, pool *x509.CertPool, usage x509.ExtKeyUsage, at time.Time) error {
+		_, err := c.Verify(x509.VerifyOptions{Roots: pool, CurrentTime: at, KeyUsages: []x509.ExtKeyUsage{usage}})
+		return err
+	}
+	if err := verify(cert.Cert, roots, x509.ExtKeyUsageClientAuth, now); err != nil {
+		t.Errorf("client certificate does not verify under its CA as a client: %v", err)
+	}
+	if err := verify(cert.Cert, roots, x509.ExtKeyUsageServerAuth, now); err == nil {
+		t.Errorf("client certificate verifies as a server")
+	}
+	if err := verify(cert.Cert, roots, x509.ExtKeyUsageClientAuth, now.Add(ClientCertValidity+time.Hour)); err == nil {
+		t.Errorf("client certificate verifies after %s", ClientCertValidity)
+	}
+	if err := verify(cert.Cert, roots, x509.ExtKeyUsageClientAuth, now.Add(ClientCertValidity-time.Hour)); err != nil {
+		t.Errorf("client certificate does not verify an hour before %s are over: %v", ClientCertValidity, err)
+	}
+	if !cert.Key.PublicKey.Equal(cert.Cert.PublicKey) {
+		t.Errorf("the key does not belong to the certificate")
+	}
+
+	others := x509.NewCertPool()
+	others.AddCert(newTestCA(t, now).Cert)
+	if err := verify(cert.Cert, others, x509.ExtKeyUsageClientAuth, now); err == nil {
+		t.Errorf("client certificate verifies under another CA")
+	}
+	if _, err := NewClientCert(ca, now, ""); err == nil {
+		t.Errorf("NewClientCert issued a certificate without a common name")
+	}
+}

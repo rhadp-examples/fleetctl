@@ -62,16 +62,22 @@ func newDeviceHandlers(store *Store) (*deviceHandlers, error) {
 	}, nil
 }
 
+// BrokerPublicURLEnv names the address devices reach the MQTT broker at,
+// such as tls://broker.example:8883, which an approved device is told.
+const BrokerPublicURLEnv = "FLEETD_BROKER_PUBLIC_URL"
+
 // outcomeAnswer is the answer to a request for the outcome: the DID, the
-// request's state, the reason when it is Rejected, and the device's
-// certificate and the CA certificates the fleet service trusts when it is
-// Approved, each as PEM.
+// request's state, the reason when it is Rejected, and when it is Approved
+// the device's certificate and the CA certificates the fleet service
+// trusts, each as PEM, and the broker's address when
+// FLEETD_BROKER_PUBLIC_URL names one.
 type outcomeAnswer struct {
 	DID            string  `json:"did"`
 	State          string  `json:"state"`
 	Reason         *string `json:"reason,omitempty"`
 	Certificate    string  `json:"certificate,omitempty"`
 	CACertificates string  `json:"ca_certificates,omitempty"`
+	BrokerURL      string  `json:"broker_url,omitempty"`
 }
 
 // outcome serves GET /enroll/requests/:did for a device, which has no
@@ -81,8 +87,9 @@ type outcomeAnswer struct {
 // line feed and the timestamp, by the key of the DID's stored signing
 // request. It answers 200 with the request's state, its reason when it is
 // Rejected, and its certificate with the CA certificates of the file
-// FLEETD_CA_CERT_FILE names when it is Approved; 503 unavailable when that
-// file cannot be read. Every refusal, an unknown DID included, is the same
+// FLEETD_CA_CERT_FILE names and the value of FLEETD_BROKER_PUBLIC_URL, read
+// for each answer, when it is Approved; 503 unavailable when that file
+// cannot be read. Every refusal, an unknown DID included, is the same
 // 401 unauthenticated.
 func (h *deviceHandlers) outcome(c echo.Context) error {
 	did := c.Param("did")
@@ -149,6 +156,7 @@ func (h *deviceHandlers) outcome(c echo.Context) error {
 		}
 		answer.Certificate = req.Certificate
 		answer.CACertificates = bundle
+		answer.BrokerURL = os.Getenv(BrokerPublicURLEnv)
 	}
 	return c.JSON(http.StatusOK, answer)
 }

@@ -1,5 +1,5 @@
-// Package e2e_test checks the fleet service's OpenShift manifests in
-// deploy/openshift: rendered offline with oc or kubectl wherever one of them
+// Package e2e_test checks the OpenShift manifests of the fleet service and
+// its broker in deploy/openshift: rendered offline with oc or kubectl wherever one of them
 // is on PATH, and applied to a namespace of a cluster with cert-manager where
 // FLEETD_E2E_NAMESPACE names one (`make e2e-openshift`).
 package e2e_test
@@ -31,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
@@ -50,6 +51,9 @@ const (
 	// routeHostEnv is the route's host; fleetd-<namespace> under the
 	// cluster's apps domain unless set.
 	routeHostEnv = "FLEETD_E2E_ROUTE_HOST"
+	// brokerRouteHostEnv is the host of the broker's route;
+	// fleetd-broker-<namespace> under the cluster's apps domain unless set.
+	brokerRouteHostEnv = "FLEETD_E2E_BROKER_ROUTE_HOST"
 	// adminEmailEnv is the admin email of the first start.
 	adminEmailEnv = "FLEETD_E2E_ADMIN_EMAIL"
 	// fleetctlEnv names a fleetctl binary built with the Makefile's
@@ -82,7 +86,20 @@ const (
 
 // Names of deploy/openshift/base the cluster checks look objects up by.
 const (
-	deploymentName     = "fleetd"
+	deploymentName = "fleetd"
+	routeName      = "fleetd"
+	// The broker's Deployment, Service, Route and server Certificate have
+	// one name.
+	brokerName = "fleetd-broker"
+	// brokerClientCertificate is the Certificate of the fleet service as the
+	// broker's client.
+	brokerClientCertificate = "fleetd-broker-client"
+	// brokerServerSecret and brokerClientSecret are where cert-manager keeps
+	// the broker's server certificate and the fleet service's client
+	// certificate.
+	brokerServerSecret = "fleetd-broker-tls"
+	brokerClientSecret = "fleetd-broker-client"
+	brokerPodSelector  = "app.kubernetes.io/name=fleetd,app.kubernetes.io/component=broker"
 	jobName            = "fleetd-bootstrap"
 	serviceAccountName = "fleetd"
 	adminTokenSecret   = "fleetd-admin-token"
@@ -105,11 +122,12 @@ const (
 
 // renderValues are the values the offline checks fill the e2e overlay with.
 var renderValues = map[string]string{
-	namespaceEnv:      "fleetd-render",
-	imageEnv:          "quay.io/render/fleetd:render",
-	bootstrapImageEnv: "quay.io/render/fleetd:render",
-	routeHostEnv:      "fleetd.apps.render.example.com",
-	adminEmailEnv:     "render@example.com",
+	namespaceEnv:       "fleetd-render",
+	imageEnv:           "quay.io/render/fleetd:render",
+	bootstrapImageEnv:  "quay.io/render/fleetd:render",
+	routeHostEnv:       "fleetd.apps.render.example.com",
+	brokerRouteHostEnv: "fleetd-broker.apps.render.example.com",
+	adminEmailEnv:      "render@example.com",
 }
 
 // ---------------------------------------------------------------------------
@@ -119,8 +137,8 @@ var renderValues = map[string]string{
 func TestEveryPodRunsUnderTheRestrictedSecurityContext(t *testing.T) {
 	forEachOverlay(t, func(t *testing.T, objs []object) {
 		templates := podTemplates(t, objs)
-		if len(templates) != 2 {
-			t.Fatalf("the manifests hold %d pod templates, want 2 (the Deployment's and the Job's)", len(templates))
+		if len(templates) != 3 {
+			t.Fatalf("the manifests hold %d pod templates, want 3 (the fleet service's, the broker's and the Job's)", len(templates))
 		}
 		for owner, pod := range templates {
 			sc := pod.Spec.SecurityContext
@@ -193,7 +211,7 @@ func TestTheFleetServiceIsPublishedOnlyThroughItsServiceAndAnEdgeRoute(t *testin
 
 		// The route asks for its certificate, and the manifests hold none:
 		// the first apply depends on no Secret cert-manager has yet to make.
-		routeObj := one(t, objs, "Route")
+		routeObj := named(t, objs, "Route", routeName)
 		route := spec[routeSpec](t, routeObj)
 		if route.Host == "" {
 			t.Error("the route names no host for its certificate")
@@ -209,8 +227,83 @@ func TestTheFleetServiceIsPublishedOnlyThroughItsServiceAndAnEdgeRoute(t *testin
 			t.Errorf("the route's certificate is not asked of the CA issuer: %s is %q", issuerNameAnnotation, name)
 		}
 		for _, o := range ofKind(objs, "Certificate") {
-			if !spec[certificateSpec](t, o).IsCA {
-				t.Errorf("the manifests hold the Certificate %s besides the CA's: the route's is the controller's to make", o.Metadata.Name)
+			if c := spec[certificateSpec](t, o); slices.Contains(c.DNSNames, route.Host) || c.SecretName == serverSecret {
+				t.Errorf("the manifests hold the Certificate %s for the route's host: the route's is the controller's to make", o.Metadata.Name)
+			}
+		}
+	})
+}
+
+func TestTheBrokerIsPublishedThroughAPassthroughRouteUnderACertificateForItsHost(t *testing.T) {
+	forEachOverlay(t, func(t *testing.T, objs []object) {
+		d := named(t, objs, "Deployment", brokerName)
+		pod := spec[deploymentSpec](t, d).Template
+		c := fleetdContainer(t, pod.Spec)
+		if !slices.Equal(c.Args, []string{"broker"}) || len(c.Command) > 0 {
+			t.Errorf("the broker runs command %v args %v, want the image's fleetd with broker", c.Command, c.Args)
+		}
+		fleetd := fleetdContainer(t, spec[deploymentSpec](t, named(t, objs, "Deployment", deploymentName)).Template.Spec)
+		if c.Image != fleetd.Image {
+			t.Errorf("the broker runs the image %q, the fleet service %q: want the same", c.Image, fleetd.Image)
+		}
+		if !hasPort(c, 8883) {
+			t.Errorf("the broker's container declares no port 8883: %+v", c.Ports)
+		}
+		if sa := pod.Spec.ServiceAccountName; sa != "" && sa != "default" {
+			t.Errorf("the broker runs as the service account %q: it asks nothing of the cluster's API", sa)
+		}
+		if got := rulesOf(t, objs, "default", ""); len(got) != 0 {
+			t.Errorf("the default service account, the broker's, may %v, want nothing", got)
+		}
+		assertMountsNoCAKey(t, pod.Spec, caSecretName(t, objs))
+
+		service := named(t, objs, "Service", brokerName)
+		if sel := spec[serviceSpec](t, service).Selector; len(sel) == 0 || !subset(sel, pod.Metadata.Labels) {
+			t.Errorf("the Service %s selects %v, which the broker's pod (%v) does not carry", brokerName, sel, pod.Metadata.Labels)
+		}
+		route := spec[routeSpec](t, named(t, objs, "Route", brokerName))
+		if route.To.Kind != "Service" || route.To.Name != brokerName {
+			t.Errorf("the broker's Route leads to %s %s, want Service %s", route.To.Kind, route.To.Name, brokerName)
+		}
+		if route.TLS == nil || route.TLS.Termination != "passthrough" {
+			t.Fatalf("the broker's Route's TLS is %+v, want passthrough: the broker reads the device's certificate", route.TLS)
+		}
+		if route.TLS.Certificate != "" || route.TLS.Key != "" || route.TLS.ExternalCertificate != nil {
+			t.Error("the broker's Route holds a certificate: the router ends no TLS on it")
+		}
+
+		// The broker's certificate is for the names its two kinds of client
+		// call it by, and the fleet service's is a client's; both are under
+		// the issuer that signs the device certificates.
+		issuer := env(fleetd, "FLEETD_SIGNER_ISSUER")
+		server := spec[certificateSpec](t, named(t, objs, "Certificate", brokerName))
+		client := spec[certificateSpec](t, named(t, objs, "Certificate", brokerClientCertificate))
+		for name, cert := range map[string]certificateSpec{brokerName: server, brokerClientCertificate: client} {
+			if cert.IsCA || cert.IssuerRef.Kind != "Issuer" || cert.IssuerRef.Name != issuer {
+				t.Errorf("the Certificate %s: isCA %v, issuerRef %+v; want a leaf under the Issuer %s", name, cert.IsCA, cert.IssuerRef, issuer)
+			}
+		}
+		if server.SecretName != brokerServerSecret || client.SecretName != brokerClientSecret {
+			t.Errorf("the Certificates write the Secrets %q and %q, want %s and %s", server.SecretName, client.SecretName, brokerServerSecret, brokerClientSecret)
+		}
+		if want := []string{brokerName, route.Host}; !slices.Equal(server.DNSNames, want) {
+			t.Errorf("the broker's certificate names %v, want %v: the Service and the route's host", server.DNSNames, want)
+		}
+		if client.CommonName != "fleet-service" {
+			t.Errorf("the client certificate has the common name %q, want fleet-service", client.CommonName)
+		}
+
+		// The fleet service is told both addresses.
+		if got, want := env(fleetd, "FLEETD_BROKER_URL"), "tls://"+brokerName+":8883"; got != want {
+			t.Errorf("FLEETD_BROKER_URL = %q, want %q", got, want)
+		}
+		if got, want := expandedEnv(fleetd, "FLEETD_BROKER_PUBLIC_URL"), "tls://"+route.Host+":443"; got != want {
+			t.Errorf("FLEETD_BROKER_PUBLIC_URL = %q, want %q", got, want)
+		}
+		job := fleetdContainer(t, spec[jobSpec](t, one(t, objs, "Job")).Template.Spec)
+		for _, e := range job.Env {
+			if strings.HasPrefix(e.Name, "FLEETD_BROKER_") {
+				t.Errorf("the Job is given %s: its pod template cannot change once it exists", e.Name)
 			}
 		}
 	})
@@ -221,7 +314,7 @@ func TestTheFleetServiceMayOnlyCreateGetAndDeleteCertificateRequests(t *testing.
 		if bindings := ofKind(objs, "ClusterRoleBinding"); len(bindings) > 0 {
 			t.Errorf("the manifests bind cluster-wide roles: %v", names(bindings))
 		}
-		deployment := spec[deploymentSpec](t, one(t, objs, "Deployment"))
+		deployment := spec[deploymentSpec](t, named(t, objs, "Deployment", deploymentName))
 		job := spec[jobSpec](t, one(t, objs, "Job"))
 
 		fleetdSA := deployment.Template.Spec.ServiceAccountName
@@ -261,7 +354,7 @@ func TestTheFleetServiceMayOnlyCreateGetAndDeleteCertificateRequests(t *testing.
 
 func TestTheFleetServiceStartsOnlyWithTheAdminTokenAndTheCACertificate(t *testing.T) {
 	forEachOverlay(t, func(t *testing.T, objs []object) {
-		pod := spec[deploymentSpec](t, one(t, objs, "Deployment")).Template.Spec
+		pod := spec[deploymentSpec](t, named(t, objs, "Deployment", deploymentName)).Template.Spec
 		c := fleetdContainer(t, pod)
 		ca := caSecretName(t, objs)
 
@@ -313,7 +406,7 @@ func TestTheFleetServiceStartsOnlyWithTheAdminTokenAndTheCACertificate(t *testin
 
 func TestTheFleetServiceRunsAsOnePodOnItsVolumeReadyOnReadyz(t *testing.T) {
 	forEachOverlay(t, func(t *testing.T, objs []object) {
-		d := spec[deploymentSpec](t, one(t, objs, "Deployment"))
+		d := spec[deploymentSpec](t, named(t, objs, "Deployment", deploymentName))
 		if d.Replicas == nil || *d.Replicas != 1 {
 			t.Errorf("replicas = %v, want 1", d.Replicas)
 		}
@@ -356,7 +449,7 @@ func TestTheFleetServiceRunsAsOnePodOnItsVolumeReadyOnReadyz(t *testing.T) {
 
 func TestTheBootstrapJobRunsOnceOnTheFleetServicesNodeAndVolume(t *testing.T) {
 	forEachOverlay(t, func(t *testing.T, objs []object) {
-		d := spec[deploymentSpec](t, one(t, objs, "Deployment"))
+		d := spec[deploymentSpec](t, named(t, objs, "Deployment", deploymentName))
 		job := spec[jobSpec](t, one(t, objs, "Job"))
 		pod := job.Template.Spec
 		c := fleetdContainer(t, pod)
@@ -459,11 +552,13 @@ func TestAnotherImageChangesTheDeploymentAndLeavesTheBootstrapJobAsItWas(t *test
 		}
 		changed := !bytes.Equal(o.raw, o2.raw)
 		if (o.Kind == "Deployment") != changed {
-			t.Errorf("%s/%s changed = %v with another image; want only the Deployment changed", o.Kind, o.Metadata.Name, changed)
+			t.Errorf("%s/%s changed = %v with another image; want only the two Deployments changed", o.Kind, o.Metadata.Name, changed)
 		}
 	}
-	if got := fleetdContainer(t, spec[deploymentSpec](t, one(t, after, "Deployment")).Template.Spec).Image; got != upgraded[imageEnv] {
-		t.Errorf("the Deployment runs %q, want %q", got, upgraded[imageEnv])
+	for _, name := range []string{deploymentName, brokerName} {
+		if got := fleetdContainer(t, spec[deploymentSpec](t, named(t, after, "Deployment", name)).Template.Spec).Image; got != upgraded[imageEnv] {
+			t.Errorf("the Deployment %s runs %q, want %q", name, got, upgraded[imageEnv])
+		}
 	}
 	if got := fleetdContainer(t, spec[jobSpec](t, one(t, after, "Job")).Template.Spec).Image; got != renderValues[bootstrapImageEnv] {
 		t.Errorf("the Job runs %q, want %q", got, renderValues[bootstrapImageEnv])
@@ -494,8 +589,9 @@ func TestOverlaysSetTheNamespaceImageAdminEmailAndRouteHost(t *testing.T) {
 }
 
 // assertOverlayValues checks that the overlay's values reached the objects:
-// the namespace of every object, the images, the admin email of the Job and
-// the route's host. A value want leaves out is only checked to be set.
+// the namespace of every object, the images, the admin email of the Job, the
+// route's host, and the host of the broker's route everywhere it is told. A
+// value want leaves out is only checked to be set.
 func assertOverlayValues(t *testing.T, objs []object, want map[string]string) {
 	t.Helper()
 	for _, o := range objs {
@@ -512,14 +608,16 @@ func assertOverlayValues(t *testing.T, objs []object, want map[string]string) {
 			t.Errorf("%s is not set", what)
 		}
 	}
-	deployment := fleetdContainer(t, spec[deploymentSpec](t, one(t, objs, "Deployment")).Template.Spec)
+	deployment := fleetdContainer(t, spec[deploymentSpec](t, named(t, objs, "Deployment", deploymentName)).Template.Spec)
+	broker := fleetdContainer(t, spec[deploymentSpec](t, named(t, objs, "Deployment", brokerName)).Template.Spec)
 	job := fleetdContainer(t, spec[jobSpec](t, one(t, objs, "Job")).Template.Spec)
-	for what, image := range map[string]string{"the Deployment's image": deployment.Image, "the Job's image": job.Image} {
+	for what, image := range map[string]string{"the Deployment's image": deployment.Image, "the broker's image": broker.Image, "the Job's image": job.Image} {
 		if !strings.Contains(image, "/") {
 			t.Errorf("%s is %q: the overlay names no image in a registry", what, image)
 		}
 	}
 	check("the Deployment's image", deployment.Image, imageEnv)
+	check("the broker's image", broker.Image, imageEnv)
 	check("the Job's image", job.Image, bootstrapImageEnv)
 
 	ref := envFrom(job, "ADMIN_EMAIL")
@@ -532,8 +630,23 @@ func assertOverlayValues(t *testing.T, objs []object, want map[string]string) {
 	}
 	check("ADMIN_EMAIL", cm.Data[ref.ConfigMapKeyRef.Key], adminEmailEnv)
 
-	route := spec[routeSpec](t, one(t, objs, "Route"))
+	route := spec[routeSpec](t, named(t, objs, "Route", routeName))
 	check("the route's host", route.Host, routeHostEnv)
+
+	// The overlay names the host of the broker's route once, at the route;
+	// the broker's certificate and the address the fleet service tells the
+	// devices follow it.
+	brokerRoute := spec[routeSpec](t, named(t, objs, "Route", brokerName))
+	check("the host of the broker's route", brokerRoute.Host, brokerRouteHostEnv)
+	if brokerRoute.Host == route.Host {
+		t.Errorf("the two routes share the host %q", route.Host)
+	}
+	if names := spec[certificateSpec](t, named(t, objs, "Certificate", brokerName)).DNSNames; !slices.Equal(names, []string{brokerName, brokerRoute.Host}) {
+		t.Errorf("the broker's certificate names %v, want the Service %s and the route's host %s", names, brokerName, brokerRoute.Host)
+	}
+	if got, want := expandedEnv(deployment, "FLEETD_BROKER_PUBLIC_URL"), "tls://"+brokerRoute.Host+":443"; got != want {
+		t.Errorf("FLEETD_BROKER_PUBLIC_URL = %q, want %q", got, want)
+	}
 }
 
 func TestMakeE2EOpenShiftRefusesWithoutANamespace(t *testing.T) {
@@ -635,7 +748,7 @@ func TestAnOperatorDeploysTheFleetServiceAndEnrollsADeviceUnderCertManagersCA(t 
 	// The operator approves; the fleet service has cert-manager sign the
 	// device's certificate and answers it to the device.
 	d.mustFleetctl(t, d.AdminToken, "enrollment", "approve", did)
-	state, certificate := d.enrollmentOutcome(t, key, did)
+	state, certificate, _ := d.enrollmentOutcome(t, key, did)
 	if state != "Approved" {
 		t.Fatalf("the device's outcome is %q, want Approved", state)
 	}
@@ -672,6 +785,56 @@ func TestAnOperatorDeploysTheFleetServiceAndEnrollsADeviceUnderCertManagersCA(t 
 	}
 }
 
+func TestTheBrokerAdmitsTheFleetServiceThroughItsServiceAndADeviceThroughItsRoute(t *testing.T) {
+	d := onCluster(t)
+	host := d.Values[brokerRouteHostEnv]
+
+	if pods := d.pods(t, brokerPodSelector); len(pods) != 1 || !conditionTrue(t, pods[0], "Ready") {
+		t.Fatalf("the broker runs the pods %v, want one that is ready", names(pods))
+	}
+	// The fleet service reaches the broker through the Service, with the
+	// client certificate cert-manager issued it.
+	d.waitLogged(t, deploymentName, "broker-connected", readyWithin)
+	d.waitLogged(t, brokerName, `"common_name":"fleet-service"`, readyWithin)
+
+	// A device is told the route's host on the router's port, and the
+	// certificate it is answered is its way in.
+	did, key := d.approveNewDevice(t)
+	state, certificate, brokerURL := d.enrollmentOutcome(t, key, did)
+	if state != "Approved" {
+		t.Fatalf("the device's outcome is %q, want Approved", state)
+	}
+	if want := "tls://" + host + ":443"; brokerURL != want {
+		t.Errorf("the device's outcome names the broker %q, want %q", brokerURL, want)
+	}
+	block, _ := pem.Decode([]byte(certificate))
+	if block == nil {
+		t.Fatalf("the device's outcome holds no certificate: %q", certificate)
+	}
+	device := &tls.Certificate{Certificate: [][]byte{block.Bytes}, PrivateKey: key}
+
+	// The router passes the device's TLS through to the broker by the name
+	// the device asks for: the broker answers with its own certificate,
+	// which names the route's host, and reads the device's.
+	var code byte
+	var err error
+	for deadline := time.Now().Add(readyWithin); ; time.Sleep(2 * time.Second) {
+		code, err = d.connectToBroker(t, host, device)
+		if (err == nil && code == 0) || time.Now().After(deadline) {
+			break
+		}
+	}
+	if err != nil || code != 0 {
+		t.Fatalf("the device's connection to %s:443: CONNACK reason 0x%02X, error %v; want success", host, code, err)
+	}
+	d.waitLogged(t, brokerName, `"did":"`+did+`"`, time.Minute)
+
+	// Without a certificate nobody gets in through the route.
+	if code, err := d.connectToBroker(t, host, nil); err == nil && code == 0 {
+		t.Errorf("the broker admitted a client without a certificate through the route")
+	}
+}
+
 func TestEveryPodIsAdmittedUnderRestrictedV2(t *testing.T) {
 	d := onCluster(t)
 	pods := d.pods(t, fleetdPodSelector)
@@ -682,8 +845,8 @@ func TestEveryPodIsAdmittedUnderRestrictedV2(t *testing.T) {
 			t.Errorf("pod %s runs under scc %q, want restricted-v2", p.Metadata.Name, scc)
 		}
 	}
-	if !components["server"] || !components["bootstrap"] {
-		t.Errorf("found pods of %v, want the fleet service's and the Job's", components)
+	if !components["server"] || !components["broker"] || !components["bootstrap"] {
+		t.Errorf("found pods of %v, want the fleet service's, the broker's and the Job's", components)
 	}
 }
 
@@ -886,9 +1049,11 @@ func TestApplyingAgainKeepsTheStateAndRunsTheJobOnce(t *testing.T) {
 		start := time.Now()
 		out := d.apply(t, values)
 		for _, line := range applyLines(out) {
+			// The broker runs the fleet service's image, so both change.
 			changed := !strings.HasSuffix(line, " unchanged")
-			if strings.HasPrefix(line, "deployment.apps/"+deploymentName+" ") != changed {
-				t.Errorf("oc apply reports %q; want only the Deployment configured", line)
+			isDeployment := strings.HasPrefix(line, "deployment.apps/"+deploymentName+" ") || strings.HasPrefix(line, "deployment.apps/"+brokerName+" ")
+			if isDeployment != changed {
+				t.Errorf("oc apply reports %q; want only the two Deployments configured", line)
 			}
 		}
 		d.Values = values
@@ -949,11 +1114,12 @@ func TestWithoutCertManagerTheApplyFailsAndTheFleetServiceDoesNotStart(t *testin
 		ns = strings.TrimSpace(out)
 	}
 	values := map[string]string{
-		namespaceEnv:      ns,
-		imageEnv:          envOr(imageEnv, "quay.io/fleetd-e2e/fleetd:none"),
-		bootstrapImageEnv: envOr(bootstrapImageEnv, envOr(imageEnv, "quay.io/fleetd-e2e/fleetd:none")),
-		routeHostEnv:      envOr(routeHostEnv, "fleetd.example.invalid"),
-		adminEmailEnv:     envOr(adminEmailEnv, defaultAdminEmail),
+		namespaceEnv:       ns,
+		imageEnv:           envOr(imageEnv, "quay.io/fleetd-e2e/fleetd:none"),
+		bootstrapImageEnv:  envOr(bootstrapImageEnv, envOr(imageEnv, "quay.io/fleetd-e2e/fleetd:none")),
+		routeHostEnv:       envOr(routeHostEnv, "fleetd.example.invalid"),
+		brokerRouteHostEnv: envOr(brokerRouteHostEnv, "fleetd-broker.example.invalid"),
+		adminEmailEnv:      envOr(adminEmailEnv, defaultAdminEmail),
 	}
 	overlay := writeE2EOverlay(t, t.TempDir(), values)
 	t.Cleanup(func() {
@@ -989,10 +1155,12 @@ func TestWithoutCertManagerTheApplyFailsAndTheFleetServiceDoesNotStart(t *testin
 
 // assertPublishedOnlyThroughAnEdgeRoute checks that the fleet service's port
 // is reached only through a ClusterIP Service and one edge Route without an
-// insecure policy that reads its certificate from no Secret.
+// insecure policy that reads its certificate from no Secret, and that no
+// other Service or Route publishes anything without TLS: the one other Route,
+// the broker's, passes TLS through to the broker.
 func assertPublishedOnlyThroughAnEdgeRoute(t *testing.T, objs []object) {
 	t.Helper()
-	d := one(t, objs, "Deployment")
+	d := named(t, objs, "Deployment", deploymentName)
 	podLabels := spec[deploymentSpec](t, d).Template.Metadata.Labels
 
 	var toFleetd []string
@@ -1017,14 +1185,26 @@ func assertPublishedOnlyThroughAnEdgeRoute(t *testing.T, objs []object) {
 		t.Fatalf("Services %v lead to the fleet service, want exactly one", toFleetd)
 	}
 
-	routes := ofKind(objs, "Route")
+	var routes []routeSpec
+	for _, o := range ofKind(objs, "Route") {
+		r := spec[routeSpec](t, o)
+		if r.To.Kind == "Service" && r.To.Name == toFleetd[0] {
+			routes = append(routes, r)
+			continue
+		}
+		if o.Metadata.Name != brokerName || r.To.Name != brokerName {
+			t.Errorf("the namespace holds the Route %s to %s %s, want only the fleet service's and the broker's", o.Metadata.Name, r.To.Kind, r.To.Name)
+		}
+		if r.TLS == nil || r.TLS.Termination != "passthrough" {
+			t.Errorf("the Route %s's TLS is %+v, want passthrough", o.Metadata.Name, r.TLS)
+		} else if p := r.TLS.InsecureEdgeTerminationPolicy; p != "" && p != "None" {
+			t.Errorf("the Route %s's insecureEdgeTerminationPolicy is %q, want none", o.Metadata.Name, p)
+		}
+	}
 	if len(routes) != 1 {
-		t.Fatalf("the namespace holds %d Routes, want 1", len(routes))
+		t.Fatalf("%d Routes lead to the fleet service, want 1", len(routes))
 	}
-	r := spec[routeSpec](t, routes[0])
-	if r.To.Kind != "Service" || r.To.Name != toFleetd[0] {
-		t.Errorf("the Route leads to %s %s, want Service %s", r.To.Kind, r.To.Name, toFleetd[0])
-	}
+	r := routes[0]
 	if r.TLS == nil || r.TLS.Termination != "edge" {
 		t.Fatalf("the Route's TLS is %+v, want edge termination", r.TLS)
 	}
@@ -1037,7 +1217,9 @@ func assertPublishedOnlyThroughAnEdgeRoute(t *testing.T, objs []object) {
 }
 
 // assertMountsNoCAKey checks that the pod mounts only the certificate of the
-// CA's Secret ca, never its key, and reads no key from a Secret.
+// CA's Secret ca, never its key, and reads no key from a Secret into its
+// environment. The key of another Secret may be mounted: the broker's and the
+// fleet service's own, of their certificates under the CA.
 func assertMountsNoCAKey(t *testing.T, pod podSpec, ca string) {
 	t.Helper()
 	for _, v := range pod.Volumes {
@@ -1057,8 +1239,8 @@ func assertMountsNoCAKey(t *testing.T, pod podSpec, ca string) {
 				t.Errorf("volume %s mounts every key of the CA's Secret %s, its key included", v.Name, ca)
 			}
 			for _, item := range s.Items {
-				if item.Key == "tls.key" {
-					t.Errorf("volume %s mounts tls.key of the Secret %s", v.Name, s.Name)
+				if item.Key == "tls.key" && s.Name == ca {
+					t.Errorf("volume %s mounts tls.key of the CA's Secret %s", v.Name, s.Name)
 				}
 			}
 		}
@@ -1278,27 +1460,34 @@ func (d *deployment) deploy(t *testing.T) {
 
 // clusterValues are the e2e overlay's values from the environment, with their
 // defaults; the route's host is fleetd-<namespace> under the cluster's apps
-// domain unless FLEETD_E2E_ROUTE_HOST is set.
+// domain unless FLEETD_E2E_ROUTE_HOST is set, and the host of the broker's
+// route fleetd-broker-<namespace> unless FLEETD_E2E_BROKER_ROUTE_HOST is.
 func clusterValues(t *testing.T, namespace string) map[string]string {
 	t.Helper()
 	image := os.Getenv(imageEnv)
 	if image == "" {
 		t.Fatalf("%s is not set: name the fleet service's image that `make images` pushed", imageEnv)
 	}
-	host := os.Getenv(routeHostEnv)
-	if host == "" {
+	host, brokerHost := os.Getenv(routeHostEnv), os.Getenv(brokerRouteHostEnv)
+	if host == "" || brokerHost == "" {
 		out, stderr, exit := ocRun(t, "", nil, "get", "ingresses.config.openshift.io", "cluster", "-o", "jsonpath={.spec.domain}")
 		if exit != 0 || strings.TrimSpace(out) == "" {
-			t.Fatalf("%s is not set and the cluster's apps domain cannot be read: exit %d: %s", routeHostEnv, exit, stderr)
+			t.Fatalf("%s or %s is not set and the cluster's apps domain cannot be read: exit %d: %s", routeHostEnv, brokerRouteHostEnv, exit, stderr)
 		}
-		host = "fleetd-" + namespace + "." + strings.TrimSpace(out)
+		if host == "" {
+			host = "fleetd-" + namespace + "." + strings.TrimSpace(out)
+		}
+		if brokerHost == "" {
+			brokerHost = "fleetd-broker-" + namespace + "." + strings.TrimSpace(out)
+		}
 	}
 	return map[string]string{
-		namespaceEnv:      namespace,
-		imageEnv:          image,
-		bootstrapImageEnv: envOr(bootstrapImageEnv, image),
-		routeHostEnv:      host,
-		adminEmailEnv:     envOr(adminEmailEnv, defaultAdminEmail),
+		namespaceEnv:       namespace,
+		imageEnv:           image,
+		bootstrapImageEnv:  envOr(bootstrapImageEnv, image),
+		routeHostEnv:       host,
+		brokerRouteHostEnv: brokerHost,
+		adminEmailEnv:      envOr(adminEmailEnv, defaultAdminEmail),
 	}
 }
 
@@ -1371,7 +1560,7 @@ func (d *deployment) teardown() error {
 		}
 	}
 	run("delete", "-k", d.overlay, "--ignore-not-found", "--wait=true", "--timeout=5m")
-	run("delete", "secret", adminTokenSecret, caSecret, serverSecret, "-n", d.Namespace, "--ignore-not-found")
+	run("delete", "secret", adminTokenSecret, caSecret, serverSecret, brokerServerSecret, brokerClientSecret, "-n", d.Namespace, "--ignore-not-found")
 	run("delete", "certificaterequests.cert-manager.io", "--all", "-n", d.Namespace, "--ignore-not-found")
 	return errors.Join(errs...)
 }
@@ -1579,9 +1768,9 @@ func (d *deployment) requestEnrollment(t *testing.T, token, did, deviceType stri
 }
 
 // enrollmentOutcome asks, as a device does, for the outcome of did's
-// enrollment request, signed with key, and returns its state and
-// certificate; an answer other than 200 fails the test.
-func (d *deployment) enrollmentOutcome(t *testing.T, key *ecdsa.PrivateKey, did string) (state, certificate string) {
+// enrollment request, signed with key, and returns its state, certificate
+// and broker address; an answer other than 200 fails the test.
+func (d *deployment) enrollmentOutcome(t *testing.T, key *ecdsa.PrivateKey, did string) (state, certificate, brokerURL string) {
 	t.Helper()
 	stamp := time.Now().UTC().Format(time.RFC3339)
 	digest := sha256.Sum256([]byte("GET /enroll/requests/" + did + "\n" + stamp))
@@ -1596,11 +1785,67 @@ func (d *deployment) enrollmentOutcome(t *testing.T, key *ecdsa.PrivateKey, did 
 	var outcome struct {
 		State       string `json:"state"`
 		Certificate string `json:"certificate"`
+		BrokerURL   string `json:"broker_url"`
 	}
 	if err := json.Unmarshal(a.body, &outcome); a.status != http.StatusOK || err != nil {
 		t.Fatalf("the device's outcome: status %d, want 200: %s", a.status, a.body)
 	}
-	return outcome.State, outcome.Certificate
+	return outcome.State, outcome.Certificate, outcome.BrokerURL
+}
+
+// approveNewDevice does what an operator and a device do until the device is
+// approved: a device type, an enrollment token, the device's request with a
+// new key, and the approval. It returns the device's DID and key.
+func (d *deployment) approveNewDevice(t *testing.T) (did string, key *ecdsa.PrivateKey) {
+	t.Helper()
+	deviceType := "e2e-" + randomHex(t, 4)
+	typeFile := filepath.Join(t.TempDir(), "device-type.json")
+	if err := os.WriteFile(typeFile, []byte(`{"name": "`+deviceType+`", "os_image_repository": "quay.io/fleetd-e2e/os", "architecture": "aarch64"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.mustFleetctl(t, d.AdminToken, "device-type", "create", typeFile)
+	var issued struct {
+		Items []struct {
+			Token string `json:"token"`
+		} `json:"items"`
+	}
+	testutil.DecodeOneJSON(t, d.mustFleetctl(t, d.AdminToken, "enrollment", "token", "create"), &issued)
+	if len(issued.Items) != 1 || issued.Items[0].Token == "" {
+		t.Fatalf("fleetctl enrollment token create issued %d tokens, want 1", len(issued.Items))
+	}
+	did = randomHex(t, 16)
+	key = d.requestEnrollment(t, issued.Items[0].Token, did, deviceType)
+	d.mustFleetctl(t, d.AdminToken, "enrollment", "approve", did)
+	return did, key
+}
+
+// connectToBroker connects to the broker at the host of its route, on the
+// router's port, as an MQTT 5 client that trusts only the deployment's CA
+// and presents certificate, when it is not nil. It returns the reason code
+// of the CONNACK, or the error when there was none.
+func (d *deployment) connectToBroker(t *testing.T, host string, certificate *tls.Certificate) (byte, error) {
+	t.Helper()
+	cfg := &tls.Config{RootCAs: pool(t, d.CAPEM), ServerName: host}
+	if certificate != nil {
+		cfg.Certificates = []tls.Certificate{*certificate}
+	}
+	return fleetdtest.ConnackReason(net.JoinHostPort(host, "443"), cfg, httpTimeout, "e2e-"+randomHex(t, 4))
+}
+
+// waitLogged waits until the log of the Deployment name holds text, at most
+// for limit, and fails the test when it does not.
+func (d *deployment) waitLogged(t *testing.T, name, text string, limit time.Duration) {
+	t.Helper()
+	var logs string
+	for deadline := time.Now().Add(limit); ; time.Sleep(2 * time.Second) {
+		logs = d.oc(t, "logs", "deployment/"+name, "--tail=-1")
+		if strings.Contains(logs, text) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the log of the Deployment %s does not hold %s within %s:\n%s", name, text, limit, logs)
+		}
+	}
 }
 
 // keysOf returns the keys of m, sorted.
@@ -1952,6 +2197,7 @@ type routeSpec struct {
 
 type certificateSpec struct {
 	IsCA        bool     `json:"isCA"`
+	CommonName  string   `json:"commonName"`
 	Duration    string   `json:"duration"`
 	RenewBefore string   `json:"renewBefore"`
 	SecretName  string   `json:"secretName"`
@@ -2036,6 +2282,17 @@ func one(t *testing.T, objs []object, kind string) object {
 		t.Fatalf("the manifests hold %d objects of kind %s, want 1", len(of), kind)
 	}
 	return of[0]
+}
+
+// named returns the object of a kind and name, and fails the test when
+// objs does not hold it.
+func named(t *testing.T, objs []object, kind, name string) object {
+	t.Helper()
+	o := find(objs, kind, name)
+	if o == nil {
+		t.Fatalf("the manifests hold no %s %s", kind, name)
+	}
+	return *o
 }
 
 // find returns the object of a kind and name, or nil.
@@ -2167,6 +2424,21 @@ func env(c container, name string) string {
 		if e.Name == name {
 			return e.Value
 		}
+	}
+	return ""
+}
+
+// expandedEnv returns the literal value of the container's variable name with
+// the references $(OTHER) to variables listed ahead of it filled in, as the
+// kubelet fills them in.
+func expandedEnv(c container, name string) string {
+	var pairs []string
+	for _, e := range c.Env {
+		value := strings.NewReplacer(pairs...).Replace(e.Value)
+		if e.Name == name {
+			return value
+		}
+		pairs = append(pairs, "$("+e.Name+")", value)
 	}
 	return ""
 }
@@ -2331,5 +2603,5 @@ func envOr(name, fallback string) string {
 // it means.
 var makeSettings = []string{
 	"MAKEFLAGS", "MAKELEVEL", "MFLAGS", "MAKEOVERRIDES",
-	namespaceEnv, imageEnv, bootstrapImageEnv, routeHostEnv, adminEmailEnv, fleetctlEnv,
+	namespaceEnv, imageEnv, bootstrapImageEnv, routeHostEnv, brokerRouteHostEnv, adminEmailEnv, fleetctlEnv,
 }

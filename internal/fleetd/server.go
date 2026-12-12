@@ -51,6 +51,18 @@ type Options struct {
 	// SignTimeout is how long an approval waits for the signer;
 	// enrollment.DefaultSignTimeout, 30 s, when 0.
 	SignTimeout time.Duration
+	// BrokerURL is the MQTT broker the fleet service connects to,
+	// tls://host:port; else FLEETD_BROKER_URL. Without one the fleet service
+	// runs without a broker.
+	BrokerURL string
+	// BrokerClientCertFile and BrokerClientKeyFile hold the certificate the
+	// fleet service shows the broker and its private key, PEM; else
+	// FLEETD_BROKER_CLIENT_CERT_FILE and FLEETD_BROKER_CLIENT_KEY_FILE.
+	BrokerClientCertFile string
+	BrokerClientKeyFile  string
+	// BrokerRetryCap is the longest wait between two attempts to connect to
+	// the broker; DefaultBrokerRetryCap, 60 s, when 0.
+	BrokerRetryCap time.Duration
 	// Extensions are parts of the fleet service beyond its own, each with
 	// its permissions, its routes and the MCP tools of its actions.
 	Extensions []Extension
@@ -96,12 +108,17 @@ type Server struct {
 	catalog    *catalog.Store
 	fleets     *fleets.Store
 	enrollment *enrollment.Store
+	// broker is the connection to the MQTT broker; nil without one.
+	broker *brokerClient
 }
 
 // New loads apikit's configuration, picks the signer of device certificates,
 // opens the database and runs apikit's first start. A FLEETD_SIGNER that
 // names no signer is an error naming it, returned before the database is
-// opened. When that start made the admin token, New returns a
+// opened, and so is a broker (FLEETD_BROKER_URL) that is not tls://host:port
+// or whose client certificate (FLEETD_BROKER_CLIENT_CERT_FILE,
+// FLEETD_BROKER_CLIENT_KEY_FILE) is not set or cannot be read. When that
+// start made the admin token, New returns a
 // *BootstrapCompleteError and no server. Otherwise it returns the fleet
 // service, ready to Start: apikit's REST API under /api/v1 with the fleet's
 // permissions, the probes, an error_type on every error answer, and the
@@ -110,7 +127,9 @@ type Server struct {
 // the fleets under /api/v1; the enrollment tokens and the operator's
 // decisions on enrollment requests under /api/v1; the device's
 // enrollment endpoints under /enroll; the routes of opts.Extensions; and the
-// MCP server at /mcp, with a tool for each action. A tool registered twice,
+// MCP server at /mcp, with a tool for each action. With a broker, the
+// started fleet service keeps it told of the devices it holds; nothing it
+// answers waits for the broker or needs it. A tool registered twice,
 // or without a fleetctl command of its name, is an error naming it, and the
 // fleet service does not start.
 func New(opts Options) (*Server, error) {
@@ -134,12 +153,17 @@ func New(opts Options) (*Server, error) {
 		}
 	}
 
+	brokerCfg, err := newBrokerConfig(opts)
+	if err != nil {
+		return nil, err
+	}
+
 	db, err := apikit.OpenDatabase(cfg.Database.Path)
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
 
-	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, opts.Extensions, opts.Commands)
+	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, opts.Extensions, opts.Commands, brokerCfg)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -147,7 +171,7 @@ func New(opts Options) (*Server, error) {
 	return srv, nil
 }
 
-func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration, extensions []Extension, commands []string) (*Server, error) {
+func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration, extensions []Extension, commands []string, brokerCfg *brokerConfig) (*Server, error) {
 	err := apikit.Bootstrap(context.Background(), db, apikit.BootstrapOptions{AdminEmail: adminEmail})
 	if errors.Is(err, apikit.ErrBootstrapComplete) {
 		return nil, &BootstrapCompleteError{TokenFile: tokenFile()}
@@ -222,10 +246,17 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 		return nil, err
 	}
 	api.Echo().Any("/mcp", echo.WrapHandler(mcpHandler))
-	return &Server{
+	srv := &Server{
 		api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store, purgeInterval),
 		catalog: cat, fleets: fl, enrollment: enroll,
-	}, nil
+	}
+	if brokerCfg != nil {
+		srv.broker = newBrokerClient(brokerCfg, fl)
+		// The store tells of a device added or deleted once the change is
+		// committed, so the list published then holds it.
+		fl.OnDevicesChanged(srv.broker.devicesChanged)
+	}
+	return srv, nil
 }
 
 // Bootstrap runs apikit's first start on the database opts names and returns
@@ -254,10 +285,20 @@ func Bootstrap(opts Options) (string, error) {
 
 // Start listens on ListenAddr and serves until Shutdown, SIGTERM or SIGINT.
 // While it serves, audit entries past the retention are removed at once and
-// every 24 hours. It returns nil after a clean shutdown.
+// every 24 hours. With a broker, it connects to it in the background, with a
+// wait between two attempts that grows to Options.BrokerRetryCap, and
+// publishes the DIDs of the devices on every connection and after every
+// device added or deleted; a broker that cannot be reached changes nothing
+// else. It returns nil after a clean shutdown.
 func (s *Server) Start() error {
 	s.purger.run()
 	defer s.purger.halt()
+	if s.broker != nil {
+		if err := s.broker.start(); err != nil {
+			return err
+		}
+		defer s.broker.stop()
+	}
 	return s.api.Start()
 }
 
@@ -270,10 +311,14 @@ func (s *Server) listenAddress() string {
 	return net.JoinHostPort(s.cfg.Server.Bind, strconv.Itoa(s.cfg.Server.Port))
 }
 
-// Shutdown stops the removal of old audit entries and serving, waiting for
-// requests in flight, and closes the database.
+// Shutdown stops the removal of old audit entries, the connection to the
+// broker and serving, waiting for requests in flight, and closes the
+// database.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.purger.halt()
+	if s.broker != nil {
+		s.broker.stop()
+	}
 	if err := s.api.Shutdown(ctx); err != nil {
 		return err
 	}

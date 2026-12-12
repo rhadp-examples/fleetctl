@@ -31,3 +31,29 @@ patches:
       - op: replace
         path: /spec/host
         value: ${FLEETD_E2E_ROUTE_HOST}
+  - target:
+      kind: Route
+      name: fleetd-broker
+    patch: |-
+      - op: replace
+        path: /spec/host
+        value: ${FLEETD_E2E_BROKER_ROUTE_HOST}
+
+# The broker's certificate and the address the fleet service tells the
+# devices follow the host of the broker's route, set above.
+replacements:
+  - source:
+      kind: Route
+      name: fleetd-broker
+      fieldPath: spec.host
+    targets:
+      - select:
+          kind: Certificate
+          name: fleetd-broker
+        fieldPaths:
+          - spec.dnsNames.1
+      - select:
+          kind: Deployment
+          name: fleetd
+        fieldPaths:
+          - spec.template.spec.containers.[name=fleetd].env.[name=BROKER_ROUTE_HOST].value

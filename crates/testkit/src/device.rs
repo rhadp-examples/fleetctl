@@ -1,6 +1,6 @@
-//! A device's host side in a directory of one test: the socket shared with
-//! QM, the device-state service's socket and the machine-id file, with the
-//! programs started on them.
+//! A device in a directory of one test: the socket shared with QM, the
+//! device-state service's socket, the machine-id file, the device-type file,
+//! the seed and the QM agent's state, with the programs started on them.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -67,6 +67,48 @@ impl Device {
         self.path("machine-id")
     }
 
+    /// The device-type file, which a new device does not have.
+    #[must_use]
+    pub fn device_type_file(&self) -> PathBuf {
+        self.path("device-type")
+    }
+
+    /// Writes the device-type file as an image of the device type `name`
+    /// holds it: the name on one line.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the file cannot be written.
+    pub fn set_device_type(&self, name: &str) {
+        std::fs::write(self.device_type_file(), format!("{name}\n")).expect("the device type");
+    }
+
+    /// The directory of the seed, which a new device does not have.
+    #[must_use]
+    pub fn seed_dir(&self) -> PathBuf {
+        self.path("seed")
+    }
+
+    /// Writes files of the seed, each a name and its content, making the
+    /// seed's directory first.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the directory or a file cannot be written.
+    pub fn write_seed(&self, files: &[(&str, &str)]) {
+        std::fs::create_dir_all(self.seed_dir()).expect("the seed's directory");
+        for (name, content) in files {
+            std::fs::write(self.seed_dir().join(name), content).expect("a file of the seed");
+        }
+    }
+
+    /// The directory the QM agent keeps its key and certificate in, which it
+    /// makes itself.
+    #[must_use]
+    pub fn state_dir(&self) -> PathBuf {
+        self.path("state")
+    }
+
     /// The names of the files in the device's directory.
     ///
     /// # Panics
@@ -125,7 +167,7 @@ impl Device {
         assert_eq!(set.code, Some(0), "device-state set: {}", set.stderr);
     }
 
-    /// The host agent's arguments for this device: its three paths.
+    /// The host agent's arguments for this device: its four paths.
     #[must_use]
     pub fn host_agent_args(&self) -> Vec<OsString> {
         vec![
@@ -135,6 +177,8 @@ impl Device {
             self.state_socket().into(),
             "--machine-id-file".into(),
             self.machine_id().into(),
+            "--device-type-file".into(),
+            self.device_type_file().into(),
         ]
     }
 
@@ -154,14 +198,25 @@ impl Device {
         agent
     }
 
-    /// Starts the QM agent with the shared socket's path.
+    /// The QM agent's arguments for this device: the shared socket, the seed
+    /// and its state, so that no test reads or writes outside the device's
+    /// directory.
+    #[must_use]
+    pub fn qm_agent_args(&self) -> Vec<OsString> {
+        vec![
+            "--socket".into(),
+            self.socket().into(),
+            "--seed-dir".into(),
+            self.seed_dir().into(),
+            "--state-dir".into(),
+            self.state_dir().into(),
+        ]
+    }
+
+    /// Starts the QM agent on this device's paths.
     #[must_use]
     pub fn qm_agent(&self) -> Program {
-        Program::start(
-            program("qm-agent", "qm-agent"),
-            [OsString::from("--socket"), self.socket().into()],
-            &[],
-        )
+        Program::start(program("qm-agent", "qm-agent"), self.qm_agent_args(), &[])
     }
 }
 
