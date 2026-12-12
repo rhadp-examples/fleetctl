@@ -3,7 +3,7 @@
   "spec_id": "11",
   "spec_name": "qm_app_updates",
   "schema_version": 3,
-  "updated_at": "2026-12-12T04:54:14Z",
+  "updated_at": "2026-12-12T05:01:32Z",
   "tasks": [
     {
       "id": 1,
@@ -249,7 +249,76 @@
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:removes_every_trace_of_an_independent_app_that_left_the_desired_state",
+              "failed": {
+                "at": "2026-12-12T04:57:05Z",
+                "tree": "3593bcf44c9d08eafc987e9127d765221be10b58"
+              },
+              "passed": {
+                "at": "2026-12-12T05:01:29Z",
+                "tree": "91bc4ac32e8fdeb9fceaa69599391f0c601c920d"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:apps:an_app_of_the_os_image_that_left_the_desired_state_runs_on_with_its_baked_config",
+              "failed": {
+                "at": "2026-12-12T04:57:05Z",
+                "tree": "3593bcf44c9d08eafc987e9127d765221be10b58"
+              },
+              "passed": {
+                "at": "2026-12-12T05:01:29Z",
+                "tree": "91bc4ac32e8fdeb9fceaa69599391f0c601c920d"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "no_red": "Task 1 (commit e2399be) already built Blocked with os-too-old and the version comparison apps::older, because its check of REQ-1.4 needed a blocked app, and a reconcile with a higher booted version already applies the app; the unit table compares_versions_field_by_field_as_whole_numbers exists since that commit. The integration test is new and passes without a change to the implementation.",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:holds_an_app_that_needs_a_newer_os_image_until_the_device_has_booted_one",
+              "passed": {
+                "at": "2026-12-12T05:01:29Z",
+                "tree": "91bc4ac32e8fdeb9fceaa69599391f0c601c920d"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:lib:apps::tests::compares_versions_field_by_field_as_whole_numbers",
+              "passed": {
+                "at": "2026-12-12T05:01:29Z",
+                "tree": "91bc4ac32e8fdeb9fceaa69599391f0c601c920d"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.3",
+          "no_red": "Only for the table test holds_an_app_with_a_minimum_on_an_os_image_whose_version_it_cannot_read_and_applies_the_others: task 1 (commit e2399be) already reports Blocked with os-version-unknown when the booted version is unknown or does not parse, and applies apps without a minimum. The unit test of this entry fails first: a field with a sign (+1.2) was taken as a whole number.",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:holds_an_app_with_a_minimum_on_an_os_image_whose_version_it_cannot_read_and_applies_the_others",
+              "passed": {
+                "at": "2026-12-12T05:01:29Z",
+                "tree": "91bc4ac32e8fdeb9fceaa69599391f0c601c920d"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:lib:apps::tests::a_version_with_anything_but_digits_in_a_field_is_no_version",
+              "passed": {
+                "at": "2026-12-12T05:01:29Z",
+                "tree": "91bc4ac32e8fdeb9fceaa69599391f0c601c920d"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,

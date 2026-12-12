@@ -157,6 +157,11 @@ impl Qm {
         kept
     }
 
+    /// The directory the agent keeps what it knows of the app `name` in.
+    fn app_dir(&self, name: &str) -> PathBuf {
+        self.dir.path().join(format!("state/apps/{name}"))
+    }
+
     /// The calls of the stand-ins so far that begin with `call`.
     fn calls(&self, call: &str) -> Vec<String> {
         self.stand_ins
@@ -328,7 +333,10 @@ fn gives_up_on_an_image_after_three_pulls_and_leaves_the_running_revision_alone(
     let reconciler = &mut qm.reconciler;
     let entries = thread::scope(|scope| {
         let run = scope.spawn(|| reconciler.reconcile(&second, Some(BOOTED)));
-        while !run.is_finished() {
+        loop {
+            // Asked before the record is read: the look after the reconcile
+            // ended sees a pull it made just before.
+            let ended = run.is_finished();
             let pulls = stand_ins
                 .calls()
                 .iter()
@@ -336,6 +344,9 @@ fn gives_up_on_an_image_after_three_pulls_and_leaves_the_running_revision_alone(
                 .count();
             while seen.len() < pulls {
                 seen.push(Instant::now());
+            }
+            if ended {
+                break;
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -885,6 +896,214 @@ fn does_not_try_a_revision_that_failed_again_while_the_desired_state_names_it() 
         read(&qm.config_file("ticker-extra", CONFIG_PATH)),
         "three\n"
     );
+}
+
+/// The update of a revision that waits for an OS image, for `reason`.
+fn blocked(reason: &str, letter: char) -> Option<Update> {
+    Some(Update {
+        state: UpdateState::Blocked,
+        reason: Some(reason.into()),
+        revision: Some(revision(letter)),
+        failed_revision: None,
+    })
+}
+
+#[test]
+fn removes_every_trace_of_an_independent_app_that_left_the_desired_state() {
+    let mut qm = Qm::quick();
+    let images = [
+        image("ticker-extra", 'a'),
+        image("ticker-extra", 'b'),
+        image("ticker-extra", 'c'),
+        image("ticker-extra", 'd'),
+    ];
+    // The unit of the app the OS image holds, and one of somebody else's.
+    let baked = "[Container]\nContainerName=ticker\nImage=localhost/fleet-ticker:latest\n";
+    std::fs::write(qm.unit("ticker"), baked).expect("the baked unit");
+    std::fs::write(qm.unit("other"), "[Container]\nImage=localhost/other\n").expect("a unit");
+    // Three revisions, the first one's image staying in the storage, and a
+    // fourth that is staged and waits.
+    qm.stand_ins
+        .answer(&format!("podman rmi {}", images[0]), 1, "image is in use");
+    for (image, letter) in images.iter().zip(['1', '2', '3']) {
+        let entries = qm.reconcile(&automatic(&[app(
+            "ticker-extra",
+            Some(image),
+            "one\n",
+            letter,
+        )]));
+        assert_eq!(entry(&entries, "ticker-extra").update, updated(letter));
+    }
+    let fourth = [app("ticker-extra", Some(&images[3]), "one\n", '4')];
+    let entries = qm.reconcile(&desired("safe", &fourth));
+    let waits = entry(&entries, "ticker-extra").update.clone();
+    assert_eq!(
+        waits.map(|update| update.state),
+        Some(UpdateState::AwaitingApproval)
+    );
+    assert!(qm.unit("ticker-extra").exists());
+    assert!(qm.app_dir("ticker-extra").exists());
+    qm.stand_ins
+        .answer(&format!("podman rmi {}", images[0]), 0, "");
+    qm.stand_ins.forget_calls();
+
+    // An agent that started again finds what it installed.
+    qm.restart();
+    let entries = qm.reconcile(&automatic(&[]));
+
+    let calls = qm.stand_ins.calls();
+    assert_eq!(
+        qm.calls("systemctl stop"),
+        ["systemctl stop ticker-extra.service"],
+        "{calls:?}"
+    );
+    assert!(!qm.unit("ticker-extra").exists());
+    assert!(!qm.app_dir("ticker-extra").exists());
+    let mut removed = qm.calls("podman rmi");
+    removed.sort();
+    assert_eq!(
+        removed,
+        images.clone().map(|image| format!("podman rmi {image}")),
+        "{calls:?}"
+    );
+    assert_eq!(
+        qm.calls("podman volume"),
+        ["podman volume rm ticker-extra-data"],
+        "{calls:?}"
+    );
+    let stopped = first(&calls, "systemctl stop").expect("a stop");
+    let first_removed = first(&calls, "podman rmi").expect("a removed image");
+    assert!(stopped < first_removed, "{calls:?}");
+    assert_eq!(entries, []);
+    assert_eq!(qm.reconciler.reports().borrow().apps, []);
+
+    // What the agent did not install is as it was.
+    assert_eq!(read(&qm.unit("ticker")), baked);
+    assert!(qm.unit("other").exists());
+    assert!(
+        !calls
+            .iter()
+            .any(|made| made.contains("ticker.service") || made.contains("other")),
+        "{calls:?}"
+    );
+
+    // And nothing is left to remove.
+    qm.stand_ins.forget_calls();
+    assert_eq!(qm.reconcile(&automatic(&[])), []);
+    assert_eq!(qm.stand_ins.calls(), [""; 0]);
+}
+
+#[test]
+fn an_app_of_the_os_image_that_left_the_desired_state_runs_on_with_its_baked_config() {
+    let mut qm = Qm::quick();
+    let extra = image("ticker-extra", 'a');
+    let baked = "[Container]\nContainerName=ticker\nImage=localhost/fleet-ticker:latest\n";
+    std::fs::write(qm.unit("ticker"), baked).expect("the baked unit");
+    let independent = app("ticker-extra", Some(&extra), "one\n", '1');
+    let entries = qm.reconcile(&automatic(&[
+        app("ticker", None, "fleet\n", '2'),
+        independent.clone(),
+    ]));
+    assert_eq!(entry(&entries, "ticker").update, updated('2'));
+    assert!(qm.drop_in("ticker").exists());
+    let unit = read(&qm.unit("ticker-extra"));
+    qm.stand_ins.forget_calls();
+
+    qm.restart();
+    let entries = qm.reconcile(&automatic(std::slice::from_ref(&independent)));
+
+    // Nothing of the agent's is between the app and what the OS image holds,
+    // and the app was restarted to run with that, not stopped.
+    assert!(!qm.drop_in("ticker").exists());
+    assert!(!qm.config_file("ticker", CONFIG_PATH).exists());
+    assert_eq!(read(&qm.unit("ticker")), baked);
+    assert_eq!(
+        qm.changes(),
+        [
+            "systemctl daemon-reload",
+            "systemctl restart ticker.service"
+        ]
+    );
+    assert_eq!(qm.calls("podman rmi"), [""; 0]);
+    assert_eq!(qm.calls("podman volume"), [""; 0]);
+    // The app that stayed in the desired state is as it was.
+    assert_eq!(entry(&entries, "ticker-extra").update, updated('1'));
+    assert_eq!(read(&qm.unit("ticker-extra")), unit);
+    assert_eq!(read(&qm.config_file("ticker-extra", CONFIG_PATH)), "one\n");
+
+    // An app that runs with its baked config is not restarted again.
+    qm.stand_ins.forget_calls();
+    qm.reconcile(&automatic(&[independent]));
+    assert_eq!(qm.changes(), [""; 0]);
+    assert_eq!(read(&qm.unit("ticker")), baked);
+}
+
+#[test]
+fn holds_an_app_that_needs_a_newer_os_image_until_the_device_has_booted_one() {
+    let mut qm = Qm::quick();
+    let extra = image("ticker-extra", 'a');
+    let wanted = automatic(&[with(
+        app("ticker-extra", Some(&extra), "one\n", '1'),
+        "min_os_version",
+        "1.10.0".into(),
+    )]);
+
+    let entries = qm.reconciler.reconcile(&wanted, Some("1.2.0"));
+
+    let held = entry(&entries, "ticker-extra");
+    assert_eq!(held.update, blocked("os-too-old", '1'));
+    assert_eq!(held.revision, None);
+    // Nothing is staged: no image and no file.
+    assert_eq!(qm.calls("podman"), [""; 0]);
+    assert_eq!(qm.changes(), [""; 0]);
+    assert!(!qm.app_dir("ticker-extra").exists());
+    assert!(!qm.unit("ticker-extra").exists());
+
+    // The first reconcile on the OS image it needs applies it.
+    let entries = qm.reconciler.reconcile(&wanted, Some("1.10.0"));
+
+    assert_eq!(qm.calls("podman pull"), [format!("podman pull {extra}")]);
+    let applied = entry(&entries, "ticker-extra");
+    assert_eq!(applied.update, updated('1'));
+    assert_eq!(applied.revision, Some(revision('1')));
+    assert!(read(&qm.unit("ticker-extra")).contains(&extra));
+    assert_eq!(read(&qm.config_file("ticker-extra", CONFIG_PATH)), "one\n");
+}
+
+#[test]
+fn holds_an_app_with_a_minimum_on_an_os_image_whose_version_it_cannot_read_and_applies_the_others()
+{
+    for booted in [None, Some("latest"), Some("1.x")] {
+        let case = format!("booted {booted:?}");
+        let mut qm = Qm::quick();
+        let extra = image("ticker-extra", 'a');
+        let wanted = automatic(&[
+            with(
+                app("ticker-extra", Some(&extra), "one\n", '1'),
+                "min_os_version",
+                "1.0".into(),
+            ),
+            app("ticker", None, "two\n", '2'),
+        ]);
+
+        let entries = qm.reconciler.reconcile(&wanted, booted);
+
+        let held = entry(&entries, "ticker-extra");
+        assert_eq!(held.update, blocked("os-version-unknown", '1'), "{case}");
+        assert_eq!(held.revision, None, "{case}");
+        assert_eq!(qm.calls("podman pull"), [""; 0], "{case}");
+        assert_eq!(qm.calls("podman image"), [""; 0], "{case}");
+        assert!(!qm.app_dir("ticker-extra").exists(), "{case}");
+        assert!(!qm.unit("ticker-extra").exists(), "{case}");
+        let applied = entry(&entries, "ticker");
+        assert_eq!(applied.update, updated('2'), "{case}");
+        assert_eq!(applied.revision, Some(revision('2')), "{case}");
+        assert_eq!(
+            read(&qm.config_file("ticker", CONFIG_PATH)),
+            "two\n",
+            "{case}"
+        );
+    }
 }
 
 #[test]

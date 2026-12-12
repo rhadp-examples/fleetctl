@@ -32,15 +32,32 @@
 //!   `Failed`. A revision that failed is kept as such and not tried again
 //!   while the desired state names it.
 //!
+//! - **Waiting** is what an app with a `min_os_version` does on an OS image
+//!   that is older, `Blocked` for `os-too-old`, or whose version is unknown
+//!   or not dot-separated whole numbers, as when the minimum itself is not,
+//!   `Blocked` for `os-version-unknown`. Nothing of it is staged; it is
+//!   brought to its revision by the first reconcile on an OS image that is
+//!   new enough.
+//! - **Removing** is for what the agent brought somewhere and the desired
+//!   state names no more, which is found in the state directory, so also by
+//!   an agent that started again. An independent app is stopped, and its
+//!   unit, its config files, its images and its volume `<name>-data` are
+//!   deleted: it has no entry any more. An app that comes with the OS image
+//!   loses its drop-in and its config files, is restarted if it had a
+//!   drop-in, and runs on as the OS image holds it. This is done first in a
+//!   reconcile, before the entries are told. A desired state without apps
+//!   removes every app; without a desired state nothing is reconciled, and
+//!   so nothing removed.
+//!
 //! Each app is decided for itself: one that failed, is blocked or waits
 //! holds no other back. An app of another class is left alone and has no
 //! entry.
 //!
 //! # Where things are
 //!
-//! - `<state-dir>/apps/<name>/state.json`: the revision running, the one
-//!   before it, the one staged, the ones that failed and the images still to
-//!   remove.
+//! - `<state-dir>/apps/<name>/state.json`: the app's class, the revision
+//!   running, the one before it, the one staged, the ones that failed and
+//!   the images still to remove.
 //! - `<state-dir>/apps/<name>/revisions/<revision>/<path>`: the config files
 //!   of the running revision, the one before it and a staged one.
 //! - `<state-dir>/apps/<name>/config/<path>`: the config files in place,
@@ -107,6 +124,10 @@ const REVISIONS: &str = "revisions";
 /// The drop-in of a baked unit's `.container.d` directory.
 const DROP_IN: &str = "10-fleet.conf";
 
+/// How the unit and the drop-in the agent writes begin.
+const WRITER: &str = "# Written by the QM agent for the revision the fleet service names:\n\
+                      # a change made here is overwritten.\n";
+
 /// The revision of an app that runs as the OS image holds it.
 const BAKED: &str = "baked";
 
@@ -147,6 +168,11 @@ mod call {
     /// Removes the image from QM's storage.
     pub fn remove_image(image: &str) -> Vec<String> {
         args(&["rmi", image])
+    }
+
+    /// Removes the volume an app keeps its data in.
+    pub fn remove_volume(volume: &str) -> Vec<String> {
+        args(&["volume", "rm", volume])
     }
 
     /// Has systemd read the units again.
@@ -303,7 +329,8 @@ pub struct Report {
 }
 
 /// The classes of apps the reconciler brings to their revisions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 enum Class {
     /// The app's image and unit come with the OS image.
     PlatformBound,
@@ -379,6 +406,10 @@ struct Failed {
 /// What the agent keeps of an app, in [`STATE`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Kept {
+    /// The class the desired state last gave the app, which says what is
+    /// done with it when the desired state names it no more.
+    #[serde(default)]
+    class: Option<Class>,
     /// The revision that runs; none while the app runs as the OS image
     /// holds it, or not at all.
     running: Option<Revision>,
@@ -399,6 +430,23 @@ impl Kept {
             .into_iter()
             .flatten()
             .any(|revision| revision.image.as_deref() == Some(image))
+    }
+
+    /// Every image QM's storage may hold for the app: those of the kept
+    /// revisions and those still to remove, each once.
+    fn images(&self) -> Vec<String> {
+        let mut images: Vec<String> = Vec::new();
+        let kept = [&self.running, &self.previous, &self.staged];
+        let of_revisions = kept
+            .into_iter()
+            .flatten()
+            .filter_map(|revision| revision.image.as_ref());
+        for image in of_revisions.chain(&self.remove_images) {
+            if !images.contains(image) {
+                images.push(image.clone());
+            }
+        }
+        images
     }
 
     /// Notes the image of a revision that is gone for removal, unless a
@@ -568,9 +616,23 @@ fn files_below(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// A version as dot-separated whole numbers; `None` for any other text.
+/// The name of the volume an app keeps its data in.
+fn data_volume(name: &str) -> String {
+    format!("{name}-data")
+}
+
+/// A version as dot-separated whole numbers, each of digits alone; `None`
+/// for any other text.
 fn version(text: &str) -> Option<Vec<u64>> {
-    text.split('.').map(|field| field.parse().ok()).collect()
+    text.split('.')
+        .map(|field| {
+            field
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then(|| field.parse().ok())
+                .flatten()
+        })
+        .collect()
 }
 
 /// Whether the version `booted` is lower than `min`, field by field, a
@@ -639,12 +701,14 @@ impl Reconciler {
         self.reports.subscribe()
     }
 
-    /// Brings every app of `desired` that the reconciler acts on to its
-    /// revision, as far as the update mode and `booted_os_version`, the
-    /// version of the OS image the device booted, allow, and returns each
-    /// app's entry, in the order of the desired state. It returns when
+    /// Removes what the agent brought somewhere and `desired` names no
+    /// more, then brings every app of `desired` that the reconciler acts on
+    /// to its revision, as far as the update mode and `booted_os_version`,
+    /// the version of the OS image the device booted, allow, and returns
+    /// each app's entry, in the order of the desired state. It returns when
     /// every app rests; until then the entries are told to [`reports`] as
-    /// they change, the first time before anything is done.
+    /// they change, the first time when the apps that left are removed and
+    /// before anything is done for one that stays.
     ///
     /// [`reports`]: Reconciler::reports
     pub fn reconcile(
@@ -652,10 +716,18 @@ impl Reconciler {
         desired: &DesiredState,
         booted_os_version: Option<&str>,
     ) -> Vec<Entry> {
+        for name in self.left(desired) {
+            self.remove(&name);
+        }
         let mut apps: Vec<(&App, Class, Kept)> = desired
             .apps
             .iter()
-            .filter_map(|app| Some((app, Class::of(app)?, self.kept(&app.name))))
+            .filter_map(|app| {
+                let class = Class::of(app)?;
+                let mut kept = self.kept(&app.name);
+                kept.class = Some(class);
+                Some((app, class, kept))
+            })
             .collect();
         let mut entries: Vec<Entry> = apps
             .iter()
@@ -937,26 +1009,100 @@ impl Reconciler {
     /// stopped and its unit removed.
     fn leave(&self, name: &str, class: Class) {
         let systemctl = &self.config.programs.systemctl;
-        let unit = self.unit_path(name, class);
         match class {
             Class::PlatformBound => {
-                let removed = fs::remove_file(&unit).is_ok();
-                if let Some(dir) = unit.parent() {
-                    // Only when nothing else is in it.
-                    let _ = fs::remove_dir(dir);
-                }
-                let _ = fs::remove_dir_all(self.app_dir(name).join(CONFIG));
-                if removed {
-                    execute(systemctl, &call::daemon_reload());
-                }
+                self.unbind(name);
                 execute(systemctl, &call::restart(&service(name)));
             }
             Class::Independent => {
                 execute(systemctl, &call::stop(&service(name)));
-                let _ = fs::remove_file(&unit);
+                let _ = fs::remove_file(self.unit_path(name, class));
                 let _ = fs::remove_dir_all(self.app_dir(name).join(CONFIG));
                 execute(systemctl, &call::daemon_reload());
             }
+        }
+    }
+
+    /// Takes the drop-in and the config files of the agent's from the app
+    /// `name`, which comes with the OS image, has systemd read the units
+    /// again when there was a drop-in, and says whether there was: the app
+    /// runs as the OS image holds it after its next start.
+    fn unbind(&self, name: &str) -> bool {
+        let drop_in = self.unit_path(name, Class::PlatformBound);
+        let removed = fs::remove_file(&drop_in).is_ok();
+        if let Some(dir) = drop_in.parent() {
+            // Only when nothing else is in it.
+            let _ = fs::remove_dir(dir);
+        }
+        let _ = fs::remove_dir_all(self.app_dir(name).join(CONFIG));
+        if removed {
+            execute(&self.config.programs.systemctl, &call::daemon_reload());
+        }
+        removed
+    }
+
+    /// The apps the agent keeps something of that `desired` does not name,
+    /// in the order of their names. An app the desired state names stays,
+    /// whatever its class there.
+    fn left(&self, desired: &DesiredState) -> Vec<String> {
+        let apps = self.config.state_dir.join(APPS);
+        let mut left: Vec<String> = fs::read_dir(apps)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| usable_name(name) && desired.apps.iter().all(|app| &app.name != name))
+            .collect();
+        left.sort();
+        left
+    }
+
+    /// Removes the app `name`, which the desired state names no more. An
+    /// independent app is stopped, and its unit, its config files, every
+    /// image of it and its data volume are deleted; a volume that cannot be
+    /// removed, as one the app never had, is no failure. An app that comes
+    /// with the OS image loses what the agent gave it and is restarted when
+    /// that was part of its unit, and runs on. The app's directory goes
+    /// last, so a removal that was interrupted is done again.
+    fn remove(&self, name: &str) {
+        let kept = self.kept(name);
+        let class = kept.class.unwrap_or_else(|| self.class_of(name, &kept));
+        let programs = &self.config.programs;
+        match class {
+            Class::PlatformBound => {
+                if self.unbind(name) {
+                    execute(&programs.systemctl, &call::restart(&service(name)));
+                }
+            }
+            Class::Independent => {
+                self.leave(name, class);
+                for image in kept.images() {
+                    execute(&programs.podman, &call::remove_image(&image));
+                }
+                ask(&programs.podman, &call::remove_volume(&data_volume(name)));
+            }
+        }
+        let dir = self.app_dir(name);
+        let forgotten = fs::remove_dir_all(&dir).map_err(|err| err.to_string());
+        hostlink::log(
+            if forgotten.is_ok() { "info" } else { "warn" },
+            "app-removed",
+            json!({"app": name, "class": class, "reason": forgotten.err()}),
+        );
+    }
+
+    /// The class of an app whose kept state does not say it: independent
+    /// when the agent keeps an image for it or wrote its unit, and else one
+    /// that comes with the OS image, which loses only what the agent gave
+    /// it.
+    fn class_of(&self, name: &str, kept: &Kept) -> Class {
+        let unit = self.unit_path(name, Class::Independent);
+        let written = fs::read_to_string(unit).is_ok_and(|unit| unit.starts_with(WRITER));
+        if written || !kept.images().is_empty() {
+            Class::Independent
+        } else {
+            Class::PlatformBound
         }
     }
 
@@ -1039,9 +1185,6 @@ impl Reconciler {
     /// unit of an app that comes with the OS image, which exists only while
     /// the app has config files of the agent's.
     fn unit(&self, name: &str, class: Class, revision: &Revision) -> Result<Unit, String> {
-        const WRITER: &str =
-            "# Written by the QM agent for the revision the fleet service names:\n\
-                              # a change made here is overwritten.\n";
         let mut volumes = String::new();
         for path in &revision.paths {
             let shown = self.in_place(name, path)?;
@@ -1248,6 +1391,18 @@ mod tests {
         ] {
             assert_eq!(older(booted, min), is_older, "{booted} before {min}");
         }
+    }
+
+    #[test]
+    fn a_version_with_anything_but_digits_in_a_field_is_no_version() {
+        for text in [
+            "+1.2", "1.+2", "-1.2", " 1.2", "1.2 ", "1. 2", "v1.2", "1.2-rc1",
+        ] {
+            assert_eq!(version(text), None, "{text:?}");
+            assert_eq!(older(text, "1.0"), None, "{text:?} booted");
+            assert_eq!(older("2.0", text), None, "{text:?} as the minimum");
+        }
+        assert_eq!(version("01.002"), Some(vec![1, 2]));
     }
 
     #[test]
