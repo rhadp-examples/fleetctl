@@ -23,6 +23,13 @@ shows. The first config file of a platform-bound app, and any change of the
 set of config paths, changes the unit and restarts the app, in safe mode
 after `AwaitingApproval`.
 
+**In place is not atomic.** The package has each config file replaced
+atomically at its path. A unit shows the container the file itself, and a
+running container never sees a file that was renamed over it, so the agent
+writes the new content into the file that is there. An app that reads it
+during the write can read part of each content; with `reload` the signal
+comes after the write.
+
 **`podman image exists`.** The agent asks it before a pull; the package
 lists no such call.
 

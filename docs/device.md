@@ -496,8 +496,11 @@ that stays:
    revision for the app, whatever becomes of that one. A
    platform-bound app is never pulled and an image in its desired state is
    ignored. The config files are written beside the running revision's.
-3. **Activate.** The config files are put in place, each replaced in one
-   step, and the unit or drop-in is written when it differs. A changed unit
+3. **Activate.** The config files are put in place, each written into the
+   file that is there, so that a running container, which was shown that
+   file, sees the change (an app that reads it during the write can read
+   part of each content), and the unit or drop-in is written when it
+   differs. A changed unit
    (another image, another set of config paths, or the first config of a
    platform-bound app, which adds the drop-in) takes `systemctl
    daemon-reload` and `systemctl restart <name>.service`. A change of the

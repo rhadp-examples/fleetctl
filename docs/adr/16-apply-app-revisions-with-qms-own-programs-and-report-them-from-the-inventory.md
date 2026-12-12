@@ -36,6 +36,23 @@ created. Such a change takes `daemon-reload` and `restart`, and waits in
 `reload` or `none`. Only a change of the content of files the unit already
 shows follows the activation mode.
 
+**A config file in place is written into, not replaced.** A unit shows a
+container each config file by a `Volume=` of its own, and such a mount
+holds the file that was there when the container was created, not its
+name: a file renamed over it never reaches a running container, so a
+`reload` or `none` change would be reported `Updated` while the app reads
+the old content. The agent therefore writes the new content into the file
+that is in place and then cuts it to its length (`apps::write_shown_file`),
+and writes nothing when the content is the same. This gives up the
+package's "replaced atomically at its path": an app that reads the file
+during the write can read part of each content. With `reload` the signal
+comes after every file is written, so what the app reads on SIGHUP is
+whole; an app with the mode `none` has to bear a read of a file half
+written. The other way, showing the container the file's directory, would
+hide what the image holds beside the file. A file that is not yet in place
+still appears whole, by a rename, as do the kept revisions' files and the
+units. (Issue 25.)
+
 **Whether an image is there is asked with `podman image exists`.** The
 package lists no call for it; without one every reconcile would pull.
 
@@ -164,10 +181,13 @@ when the crate has a `src/lib.rs`, so the identifiers recorded for package
   `/etc/containers/systemd`. A pull then fails three times and the app is
   `Failed`, reason `pull-failed`; no unit is listed. Wiring the image is a
   change of `device/`, which this package does not make.
-- A config file is replaced by a rename, and a unit shows a container each
-  file by its own `Volume=`. Whether a running container sees a file that
-  was replaced that way, and whether Podman takes a drop-in's `Volume=` for
-  a path the baked unit already mounts, was not tried on a QM.
+- A config file in place is written into, so that a container that was
+  shown it sees the change; its test stands a second name of the file in
+  for the mount. That a running container on a QM sees it, and whether
+  Podman takes a drop-in's `Volume=` for a path the baked unit already
+  mounts, was not tried on a QM.
+- An app with the activation mode `none` can read a config file while it
+  is written, and then reads part of the old content and part of the new.
 - A platform-bound app gets its first fleet config with a restart, also
   when its activation mode is `reload`.
 - A change of `unit_state` or `health` alone reaches the fleet service with

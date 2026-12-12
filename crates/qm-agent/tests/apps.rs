@@ -642,6 +642,41 @@ fn a_change_of_config_files_alone_is_activated_as_the_activation_mode_says() {
 }
 
 #[test]
+fn a_config_file_changed_without_a_restart_is_the_file_a_running_container_was_shown() {
+    for activation in ["reload", "none"] {
+        for (name, image) in [
+            ("ticker", None),
+            ("ticker-extra", Some(image("ticker-extra", 'a'))),
+        ] {
+            let case = format!("{name} with {activation}");
+            let mut qm = Qm::quick();
+            let revision_of = |content: &str, letter: char| {
+                automatic(&[with(
+                    app(name, image.as_deref(), content, letter),
+                    "activation",
+                    activation.into(),
+                )])
+            };
+            qm.reconcile(&revision_of("a long old message\n", '1'));
+            let config = qm.config_file(name, CONFIG_PATH);
+            // A container is shown a file by a mount of that file, which
+            // holds the file itself and not its name, as a second name of
+            // the file does.
+            let mounted = qm.dir.path().join("mounted");
+            std::fs::hard_link(&config, &mounted).expect("a second name");
+            qm.stand_ins.forget_calls();
+
+            let entries = qm.reconcile(&revision_of("new\n", '2'));
+
+            assert_eq!(entry(&entries, name).update, updated('2'), "{case}");
+            assert_eq!(read(&config), "new\n", "{case}");
+            assert_eq!(read(&mounted), "new\n", "{case}");
+            assert_eq!(qm.calls("systemctl restart"), [""; 0], "{case}");
+        }
+    }
+}
+
+#[test]
 fn safe_mode_activates_what_does_not_disrupt_and_holds_a_restart_until_the_mode_is_automatic() {
     let mut qm = Qm::quick();
     let (one, two) = (image("ticker-extra", 'a'), image("ticker-extra", 'b'));
