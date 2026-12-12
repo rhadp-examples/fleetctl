@@ -337,7 +337,8 @@ impl Driver {
     /// that a reference that is not pinned failed. For any other image the
     /// report stays the one of the last look, with the change it was worked
     /// out for. A reboot that look held stays held, whatever `desired`
-    /// carries of the operator: the device's approval cannot be read.
+    /// carries of the operator, force included: the device's approval cannot
+    /// be read, and the host agent cannot be asked for the reboot.
     pub fn silent(&mut self, desired: Option<&DesiredState>) -> Report {
         let last = self.reports.borrow().clone();
         let report = match desired {
@@ -353,11 +354,15 @@ impl Driver {
                     os_update: Some(Update::failed(None, NOT_PINNED)),
                     pending: None,
                 },
-                Some(_) => {
-                    let pending = last.pending.and_then(|was| {
-                        held(desired, Device::Unavailable)
-                            .0
-                            .filter(|now| now.id == was.id)
+                Some(image) => {
+                    let (now, forced) = held(desired, Device::Unavailable);
+                    let same = pinned(image).map(approval::os_id);
+                    let pending = last.pending.and_then(|was| match now {
+                        Some(now) => Some(now).filter(|now| now.id == was.id),
+                        // Force lets the reboot go, but nobody can be asked
+                        // for it: it stays listed as the last look left it.
+                        None if forced && same.as_deref() == Some(was.id.as_str()) => Some(was),
+                        None => None,
                     });
                     let os_update = match (&pending, last.os_update) {
                         (Some(change), Some(update)) => Some(Update {

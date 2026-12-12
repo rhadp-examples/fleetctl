@@ -54,8 +54,10 @@ const (
 	// MaxChanges is how many held changes are taken of one report: its
 	// first ones.
 	MaxChanges = 256
-	// MaxIDLength is the longest id a held change may have, in characters.
-	MaxIDLength = 200
+	// MaxIDLength is the longest id a held change may have, in characters:
+	// room for the change of an app whose name is as long as the file name
+	// of its unit lets it be.
+	MaxIDLength = 300
 	// maxTextLength is how many characters are kept of a change's kind,
 	// target, summary and reason.
 	maxTextLength = 256
@@ -159,6 +161,19 @@ func NewStore(db *apikit.DB, now func() time.Time) (*Store, error) {
 type held struct {
 	id, kind, target, summary, state string
 	reason                           *string
+}
+
+// worksOutNothing is whether the report says that it was worked out for no
+// desired state: its desired_change is the number 0, which no desired state
+// has. A report that does not say for which desired state it is, is not one.
+func worksOutNothing(report []byte) bool {
+	var inventory struct {
+		DesiredChange *json.Number `json:"desired_change"`
+	}
+	if err := json.Unmarshal(report, &inventory); err != nil || inventory.DesiredChange == nil {
+		return false
+	}
+	return inventory.DesiredChange.String() == "0"
 }
 
 // heldChanges returns the held changes the report lists under changes, in
@@ -318,6 +333,10 @@ func same(stored map[string]kept, listed []held) bool {
 // longer pending. A report that lists what the one before listed writes
 // nothing. Nothing is kept for a DID no device has.
 //
+// A report that says it is for no desired state yet (worksOutNothing) ends
+// no change: it is what an agent sends when it starts, before it has looked
+// at what it holds back.
+//
 // The ids of the changes that are over are kept, until the device has more
 // than maxKept ids: those of its changes that are over are forgotten then.
 //
@@ -331,11 +350,12 @@ func (s *Store) Observe(ctx context.Context, did string, report []byte) ([]strin
 		return nil, err
 	}
 	listed := heldChanges(report)
+	ends := !worksOutNothing(report)
 	stored, err := keptOf(ctx, s.db.SqlDB, did)
 	if err != nil {
 		return forced, fmt.Errorf("reading the held changes of device %s: %w", did, err)
 	}
-	if same(stored, listed) {
+	if same(stored, listed) || (!ends && len(listed) == 0) {
 		return forced, nil
 	}
 	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
@@ -368,7 +388,7 @@ func (s *Store) Observe(ctx context.Context, did string, report []byte) ([]strin
 				continue
 			}
 			total++
-			if !k.pending {
+			if !k.pending || !ends {
 				continue
 			}
 			if _, err := tx.ExecContext(ctx,

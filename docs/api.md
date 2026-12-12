@@ -544,8 +544,10 @@ the same, and the device finds it when it connects. The body is left out or
 
 A decision holds until a report of the device no longer lists the change:
 it was activated, or the desired state asks for it no more. Nothing else
-ends it, neither time nor a restart of the fleet service. A change listed
-again later is pending without a decision.
+ends it, neither time nor a restart of the fleet service, and neither does
+the report an agent sends when it starts, which names `desired_change` 0
+and lists nothing yet. A change listed again later is pending without a
+decision.
 
 | Refusal | When |
 |---|---|
@@ -557,7 +559,7 @@ again later is pending without a decision.
 
 A refusal stores nothing, records nothing and sends nothing. What a device
 lists is taken with limits: an entry of `changes` counts when its `id` is 1
-to 200 characters of letters, digits, `.`, `_` and `-` and its state is
+to 300 characters of letters, digits, `.`, `_` and `-` and its state is
 `AwaitingApproval` or `Denied`, the first 256 such entries of a report are
 kept, and each text is cut to 256 characters. The ids of a device are
 known until the device is deleted, but past 1024 of them the ones whose
@@ -578,7 +580,8 @@ The force belongs to the desired state's change number
 ([Change numbers](desired-state.md#change-numbers)): the desired state the
 device fetches carries `"force": true` while it has that number, and a
 later one comes without it. It is stored also when no nudge leaves, and a
-`force` of `false` does not take it back.
+`force` of `false` does not take it back. When the force cannot be stored
+the answer is 500 `internal`, and no nudge is sent.
 
 Without `approvals:force` the whole update is refused with 403 `forbidden`:
 no nudge is sent, with or without force, nothing is stored and nothing is

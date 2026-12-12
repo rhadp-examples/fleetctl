@@ -909,7 +909,10 @@ OS image. Each waits for two approvals, in either order:
 A change with both is activated: an app within one reconcile, which runs
 again when the device's word is no longer the one the change was decided
 with, and the OS image with the next round with the host agent, so within
-10 s of the second approval at the default `--poll-interval-seconds`. It
+10 s of the second approval at the default `--poll-interval-seconds`. The
+apps are reconciled one at a time: a change whose turn comes after an app
+whose image is being pulled, or whose health is awaited, is activated after
+that, and is listed as held until then. It
 then leaves `changes` and takes the usual course to `Updated`, `RolledBack`
 or `Failed`. Update mode `automatic`, a change that restarts nothing (a
 `reload` or `none` change of config files the unit already shows), and the

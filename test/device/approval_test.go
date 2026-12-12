@@ -124,8 +124,8 @@ func TestADeviceInSafeModeRestartsAnAppOnlyOnceTheOperatorAndTheDeviceHaveBothAp
 	if n := restarts(); n != 0 {
 		t.Fatalf("the stand-ins' record holds %d restarts of %s 5 s after the operator's approval alone, want none; the agent's log:\n%s", n, app, qm.Log())
 	}
-	if listed = c.held(t, approver, d.DID); len(listed) != 1 || listed[0].Reason != "device-not-safe" {
-		t.Errorf("5 s after the approval fleetctl approval list prints %+v, want the change still waiting for device-not-safe", listed)
+	if listed = c.held(t, approver, d.DID); len(listed) != 1 || listed[0].Reason != "device-not-safe" || text(listed[0].Decision) != "approved" {
+		t.Errorf("5 s after the approval fleetctl approval list prints %+v, want the change still approved and waiting for device-not-safe", listed)
 	}
 
 	// The device says that it is safe: the restart follows within 10 s, and

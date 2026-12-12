@@ -1032,6 +1032,28 @@ async fn holds_a_reboot_on_each_looks_approvals_and_keeps_it_held_while_the_host
     );
     assert_eq!(host.asked(), []);
 
+    // A desired state that carries force lets the reboot go, but nothing
+    // can be asked of a silent host agent: the reboot stays listed as it
+    // was, and is not told as awaiting approval without its change.
+    let forced = {
+        let mut answer = kept(50, "safe", Some(&pinned('b')), &[]);
+        answer["approvals"] = json!([]);
+        answer["force"] = true.into();
+        desired::parse(answer.to_string().as_bytes()).expect("a desired state")
+    };
+    let waiting = look(
+        &mut driver,
+        &link,
+        &decided(json!([])),
+        approval::Device::NotSafe,
+    )
+    .await;
+    let silent = driver.silent(Some(&forced));
+    assert_eq!(shown(&silent), update("AwaitingApproval", &digest('b')));
+    assert_eq!(pending(&silent), pending(&waiting));
+    assert_ne!(pending(&silent), Value::Null);
+    assert_eq!(host.asked(), []);
+
     // Both approved: the look asks for the reboot, and holds nothing.
     let report = look(
         &mut driver,

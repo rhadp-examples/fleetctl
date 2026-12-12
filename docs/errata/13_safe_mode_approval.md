@@ -20,9 +20,18 @@ that waits. A change in `Denied` has `device-state-unavailable` or
 approves.
 
 **What a report may list.** The fleet service takes an entry of `changes`
-as a pending change only with an id of 1 to 200 characters of `A-Z a-z 0-9
+as a pending change only with an id of 1 to 300 characters of `A-Z a-z 0-9
 . _ -` and the state `AwaitingApproval` or `Denied`, at most 256 per
 report, each text cut to 256 characters.
+
+**When a change is over.** A report ends the changes it no longer lists
+only when it is for a desired state: one with `desired_change` 0, which an
+agent sends when it starts, ends none.
+
+**Within 10 s.** The QM agent reconciles one app at a time. A restart or a
+removal that got its second approval, or a force, is activated when the
+reconcile reaches it, which is later than 10 s while another app's image is
+pulled or its health check is awaited.
 
 **An id that is over.** The package keeps the ids a device listed until the
 device is deleted, so that a decision on one is 409 `wrong-state`. Past 1024

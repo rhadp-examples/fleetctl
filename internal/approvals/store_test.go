@@ -50,21 +50,25 @@ func listing(ids ...string) []byte {
 
 func TestAnIDIsOfTheCharactersAChangeIDIsMadeOfAndNoLongerThanItsLimit(t *testing.T) {
 	for id, want := range map[string]bool{
-		"app-web-0123456789ab":       true,
-		"os-aaaaaaaaaaaa":            true,
-		"app-my.app_1-removal":       true,
-		"A":                          true,
-		strings.Repeat("a", 200):     true,
-		strings.Repeat("a", 201):     false,
-		"":                           false,
-		"app/web":                    false,
-		"app web":                    false,
-		"app-web-0123456789ab\n":     false,
-		"app-wéb":                    false,
-		"app-web'; DROP TABLE x; --": false,
-		"..%2f":                      false,
-		"app-web\x00":                false,
-		"app-web,os-aaaaaaaaaaaa":    false,
+		"app-web-0123456789ab": true,
+		"os-aaaaaaaaaaaa":      true,
+		"app-my.app_1-removal": true,
+		"A":                    true,
+		// The removal and the restart of an app whose name is as long as a
+		// unit's file name lets it be.
+		"app-" + strings.Repeat("n", 245) + "-removal":      true,
+		"app-" + strings.Repeat("n", 245) + "-0123456789ab": true,
+		strings.Repeat("a", 300):                            true,
+		strings.Repeat("a", 301):                            false,
+		"":                                                  false,
+		"app/web":                                           false,
+		"app web":                                           false,
+		"app-web-0123456789ab\n":                            false,
+		"app-wéb":                                           false,
+		"app-web'; DROP TABLE x; --":                        false,
+		"..%2f":                                             false,
+		"app-web\x00":                                       false,
+		"app-web,os-aaaaaaaaaaaa":                           false,
 	} {
 		if got := ValidID(id); got != want {
 			t.Errorf("ValidID(%q) is %v, want %v", id, got, want)

@@ -384,9 +384,9 @@ func TestTakesAsHeldOnlyTheWellFormedChangesOfAReportAndNoMoreThanItsLimit(t *te
 	_, svc, device := startWithDevice(t, fleetdtest.Config{})
 
 	// What a device reports is the device's word: only an entry with an id
-	// of the characters a change id is made of, of 200 at most, in a state a
+	// of the characters a change id is made of, of 300 at most, in a state a
 	// held change has, is taken, and its texts are cut.
-	long := strings.Repeat("a", 200)
+	long := strings.Repeat("a", 300)
 	reports(t, device, holding(firstApproved,
 		held("app-a/b", "app", "a", "restart a", "AwaitingApproval", "operator-approval-missing"),
 		held("app a", "app", "a", "restart a", "AwaitingApproval", "operator-approval-missing"),
@@ -592,6 +592,39 @@ func TestADecisionHoldsThroughTimeAndARestartUntilAReportNoLongerListsTheChange(
 	}
 	if got := deliveredApprovals(t, device); len(got) != 0 {
 		t.Errorf("with the change listed again the desired state carries %v, want no decision", got)
+	}
+}
+
+func TestAReportOfAnAgentThatHasWorkedOutNoDesiredStateYetEndsNoDecision(t *testing.T) {
+	clock := newStepClock()
+	_, svc, device := startHolding(t, clock, heldWeb, heldOS)
+	waitForApprovals(t, svc, firstApproved+"/"+webChange, firstApproved+"/"+osChange)
+	approved := decide(t, svc, svc.AdminToken, firstApproved, webChange, "approve", nil)
+
+	// An agent that starts reports before it has worked out its desired
+	// state: for the change 0, and with no held change. What it held before
+	// is not over by that.
+	starting := report(firstApproved, `"desired_change":0`, `"changes":[]`)
+	reports(t, device, starting)
+	waitForReport(t, svc, firstApproved, starting)
+	clock.Advance(time.Second)
+	again := holding(firstApproved, heldWeb)
+	reports(t, device, again)
+	waitForReport(t, svc, firstApproved, again)
+	listed := waitForApprovals(t, svc, firstApproved+"/"+webChange)
+	if !reflect.DeepEqual(listed[0], approved) {
+		t.Errorf("after the report of a starting agent the list holds %+v, want the change as it was approved, %+v", listed[0], approved)
+	}
+	if got, want := deliveredApprovals(t, device), []string{webChange + "=approved"}; !slices.Equal(got, want) {
+		t.Errorf("after the report of a starting agent the desired state carries %v, want %v", got, want)
+	}
+
+	// A report for a desired state the agent worked out ends what it no
+	// longer lists.
+	reports(t, device, report(firstApproved, `"desired_change":3`, `"changes":[]`))
+	waitForApprovals(t, svc)
+	if got := deliveredApprovals(t, device); len(got) != 0 {
+		t.Errorf("after a report without the change the desired state carries %v, want no decision", got)
 	}
 }
 

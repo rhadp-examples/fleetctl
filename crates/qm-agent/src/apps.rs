@@ -1312,6 +1312,17 @@ impl Hold<'_> {
     }
 }
 
+/// How a staged revision of `app` reaches it. A unit that changed reaches
+/// the app only with a restart, whatever the app's activation mode says of
+/// its config files.
+fn activation(app: &App, unit_changes: bool) -> Activation {
+    match app.activation.as_str() {
+        "reload" if !unit_changes => Activation::Reload,
+        "none" if !unit_changes => Activation::Nothing,
+        _ => Activation::Restart,
+    }
+}
+
 /// The changes that are held back as a report lists them: those of the
 /// desired state's apps, in their order, and then the removals.
 fn pending(waiting: &[Option<Change>], removals: &[Change]) -> Vec<Change> {
@@ -1417,21 +1428,43 @@ impl Reconciler {
         entries.extend(held);
         // The restart each app of the desired state waits for, if any.
         let mut waiting: Vec<Option<Change>> = vec![None; apps.len()];
+        // An activation that was forced and did not settle is staged
+        // again as a forced one, so the state alone says what is to do.
+        let staging: Vec<bool> = entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .update
+                    .as_ref()
+                    .is_some_and(|update| update.state == UpdateState::Staging)
+            })
+            .collect();
+        // A restart that is staged and still held is told as held from the
+        // first report on, not only when its app's turn comes: until then
+        // the apps before it may take long.
+        for (index, (app, class, kept)) in apps.iter().enumerate() {
+            if !staging[index] {
+                continue;
+            }
+            if let Some(change) = self.staged_and_held(app, *class, &hold, kept) {
+                let update = Update::of(change.state.into(), &app.revision);
+                entries[index] = entry(app, *class, kept, update);
+                waiting[index] = Some(change);
+            }
+        }
         self.tell(desired.change, &entries, &pending(&waiting, &removals));
         for (index, (app, class, kept)) in apps.iter_mut().enumerate() {
             if !kept.remove_images.is_empty() {
                 self.remove_images(kept);
                 self.keep(&app.name, kept);
             }
-            // An activation that was forced and did not settle is staged
-            // again as a forced one, so the state alone says what is to do.
-            let staging = entries[index]
-                .update
-                .as_ref()
-                .is_some_and(|update| update.state == UpdateState::Staging);
-            if !staging {
+            if !staging[index] {
                 continue;
             }
+            // Decided again in the app's turn, with the device's approval
+            // as it is then. Nothing is told before that decision of an app
+            // that is staged already.
+            waiting[index] = None;
             let mut restart = None;
             let update = self.bring(app, *class, &hold, kept, &mut restart, &mut |update| {
                 entries[index].update = Some(update);
@@ -1540,6 +1573,31 @@ impl Reconciler {
         }
     }
 
+    /// The restart of `app` as a change that is held back, when its desired
+    /// revision is staged already and all that is left of it is a restart
+    /// `hold` holds. None for an app [`bring`] has anything else to do for.
+    /// It changes nothing.
+    ///
+    /// [`bring`]: Reconciler::bring
+    fn staged_and_held(&self, app: &App, class: Class, hold: &Hold, kept: &Kept) -> Option<Change> {
+        let wanted = Revision::of(app, class);
+        if kept.staged.as_ref() != Some(&wanted) || kept.activating.is_some() {
+            return None;
+        }
+        if unfit(app, class, &wanted).is_some() || foreign(&self.unit_path(&app.name, class)) {
+            return None;
+        }
+        let unit = self.unit(&app.name, class, &wanted).ok()?;
+        let unit_changes = unit.differs();
+        if !unit_changes && !self.files_differ(&app.name, &wanted) {
+            return None;
+        }
+        if activation(app, unit_changes) != Activation::Restart {
+            return None;
+        }
+        hold.approvals()?.restart(&app.name, &app.revision)
+    }
+
     /// Brings one app to its desired revision: stages it, activates it
     /// unless `hold` holds the restart it takes, and returns from it when
     /// the app is not running and healthy in time. `told` hears of each state
@@ -1617,13 +1675,7 @@ impl Reconciler {
             self.settle(&app.name, kept);
             return Update::of(UpdateState::Updated, &app.revision);
         }
-        // A unit that changed reaches the app only with a restart, whatever
-        // the app's activation mode says of its config files.
-        let activation = match app.activation.as_str() {
-            "reload" if !unit_changes => Activation::Reload,
-            "none" if !unit_changes => Activation::Nothing,
-            _ => Activation::Restart,
-        };
+        let activation = activation(app, unit_changes);
         if activation == Activation::Restart && !interrupted {
             // Asked only now that the revision is staged: what the device
             // said while its image was pulled may be true no more.
@@ -1647,6 +1699,11 @@ impl Reconciler {
         self.keep(&app.name, kept);
         if let Err(reason) = self.place(&app.name, &wanted, &unit) {
             refused("app-not-activated", reason);
+            if !interrupted {
+                // Nothing of the revision was put in place, forced or not.
+                kept.forced = None;
+                self.keep(&app.name, kept);
+            }
             self.put_back(&app.name, class, kept, interrupted);
             return failed("activation-failed");
         }

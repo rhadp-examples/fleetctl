@@ -1822,6 +1822,61 @@ fn an_activation_that_was_interrupted_before_systemd_was_told_is_finished_by_the
 }
 
 #[test]
+fn a_held_restart_stays_listed_while_a_later_reconcile_brings_another_app() {
+    let mut qm = Qm::quick();
+    let (one, two) = (image("ticker-extra", 'a'), image("ticker-extra", 'b'));
+    qm.reconcile(&automatic(&[app("ticker-extra", Some(&one), "one\n", '1')]));
+    let held = app("ticker-extra", Some(&two), "two\n", '2');
+    let entries = qm.reconcile(&desired("safe", std::slice::from_ref(&held)));
+    assert_eq!(entry(&entries, "ticker-extra").update, awaiting('2'));
+    let reports = qm.reconciler.reports();
+    let listed = reports.borrow().pending.clone();
+    assert_eq!(listed.len(), 1, "the held restart is listed: {listed:?}");
+
+    // The next desired state names an app before it whose image is pulled
+    // first: whoever reads the report meanwhile still finds the restart
+    // held, and listed as it was.
+    let other = image("ticker-more", 'c');
+    let both = desired(
+        "safe",
+        &[app("ticker-more", Some(&other), "more\n", '7'), held],
+    );
+    qm.reconcile_and_check_during(&both, &format!("podman pull {other}"), |_| {
+        let report = reports.borrow().clone();
+        assert_eq!(report.pending, listed);
+        assert_eq!(entry(&report.apps, "ticker-extra").update, awaiting('2'));
+    });
+}
+
+#[test]
+fn a_forced_activation_that_fails_is_not_told_as_forced() {
+    let mut qm = Qm::quick();
+    let (one, two) = (image("ticker-extra", 'a'), image("ticker-extra", 'b'));
+    qm.reconcile(&automatic(&[app("ticker-extra", Some(&one), "one\n", '1')]));
+    let second = {
+        let answer = json!({
+            "change": 1,
+            "release": "r",
+            "update_mode": "safe",
+            "os_image": null,
+            "apps": [app("ticker-extra", Some(&two), "two\n", '2')],
+            "force": true,
+        });
+        desired::parse(answer.to_string().as_bytes()).expect("a desired state")
+    };
+
+    // The unit of the new revision cannot be written.
+    set_writable(&qm.config.units_dir, false);
+    let entries = qm.reconcile(&second);
+    set_writable(&qm.config.units_dir, true);
+
+    assert_eq!(
+        entry(&entries, "ticker-extra").update,
+        failed("activation-failed", '2')
+    );
+}
+
+#[test]
 fn a_forced_activation_that_was_interrupted_is_finished_and_still_told_as_forced() {
     let mut qm = Qm::quick();
     let (one, two) = (image("ticker-extra", 'a'), image("ticker-extra", 'b'));

@@ -61,9 +61,14 @@ and when. The list and the decisions are served from that table
 whoever needs less than the inventories does not read them). A report that
 no longer lists a change ends its decision; the id stays known, so that a
 later decision on it is refused as over (409) and not as unknown (404).
+A report for the desired change 0, which is what an agent sends when it
+starts and has looked at nothing yet, ends no change: a decision outlives
+the restart of an agent and the reboot of a device. The agent, for its
+part, lists a restart that is staged and held from the first report of
+every reconcile, so that no report in between lacks it.
 
 **A device's word is bounded.** Of a report's `changes`, an entry counts
-when it has an `id` of 1 to 200 characters of `A-Z a-z 0-9 . _ -` and the
+when it has an `id` of 1 to 300 characters of `A-Z a-z 0-9 . _ -` and the
 state `AwaitingApproval` or `Denied`; the entry of an invalid desired state
 and anything malformed is ignored. At most 256 entries of one report are
 taken, and each text is cut to 256 characters. The ids of changes that are
@@ -138,8 +143,18 @@ in `internal/cli`, which has none (ADR 14, ADR 16).
   report, without an operator having forced it. The entries name the device
   as their user.
 - An `approval.force` entry of a device with many pending changes has a
-  long resource: up to 256 ids of up to 200 characters.
+  long resource: up to 256 ids of up to 300 characters.
 - A device with more than 1024 change ids answers 404, not 409, for the
-  oldest ones that are over.
+  oldest ones that are over, and a change it still reports as forced may
+  then be recorded as `approval.forced` a second time.
+- The agent reconciles one app at a time. A change that got its second
+  approval is activated when the reconcile reaches its app: while another
+  app's image is pulled or its health is awaited, that is later than the
+  10 s the package asks for.
+- An `approval.forced` entry is noted as written before the audit log has
+  it, as the other audit entries of a report are: one whose write fails is
+  logged and not written again.
+- The changes a device that holds no desired state any more last listed
+  stay pending until it reports for a desired state again, or is deleted.
 - Not covered by a test: a forced update stored while no nudge leaves, and
   the removal a forced desired state lets go on the device.

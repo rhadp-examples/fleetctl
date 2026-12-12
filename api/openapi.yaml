@@ -1441,7 +1441,7 @@ components:
       in: path
       required: true
       description: The id of a held change, as GET /api/v1/approvals gives it.
-      schema: {type: string, maxLength: 200, pattern: "^[A-Za-z0-9._-]+$"}
+      schema: {type: string, maxLength: 300, pattern: "^[A-Za-z0-9._-]+$"}
     EnrollmentDID:
       name: did
       in: path
