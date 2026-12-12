@@ -134,7 +134,8 @@ func (o operator) Show(t *testing.T, did string) bootedDevice {
 
 // SetAndWait has the operator set release for the fleet and wait up to
 // seconds for its members to rest, and returns the updates the wait printed
-// for each of the devices, each app's state by its name. A wait that prints
+// for each of the devices, each app's state by its name, without the one of
+// the OS image. A wait that prints
 // a member that is not done fails the test.
 func (o operator) SetAndWait(t *testing.T, release string, seconds int, devices []listedDevice) map[string]map[string]string {
 	t.Helper()
@@ -160,6 +161,12 @@ func (o operator) SetAndWait(t *testing.T, release string, seconds int, devices 
 		}
 		updates[member.DID] = map[string]string{}
 		for _, update := range member.Updates {
+			// The releases of these checks name an OS image no registry
+			// holds, which a device reports as an update that failed: the
+			// checks are about the apps.
+			if update.Target == "os" {
+				continue
+			}
 			updates[member.DID][update.Target] = update.State
 		}
 	}

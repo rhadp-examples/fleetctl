@@ -10,7 +10,10 @@ use up_rust::communication::{
 use up_rust::{UPayloadFormat, UStatus};
 use up_transport_zenoh::UPTransportZenoh;
 
-use crate::{config, host_resource, qm, Operation, Signals, Status, QM_AUTHORITY};
+use crate::{
+    config, host_resource, qm, Operation, OsUpdate, PlatformApp, ReadStatus, Signals, Status,
+    QM_AUTHORITY,
+};
 
 /// How long the host agent has to answer a request, in milliseconds.
 pub const ANSWER_LIMIT_MS: u32 = 5_000;
@@ -64,9 +67,13 @@ impl Link {
             .await
     }
 
-    async fn ask<T: DeserializeOwned>(&self, op: Operation) -> Result<T, ServiceInvocationError> {
+    async fn ask<T: DeserializeOwned>(
+        &self,
+        op: Operation,
+        payload: Option<&serde_json::Value>,
+    ) -> Result<T, ServiceInvocationError> {
         let answer = self
-            .request(op.resource_id(), None, ANSWER_LIMIT_MS)
+            .request(op.resource_id(), payload, ANSWER_LIMIT_MS)
             .await?
             .ok_or_else(|| ServiceInvocationError::Internal("the answer is empty".into()))?;
         serde_json::from_slice(&answer.payload()).map_err(|e| {
@@ -81,7 +88,64 @@ impl Link {
     ///
     /// As [`Link::request`].
     pub async fn read_status(&self) -> Result<Status, ServiceInvocationError> {
-        self.ask(Operation::ReadStatus).await
+        self.ask(Operation::ReadStatus, None).await
+    }
+
+    /// As [`Link::read_status`], and tells the host agent the platform-bound
+    /// apps of QM with their health, which it reads for its check after a
+    /// reboot into a new OS image.
+    ///
+    /// # Errors
+    ///
+    /// As [`Link::request`].
+    pub async fn read_status_with(
+        &self,
+        platform_apps: &[PlatformApp],
+    ) -> Result<Status, ServiceInvocationError> {
+        let told = serde_json::json!(ReadStatus {
+            platform_apps: platform_apps.to_vec(),
+        });
+        self.ask(Operation::ReadStatus, Some(&told)).await
+    }
+
+    /// Asks the host agent to stage the OS image `image`, a reference
+    /// pinned by digest, and returns the update as it stands once the
+    /// request is taken: the pull follows, and every status tells how far
+    /// it got.
+    ///
+    /// # Errors
+    ///
+    /// As [`Link::request`]: `InvalidArgument` with [`crate::NOT_PINNED`],
+    /// `FailedPrecondition` with [`crate::ROLLED_BACK`], and an `RpcError`
+    /// of the code `ABORTED` with [`crate::BUSY`].
+    pub async fn stage(&self, image: &str) -> Result<OsUpdate, ServiceInvocationError> {
+        let named = serde_json::json!({"image": image});
+        self.ask(Operation::Stage, Some(&named)).await
+    }
+
+    /// Asks the host agent to reboot into the image of `digest`, which its
+    /// status told as ready to activate, and returns the update as the host
+    /// agent recorded it before the reboot.
+    ///
+    /// # Errors
+    ///
+    /// As [`Link::request`]: `FailedPrecondition` with
+    /// [`crate::NOT_STAGED`].
+    pub async fn activate(&self, digest: &str) -> Result<OsUpdate, ServiceInvocationError> {
+        let named = serde_json::json!({"digest": digest});
+        self.ask(Operation::Activate, Some(&named)).await
+    }
+
+    /// Asks the host agent to queue the rollback image, and returns the
+    /// update to that image, which an activate request boots.
+    ///
+    /// # Errors
+    ///
+    /// As [`Link::request`]: `FailedPrecondition` with
+    /// [`crate::NO_ROLLBACK_IMAGE`] or [`crate::ROLLED_BACK`], and an
+    /// `RpcError` of the code `ABORTED` with [`crate::BUSY`].
+    pub async fn roll_back(&self) -> Result<OsUpdate, ServiceInvocationError> {
+        self.ask(Operation::RollBack, None).await
     }
 
     /// Asks the host agent for every signal of the device.
@@ -91,6 +155,6 @@ impl Link {
     /// As [`Link::request`]; `Unavailable` while the device-state service
     /// does not answer the host agent.
     pub async fn read_signals(&self) -> Result<Signals, ServiceInvocationError> {
-        self.ask(Operation::ReadSignals).await
+        self.ask(Operation::ReadSignals, None).await
     }
 }

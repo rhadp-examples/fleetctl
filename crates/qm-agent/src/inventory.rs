@@ -4,17 +4,20 @@
 //! An inventory is one JSON object with the keys `did`, `sent_at` (RFC 3339,
 //! UTC), `desired_change` and `update_mode` (of the desired state the device
 //! last took in), `os`, `qm` and `signals` (what the host agent last
-//! answered, see [`Reading`]), `changes`, which holds one entry while the
+//! answered, see [`Reading`]), `os_update`, which is null or where the
+//! update to the desired OS image stands (see [`crate::os`]), `changes`,
+//! which holds one entry while the
 //! fleet service's last answer was no desired state the device could take
 //! in, `apps`, which holds an entry for each app the agent brings to a
 //! revision and for each app of the OS image (see [`Listed`]), and
 //! `features`, which is an empty list.
 //!
-//! `desired_change` never runs ahead of `apps`: it is the change of the
-//! desired state the device took in only once the apps listed are those the
-//! reconciler worked out for that desired state, and the change they were
-//! worked out for until then (see [`Desired::reached`]). Whoever reads an
-//! inventory that names a change reads where the apps of that change stand.
+//! `desired_change` never runs ahead of `apps` and `os_update`: it is the
+//! change of the desired state the device took in only once the apps listed
+//! and the OS update are those worked out for that desired state, and the
+//! earlier of the changes they were worked out for until then (see
+//! [`Desired::reached`]). Whoever reads an inventory that names a change
+//! reads where the apps and the OS image of that change stand.
 //!
 //! It is a uProtocol notification from the device's
 //! resource [`INVENTORY`] to the fleet service's resource [`REPORTS`], sent
@@ -32,6 +35,7 @@ use up_rust::{UMessageBuilder, UPayloadFormat};
 use crate::apps::{Entry, Listed, Observer, Report};
 use crate::broker::{self, Unsent, Uplink};
 use crate::host::Reading;
+use crate::os;
 
 /// The device's resource an inventory comes from.
 pub const INVENTORY: u16 = 0x8001;
@@ -58,9 +62,10 @@ pub struct Desired {
 }
 
 impl Desired {
-    /// What an inventory says of this desired state when the apps it lists
-    /// were worked out for the desired state of `change`: the earlier of the
-    /// two changes, so that it names the one taken in only once its apps
+    /// What an inventory says of this desired state when what it lists
+    /// was worked out for the desired state of `change`, the earlier one of
+    /// the apps' and the OS update's: the earlier of the two changes, so
+    /// that it names the one taken in only once its apps and its OS update
     /// are the ones listed, and none for a device that discarded its
     /// desired state. The update mode and whether the last answer could be
     /// taken in are said as they are.
@@ -84,14 +89,21 @@ impl Default for Desired {
 }
 
 /// The inventory of the device `did` apart from the time it is sent at: the
-/// desired state it took in, what the host agent last answered, where each
-/// app stands, whether the last desired state could be taken in, and the
-/// list that nothing fills yet.
+/// desired state it took in, what the host agent last answered, where the
+/// update to the desired OS image stands, where each app stands, whether
+/// the last desired state could be taken in, and the list that nothing
+/// fills yet.
 ///
 /// Whatever the device holds is named as it holds it: a signal is a name and
 /// a value under `signals.values`, and nothing here knows one signal from
 /// another.
-pub fn content(did: &str, desired: &Desired, host: &Reading, apps: &[Listed]) -> Value {
+pub fn content(
+    did: &str,
+    desired: &Desired,
+    host: &Reading,
+    os_update: Option<&os::Update>,
+    apps: &[Listed],
+) -> Value {
     json!({
         "did": did,
         "desired_change": desired.change,
@@ -99,6 +111,7 @@ pub fn content(did: &str, desired: &Desired, host: &Reading, apps: &[Listed]) ->
         "os": host.os,
         "qm": host.qm,
         "signals": host.signals,
+        "os_update": os_update,
         "apps": apps,
         "changes": changes(desired),
         "features": [],
@@ -122,43 +135,65 @@ pub fn stamped(content: &Value, sent_at: &str) -> Value {
     inventory
 }
 
+/// Where an inventory's content is read as it changes.
+pub struct Sources {
+    /// What the host agent last answered.
+    pub host: watch::Receiver<Reading>,
+    /// The desired state last taken in.
+    pub desired: watch::Receiver<Desired>,
+    /// Where the reconciler says each app stands.
+    pub apps: watch::Receiver<Report>,
+    /// Where the update to the desired OS image stands.
+    pub os: watch::Receiver<os::Report>,
+}
+
 /// Sends the inventory of the device `did` over `uplink` for as long as the
 /// agent runs: when a connection to the broker begins, whenever its content
 /// differs from the one last sent over the connection, and whenever
-/// `interval` has passed since the last one. `host` holds what the host
-/// agent last answered, `desired` the desired state last taken in and `apps`
-/// where the reconciler says each app stands.
+/// `interval` has passed since the last one. What it is made of is read
+/// from `sources`.
 ///
 /// What QM alone knows of an app is read with `observer` each time an
 /// inventory is made, which is when one of the above happens and there is a
 /// connection to send it over, and at no other time: a unit that fails
 /// between two of them shows in the next one, at the interval at the
-/// latest. The inventory names the desired state's change only once `apps`
-/// holds the apps of that change ([`Desired::reached`]).
+/// latest. The inventory names the desired state's change only once the
+/// sources hold the apps of that change and the OS update of that change
+/// ([`Desired::reached`]).
 pub async fn run(
     did: &str,
     interval: Duration,
     uplink: &Uplink,
-    mut host: watch::Receiver<Reading>,
-    mut desired: watch::Receiver<Desired>,
-    mut apps: watch::Receiver<Report>,
+    sources: Sources,
     observer: Observer,
 ) {
+    let Sources {
+        mut host,
+        mut desired,
+        mut apps,
+        mut os,
+    } = sources;
     let mut connections = uplink.connections();
     // What the inventory last sent over the connection of now was made of,
     // its content, and when it is sent again unchanged: none of them while
     // nothing was sent over it.
     let mut sent: Option<(Inputs, Value)> = None;
     let mut again: Option<Instant> = None;
+    // Whether the broker did not take the last one: it is owed then, and is
+    // sent with whatever changed meanwhile when its time has come, not
+    // before. A broker that just refused one is not asked again at once.
+    let mut owed = false;
     loop {
         let why = tokio::select! {
             () = changed(&mut connections) => {
                 sent = None;
+                owed = false;
                 "connected"
             }
             () = changed(&mut host) => "changed",
             () = changed(&mut desired) => "changed",
             () = changed(&mut apps) => "changed",
+            () = changed(&mut os) => "changed",
             () = at(again) => "interval",
         };
         // Without a connection there is nobody to tell, and so nothing to
@@ -166,12 +201,17 @@ pub async fn run(
         if !uplink.connected() {
             sent = None;
             again = None;
+            owed = false;
+            continue;
+        }
+        if why == "changed" && owed {
             continue;
         }
         let inputs = Inputs {
             host: host.borrow().clone(),
             desired: desired.borrow().clone(),
             report: apps.borrow().clone(),
+            os: os.borrow().clone(),
         };
         if !observes(why, sent.as_ref().map(|(inputs, _)| inputs), &inputs) {
             continue;
@@ -183,8 +223,11 @@ pub async fn run(
         };
         let now = content(
             did,
-            &inputs.desired.reached(inputs.report.change),
+            &inputs
+                .desired
+                .reached(inputs.report.change.min(inputs.os.change)),
             &inputs.host,
+            inputs.os.os_update.as_ref(),
             &listed,
         );
         if why == "changed" && sent.as_ref().map(|(_, content)| content) == Some(&now) {
@@ -195,12 +238,14 @@ pub async fn run(
                 hostlink::log("info", "inventory-sent", json!({"did": did, "why": why}));
                 sent = Some((inputs, now));
                 again = Some(Instant::now() + interval);
+                owed = false;
             }
             // Without a connection there is nobody to tell; the next one
             // begins with an inventory.
             Err(Unsent::NotConnected) => {
                 sent = None;
                 again = None;
+                owed = false;
             }
             Err(Unsent::Failed(reason)) => {
                 hostlink::log(
@@ -210,6 +255,7 @@ pub async fn run(
                 );
                 sent = None;
                 again = Some(Instant::now() + SEND_AGAIN.min(interval));
+                owed = true;
             }
         }
     }
@@ -221,12 +267,13 @@ struct Inputs {
     host: Reading,
     desired: Desired,
     report: Report,
+    os: os::Report,
 }
 
 /// Whether QM is asked for an inventory that is due because of `why`, when
 /// the one last sent over the connection was made of `sent` and one made
 /// now would be made of `now`: always when a connection began or the
-/// interval has passed, and for a change only when one of the three differs.
+/// interval has passed, and for a change only when one of the four differs.
 /// A desired state that was taken in again as it was is no reason to run
 /// `podman` and `systemctl` for every app.
 fn observes(why: &str, sent: Option<&Inputs>, now: &Inputs) -> bool {
@@ -314,6 +361,8 @@ mod tests {
                 rollback: None,
             },
             qm: Qm::Running,
+            os_update: None,
+            rolled_back_digest: None,
         }
     }
 
@@ -337,13 +386,13 @@ mod tests {
     }
 
     #[test]
-    fn an_inventory_holds_its_ten_keys_and_the_signals_as_the_device_holds_them() {
+    fn an_inventory_holds_its_eleven_keys_and_the_signals_as_the_device_holds_them() {
         // A signal other packages give a meaning, one with a hyphen, and one
         // nobody knows: each is a name and a value here, and nothing more.
         let told = signals(&[("a", "1"), ("safe-to-update", "true"), ("x-y", "z")]);
         let host = Reading::answered(&status(), Some(&told));
         let inventory = stamped(
-            &content(DID, &Desired::default(), &host, &[]),
+            &content(DID, &Desired::default(), &host, None, &[]),
             "2026-12-12T10:00:00.5Z",
         );
 
@@ -359,6 +408,7 @@ mod tests {
                 "did",
                 "features",
                 "os",
+                "os_update",
                 "qm",
                 "sent_at",
                 "signals",
@@ -393,6 +443,8 @@ mod tests {
         for list in ["apps", "changes", "features"] {
             assert_eq!(inventory[list], json!([]), "{list}");
         }
+        // A device that was asked for no OS image has no OS update.
+        assert_eq!(inventory["os_update"], Value::Null);
 
         // Whatever the signals are called and however many there are, the
         // inventory has the same keys, and each signal is in `values` alone.
@@ -401,7 +453,7 @@ mod tests {
             signals(&[("did", "x"), ("os", "y"), ("apps", "z")]),
         ] {
             let host = Reading::answered(&status(), Some(&told));
-            let other = stamped(&content(DID, &Desired::default(), &host, &[]), "t");
+            let other = stamped(&content(DID, &Desired::default(), &host, None, &[]), "t");
             let mut other_keys = keys(&other.to_string());
             other_keys.sort();
             assert_eq!(other_keys, named);
@@ -421,7 +473,7 @@ mod tests {
             update_mode: "manual".into(),
             invalid: false,
         };
-        let taken = stamped(&content(DID, &desired, &host, &[]), "t");
+        let taken = stamped(&content(DID, &desired, &host, None, &[]), "t");
         assert_eq!(taken["desired_change"], 7);
         assert_eq!(taken["update_mode"], "manual");
     }
@@ -438,7 +490,7 @@ mod tests {
         let behind = taken.reached(7);
         assert_eq!(behind.change, 7);
         assert_eq!(
-            content(DID, &behind, &Reading::unreachable(), &[])["desired_change"],
+            content(DID, &behind, &Reading::unreachable(), None, &[])["desired_change"],
             7
         );
         // What else is said of the desired state is said of the one taken in.
@@ -456,7 +508,7 @@ mod tests {
 
     #[test]
     fn an_inventory_marks_what_the_host_agent_did_not_tell_as_unknown_with_the_reason() {
-        let silent = content(DID, &Desired::default(), &Reading::unreachable(), &[]);
+        let silent = content(DID, &Desired::default(), &Reading::unreachable(), None, &[]);
         let unknown = json!({"state": "Unknown", "reason": "host-agent-unreachable"});
         assert_eq!(silent["os"], unknown);
         assert_eq!(silent["signals"], unknown);
@@ -467,6 +519,7 @@ mod tests {
             DID,
             &Desired::default(),
             &Reading::answered(&status(), None),
+            None,
             &[],
         );
         assert_eq!(
@@ -485,7 +538,7 @@ mod tests {
             update_mode: "safe".into(),
             invalid: true,
         };
-        let failed = content(DID, &held, &host, &[]);
+        let failed = content(DID, &held, &host, None, &[]);
         assert_eq!(
             failed["changes"],
             json!([{"kind": "desired-state", "state": "Failed", "reason": "invalid-desired-state"}])
@@ -499,9 +552,41 @@ mod tests {
             invalid: false,
             ..held
         };
-        let whole = content(DID, &taken, &host, &[]);
+        let whole = content(DID, &taken, &host, None, &[]);
         assert_eq!(whole["changes"], json!([]));
         assert_eq!(whole["desired_change"], 8);
+    }
+
+    #[test]
+    fn an_inventory_names_the_os_update_as_the_driver_reports_it() {
+        let host = Reading::answered(&status(), None);
+        let update = os::Update {
+            state: os::UpdateState::RolledBack,
+            digest: Some(format!("sha256:{}", "b".repeat(64))),
+            reason: Some("health-check-failed".into()),
+            failed_checks: vec!["qm-not-running".into()],
+        };
+        let inventory = content(DID, &Desired::default(), &host, Some(&update), &[]);
+        assert_eq!(
+            inventory["os_update"],
+            json!({
+                "state": "RolledBack",
+                "digest": format!("sha256:{}", "b".repeat(64)),
+                "reason": "health-check-failed",
+                "failed_checks": ["qm-not-running"],
+            })
+        );
+        // The image the device holds the reboot of is named so.
+        let held = os::Update {
+            state: os::UpdateState::AwaitingApproval,
+            reason: None,
+            failed_checks: vec![],
+            ..update
+        };
+        let inventory = content(DID, &Desired::default(), &host, Some(&held), &[]);
+        assert_eq!(inventory["os_update"]["state"], "AwaitingApproval");
+        assert_eq!(inventory["os_update"]["reason"], Value::Null);
+        assert_eq!(inventory["os_update"]["failed_checks"], json!([]));
     }
 
     /// The reconciler's entry of an app that runs its desired revision.
@@ -563,6 +648,10 @@ mod tests {
                 change: 7,
                 apps: vec![entry("ticker-extra")],
             },
+            os: os::Report {
+                change: 7,
+                os_update: None,
+            },
         };
         // The desired state was taken in again as it was: nothing to ask.
         assert!(!observes("changed", Some(&sent), &sent.clone()));
@@ -572,7 +661,7 @@ mod tests {
         }
         assert!(observes("connected", Some(&sent), &sent));
         assert!(observes("interval", Some(&sent), &sent));
-        // Each of the three it is made of counts.
+        // Each of the four it is made of counts.
         let other_host = Inputs {
             host: Reading::unreachable(),
             ..sent.clone()
@@ -588,10 +677,18 @@ mod tests {
             },
             ..sent.clone()
         };
+        let other_os = Inputs {
+            os: os::Report {
+                change: 8,
+                os_update: None,
+            },
+            ..sent.clone()
+        };
         for (what, now) in [
             ("the host's reading", other_host),
             ("the desired state", other_desired),
             ("the reconciler's report", other_report),
+            ("the OS update's report", other_os),
         ] {
             assert!(observes("changed", Some(&sent), &now), "{what}");
         }

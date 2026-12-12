@@ -52,12 +52,13 @@ func (c *cloud) create(t *testing.T, kind string, object map[string]any) {
 	c.Fleetctl(t, kind, "create", file)
 }
 
-// CreateRelease has the operator create a release of deviceType whose OS
-// image has a digest of the character of, with one app.
+// CreateRelease has the operator create a release of deviceType with one
+// app, whose image has a digest of the character of. Its OS image is the one
+// the device has booted, so that the release asks for nothing but its app.
 func (c *cloud) CreateRelease(t *testing.T, name, of string) {
 	t.Helper()
 	c.create(t, "release", map[string]any{
-		"name": name, "device_type": deviceType, "os_image_digest": "sha256:" + strings.Repeat(of, 64),
+		"name": name, "device_type": deviceType, "os_image_digest": bootedDigest,
 		"apps": []map[string]any{{
 			"name": "gateway", "class": "independent", "activation": "restart",
 			"image":        "quay.io/ns/gateway@sha256:" + strings.Repeat(of, 64),
@@ -135,7 +136,7 @@ func TestADeviceTakesItsDesiredStateInOnConnectingAndWithin10sOfEachChange(t *te
 	}
 	fleetdtest.Decode(t, d.State(t, "desired.json"), &kept)
 	if kept.Change != first.Desired.Change || kept.Release == nil || *kept.Release != "r1" ||
-		kept.OSImage == nil || *kept.OSImage != "quay.io/ns/os@sha256:"+strings.Repeat("a", 64) ||
+		kept.OSImage == nil || *kept.OSImage != "quay.io/ns/os@"+bootedDigest ||
 		len(kept.Apps) != 1 || kept.Apps[0].Name != "gateway" || !strings.HasPrefix(kept.Apps[0].Revision, "sha256:") {
 		t.Errorf("the device keeps %s as its desired state, want the change %d of the release r1 with its OS image and its app", d.State(t, "desired.json"), first.Desired.Change)
 	}

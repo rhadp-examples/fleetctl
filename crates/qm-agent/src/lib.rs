@@ -13,7 +13,9 @@
 //! It connects to the socket shared with the host agent (`--socket`, else
 //! `$HOSTLINK_SOCKET`, else `/run/hostlink/hostlink.sock`), asks the host
 //! agent for its status and its signals every `--poll-interval-seconds`
-//! (default 2), and logs what is new in them: see [`host`]. While the host
+//! (default 2), and logs what is new in them: see [`host`]. With every
+//! request for the status it tells the host agent the platform-bound apps
+//! of QM and whether each is healthy. While the host
 //! agent is silent it says so and asks again: it waits
 //! `--answer-limit-seconds` (default 5) for an answer and
 //! `--ask-again-seconds` (default 10) before the next request.
@@ -51,6 +53,12 @@
 //! `--health-timeout-seconds` (default 120) to be running and healthy. The
 //! inventory names each app with where its update stands.
 //!
+//! It asks the host agent for the OS image the desired state names: to
+//! stage it, or to roll back when it is the rollback image, and, in the
+//! update mode `automatic`, to activate it once it is staged: see [`os`].
+//! A reference that is not pinned by digest is not sent. The inventory
+//! names where that update stands as `os_update`.
+//!
 //! Without a seed or a device type it connects to nothing but the shared
 //! socket. It never listens.
 //!
@@ -64,6 +72,7 @@ mod enroll;
 mod fleet;
 mod host;
 mod inventory;
+pub mod os;
 mod reach;
 mod seed;
 mod state;
@@ -72,10 +81,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hostlink::Status;
+use hostlink::{PlatformApp, Status};
 use tokio::sync::{oneshot, watch};
 
 use broker::Uplink;
+use desired::DesiredState;
 use enroll::Enrollment;
 use host::Reading;
 use inventory::Desired;
@@ -225,15 +235,60 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
 }
 
 /// The agent's two jobs side by side, each of which ends only with the
-/// process: the link to the host agent, and the device's way into the fleet,
-/// which starts when the host agent has said what the device is.
+/// process: the link to the host agent, over which it also asks for the OS
+/// image of the desired state it holds, and the device's way into the
+/// fleet, which starts when the host agent has said what the device is.
 pub async fn run(socket: &Path, options: &Options) {
     let (told, status) = oneshot::channel();
     let (reading, host) = watch::channel(Reading::unreachable());
+    // The desired state the device holds, the one it kept until the fleet
+    // service answers the next: for the apps and for the OS image.
+    let (wanted, apps_wanted) = watch::channel(desired::kept(&options.state_dir));
+    let config = apps::Config {
+        health_timeout: options.health_timeout,
+        pull_retry: options.pull_retry,
+        ..apps::Config::new(&options.state_dir, &options.units_dir)
+    };
+    let observer = apps::Observer::new(config.clone());
+    let reconciler = apps::Reconciler::new(config);
+    let driver = os::Driver::new();
+    let (told_apps, platform_apps) = watch::channel(Vec::new());
+    let fleet = Fleet {
+        host,
+        wanted,
+        apps_wanted: apps_wanted.clone(),
+        observer: observer.clone(),
+        os: driver.reports(),
+        platform_apps,
+    };
+    let qm = host::Qm {
+        driver,
+        desired: apps_wanted,
+        apps: reconciler.reports(),
+        observer,
+        told_apps,
+    };
     tokio::join!(
-        host::run(socket, options, told, &reading),
-        fleet_side(socket, options, status, host),
+        host::run(socket, options, told, &reading, qm),
+        fleet_side(socket, options, status, fleet, reconciler),
     );
+}
+
+/// What the device's way into the fleet shares with the link to the host
+/// agent.
+struct Fleet {
+    /// What the host agent last answered.
+    host: watch::Receiver<Reading>,
+    /// Where a desired state that was taken in is told, whole.
+    wanted: watch::Sender<Option<DesiredState>>,
+    /// Where the apps' reconciler reads it.
+    apps_wanted: watch::Receiver<Option<DesiredState>>,
+    /// Reads of QM what an inventory lists of each app.
+    observer: apps::Observer,
+    /// Where the update to the desired OS image stands.
+    os: watch::Receiver<os::Report>,
+    /// The platform-bound apps as the host agent was last told them.
+    platform_apps: watch::Receiver<Vec<PlatformApp>>,
 }
 
 /// Enrolls the device once the host agent's status is known, and then
@@ -242,12 +297,13 @@ pub async fn run(socket: &Path, options: &Options) {
 /// asks for its desired state. A device the broker
 /// refuses, whose seed holds a new token, enrolls anew. Beside that it
 /// brings the apps to the desired state it holds, the one it kept until the
-/// fleet service answers the next.
+/// fleet service answers the next, with `reconciler`.
 async fn fleet_side(
     socket: &Path,
     options: &Options,
     status: oneshot::Receiver<Status>,
-    host: watch::Receiver<Reading>,
+    fleet: Fleet,
+    reconciler: apps::Reconciler,
 ) {
     let Ok(status) = status.await else {
         // Nobody tells the status only while the agent ends.
@@ -259,18 +315,18 @@ async fn fleet_side(
     // the one it kept, until the fleet service answers the next.
     let (taken_in, held): (watch::Sender<Desired>, _) =
         watch::channel(desired::held(&options.state_dir));
-    // The same desired state for the apps, and where each of them stands.
-    let (wanted, apps_wanted) = watch::channel(desired::kept(&options.state_dir));
-    let config = apps::Config {
-        health_timeout: options.health_timeout,
-        pull_retry: options.pull_retry,
-        ..apps::Config::new(&options.state_dir, &options.units_dir)
-    };
-    let observer = apps::Observer::new(config.clone());
-    let reconciler = apps::Reconciler::new(config);
+    let Fleet {
+        host,
+        wanted,
+        apps_wanted,
+        observer,
+        os,
+        platform_apps,
+    } = fleet;
+    // Where each of the apps stands.
     let reports = reconciler.reports();
     let connection = async {
-        let mut enrollment = Enrollment::new(options, socket.into(), status);
+        let mut enrollment = Enrollment::new(options, socket.into(), status, platform_apps);
         loop {
             enrollment.until_enrolled().await;
             // A device that enrolled anew discarded the desired state it
@@ -292,9 +348,12 @@ async fn fleet_side(
             &did,
             options.inventory_interval,
             &uplink,
-            host.clone(),
-            held,
-            reports,
+            inventory::Sources {
+                host: host.clone(),
+                desired: held,
+                apps: reports,
+                os,
+            },
             observer,
         ),
         desired::run(

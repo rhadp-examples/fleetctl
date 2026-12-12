@@ -1,0 +1,853 @@
+//! The OS image as the QM agent drives it: what it asks the host agent for
+//! when a desired state names an image, what it leaves alone, what it says
+//! of the update for the inventory, and what it tells the host agent of
+//! QM's apps with every status it reads.
+//!
+//! Where a test counts the requests, a host of the test's own listens on
+//! the shared socket in the host agent's place: it records every request
+//! and answers as the test tells it. Where a test follows an image to its
+//! reboot, the host agent itself runs, on stand-ins for the host's `bootc`,
+//! `systemctl` and `skopeo`.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use hostlink::{
+    Image, Link, Operation, Os, OsUpdate, OsUpdateState, Qm, Signals, Status, HOST_AUTHORITY,
+};
+use qm_agent::desired::{self, DesiredState};
+use qm_agent::os::{Driver, Report};
+use serde_json::{json, Value};
+use testkit::{
+    calls, demo_a_device, digest, pinned, program, wait_started, Device, Program, BOOTED_DIGEST,
+    BOOTED_IMAGE, BOOTED_VERSION, DID, REPOSITORY, ROLLBACK_DIGEST, ROLLBACK_IMAGE,
+    ROLLBACK_VERSION,
+};
+use up_rust::{UCode, UListener, UMessage, UMessageBuilder, UPayloadFormat, UStatus, UTransport};
+use up_transport_zenoh::UPTransportZenoh;
+
+/// How often a wait looks again.
+const POLL: Duration = Duration::from_millis(50);
+
+/// The image of [`REPOSITORY`] pinned by `digest`.
+fn at(digest: &str) -> String {
+    format!("{REPOSITORY}@{digest}")
+}
+
+/// A desired state without apps, made by the change `change`, that names
+/// this OS image.
+fn desired(change: u64, update_mode: &str, os_image: Option<&str>) -> DesiredState {
+    desired::parse(
+        kept(change, update_mode, os_image, &[])
+            .to_string()
+            .as_bytes(),
+    )
+    .expect("a desired state")
+}
+
+/// A desired state as the fleet service answers it and the agent keeps it.
+fn kept(change: u64, update_mode: &str, os_image: Option<&str>, apps: &[Value]) -> Value {
+    json!({
+        "change": change,
+        "release": "r",
+        "update_mode": update_mode,
+        "os_image": os_image,
+        "apps": apps,
+    })
+}
+
+/// What the inventory says of the OS update of `report`.
+fn shown(report: &Report) -> Value {
+    serde_json::to_value(&report.os_update).expect("JSON")
+}
+
+/// What the inventory says of an OS update in `state` of the image `digest`
+/// that names no reason and no failed check.
+fn update(state: &str, digest: &str) -> Value {
+    json!({"state": state, "digest": digest, "reason": null, "failed_checks": []})
+}
+
+/// How a host of a test's own answers a request that changes something: the
+/// update, or the refusal's code and message.
+type Answer = Result<OsUpdate, (UCode, &'static str)>;
+
+/// What a host of a test's own answers.
+struct Told {
+    status: Status,
+    stage: Option<Answer>,
+    activate: Option<Answer>,
+    roll_back: Option<Answer>,
+}
+
+/// A host of a test's own on the shared socket: it records every request,
+/// answers read status with the status the test gave it, and a request to
+/// stage, activate or roll back as the test told it to, or else as a host
+/// agent that takes the request: `Staging` the image, `Activating` the
+/// digest, the rollback image `ReadyToActivate`. An update it answers is the
+/// status's from then on.
+struct RecordingHost {
+    device: Device,
+    told: Arc<Mutex<Told>>,
+    requests: Arc<Mutex<Vec<(Operation, Value)>>>,
+    _transport: Arc<UPTransportZenoh>,
+}
+
+struct Answering {
+    transport: Arc<UPTransportZenoh>,
+    told: Arc<Mutex<Told>>,
+    requests: Arc<Mutex<Vec<(Operation, Value)>>>,
+}
+
+impl Answering {
+    fn answer(&self, operation: Operation, payload: &Value) -> Result<Value, UStatus> {
+        let mut told = self.told.lock().expect("what the host tells");
+        let taken = |told: &mut Told, scripted: Option<Answer>, default: OsUpdate| {
+            let update = scripted
+                .unwrap_or(Ok(default))
+                .map_err(|(code, message)| UStatus::fail_with_code(code, message))?;
+            told.status.os_update = Some(update.clone());
+            Ok(json!(update))
+        };
+        match operation {
+            Operation::ReadStatus => Ok(json!(told.status)),
+            Operation::ReadSignals => Ok(json!(Signals::default())),
+            Operation::Stage => {
+                let image = payload["image"].as_str().unwrap_or_default();
+                let digest = image.split_once('@').map_or("", |(_, digest)| digest);
+                let scripted = told.stage.clone();
+                taken(
+                    &mut told,
+                    scripted,
+                    OsUpdate::new(OsUpdateState::Staging, digest),
+                )
+            }
+            Operation::Activate => {
+                let digest = payload["digest"].as_str().unwrap_or_default();
+                let scripted = told.activate.clone();
+                taken(
+                    &mut told,
+                    scripted,
+                    OsUpdate::new(OsUpdateState::Activating, digest),
+                )
+            }
+            Operation::RollBack => {
+                let scripted = told.roll_back.clone();
+                taken(
+                    &mut told,
+                    scripted,
+                    OsUpdate::new(OsUpdateState::ReadyToActivate, ROLLBACK_DIGEST),
+                )
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl UListener for Answering {
+    async fn on_receive(&self, msg: UMessage) {
+        let Some(attributes) = msg.attributes.as_ref() else {
+            return;
+        };
+        let Some(operation) = attributes
+            .sink
+            .as_ref()
+            .and_then(|sink| Operation::from_resource_id(sink.resource_id()))
+        else {
+            return;
+        };
+        // A request without a payload carries none, or an empty one.
+        let payload = match msg.payload.as_deref() {
+            None | Some([]) => Value::Null,
+            Some(payload) => serde_json::from_slice(payload).expect("a JSON payload"),
+        };
+        self.requests
+            .lock()
+            .expect("the record")
+            .push((operation, payload.clone()));
+        let mut response = UMessageBuilder::response_for_request(attributes);
+        let message = match self.answer(operation, &payload) {
+            Ok(answer) => response
+                .build_with_payload(answer.to_string(), UPayloadFormat::UPAYLOAD_FORMAT_JSON),
+            Err(status) => response
+                .with_comm_status(status.get_code())
+                .build_with_protobuf_payload(&status),
+        };
+        self.transport
+            .send(message.expect("an answer"))
+            .await
+            .expect("the answer is sent");
+    }
+}
+
+impl RecordingHost {
+    /// Listens on the socket of a new device. The status names
+    /// [`BOOTED_IMAGE`] as booted, [`ROLLBACK_IMAGE`] as the rollback, a QM
+    /// that runs, and no OS update.
+    async fn start() -> RecordingHost {
+        let device = Device::new();
+        let transport = UPTransportZenoh::builder(HOST_AUTHORITY)
+            .expect("a builder")
+            .with_config(hostlink::config::listening(&device.socket()).expect("a configuration"))
+            .build()
+            .await
+            .map(Arc::new)
+            .expect("the host listens");
+        let image = |image: &str, digest: &str, version: &str| {
+            Some(Image {
+                image: image.into(),
+                digest: digest.into(),
+                version: Some(version.into()),
+            })
+        };
+        let told = Arc::new(Mutex::new(Told {
+            status: Status {
+                did: DID.into(),
+                architecture: "aarch64".into(),
+                device_type: Some("demo-a".into()),
+                os: Os::Images {
+                    booted: image(BOOTED_IMAGE, BOOTED_DIGEST, BOOTED_VERSION),
+                    staged: None,
+                    rollback: image(ROLLBACK_IMAGE, ROLLBACK_DIGEST, ROLLBACK_VERSION),
+                },
+                qm: Qm::Running,
+                os_update: None,
+                rolled_back_digest: None,
+            },
+            stage: None,
+            activate: None,
+            roll_back: None,
+        }));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        transport
+            .register_listener(
+                &up_rust::UUri::any(),
+                Some(&hostlink::host_resource(0xFFFF)),
+                Arc::new(Answering {
+                    transport: transport.clone(),
+                    told: told.clone(),
+                    requests: requests.clone(),
+                }),
+            )
+            .await
+            .expect("the host takes requests");
+        RecordingHost {
+            device,
+            told,
+            requests,
+            _transport: transport,
+        }
+    }
+
+    async fn link(&self) -> Link {
+        Link::connect(&self.device.socket())
+            .await
+            .expect("the link connects")
+    }
+
+    /// Changes what the host answers from now on.
+    fn tell(&self, change: impl FnOnce(&mut Told)) {
+        change(&mut self.told.lock().expect("what the host tells"));
+    }
+
+    /// Makes `update` the OS update of the status.
+    fn tell_update(&self, update: Option<OsUpdate>) {
+        self.tell(|told| told.status.os_update = update);
+    }
+
+    /// Every request so far that asked for more than a reading: its
+    /// operation and its payload, `null` for none.
+    fn asked(&self) -> Vec<(Operation, Value)> {
+        self.requests
+            .lock()
+            .expect("the record")
+            .iter()
+            .filter(|(operation, _)| {
+                !matches!(operation, Operation::ReadStatus | Operation::ReadSignals)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The payload of every read status request so far.
+    fn read_statuses(&self) -> Vec<Value> {
+        self.requests
+            .lock()
+            .expect("the record")
+            .iter()
+            .filter(|(operation, _)| *operation == Operation::ReadStatus)
+            .map(|(_, payload)| payload.clone())
+            .collect()
+    }
+}
+
+/// One look of the driver: it reads the status and is told the desired
+/// state, as the agent does with every round of its questions.
+async fn round(driver: &mut Driver, link: &Link, desired: Option<&DesiredState>) -> Report {
+    let status = link.read_status_with(&[]).await.expect("a status");
+    driver.drive(link, &status, desired).await
+}
+
+/// Looks again and again until the OS update is in `state`, for at most
+/// `limit`, and returns the report of that look.
+async fn rounds_until(
+    driver: &mut Driver,
+    link: &Link,
+    desired: &DesiredState,
+    state: &str,
+    limit: Duration,
+) -> Report {
+    let deadline = Instant::now() + limit;
+    loop {
+        let report = round(driver, link, Some(desired)).await;
+        if shown(&report)["state"] == state {
+            return report;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the OS update is {} after {limit:?}, not {state}",
+            shown(&report)
+        );
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_once_to_stage_a_pinned_image_that_is_not_booted_and_for_nothing_it_need_not_ask() {
+    let host = RecordingHost::start().await;
+    let link = host.link().await;
+    let mut driver = Driver::new();
+    let reports = driver.reports();
+    assert_eq!(*reports.borrow(), Report::default());
+
+    // No desired state, one without an OS image, and one that names the
+    // booted image: nothing to ask for, and no update to tell of.
+    let nothing = round(&mut driver, &link, None).await;
+    assert_eq!(nothing, Report::default());
+    for (change, os_image) in [(1, None), (2, Some(at(BOOTED_DIGEST)))] {
+        let wanted = desired(change, "automatic", os_image.as_deref());
+        let report = round(&mut driver, &link, Some(&wanted)).await;
+        assert_eq!(
+            report,
+            Report {
+                change,
+                os_update: None
+            }
+        );
+    }
+    assert_eq!(host.asked(), []);
+
+    // An image that is neither booted, nor staged, nor rolled back: one
+    // stage request with the reference as the desired state names it. The
+    // report of that very look names the change with the update in it.
+    let wanted = desired(3, "safe", Some(&pinned('b')));
+    let first = round(&mut driver, &link, Some(&wanted)).await;
+    assert_eq!(
+        host.asked(),
+        [(Operation::Stage, json!({"image": pinned('b')}))]
+    );
+    assert_eq!(first.change, 3);
+    assert_eq!(shown(&first), update("Staging", &digest('b')));
+    assert_eq!(*reports.borrow(), first);
+
+    // While the host agent stages it, and once it is staged, the next looks
+    // ask for nothing.
+    for _ in 0..2 {
+        let again = round(&mut driver, &link, Some(&wanted)).await;
+        assert_eq!(shown(&again), update("Staging", &digest('b')));
+    }
+    host.tell_update(Some(OsUpdate::new(
+        OsUpdateState::ReadyToActivate,
+        &digest('b'),
+    )));
+    for _ in 0..2 {
+        round(&mut driver, &link, Some(&wanted)).await;
+    }
+    assert_eq!(host.asked().len(), 1, "{:?}", host.asked());
+
+    // An image whose update failed at the host is not asked for with every
+    // look, only when a desired state is taken in again.
+    host.tell_update(Some(OsUpdate::failed(&digest('b'), "pull-failed")));
+    for _ in 0..3 {
+        let failed = round(&mut driver, &link, Some(&wanted)).await;
+        assert_eq!(shown(&failed)["state"], "Failed");
+    }
+    assert_eq!(host.asked().len(), 1, "{:?}", host.asked());
+    driver.taken_in();
+    let anew = round(&mut driver, &link, Some(&wanted)).await;
+    assert_eq!(shown(&anew), update("Staging", &digest('b')));
+    round(&mut driver, &link, Some(&wanted)).await;
+    assert_eq!(
+        host.asked(),
+        [
+            (Operation::Stage, json!({"image": pinned('b')})),
+            (Operation::Stage, json!({"image": pinned('b')})),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_to_roll_back_when_the_desired_image_is_the_rollback_image() {
+    let host = RecordingHost::start().await;
+    let link = host.link().await;
+    let mut driver = Driver::new();
+    let wanted = desired(4, "safe", Some(&at(ROLLBACK_DIGEST)));
+
+    let first = round(&mut driver, &link, Some(&wanted)).await;
+
+    assert_eq!(host.asked(), [(Operation::RollBack, Value::Null)]);
+    assert_eq!(first.change, 4);
+    // The host agent queued it; in safe mode the reboot is held.
+    assert_eq!(shown(&first), update("AwaitingApproval", ROLLBACK_DIGEST));
+    for _ in 0..2 {
+        let again = round(&mut driver, &link, Some(&wanted)).await;
+        assert_eq!(shown(&again), update("AwaitingApproval", ROLLBACK_DIGEST));
+    }
+    assert_eq!(host.asked().len(), 1, "{:?}", host.asked());
+
+    // In automatic mode the queued image is activated as a staged one is.
+    let automatic = desired(5, "automatic", Some(&at(ROLLBACK_DIGEST)));
+    round(&mut driver, &link, Some(&automatic)).await;
+    let activating = round(&mut driver, &link, Some(&automatic)).await;
+    assert_eq!(
+        host.asked(),
+        [
+            (Operation::RollBack, Value::Null),
+            (Operation::Activate, json!({"digest": ROLLBACK_DIGEST})),
+        ]
+    );
+    assert_eq!(shown(&activating), update("Activating", ROLLBACK_DIGEST));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_a_reference_that_is_not_pinned_as_failed_and_does_not_send_it() {
+    let host = RecordingHost::start().await;
+    let link = host.link().await;
+    let mut driver = Driver::new();
+    let hex = "ab".repeat(32);
+    for (change, image) in [
+        format!("{REPOSITORY}:latest"),
+        REPOSITORY.to_string(),
+        format!("{REPOSITORY}@sha256:abc"),
+        format!("{REPOSITORY}@md5:{}", "ab".repeat(16)),
+        format!("@sha256:{hex}"),
+        format!("{REPOSITORY}@sha256:{}", hex.to_uppercase()),
+        format!("{REPOSITORY} x@sha256:{hex}"),
+        format!("--help@sha256:{hex}"),
+        String::new(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let change = change as u64 + 1;
+        let wanted = desired(change, "automatic", Some(&image));
+        for _ in 0..2 {
+            let report = round(&mut driver, &link, Some(&wanted)).await;
+            assert_eq!(report.change, change, "{image:?}");
+            assert_eq!(
+                shown(&report),
+                json!({"state": "Failed", "digest": null, "reason": "not-pinned", "failed_checks": []}),
+                "{image:?}"
+            );
+        }
+    }
+    assert_eq!(host.asked(), []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn does_not_ask_again_for_the_image_the_host_left_until_another_is_desired() {
+    let host = RecordingHost::start().await;
+    let link = host.link().await;
+    let mut driver = Driver::new();
+    host.tell(|told| {
+        told.status.rolled_back_digest = Some(digest('b'));
+        told.status.os_update = Some(OsUpdate::rolled_back(&digest('b'), "boot-failed", &[]));
+    });
+    let wanted = desired(6, "automatic", Some(&pinned('b')));
+
+    for time in 0..3 {
+        if time == 2 {
+            // Not when the desired state is taken in again either.
+            driver.taken_in();
+        }
+        let report = round(&mut driver, &link, Some(&wanted)).await;
+        assert_eq!(report.change, 6);
+        assert_eq!(
+            shown(&report),
+            json!({"state": "RolledBack", "digest": digest('b'), "reason": "boot-failed", "failed_checks": []})
+        );
+    }
+    assert_eq!(host.asked(), []);
+
+    // A status that tells the digest and no update of it says as much.
+    host.tell_update(None);
+    let report = round(&mut driver, &link, Some(&wanted)).await;
+    assert_eq!(shown(&report), update("RolledBack", &digest('b')));
+    assert_eq!(host.asked(), []);
+
+    let other = desired(7, "automatic", Some(&pinned('c')));
+    let staging = round(&mut driver, &link, Some(&other)).await;
+    assert_eq!(
+        host.asked(),
+        [(Operation::Stage, json!({"image": pinned('c')}))]
+    );
+    assert_eq!(shown(&staging), update("Staging", &digest('c')));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shows_what_the_host_agent_tells_of_the_update_and_a_refusal_as_failed() {
+    let host = RecordingHost::start().await;
+    let link = host.link().await;
+    let b = digest('b');
+    let checks = vec![
+        "qm-not-running".to_string(),
+        "app-unhealthy:ticker".to_string(),
+    ];
+    let of = |state| Some(OsUpdate::new(state, &b));
+    // What the host agent tells, the update mode, and what the inventory
+    // says of it.
+    let table: Vec<(Option<OsUpdate>, &str, Value)> = vec![
+        (
+            of(OsUpdateState::Staging),
+            "automatic",
+            update("Staging", &b),
+        ),
+        (of(OsUpdateState::Staging), "safe", update("Staging", &b)),
+        (
+            of(OsUpdateState::ReadyToActivate),
+            "automatic",
+            update("ReadyToActivate", &b),
+        ),
+        (
+            of(OsUpdateState::ReadyToActivate),
+            "safe",
+            update("AwaitingApproval", &b),
+        ),
+        (
+            of(OsUpdateState::Activating),
+            "automatic",
+            update("Activating", &b),
+        ),
+        (
+            Some(OsUpdate::failed(&b, "pull-failed")),
+            "automatic",
+            json!({"state": "Failed", "digest": b, "reason": "pull-failed", "failed_checks": []}),
+        ),
+        (
+            Some(OsUpdate::failed(&b, "type-mismatch")),
+            "safe",
+            json!({"state": "Failed", "digest": b, "reason": "type-mismatch", "failed_checks": []}),
+        ),
+        (
+            Some(OsUpdate::rolled_back(&b, "health-check-failed", &checks)),
+            "automatic",
+            json!({
+                "state": "RolledBack",
+                "digest": b,
+                "reason": "health-check-failed",
+                "failed_checks": ["qm-not-running", "app-unhealthy:ticker"],
+            }),
+        ),
+        (
+            of(OsUpdateState::Updated),
+            "automatic",
+            update("Updated", &b),
+        ),
+    ];
+    for (change, (told, mode, want)) in table.into_iter().enumerate() {
+        let change = change as u64 + 1;
+        let rolled_back = told
+            .as_ref()
+            .filter(|update| update.state == OsUpdateState::RolledBack)
+            .map(|update| update.digest.clone());
+        host.tell(|host| {
+            host.status.os_update = told.clone();
+            host.status.rolled_back_digest = rolled_back;
+        });
+        let mut driver = Driver::new();
+        let wanted = desired(change, mode, Some(&pinned('b')));
+        let report = round(&mut driver, &link, Some(&wanted)).await;
+        assert_eq!(report.change, change, "{told:?} in {mode}");
+        assert_eq!(shown(&report), want, "{told:?} in {mode}");
+        assert_eq!(*driver.reports().borrow(), report);
+    }
+
+    // No update at the host, and nothing desired that is not there: null.
+    host.tell(|host| {
+        host.status.os_update = None;
+        host.status.rolled_back_digest = None;
+    });
+    let mut driver = Driver::new();
+    let booted = desired(20, "automatic", Some(&at(BOOTED_DIGEST)));
+    let report = round(&mut driver, &link, Some(&booted)).await;
+    assert_eq!(shown(&report), Value::Null);
+    // Once the host has booted the desired image and passed its check, the
+    // update it tells is the device's; after its restart it tells none.
+    host.tell_update(Some(OsUpdate::new(OsUpdateState::Updated, BOOTED_DIGEST)));
+    let report = round(&mut driver, &link, Some(&booted)).await;
+    assert_eq!(shown(&report), update("Updated", BOOTED_DIGEST));
+
+    // A stage request the host agent refuses is an update that failed, for
+    // the reason the refusal names, and is not asked for with every look.
+    for (change, (code, message)) in [
+        (UCode::FAILED_PRECONDITION, "rolled-back"),
+        (UCode::ABORTED, "busy"),
+        (UCode::INVALID_ARGUMENT, "not-pinned"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let change = change as u64 + 30;
+        host.tell(|host| {
+            host.status.os_update = None;
+            host.stage = Some(Err((code, message)));
+        });
+        let before = host.asked().len();
+        let mut driver = Driver::new();
+        let wanted = desired(change, "automatic", Some(&pinned('c')));
+        for _ in 0..3 {
+            let report = round(&mut driver, &link, Some(&wanted)).await;
+            assert_eq!(report.change, change, "{message}");
+            assert_eq!(
+                shown(&report),
+                json!({"state": "Failed", "digest": digest('c'), "reason": message, "failed_checks": []})
+            );
+        }
+        assert_eq!(host.asked().len(), before + 1, "{message}");
+        assert_eq!(
+            host.asked().last(),
+            Some(&(Operation::Stage, json!({"image": pinned('c')})))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_again_to_activate_an_image_whose_activation_the_host_agent_refused_once() {
+    let host = RecordingHost::start().await;
+    let link = host.link().await;
+    let mut driver = Driver::new();
+    // The image is staged, and the host cannot tell its booted image when
+    // it is first asked to activate.
+    host.tell(|told| {
+        told.status.os_update = Some(OsUpdate::new(OsUpdateState::ReadyToActivate, &digest('b')));
+        told.activate = Some(Err((UCode::UNAVAILABLE, "bootc-unavailable")));
+    });
+    let wanted = desired(40, "automatic", Some(&pinned('b')));
+    let activate = (Operation::Activate, json!({"digest": digest('b')}));
+
+    let refused = round(&mut driver, &link, Some(&wanted)).await;
+    assert_eq!(refused.change, 40);
+    assert_eq!(
+        shown(&refused),
+        json!({
+            "state": "Failed",
+            "digest": digest('b'),
+            "reason": "bootc-unavailable",
+            "failed_checks": [],
+        })
+    );
+    assert_eq!(host.asked(), std::slice::from_ref(&activate));
+
+    // The image is still ready: the next look asks again, with no desired
+    // state taken in between, and the update goes on.
+    host.tell(|told| told.activate = None);
+    let asked_again = round(&mut driver, &link, Some(&wanted)).await;
+    assert_eq!(host.asked(), [activate.clone(), activate.clone()]);
+    assert_eq!(shown(&asked_again), update("ReadyToActivate", &digest('b')));
+    let activating = round(&mut driver, &link, Some(&wanted)).await;
+    assert_eq!(shown(&activating), update("Activating", &digest('b')));
+    assert_eq!(host.asked().len(), 2, "{:?}", host.asked());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn holds_a_staged_image_in_safe_mode_and_activates_it_once_the_mode_is_automatic() {
+    let host = demo_a_device();
+    let _agent = host.host_agent();
+    let link = Link::connect(&host.socket())
+        .await
+        .expect("the link connects");
+    let mut driver = Driver::new();
+    let safe = desired(8, "safe", Some(&pinned('b')));
+
+    let held = rounds_until(
+        &mut driver,
+        &link,
+        &safe,
+        "AwaitingApproval",
+        Duration::from_secs(10),
+    )
+    .await;
+    assert_eq!(held.change, 8);
+    assert_eq!(shown(&held), update("AwaitingApproval", &digest('b')));
+
+    // For 5 s of looks the image stays staged: nothing asks for the reboot.
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        let report = round(&mut driver, &link, Some(&safe)).await;
+        assert_eq!(shown(&report), update("AwaitingApproval", &digest('b')));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(calls(&host, "systemctl reboot"), [""; 0]);
+    assert_eq!(
+        calls(&host, "bootc switch"),
+        [format!("bootc switch {}", pinned('b'))]
+    );
+    assert!(
+        !host.host_state_dir().join("os-update.json").exists(),
+        "the host agent recorded a reboot"
+    );
+
+    let automatic = desired(9, "automatic", Some(&pinned('b')));
+    let activating = rounds_until(
+        &mut driver,
+        &link,
+        &automatic,
+        "Activating",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(activating.change, 9);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while calls(&host, "systemctl reboot").is_empty() {
+        assert!(Instant::now() < deadline, "no reboot was asked for");
+        tokio::time::sleep(POLL).await;
+    }
+    assert_eq!(calls(&host, "systemctl reboot"), ["systemctl reboot"]);
+    assert_eq!(calls(&host, "bootc switch").len(), 1);
+}
+
+/// Starts the QM agent of `device` with a second between its rounds of
+/// questions to the host agent.
+fn qm_agent_asking_every_second(device: &Device) -> Program {
+    let mut args = device.qm_agent_args();
+    args.extend(["--poll-interval-seconds".into(), "1".into()]);
+    Program::start(
+        program("qm-agent", "qm-agent"),
+        args,
+        &[("PATH", &device.qm_agent_path())],
+    )
+}
+
+/// Writes `kept` as the desired state the agent of `device` kept.
+fn keep(device: &Device, kept: &Value) {
+    std::fs::create_dir_all(device.state_dir()).expect("the state directory");
+    std::fs::write(device.state_dir().join("desired.json"), kept.to_string())
+        .expect("the kept desired state");
+}
+
+#[test]
+fn the_agent_stages_the_os_image_of_its_desired_state_and_activates_it_in_automatic_mode() {
+    let device = demo_a_device();
+    keep(&device, &kept(11, "automatic", Some(&pinned('b')), &[]));
+    let host = Program::start(
+        program("host-agent", "host-agent"),
+        device.host_agent_args(),
+        &[],
+    );
+    wait_started(&host);
+
+    let _qm = qm_agent_asking_every_second(&device);
+
+    // The reboot is asked for only once the host agent told the image as
+    // ready, and with nothing in between that the agent was not asked for.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while calls(&device, "systemctl reboot").is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "no reboot was asked for: {:?}; the host agent logged {:?}",
+            device.host_stand_ins().calls(),
+            host.stderr()
+        );
+        std::thread::sleep(POLL);
+    }
+    let changing: Vec<String> = device
+        .host_stand_ins()
+        .calls()
+        .into_iter()
+        .filter(|call| call != "bootc status --json" && call != "systemctl is-active qm.service")
+        .collect();
+    assert_eq!(
+        changing,
+        [
+            format!("skopeo inspect docker://{}", pinned('b')),
+            format!("bootc switch {}", pinned('b')),
+            "systemctl reboot".to_string(),
+        ]
+    );
+    let recorded: Value = serde_json::from_slice(
+        &std::fs::read(device.host_state_dir().join("os-update.json")).expect("the state file"),
+    )
+    .expect("JSON");
+    assert_eq!(recorded["pending"]["digest"], digest('b'));
+}
+
+/// Waits until `host` has taken `count` read status requests, for at most
+/// 15 s.
+async fn read_statuses(host: &RecordingHost, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while host.read_statuses().len() < count {
+        assert!(
+            Instant::now() < deadline,
+            "{} read status requests, not {count}: {:?}",
+            host.read_statuses().len(),
+            host.read_statuses()
+        );
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tells_the_host_agent_the_platform_bound_apps_and_their_health_with_every_read_status() {
+    let host = RecordingHost::start().await;
+    let device = &host.device;
+    // ticker comes with the OS image, which makes it platform-bound; the
+    // desired state brings an independent app beside it.
+    std::fs::write(
+        device.units_dir().join("ticker.container"),
+        "[Container]\nContainerName=ticker\nImage=localhost/fleet-ticker:latest\n",
+    )
+    .expect("the unit of the OS image");
+    let extra = json!({
+        "name": "ticker-extra",
+        "class": "independent",
+        "image": format!("quay.io/ns/ticker-extra@{}", digest('a')),
+        "config_files": [],
+        "activation": "restart",
+        "min_os_version": null,
+        "revision": digest('1'),
+        "config_digest": digest('2'),
+    });
+    keep(device, &kept(12, "automatic", None, &[extra]));
+
+    let _qm = qm_agent_asking_every_second(device);
+
+    let told = |healthy: bool| json!({"platform_apps": [{"name": "ticker", "healthy": healthy}]});
+    // Every read status, the first one too, names ticker and nothing else.
+    read_statuses(&host, 3).await;
+    for payload in host.read_statuses() {
+        assert_eq!(payload, told(true));
+    }
+
+    // The health check of ticker's container fails from now on.
+    device
+        .stand_ins()
+        .answer("podman healthcheck run ticker", 1, "unhealthy");
+    let before = host.read_statuses().len();
+    // The request under way may still have read the health from before.
+    read_statuses(&host, before + 3).await;
+    let later = host.read_statuses();
+    assert_eq!(later.last(), Some(&told(false)));
+    assert_eq!(later[later.len() - 2], told(false));
+
+    // A unit that does not run is not healthy either, whatever its check.
+    device
+        .stand_ins()
+        .answer("podman healthcheck run ticker", 0, "");
+    device
+        .stand_ins()
+        .answer("systemctl is-active ticker.service", 3, "inactive");
+    let before = host.read_statuses().len();
+    read_statuses(&host, before + 3).await;
+    assert_eq!(host.read_statuses().last(), Some(&told(false)));
+    assert_eq!(host.asked(), []);
+}

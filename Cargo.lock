@@ -1204,6 +1204,7 @@ dependencies = [
  "async-trait",
  "device-state",
  "hostlink",
+ "serde",
  "serde_json",
  "testkit",
  "tokio",
@@ -2673,6 +2674,7 @@ dependencies = [
  "tokio",
  "up-rust",
  "up-transport-mqtt5",
+ "up-transport-zenoh",
  "ureq",
 ]
 

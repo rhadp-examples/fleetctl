@@ -33,8 +33,8 @@ const waitPageLimit = 1000
 
 // waitDevice is one device as a wait prints it: its DID, its state, the
 // release of its desired state (null for none), whether the wait is done with
-// it (listedDevice.waited), and the update of each app of its last report
-// that has one, never null.
+// it (listedDevice.waited), and the update of the OS image and of each app
+// of its last report that has one, never null.
 type waitDevice struct {
 	DID            string       `json:"did"`
 	State          string       `json:"state"`
@@ -43,9 +43,9 @@ type waitDevice struct {
 	Updates        []waitUpdate `json:"updates"`
 }
 
-// waitUpdate is the update of one app of a device as a wait prints it: the
-// app's name, the state of its update, and why it failed or waits, null when
-// the device gives no reason.
+// waitUpdate is the update of the OS image or of one app of a device as a
+// wait prints it: targetOS or the app's name, the state of the update, and
+// why it failed or waits, null when the device gives no reason.
 type waitUpdate struct {
 	Target string  `json:"target"`
 	State  string  `json:"state"`
@@ -65,6 +65,17 @@ var restingStates = map[string]bool{
 	"Updated": true, "RolledBack": true, "Failed": true, "Blocked": true, "AwaitingApproval": true,
 }
 
+// restingOSStates are the states of the OS update in which nothing more
+// happens to the OS image until the desired state changes or somebody acts.
+// Blocked is not one of them: only an app waits for a newer OS image.
+var restingOSStates = map[string]bool{
+	"Updated": true, "RolledBack": true, "Failed": true, "AwaitingApproval": true,
+}
+
+// targetOS is the target of the OS update among a device's updates; no app
+// has that name on a device that names its OS update.
+const targetOS = "os"
+
 // listedDevice is what a wait reads of a device as GET /devices lists it.
 // Actual is the device's last report as the device sent it, null before the
 // first.
@@ -81,15 +92,20 @@ type listedDevice struct {
 // waited returns the device as a wait for change prints it. The device is
 // done when its desired state was worked out under change or a later change
 // and the device rests: it is Offline or Enrolled, or its report names the
-// change of its desired state, or a later one, and every app's update in it
-// is null or in one of restingStates. A report that is not of the shape of an
-// inventory, as the fleet service keeps whatever a device sends, lists no
-// updates and does not rest.
+// change of its desired state, or a later one, its OS update is null or in
+// one of restingOSStates, and every app's update in it is null or in one of
+// restingStates. The OS update is the first of the updates. A report that is
+// not of the shape of an inventory, as the fleet service keeps whatever a
+// device sends, lists no updates and does not rest.
 func (d listedDevice) waited(change int64) waitDevice {
 	out := waitDevice{DID: d.DID, State: d.State, DesiredRelease: d.Desired.Release, Updates: []waitUpdate{}}
 	var report struct {
 		DesiredChange int64 `json:"desired_change"`
-		Apps          []struct {
+		OSUpdate      *struct {
+			State  string  `json:"state"`
+			Reason *string `json:"reason"`
+		} `json:"os_update"`
+		Apps []struct {
 			Name   string `json:"name"`
 			Update *struct {
 				State  string  `json:"state"`
@@ -101,6 +117,10 @@ func (d listedDevice) waited(change int64) waitDevice {
 	readable := reported && json.Unmarshal(d.Actual, &report) == nil
 	rests := readable && report.DesiredChange >= d.Desired.Change
 	if readable {
+		if os := report.OSUpdate; os != nil {
+			out.Updates = append(out.Updates, waitUpdate{Target: targetOS, State: os.State, Reason: os.Reason})
+			rests = rests && restingOSStates[os.State]
+		}
 		for _, app := range report.Apps {
 			if app.Update == nil {
 				continue

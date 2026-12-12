@@ -22,9 +22,9 @@ mod device;
 mod standins;
 
 pub use device::{
-    bootc_slot, bootc_status, event, network_sockets, printing, wait_started, Device,
-    BOOTED_DIGEST, BOOTED_IMAGE, BOOTED_VERSION, DID, ROLLBACK_DIGEST, ROLLBACK_IMAGE,
-    ROLLBACK_VERSION,
+    bootc_slot, bootc_status, calls, demo_a_device, digest, event, network_sockets, pinned,
+    printing, wait_started, Device, BOOTED_DIGEST, BOOTED_IMAGE, BOOTED_VERSION, DID, REPOSITORY,
+    ROLLBACK_DIGEST, ROLLBACK_IMAGE, ROLLBACK_VERSION,
 };
 pub use standins::StandIns;
 

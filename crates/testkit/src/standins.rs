@@ -1,6 +1,8 @@
 //! Stand-ins for the programs a device program runs, `podman` and
-//! `systemctl`: a directory to put first on `PATH`, whose programs record
-//! each call and answer from a table the test writes.
+//! `systemctl` for the QM agent, `bootc`, `systemctl` and `skopeo` for the
+//! host agent: a directory to put first on `PATH`, or whose programs are
+//! named one by one, each of which records its calls and answers from a
+//! table the test writes.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,7 +29,8 @@ const SCRIPT: &str = include_str!("standin.sh");
 /// storage yet. The file is read by the Go tests of the devices too.
 const DEFAULTS: &str = include_str!("standin-defaults.tsv");
 
-/// A directory of stand-ins for `podman` and `systemctl`.
+/// A directory of stand-ins, for `podman` and `systemctl` unless it was made
+/// for other programs.
 #[derive(Clone, Debug)]
 pub struct StandIns {
     dir: PathBuf,
@@ -44,9 +47,20 @@ impl StandIns {
     /// Panics when the directory or a file in it cannot be written.
     #[must_use]
     pub fn new(dir: &Path) -> StandIns {
+        StandIns::of(dir, &PROGRAMS)
+    }
+
+    /// As [`StandIns::new`], with a stand-in for each of `programs` instead
+    /// of `podman` and `systemctl`, and the same table.
+    ///
+    /// # Panics
+    ///
+    /// As [`StandIns::new`].
+    #[must_use]
+    pub fn of(dir: &Path, programs: &[&str]) -> StandIns {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(dir).expect("the stand-ins' directory");
-        for name in PROGRAMS {
+        for name in programs {
             let path = dir.join(name);
             std::fs::write(&path, SCRIPT).expect("a stand-in");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))

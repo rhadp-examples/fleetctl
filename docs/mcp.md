@@ -182,9 +182,11 @@ fleet's members (`GET /api/v1/devices?fleet=<name>`, every page) at most once a
 second, until each one's desired state shows the change's number or a later
 one and the member rests, by the rule of `fleetctl fleet set --wait`
 ([cli.md](cli.md#fleets-and-devices)): it is `Offline` or `Enrolled`, or its
-last report names the change of its desired state and every app's `update`
+last report names the change of its desired state, every app's `update`
 in it is null, `Updated`, `RolledBack`, `Failed`, `Blocked` or
-`AwaitingApproval`. It then returns:
+`AwaitingApproval`, and its `os_update` is null, `Updated`, `RolledBack`,
+`Failed` or `AwaitingApproval`. The OS update is the first of a member's
+`updates`, with the `target` `os`. It then returns:
 
 ```json
 {"fleet": {…the fleet, as PATCH answers it…},

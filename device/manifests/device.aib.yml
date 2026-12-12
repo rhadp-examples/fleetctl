@@ -19,6 +19,9 @@ content:
     # A QEMU device has no clock that keeps the time: without the time of
     # day it trusts no certificate.
     - chrony
+    # The host agent reads an OS image's device type from the registry
+    # before it stages the image.
+    - skopeo
   make_dirs:
     - path: /usr/lib/fleet
       parents: true

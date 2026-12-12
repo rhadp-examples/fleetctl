@@ -263,6 +263,12 @@ func TestFleetSetWithWaitSecondsRunsOutWhileAMemberDoesNotRest(t *testing.T) {
 		{"a report that names an earlier change than the desired state's",
 			testutil.InventoryReport(did(1), 1, testutil.InventoryApp("ticker", "Updated", "")),
 			[]waitedUpdate{{Target: "ticker", State: "Updated"}}},
+		{"an OS update that is staging",
+			testutil.InventoryReportWithOS(did(1), laterChange, testutil.InventoryOSUpdate("Staging", ""), testutil.InventoryApp("ticker", "Updated", "")),
+			[]waitedUpdate{{Target: "os", State: "Staging"}, {Target: "ticker", State: "Updated"}}},
+		{"an OS update that is activating",
+			testutil.InventoryReportWithOS(did(1), laterChange, testutil.InventoryOSUpdate("Activating", "")),
+			[]waitedUpdate{{Target: "os", State: "Activating"}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -338,6 +344,40 @@ func TestFleetSetWithWaitSecondsReturnsEachMembersUpdatesOnceEveryMemberRests(t 
 	}
 	if got := members[did(2)]; !got.Done || got.State != "Enrolled" || len(got.Updates) != 0 {
 		t.Errorf("the member that never reported is %+v, want done, Enrolled and no updates", got)
+	}
+}
+
+func TestFleetSetWithWaitSecondsEndsOnAnOSUpdateThatRestsAndReturnsItAsTheTargetOS(t *testing.T) {
+	why := func(reason string) *string { return &reason }
+	updated := waitedUpdate{Target: "ticker", State: "Updated"}
+	tests := []struct {
+		name          string
+		state, reason string
+		want          []waitedUpdate
+	}{
+		{"no OS update", "", "", []waitedUpdate{updated}},
+		{"Updated", "Updated", "", []waitedUpdate{{Target: "os", State: "Updated"}, updated}},
+		{"RolledBack", "RolledBack", "boot-failed", []waitedUpdate{{Target: "os", State: "RolledBack", Reason: why("boot-failed")}, updated}},
+		{"Failed", "Failed", "type-mismatch", []waitedUpdate{{Target: "os", State: "Failed", Reason: why("type-mismatch")}, updated}},
+		{"AwaitingApproval", "AwaitingApproval", "", []waitedUpdate{{Target: "os", State: "AwaitingApproval"}, updated}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := startFleetOfTwoWithAReport(t, testutil.InventoryReportWithOS(did(1), laterChange,
+				testutil.InventoryOSUpdate(tt.state, tt.reason), testutil.InventoryApp("ticker", "Updated", "")))
+			session := connect(t, svc, svc.AdminToken)
+
+			start := time.Now()
+			res := callTool(t, session, "fleet_set", map[string]any{"name": "prod", "release": "r2", "wait_seconds": 30})
+			if elapsed := time.Since(start); elapsed >= 10*time.Second {
+				t.Errorf("fleet_set returned after %s, want at once: every member rests", elapsed)
+			}
+			members := membersByDID(t, resultJSON(t, res))
+			want := waitedDevice{DID: did(1), State: "Online", DesiredRelease: members[did(1)].DesiredRelease, Done: true, Updates: tt.want}
+			if got := members[did(1)]; !reflect.DeepEqual(got, want) || nameOf(got.DesiredRelease) != "r2" {
+				t.Errorf("the member that reports is %+v with the release %s, want %+v with r2", got, nameOf(got.DesiredRelease), want)
+			}
+		})
 	}
 }
 

@@ -251,6 +251,27 @@ func InventoryReport(did string, desiredChange int64, apps ...string) string {
 		did, desiredChange, strings.Join(apps, ","))
 }
 
+// InventoryReportWithOS is InventoryReport with the OS update osUpdate, a
+// value of InventoryOSUpdate.
+func InventoryReportWithOS(did string, desiredChange int64, osUpdate string, apps ...string) string {
+	return fmt.Sprintf(`{"did":%q,"desired_change":%d,"update_mode":"automatic","os_update":%s,"apps":[%s],"changes":[],"features":[]}`,
+		did, desiredChange, osUpdate, strings.Join(apps, ","))
+}
+
+// InventoryOSUpdate is the OS update of a device's inventory, as JSON, in
+// state for reason; without a state the device has no OS update, and without
+// a reason the update has none.
+func InventoryOSUpdate(state, reason string) string {
+	if state == "" {
+		return "null"
+	}
+	why := "null"
+	if reason != "" {
+		why = fmt.Sprintf("%q", reason)
+	}
+	return fmt.Sprintf(`{"state":%q,"digest":"sha256:%s","reason":%s,"failed_checks":[]}`, state, strings.Repeat("b", 64), why)
+}
+
 // InventoryApp is an app of a device's inventory, as JSON, whose update is in
 // state for reason; without a state the app has no update, and without a
 // reason the update has none.

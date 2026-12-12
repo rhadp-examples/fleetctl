@@ -492,6 +492,19 @@ func TestManifestAllowsRootToLogInWithTheDocumentedPassword(t *testing.T) {
 	}
 }
 
+// The host agent reads an image's device type with skopeo before it stages
+// the image, and the unit that starts it names no other program for that.
+func TestManifestInstallsSkopeoForTheHostAgent(t *testing.T) {
+	m, _ := loadManifest(t)
+	if !slices.Contains(m.Content.RPMs, "skopeo") {
+		t.Errorf("the manifest does not install skopeo: %q", m.Content.RPMs)
+	}
+	unit := read(t, m.Content, "/usr/lib/systemd/system/host-agent.service")
+	if strings.Contains(withoutComments(unit), "--skopeo") {
+		t.Errorf("the host agent's unit names a skopeo of its own:\n%s", unit)
+	}
+}
+
 func TestManifestWritesTheMachineIDToTheConsoleAtEveryBoot(t *testing.T) {
 	m, _ := loadManifest(t)
 	for _, c := range []content{m.Content, m.QM.Content} {
