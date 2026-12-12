@@ -3,7 +3,8 @@
 //! `systemctl is-active qm.service`.
 //!
 //! Both programs are run for every status, with these arguments and no
-//! others, and each has [`LIMIT`] to answer. A `bootc` that cannot be run,
+//! others, and each has [`LIMIT`] to answer. [`run`] is how the host agent
+//! runs every program of the host, those of an OS update included. A `bootc` that cannot be run,
 //! fails, or prints something that is not its status leaves the OS images
 //! unknown, which is logged when it begins and when it ends, not with every
 //! status.
@@ -18,7 +19,7 @@ use serde_json::{json, Value};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-/// How long each program has to answer.
+/// How long each program has to answer a question for a status.
 const LIMIT: Duration = Duration::from_secs(3);
 
 /// The unit whose state is QM's.
@@ -54,7 +55,7 @@ impl Host {
     /// The OS images as `bootc` tells them, or unknown with the reason
     /// [`BOOTC_UNAVAILABLE`].
     async fn os(&self) -> Os {
-        let told = match run(&self.bootc, &["status", "--json"]).await {
+        let told = match run(&self.bootc, &["status", "--json"], LIMIT).await {
             Ok((true, printed)) => images(&printed).ok_or("no-status"),
             Ok((false, _)) => Err("failed"),
             Err(why) => Err(why),
@@ -83,7 +84,7 @@ impl Host {
 
     /// Whether QM runs: only a `systemctl` that prints `active` says so.
     async fn qm(&self) -> Qm {
-        match run(&self.systemctl, &["is-active", QM_UNIT]).await {
+        match run(&self.systemctl, &["is-active", QM_UNIT], LIMIT).await {
             // systemctl exits 0 exactly when it prints `active`; what it
             // prints is what counts.
             Ok((_, printed)) if printed.trim_ascii() == ACTIVE.as_bytes() => Qm::Running,
@@ -94,8 +95,12 @@ impl Host {
 
 /// Runs a program with `args` and returns whether it exited 0 and what it
 /// printed, or why there is no answer: it could not be started, or it had
-/// not ended when [`LIMIT`] had passed, and was killed.
-async fn run(program: &Path, args: &[&str]) -> Result<(bool, Vec<u8>), &'static str> {
+/// not ended when `limit` had passed, and was killed.
+pub(crate) async fn run(
+    program: &Path,
+    args: &[&str],
+    limit: Duration,
+) -> Result<(bool, Vec<u8>), &'static str> {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -104,7 +109,7 @@ async fn run(program: &Path, args: &[&str]) -> Result<(bool, Vec<u8>), &'static 
         .stderr(Stdio::null())
         .kill_on_drop(true);
     let child = command.spawn().map_err(|_| "not-started")?;
-    match timeout(LIMIT, child.wait_with_output()).await {
+    match timeout(limit, child.wait_with_output()).await {
         Ok(Ok(output)) => Ok((output.status.success(), output.stdout)),
         Ok(Err(_)) => Err("not-read"),
         Err(_) => Err("no-answer"),

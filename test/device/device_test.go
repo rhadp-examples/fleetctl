@@ -84,7 +84,7 @@ func printing(text string) string {
 	return "#!/bin/sh\ncat <<'END_OF_ANSWER'\n" + text + "\nEND_OF_ANSWER\n"
 }
 
-// standInFile reads a file of the stand-ins for QM's podman and systemctl
+// standInFile reads a file of the stand-ins for the programs the agents run
 // from testkit, which holds them once for the Rust tests and these.
 func standInFile(t *testing.T, name string) string {
 	t.Helper()
@@ -95,8 +95,9 @@ func standInFile(t *testing.T, name string) string {
 	return string(raw)
 }
 
-// standIn is what the device's stand-ins for QM's podman and systemctl are,
-// the same as testkit's for the Rust tests: it appends its name and its
+// standIn is what the device's stand-ins for QM's podman and systemctl and
+// for the host's bootc, systemctl and skopeo are, the same as testkit's for
+// the Rust tests: it appends its name and its
 // arguments to the record beside it, and answers with the row of the table
 // whose call is the longest that begins this one, argument by argument. A
 // row is an exit code, a delay in seconds, the call and a line of output,
@@ -130,6 +131,12 @@ type device struct {
 	// first on the QM agent's PATH.
 	UnitsDir string
 	StandIns string
+	// HostStandIns is the directory of the stand-ins for the host's bootc,
+	// systemctl and skopeo, which the host agent is told one by one, and
+	// HostStateDir where the host agent keeps its state, which it makes
+	// itself.
+	HostStandIns string
+	HostStateDir string
 	// DeviceState and HostAgent are the device's host side as it was last
 	// started, nil before.
 	DeviceState *process
@@ -137,9 +144,11 @@ type device struct {
 }
 
 // newDevice makes a device with a DID of its own, the device-type file of
-// an image of deviceType, a stand-in for bootc whose status names
-// bootedImage as booted, rollbackImage as the rollback and no staged image,
-// and a stand-in for systemctl that calls QM active. For the QM agent it has
+// an image of deviceType, and stand-ins for the host's bootc, systemctl and
+// skopeo that record their calls and answer from a table: `bootc status`
+// names bootedImage as booted, rollbackImage as the rollback and no staged
+// image, `systemctl is-active` calls QM active, and every other call exits 0
+// and prints nothing. For the QM agent it has
 // an empty units directory and stand-ins for QM's podman and systemctl that
 // succeed at everything and record their calls. It has no seed and runs no
 // program yet; its directory is removed when the test ends.
@@ -159,6 +168,7 @@ func newDevice(t *testing.T) *device {
 		DID: hex.EncodeToString(id), Dir: dir,
 		SeedDir: filepath.Join(dir, "seed"), StateDir: filepath.Join(dir, "state"),
 		UnitsDir: filepath.Join(dir, "units"), StandIns: filepath.Join(dir, "qm"),
+		HostStandIns: filepath.Join(dir, "host"), HostStateDir: filepath.Join(dir, "host-state"),
 	}
 	if err := os.Mkdir(d.UnitsDir, 0o755); err != nil {
 		t.Fatalf("make the units directory: %v", err)
@@ -170,25 +180,31 @@ func newDevice(t *testing.T) *device {
 	d.write(t, filepath.Join(d.StandIns, ".answers"), standInDefaults(t), 0o644)
 	d.write(t, d.path("machine-id"), d.DID+"\n", 0o444)
 	d.write(t, d.path("device-type"), deviceType+"\n", 0o644)
-	d.SetBootc(t, printing(bootcStatus(
+	for _, name := range []string{"bootc", "systemctl", "skopeo"} {
+		d.write(t, filepath.Join(d.HostStandIns, name), standIn(t), 0o755)
+	}
+	d.write(t, filepath.Join(d.HostStandIns, ".calls"), "", 0o644)
+	d.write(t, filepath.Join(d.HostStandIns, ".answers"), standInDefaults(t), 0o644)
+	d.AnswerHostStandIn(t, "bootc status", 0, bootcStatus(
 		bootcSlot(bootedImage, bootedDigest, bootedVersion), nil,
-		bootcSlot(rollbackImage, rollbackDigest, rollbackVersion))))
-	d.SetSystemctl(t, printing("active"))
+		bootcSlot(rollbackImage, rollbackDigest, rollbackVersion)))
 	return d
 }
 
-// SetBootc makes script the device's stand-in for bootc: what the host agent
-// runs with `status --json`.
+// SetBootc makes script the whole of the device's stand-in for bootc, which
+// then records nothing and reads no table: what the host agent runs with
+// `status --json`.
 func (d *device) SetBootc(t *testing.T, script string) {
 	t.Helper()
-	d.script(t, d.path("bootc"), script)
+	d.script(t, filepath.Join(d.HostStandIns, "bootc"), script)
 }
 
-// SetSystemctl makes script the device's stand-in for systemctl: what the
+// SetSystemctl makes script the whole of the device's stand-in for the
+// host's systemctl, which then records nothing and reads no table: what the
 // host agent runs with `is-active qm.service`.
 func (d *device) SetSystemctl(t *testing.T, script string) {
 	t.Helper()
-	d.script(t, d.path("systemctl"), script)
+	d.script(t, filepath.Join(d.HostStandIns, "systemctl"), script)
 }
 
 // script writes a script that can be run and puts it at path in one step: a
@@ -207,7 +223,20 @@ func (d *device) script(t *testing.T, path, script string) {
 // separated by one space each.
 func (d *device) StandInCalls(t *testing.T) []string {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(d.StandIns, ".calls"))
+	return standInCalls(t, d.StandIns)
+}
+
+// HostStandInCalls returns every call of the stand-ins for the host's bootc,
+// systemctl and skopeo so far, as StandInCalls does for QM's.
+func (d *device) HostStandInCalls(t *testing.T) []string {
+	t.Helper()
+	return standInCalls(t, d.HostStandIns)
+}
+
+// standInCalls reads the record of the stand-ins in dir.
+func standInCalls(t *testing.T, dir string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, ".calls"))
 	if err != nil {
 		t.Fatalf("read the stand-ins' record: %v", err)
 	}
@@ -218,13 +247,26 @@ func (d *device) StandInCalls(t *testing.T) []string {
 	return strings.Split(record, "\n")
 }
 
-// AnswerStandIn makes every call of a stand-in that begins with call, the
-// program's name and its leading arguments (`podman pull`), exit with code
-// after printing output as one line, or nothing when it is empty. Of two
-// rows that begin a call the longer one answers it.
+// AnswerStandIn makes every call of a stand-in for QM's programs that begins
+// with call, the program's name and its leading arguments (`podman pull`),
+// exit with code after printing output as one line, or nothing when it is
+// empty. Of two rows that begin a call the longer one answers it.
 func (d *device) AnswerStandIn(t *testing.T, call string, code int, output string) {
 	t.Helper()
-	table := filepath.Join(d.StandIns, ".answers")
+	d.answer(t, d.StandIns, call, code, output)
+}
+
+// AnswerHostStandIn is AnswerStandIn for the stand-ins for the host's bootc,
+// systemctl and skopeo (`bootc switch`, `skopeo inspect`).
+func (d *device) AnswerHostStandIn(t *testing.T, call string, code int, output string) {
+	t.Helper()
+	d.answer(t, d.HostStandIns, call, code, output)
+}
+
+// answer writes a row into the table of the stand-ins in dir.
+func (d *device) answer(t *testing.T, dir, call string, code int, output string) {
+	t.Helper()
+	table := filepath.Join(dir, ".answers")
 	raw, err := os.ReadFile(table)
 	if err != nil {
 		t.Fatalf("read the stand-ins' table: %v", err)
@@ -323,8 +365,8 @@ func (d *device) StartDeviceState(t *testing.T) *process {
 }
 
 // StartHostAgent starts the host agent on the device's paths, with the
-// device's stand-ins for bootc and systemctl, and waits until it has logged
-// its start. It stops when the test ends, unless the test stopped it before.
+// device's stand-ins for bootc, systemctl and skopeo and a state directory
+// of the device's own, and waits until it has logged its start. It stops when the test ends, unless the test stopped it before.
 func (d *device) StartHostAgent(t *testing.T) *process {
 	t.Helper()
 	d.HostAgent = start(t, "host-agent",
@@ -332,8 +374,10 @@ func (d *device) StartHostAgent(t *testing.T) *process {
 		"--device-state-socket", d.path("d.sock"),
 		"--machine-id-file", d.path("machine-id"),
 		"--device-type-file", d.path("device-type"),
-		"--bootc", d.path("bootc"),
-		"--systemctl", d.path("systemctl"))
+		"--bootc", filepath.Join(d.HostStandIns, "bootc"),
+		"--systemctl", filepath.Join(d.HostStandIns, "systemctl"),
+		"--skopeo", filepath.Join(d.HostStandIns, "skopeo"),
+		"--state-dir", d.HostStateDir)
 	d.HostAgent.Wait(t, startLimit, "started", nil)
 	return d.HostAgent
 }

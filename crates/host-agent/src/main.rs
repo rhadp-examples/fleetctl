@@ -3,6 +3,7 @@
 //! ```text
 //! host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>]
 //!            [--device-type-file <path>] [--bootc <program>] [--systemctl <program>]
+//!            [--skopeo <program>] [--state-dir <path>] [--pull-retry-seconds <n>]
 //! ```
 //!
 //! With every status it tells the OS images of the host, the booted, the
@@ -18,6 +19,16 @@
 //! a host without that file has none to tell, and a file that holds anything
 //! but one name of the catalog ends the start.
 //!
+//! Asked to stage an OS image, it takes only one that is pinned by digest
+//! and whose label `device.type`, which `skopeo inspect` reads from the
+//! registry, is the device type of the booted image, and stages it with
+//! `bootc switch`; how far that got is the `os_update` of every status: see
+//! [`update`]. `--skopeo` names the program (default `skopeo`), and
+//! `--pull-retry-seconds` (default 5) the wait before a label or an image
+//! that could not be read is tried again, twice that before the third and
+//! last attempt. `--state-dir` names the directory the host agent keeps its
+//! state in (default `/var/lib/host-agent`).
+//!
 //! It listens on the socket shared with QM (`--socket`, else
 //! `$HOSTLINK_SOCKET`, else `/run/hostlink/hostlink.sock`) and on nothing
 //! else, and answers the operations of [`hostlink::Operation`]; a request
@@ -26,10 +37,12 @@
 
 mod os;
 mod requests;
+mod update;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::json;
 use tokio::signal::unix::{signal, SignalKind};
@@ -51,9 +64,22 @@ const BOOTC: &str = "bootc";
 /// The program that tells whether QM runs unless `--systemctl` names another.
 const SYSTEMCTL: &str = "systemctl";
 
+/// The program that reads an image's labels unless `--skopeo` names another.
+const SKOPEO: &str = "skopeo";
+
+/// The directory the host agent keeps its state in unless `--state-dir`
+/// names another.
+const STATE_DIR: &str = "/var/lib/host-agent";
+
+/// How many seconds the host agent waits before it tries again to read an
+/// image's label or to stage the image, unless `--pull-retry-seconds` says
+/// otherwise.
+const PULL_RETRY_SECONDS: u64 = 5;
+
 const USAGE: &str = "usage: host-agent [--socket <path>] [--device-state-socket <path>] \
 [--machine-id-file <path>] [--device-type-file <path>] [--bootc <program>] \
-[--systemctl <program>]";
+[--systemctl <program>] [--skopeo <program>] [--state-dir <path>] \
+[--pull-retry-seconds <n>]";
 
 /// What the command line names.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -64,6 +90,24 @@ struct Call {
     device_type_file: Option<String>,
     bootc: Option<String>,
     systemctl: Option<String>,
+    skopeo: Option<String>,
+    state_dir: Option<String>,
+    pull_retry_seconds: Option<String>,
+}
+
+impl Call {
+    /// The wait before another attempt to read a label or to stage an image:
+    /// what `--pull-retry-seconds` names, a whole number of seconds, at
+    /// least 1.
+    fn pull_retry(&self) -> Result<Duration, String> {
+        let Some(named) = self.pull_retry_seconds.as_deref() else {
+            return Ok(Duration::from_secs(PULL_RETRY_SECONDS));
+        };
+        match named.parse::<u64>() {
+            Ok(seconds) if seconds >= 1 => Ok(Duration::from_secs(seconds)),
+            _ => Err("--pull-retry-seconds needs a whole number of seconds, at least 1".into()),
+        }
+    }
 }
 
 /// Reads the command line, without the program's name.
@@ -78,6 +122,9 @@ fn parse_args(args: &[String]) -> Result<Call, String> {
             "--device-type-file" => &mut call.device_type_file,
             "--bootc" => &mut call.bootc,
             "--systemctl" => &mut call.systemctl,
+            "--skopeo" => &mut call.skopeo,
+            "--state-dir" => &mut call.state_dir,
+            "--pull-retry-seconds" => &mut call.pull_retry_seconds,
             other => return Err(format!("unexpected argument {other:?}")),
         };
         *slot = Some(args.next().ok_or(format!("{arg} needs a value"))?.clone());
@@ -130,8 +177,9 @@ fn read_device_type(file: &Path) -> Result<Option<String>, String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let call = match parse_args(&args) {
-        Ok(call) => call,
+    let parsed = parse_args(&args).and_then(|call| Ok((call.pull_retry()?, call)));
+    let (pull_retry, call) = match parsed {
+        Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("host-agent: {err}; {USAGE}");
             return ExitCode::from(2);
@@ -161,14 +209,22 @@ async fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let bootc = PathBuf::from(call.bootc.as_deref().unwrap_or(BOOTC));
     let device = Device {
         did,
+        updates: update::Updates::new(
+            bootc.clone(),
+            PathBuf::from(call.skopeo.as_deref().unwrap_or(SKOPEO)),
+            device_type.clone(),
+            pull_retry,
+        ),
         device_type,
         device_state,
         host: os::Host::new(
-            PathBuf::from(call.bootc.as_deref().unwrap_or(BOOTC)),
+            bootc,
             PathBuf::from(call.systemctl.as_deref().unwrap_or(SYSTEMCTL)),
         ),
+        state_dir: PathBuf::from(call.state_dir.as_deref().unwrap_or(STATE_DIR)),
     };
     match serve(&socket, device).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -207,6 +263,7 @@ async fn serve(socket: &Path, device: Device) -> Result<(), String> {
         "socket": socket,
         "did": device.did,
         "device_type": device.device_type,
+        "state_dir": device.state_dir,
     });
     let requests = Arc::new(Requests::new(transport.clone(), device));
     transport
@@ -262,8 +319,22 @@ mod tests {
             "/b",
             "--systemctl",
             "/c",
+            "--skopeo",
+            "/k",
+            "--state-dir",
+            "/v",
+            "--pull-retry-seconds",
+            "7",
         ]))
-        .expect("four paths and two programs");
+        .expect("five paths, three programs and a wait");
+        assert_eq!(call.skopeo.as_deref(), Some("/k"));
+        assert_eq!(call.state_dir.as_deref(), Some("/v"));
+        assert_eq!(call.pull_retry(), Ok(Duration::from_secs(7)));
+        assert_eq!(Call::default().pull_retry(), Ok(Duration::from_secs(5)));
+        for bad in ["0", "-1", "1.5", "soon", ""] {
+            let call = parse_args(&args(&["--pull-retry-seconds", bad])).expect("a value");
+            assert!(call.pull_retry().is_err(), "{bad:?}");
+        }
         assert_eq!(call.bootc.as_deref(), Some("/b"));
         assert_eq!(call.systemctl.as_deref(), Some("/c"));
         assert_eq!(call.device_type_file.as_deref(), Some("/t"));
@@ -275,6 +346,8 @@ mod tests {
             &["serve"],
             &["--verbose", "x"],
             &["--bootc"],
+            &["--skopeo"],
+            &["--pull-retry-seconds"],
         ] {
             assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
         }

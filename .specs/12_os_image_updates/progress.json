@@ -3,11 +3,104 @@
   "spec_id": "12",
   "spec_name": "os_image_updates",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-12T07:17:53Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:stages_a_pinned_image_of_the_booted_device_type_beside_the_booted_one",
+              "failed": {
+                "at": "2026-12-12T07:11:45Z",
+                "tree": "dd37a9a647137ede1a9819b5adfa8a0e35cfe0d9"
+              },
+              "passed": {
+                "at": "2026-12-12T07:17:35Z",
+                "tree": "828d4da0493b33515bfb872d28b3202821da1fc8"
+              }
+            },
+            {
+              "test": "./internal/devkit:TestManifestInstallsSkopeoForTheHostAgent",
+              "failed": {
+                "at": "2026-12-12T07:11:45Z",
+                "tree": "dd37a9a647137ede1a9819b5adfa8a0e35cfe0d9"
+              },
+              "passed": {
+                "at": "2026-12-12T07:17:35Z",
+                "tree": "828d4da0493b33515bfb872d28b3202821da1fc8"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:refuses_a_stage_request_whose_image_is_not_pinned_by_digest_and_runs_nothing",
+              "failed": {
+                "at": "2026-12-12T07:11:45Z",
+                "tree": "dd37a9a647137ede1a9819b5adfa8a0e35cfe0d9"
+              },
+              "passed": {
+                "at": "2026-12-12T07:17:35Z",
+                "tree": "828d4da0493b33515bfb872d28b3202821da1fc8"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:fails_an_image_that_is_not_of_the_booted_device_type_without_staging_it",
+              "failed": {
+                "at": "2026-12-12T07:11:45Z",
+                "tree": "dd37a9a647137ede1a9819b5adfa8a0e35cfe0d9"
+              },
+              "passed": {
+                "at": "2026-12-12T07:17:35Z",
+                "tree": "828d4da0493b33515bfb872d28b3202821da1fc8"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.4",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:gives_up_on_an_image_after_three_attempts_and_starts_anew_when_asked_again",
+              "failed": {
+                "at": "2026-12-12T07:11:45Z",
+                "tree": "dd37a9a647137ede1a9819b5adfa8a0e35cfe0d9"
+              },
+              "passed": {
+                "at": "2026-12-12T07:17:35Z",
+                "tree": "828d4da0493b33515bfb872d28b3202821da1fc8"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.5",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:answers_a_repeated_stage_request_with_its_state_and_refuses_another_image_while_staging",
+              "failed": {
+                "at": "2026-12-12T07:11:45Z",
+                "tree": "dd37a9a647137ede1a9819b5adfa8a0e35cfe0d9"
+              },
+              "passed": {
+                "at": "2026-12-12T07:17:35Z",
+                "tree": "828d4da0493b33515bfb872d28b3202821da1fc8"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,

@@ -314,20 +314,14 @@ async fn answers_unavailable_while_the_device_state_service_is_silent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn accepts_stage_activate_and_roll_back_without_doing_them() {
+async fn accepts_activate_and_roll_back_without_doing_them() {
     let host = Device::new();
     let _agent = host.host_agent();
     let link = link(&host).await;
     let before = host.files();
 
-    let image = json!({"image": format!("quay.io/x/os@sha256:{}", "ab".repeat(32))});
-    let calls = [
-        (Operation::Stage, Some(&image)),
-        (Operation::Activate, None),
-        (Operation::RollBack, None),
-    ];
-    for (op, payload) in calls {
-        match link.request(op.resource_id(), payload, 5_000).await {
+    for op in [Operation::Activate, Operation::RollBack] {
+        match link.request(op.resource_id(), None, 5_000).await {
             Err(ServiceInvocationError::Unimplemented(message)) => {
                 assert_eq!(message, "not-implemented", "{}", op.name());
             }

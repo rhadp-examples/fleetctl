@@ -1,8 +1,9 @@
 //! A device in a directory of one test: the socket shared with QM, the
 //! device-state service's socket, the machine-id file, the device-type file,
-//! the stand-ins for `bootc` and `systemctl`, the seed and the QM agent's
-//! state, QM's units directory and the stand-ins for QM's `podman` and
-//! `systemctl`, with the programs started on them.
+//! the stand-ins for the host's `bootc`, `systemctl` and `skopeo`, the host
+//! agent's state directory, the seed and the QM agent's state, QM's units
+//! directory and the stand-ins for QM's `podman` and `systemctl`, with the
+//! programs started on them.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -89,7 +90,11 @@ pub fn printing(text: &str) -> String {
 pub struct Device {
     dir: tempfile::TempDir,
     stand_ins: StandIns,
+    host_stand_ins: StandIns,
 }
+
+/// The programs of the host a device has stand-ins for.
+const HOST_PROGRAMS: [&str; 3] = ["bootc", "systemctl", "skopeo"];
 
 impl Default for Device {
     fn default() -> Self {
@@ -98,12 +103,15 @@ impl Default for Device {
 }
 
 impl Device {
-    /// A new directory with a machine-id file that holds [`DID`], a stand-in
-    /// for `bootc` whose status names [`BOOTED_IMAGE`] as booted,
-    /// [`ROLLBACK_IMAGE`] as the rollback and no staged image, and a
-    /// stand-in for `systemctl` that calls QM active. For the QM agent it
-    /// has an empty units directory and stand-ins for QM's `podman` and
-    /// `systemctl` that succeed at everything.
+    /// A new directory with a machine-id file that holds [`DID`] and
+    /// stand-ins for the host's `bootc`, `systemctl` and `skopeo`, which
+    /// record their calls and answer from a table
+    /// ([`Device::host_stand_ins`]): `bootc status` names [`BOOTED_IMAGE`]
+    /// as booted, [`ROLLBACK_IMAGE`] as the rollback and no staged image,
+    /// `systemctl is-active` calls QM active, and every other call exits 0
+    /// and prints nothing. For the QM agent it has an empty units directory
+    /// and stand-ins for QM's `podman` and `systemctl` that succeed at
+    /// everything.
     ///
     /// # Panics
     ///
@@ -117,30 +125,58 @@ impl Device {
         std::fs::write(dir.path().join("machine-id"), format!("{DID}\n")).expect("the machine id");
         let stand_ins = StandIns::new(&dir.path().join("qm"));
         std::fs::create_dir(dir.path().join("units")).expect("the units directory");
-        let device = Device { dir, stand_ins };
+        let host_stand_ins = StandIns::of(&dir.path().join("host"), &HOST_PROGRAMS);
         let booted = bootc_slot(BOOTED_IMAGE, BOOTED_DIGEST, BOOTED_VERSION);
         let rollback = bootc_slot(ROLLBACK_IMAGE, ROLLBACK_DIGEST, ROLLBACK_VERSION);
-        device.set_bootc(&printing(
+        host_stand_ins.answer(
+            "bootc status",
+            0,
             &bootc_status(&booted, &Value::Null, &rollback).to_string(),
-        ));
-        device.set_systemctl(&printing("active"));
-        device
+        );
+        Device {
+            dir,
+            stand_ins,
+            host_stand_ins,
+        }
     }
 
-    /// The stand-in for `bootc`, a shell script.
+    /// The stand-in for the host's `bootc`.
     #[must_use]
     pub fn bootc(&self) -> PathBuf {
-        self.path("bootc")
+        self.host_stand_ins.program("bootc")
     }
 
-    /// The stand-in for `systemctl`, a shell script.
+    /// The stand-in for the host's `systemctl`.
     #[must_use]
     pub fn systemctl(&self) -> PathBuf {
-        self.path("systemctl")
+        self.host_stand_ins.program("systemctl")
     }
 
-    /// Makes `script` the stand-in for `bootc`: what the host agent runs
-    /// with `status --json`.
+    /// The stand-in for the host's `skopeo`.
+    #[must_use]
+    pub fn skopeo(&self) -> PathBuf {
+        self.host_stand_ins.program("skopeo")
+    }
+
+    /// The stand-ins for the `bootc`, `systemctl` and `skopeo` the host
+    /// agent runs: their record and their table. A program that
+    /// [`Device::set_bootc`] or [`Device::set_systemctl`] replaced with a
+    /// script is no longer one of them.
+    #[must_use]
+    pub fn host_stand_ins(&self) -> &StandIns {
+        &self.host_stand_ins
+    }
+
+    /// The directory the host agent keeps its state in, which it makes
+    /// itself when it first writes there.
+    #[must_use]
+    pub fn host_state_dir(&self) -> PathBuf {
+        self.path("host-state")
+    }
+
+    /// Makes `script` the whole stand-in for `bootc`, which then records
+    /// nothing and reads no table: what the host agent runs with
+    /// `status --json`.
     ///
     /// # Panics
     ///
@@ -149,8 +185,9 @@ impl Device {
         self.write_script(&self.bootc(), script);
     }
 
-    /// Makes `script` the stand-in for `systemctl`: what the host agent runs
-    /// with `is-active qm.service`.
+    /// Makes `script` the whole stand-in for `systemctl`, which then records
+    /// nothing and reads no table: what the host agent runs with
+    /// `is-active qm.service`.
     ///
     /// # Panics
     ///
@@ -295,8 +332,9 @@ impl Device {
         assert_eq!(set.code, Some(0), "device-state set: {}", set.stderr);
     }
 
-    /// The host agent's arguments for this device: its four paths and the
-    /// two stand-ins.
+    /// The host agent's arguments for this device: its four paths, the
+    /// three stand-ins and its state directory, so that no test runs the
+    /// machine's programs or writes outside the device's directory.
     #[must_use]
     pub fn host_agent_args(&self) -> Vec<OsString> {
         vec![
@@ -312,6 +350,10 @@ impl Device {
             self.bootc().into(),
             "--systemctl".into(),
             self.systemctl().into(),
+            "--skopeo".into(),
+            self.skopeo().into(),
+            "--state-dir".into(),
+            self.host_state_dir().into(),
         ]
     }
 

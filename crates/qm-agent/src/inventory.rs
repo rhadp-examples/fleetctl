@@ -314,6 +314,7 @@ mod tests {
                 rollback: None,
             },
             qm: Qm::Running,
+            os_update: None,
         }
     }
 

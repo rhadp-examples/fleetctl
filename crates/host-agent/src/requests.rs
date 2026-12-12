@@ -12,6 +12,7 @@ use up_rust::communication::ServiceInvocationError;
 use up_rust::{UListener, UMessage, UMessageBuilder, UPayloadFormat, UStatus, UTransport};
 
 use crate::os::Host;
+use crate::update::Updates;
 
 /// What the host agent knows of its device when it starts.
 pub struct Device {
@@ -24,6 +25,10 @@ pub struct Device {
     /// The host's `bootc` and `systemctl`, which tell the OS images and
     /// whether QM runs.
     pub host: Host,
+    /// The OS update the host agent was asked for, and what stages one.
+    pub updates: Updates,
+    /// The directory the host agent keeps its state in.
+    pub state_dir: PathBuf,
 }
 
 /// The listener for every request addressed to the host agent.
@@ -40,13 +45,20 @@ impl Requests {
         Requests { transport, device }
     }
 
-    /// The answer to a request for the resource `resource_id`: a JSON
-    /// payload, or the status the caller gets instead.
+    /// The answer to a request for the resource `resource_id` with this
+    /// payload: a JSON payload, or the status the caller gets instead.
     ///
     /// Whatever the request's payload says, nothing here writes a file, and
     /// the only processes started are the device's own `bootc` and
-    /// `systemctl`, for a status, with arguments that are fixed.
-    async fn answer(&self, resource_id: u16) -> Result<serde_json::Value, ServiceInvocationError> {
+    /// `systemctl`, for a status, with arguments that are fixed, and its
+    /// `skopeo` and `bootc` for a stage request, with the one image the
+    /// request names, and only once the host agent's own check found it
+    /// pinned by digest: see [`crate::update`].
+    async fn answer(
+        &self,
+        resource_id: u16,
+        payload: Option<&[u8]>,
+    ) -> Result<serde_json::Value, ServiceInvocationError> {
         let Some(operation) = Operation::from_resource_id(resource_id) else {
             hostlink::log(
                 "warn",
@@ -66,6 +78,7 @@ impl Requests {
                     device_type: self.device.device_type.clone(),
                     os,
                     qm,
+                    os_update: self.device.updates.current(),
                 }))
             }
             Operation::ReadSignals => {
@@ -86,7 +99,12 @@ impl Requests {
                     }
                 }
             }
-            Operation::Stage | Operation::Activate | Operation::RollBack => {
+            Operation::Stage => self
+                .device
+                .updates
+                .stage(payload)
+                .map(|update| json!(update)),
+            Operation::Activate | Operation::RollBack => {
                 hostlink::log(
                     "info",
                     NOT_IMPLEMENTED,
@@ -113,11 +131,16 @@ impl UListener for Requests {
             return;
         };
         let mut response = UMessageBuilder::response_for_request(attributes);
-        let message = match self.answer(resource_id).await {
+        let message = match self.answer(resource_id, msg.payload.as_deref()).await {
             Ok(payload) => response
                 .build_with_payload(payload.to_string(), UPayloadFormat::UPAYLOAD_FORMAT_JSON),
             Err(refusal) => {
-                let status = UStatus::from(refusal);
+                let status = match refusal {
+                    // A refusal with a code of its own, such as ABORTED,
+                    // which the conversion would make UNKNOWN.
+                    ServiceInvocationError::RpcError(status) => status,
+                    other => UStatus::from(other),
+                };
                 response
                     .with_comm_status(status.get_code())
                     .build_with_protobuf_payload(&status)
