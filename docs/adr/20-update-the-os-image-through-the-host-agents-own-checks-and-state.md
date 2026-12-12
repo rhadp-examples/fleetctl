@@ -14,7 +14,9 @@ rollback` and an activation that ends `Updated` were run against stand-ins
 only when the package was built. For issue 33, `bootc switch`, `bootc
 rollback` and a power cut were run by hand on two such devices, one of them
 rebooted into a second image; the host agent's and the QM agent's own
-handling of what they showed was run against stand-ins.
+handling of what they showed was run against stand-ins. For issue 32, a
+booted-device check runs an update that ends `Updated`, a roll back on
+request and the rollback after a failed check.
 
 ## Decision
 
@@ -220,8 +222,6 @@ asks for nothing but its apps.
 - An index digest that differs from the digest bootc names for the booted
   image would read as `boot-failed` on a device that runs the new image. On
   the booted device the staged `imageDigest` was the pushed digest.
-- Not run on a booted device: `bootc rollback`, the check after a reboot
-  that passes, and the rollback after one that fails.
 - Not covered by a test: the `bootc-unavailable` and `state-not-written`
   refusals of the host agent itself, a state file that cannot be written,
   and a `bootc rollback` that fails.
@@ -242,8 +242,10 @@ asks for nothing but its apps.
   though the host never tried it.
 - The host agent and the QM agent with the drop operation were not run on a
   booted device.
-- Not run on a booted device: the boot id across a reboot, and
-  `rollbackQueued` after a `bootc rollback`.
+- Not observed on a booted device: `rollbackQueued` after a `bootc
+  rollback`. The booted-device check sees the one `bootc rollback` of a roll
+  back request take the host to its rollback image, and the boot id change
+  with every reboot, but no host agent restarts there between the two.
 - The host agent's unit passes none of the new options; a device runs with
   `skopeo`, `/var/lib/host-agent`, `/proc/sys/kernel/random/boot_id`, 5 s
   and 300 s.
