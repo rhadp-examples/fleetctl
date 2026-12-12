@@ -851,6 +851,68 @@ async fn holds_a_staged_image_in_safe_mode_and_activates_it_once_the_mode_is_aut
     assert_eq!(calls(&host, "bootc switch").len(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_which_image_a_forced_desired_state_rebooted_into_for_the_driver_that_starts_after_it(
+) {
+    let host = demo_a_device();
+    let _agent = host.host_agent();
+    let link = Link::connect(&host.socket())
+        .await
+        .expect("the link connects");
+    let state_dir = tempfile::tempdir().expect("a directory");
+    let mut forcing = kept(8, "safe", Some(&pinned('b')), &[]);
+    forcing["force"] = true.into();
+    let forcing = desired::parse(forcing.to_string().as_bytes()).expect("a desired state");
+
+    // Nobody approves the reboot, and the desired state carries force.
+    let mut driver = Driver::keeping(state_dir.path());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let activating = loop {
+        let report = look(&mut driver, &link, &forcing, approval::Device::NotSafe).await;
+        if shown(&report)["state"] == "Activating" {
+            break report;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the image is not activated: {report:?}"
+        );
+        assert_eq!(report.pending, None);
+        tokio::time::sleep(POLL).await;
+    };
+    assert_eq!(shown(&activating)["forced"], true);
+    assert_eq!(calls(&host, "systemctl reboot"), ["systemctl reboot"]);
+    let kept_file = state_dir.path().join(qm_agent::os::FORCED);
+    assert_eq!(
+        std::fs::read_to_string(&kept_file)
+            .expect("the kept digest")
+            .trim(),
+        digest('b')
+    );
+
+    // The driver of the agent that starts after the reboot says the same,
+    // and one that keeps nothing does not.
+    let mut after = Driver::keeping(state_dir.path());
+    let report = look(&mut after, &link, &forcing, approval::Device::NotSafe).await;
+    assert_eq!(shown(&report)["digest"], digest('b'));
+    assert_eq!(shown(&report)["forced"], true);
+    let report = look(
+        &mut Driver::new(),
+        &link,
+        &forcing,
+        approval::Device::NotSafe,
+    )
+    .await;
+    assert_eq!(shown(&report)["forced"], Value::Null);
+
+    // A desired state that names another image ends it.
+    let other = desired(9, "safe", Some(&pinned('c')));
+    let report = look(&mut after, &link, &other, approval::Device::NotSafe).await;
+    assert_eq!(shown(&report)["forced"], Value::Null);
+    assert!(!kept_file.exists());
+    let report = look(&mut after, &link, &forcing, approval::Device::NotSafe).await;
+    assert_eq!(shown(&report)["forced"], Value::Null);
+}
+
 /// One look of the driver with what the device says of itself: `device`.
 async fn look(
     driver: &mut Driver,

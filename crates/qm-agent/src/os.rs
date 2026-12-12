@@ -27,11 +27,19 @@
 //! reason `not-pinned`. The host agent checks again, and it alone decides
 //! what is staged.
 //!
+//! A desired state an operator forced holds nothing back but a reboot the
+//! operator denied. The image whose reboot was asked for so is kept in the
+//! file [`FORCED`] of the state directory, and its update is told as forced
+//! for as long as the desired state names it, also by the agent that starts
+//! after the reboot.
+//!
 //! What a round found is a [`Report`]: the update as the inventory says it,
 //! the reboot the device holds back, if it holds one, as the inventory lists
 //! it under `changes`, and the change of the desired state it was worked out
 //! for, so that an inventory names a change only with the OS update of that
 //! change in it.
+
+use std::path::Path;
 
 use hostlink::{pinned, Link, Os, OsUpdate, OsUpdateState, Status, NOT_PINNED};
 use serde::Serialize;
@@ -41,6 +49,7 @@ use up_rust::communication::ServiceInvocationError;
 
 use crate::approval::{self, Approvals, Change, Device};
 use crate::desired::{DesiredState, UpdateMode};
+use crate::state::State;
 
 /// Where the OS update stands, as the inventory says it: the states the
 /// host agent tells, and `AwaitingApproval` or, after an operator denied the
@@ -78,6 +87,11 @@ pub struct Update {
     pub reason: Option<String>,
     /// The checks that failed after the reboot into the image.
     pub failed_checks: Vec<String>,
+    /// Whether the reboot into the image was asked for without the
+    /// approvals it needed, because an operator forced the desired state.
+    /// The inventory names the key only while it is true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub forced: bool,
 }
 
 impl Update {
@@ -99,6 +113,7 @@ impl Update {
             digest: Some(update.digest.clone()),
             reason: update.reason.clone(),
             failed_checks: update.failed_checks.clone(),
+            forced: false,
         }
     }
 
@@ -117,6 +132,7 @@ impl Update {
             digest: Some(digest.into()),
             reason: None,
             failed_checks: Vec::new(),
+            forced: false,
         }
     }
 
@@ -127,6 +143,7 @@ impl Update {
             digest: digest.map(Into::into),
             reason: Some(reason.into()),
             failed_checks: Vec::new(),
+            forced: false,
         }
     }
 }
@@ -162,7 +179,18 @@ pub struct Driver {
     /// Whether the host agent refused to drop what it has queued, until a
     /// desired state is taken in again.
     not_dropped: bool,
+    /// The digest of the image whose reboot was asked for without the
+    /// approvals it needed, because an operator forced the desired state,
+    /// for as long as the desired state names that image.
+    forced: Option<String>,
+    /// Where `forced` is kept, so that the agent that starts after the
+    /// reboot still says it; nowhere for a driver that keeps nothing.
+    kept: Option<State>,
 }
+
+/// The file of the state directory that holds the digest of the OS image
+/// whose reboot was forced.
+pub const FORCED: &str = "os-forced";
 
 impl Default for Driver {
     fn default() -> Driver {
@@ -179,6 +207,45 @@ impl Driver {
             refused: None,
             anew: false,
             not_dropped: false,
+            forced: None,
+            kept: None,
+        }
+    }
+
+    /// A driver that has reported nothing yet and keeps in `state_dir`
+    /// which image's reboot was forced: it starts with what a driver before
+    /// it kept there.
+    #[must_use]
+    pub fn keeping(state_dir: &Path) -> Driver {
+        let kept = State::new(state_dir);
+        let forced = kept
+            .read(FORCED)
+            .map(|digest| digest.trim().to_string())
+            .filter(|digest| !digest.is_empty());
+        Driver {
+            forced,
+            kept: Some(kept),
+            ..Driver::new()
+        }
+    }
+
+    /// Notes the image whose reboot was forced, or that none is any more,
+    /// and keeps it.
+    fn note_forced(&mut self, digest: Option<&str>) {
+        if self.forced.as_deref() == digest {
+            return;
+        }
+        self.forced = digest.map(Into::into);
+        let Some(kept) = &self.kept else {
+            return;
+        };
+        match digest {
+            Some(digest) => {
+                if let Err(reason) = kept.write(FORCED, digest) {
+                    hostlink::log("warn", "os-forced-not-kept", json!({"reason": reason}));
+                }
+            }
+            None => kept.remove(FORCED),
         }
     }
 
@@ -214,7 +281,10 @@ impl Driver {
     /// roll back request is reported so, and not sent again, until a
     /// desired state is taken in; a refused activate request is reported so
     /// by this look alone, and sent again by the next one that finds the
-    /// image still ready.
+    /// image still ready. A desired state that carries force has the image
+    /// activated without either approval, unless the operator denied the
+    /// reboot; the update of an image that was activated so is reported as
+    /// forced for as long as the desired state names the image.
     ///
     /// For a desired state that names no image, or the booted one, the host
     /// agent is asked to drop what it still has queued for the next boot. A
@@ -238,10 +308,17 @@ impl Driver {
                 }
             }
             Some(desired) => {
-                let held = held(desired, device);
-                let os_update = self
-                    .work_out(link, status, desired, anew, held.as_ref())
+                let wanted = desired.os_image.as_deref().and_then(pinned);
+                if self.forced.is_some() && self.forced.as_deref() != wanted {
+                    self.note_forced(None);
+                }
+                let (held, forces) = held(desired, device);
+                let mut os_update = self
+                    .work_out(link, status, desired, anew, held.as_ref(), forces)
                     .await;
+                if let Some(update) = &mut os_update {
+                    update.forced = self.forced.is_some() && update.digest == self.forced;
+                }
                 // The reboot is pending only once the image is staged.
                 let waits = os_update.as_ref().is_some_and(Update::waits);
                 Report {
@@ -278,7 +355,9 @@ impl Driver {
                 },
                 Some(_) => {
                     let pending = last.pending.and_then(|was| {
-                        held(desired, Device::Unavailable).filter(|now| now.id == was.id)
+                        held(desired, Device::Unavailable)
+                            .0
+                            .filter(|now| now.id == was.id)
                     });
                     let os_update = match (&pending, last.os_update) {
                         (Some(change), Some(update)) => Some(Update {
@@ -319,7 +398,9 @@ impl Driver {
     }
 
     /// The look of [`Driver::drive`] for a desired state, with the reboot
-    /// into its image as it is `held` back, if it is.
+    /// into its image as it is `held` back, if it is, and whether it goes
+    /// on only because the desired state `forces` it: an image that is
+    /// activated then is noted as forced.
     async fn work_out(
         &mut self,
         link: &Link,
@@ -327,6 +408,7 @@ impl Driver {
         desired: &DesiredState,
         anew: bool,
         held: Option<&Change>,
+        forces: bool,
     ) -> Option<Update> {
         if anew {
             self.not_dropped = false;
@@ -386,7 +468,12 @@ impl Driver {
                 hostlink::log("info", "os-activate", json!({"digest": digest}));
                 return match link.activate(digest).await {
                     // The host agent tells the reboot with its next status.
-                    Ok(_) => shown(),
+                    Ok(_) => {
+                        if forces {
+                            self.note_forced(Some(digest));
+                        }
+                        shown()
+                    }
                     // A refusal to activate is told for this look only:
                     // while the image stays ready the next look asks again.
                     Err(err) => refused("activate", digest, &err)
@@ -516,15 +603,23 @@ fn under_way(status: &Status) -> Option<Update> {
 
 /// The reboot into the OS image `desired` names as a change the device
 /// holds back, when it does: its update mode is `safe`, and the operator, in
-/// `desired`, and the device, as `device` says, have not both approved it.
+/// `desired`, and the device, as `device` says, have not both approved it,
+/// and `desired` does not carry force, or the operator denied the reboot.
 /// None in the update mode `automatic`, and for a desired state that names
-/// no image pinned by digest.
-fn held(desired: &DesiredState, device: Device) -> Option<Change> {
+/// no image pinned by digest. Beside it, whether the reboot is not held only
+/// because `desired` carries force.
+fn held(desired: &DesiredState, device: Device) -> (Option<Change>, bool) {
     if desired.update_mode != UpdateMode::Safe {
-        return None;
+        return (None, false);
     }
-    let digest = pinned(desired.os_image.as_deref()?)?;
-    Approvals::new(&desired.approvals, device).reboot(digest)
+    let Some(digest) = desired.os_image.as_deref().and_then(pinned) else {
+        return (None, false);
+    };
+    let approvals = Approvals::new(&desired.approvals, device).forcing(desired.force);
+    (
+        approvals.reboot(digest),
+        approvals.forces(&approval::os_id(digest)),
+    )
 }
 
 /// The message of a refusal; none for a request that was not answered in

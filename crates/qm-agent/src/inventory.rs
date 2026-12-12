@@ -666,6 +666,7 @@ mod tests {
             digest: Some(format!("sha256:{}", "b".repeat(64))),
             reason: Some("health-check-failed".into()),
             failed_checks: vec!["qm-not-running".into()],
+            forced: false,
         };
         let inventory = content(DID, &Desired::default(), &host, Some(&update), &[], &[]);
         assert_eq!(
@@ -688,6 +689,13 @@ mod tests {
         assert_eq!(inventory["os_update"]["state"], "AwaitingApproval");
         assert_eq!(inventory["os_update"]["reason"], Value::Null);
         assert_eq!(inventory["os_update"]["failed_checks"], json!([]));
+        // An update that was forced says so, with a key no other update has.
+        let forced = os::Update {
+            forced: true,
+            ..held
+        };
+        let inventory = content(DID, &Desired::default(), &host, Some(&forced), &[], &[]);
+        assert_eq!(inventory["os_update"]["forced"], true);
     }
 
     /// The reconciler's entry of an app that runs its desired revision.
@@ -702,6 +710,7 @@ mod tests {
                 reason: None,
                 revision: Some("sha256:1".into()),
                 failed_revision: None,
+                forced: false,
             }),
         }
     }

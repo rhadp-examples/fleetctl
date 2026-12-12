@@ -269,6 +269,7 @@ fn updated(letter: char) -> Option<Update> {
         reason: None,
         revision: Some(sha256(letter)),
         failed_revision: None,
+        forced: false,
     })
 }
 
@@ -280,6 +281,7 @@ fn unhealthy(state: UpdateState, letter: char) -> Option<Update> {
         reason: Some("health-check-failed".into()),
         revision: Some(sha256(letter)),
         failed_revision: Some(sha256(letter)),
+        forced: false,
     })
 }
 
@@ -291,6 +293,7 @@ fn failed(reason: &str, letter: char) -> Option<Update> {
         reason: Some(reason.into()),
         revision: Some(sha256(letter)),
         failed_revision: None,
+        forced: false,
     })
 }
 
@@ -301,6 +304,7 @@ fn awaiting(letter: char) -> Option<Update> {
         reason: None,
         revision: Some(sha256(letter)),
         failed_revision: None,
+        forced: false,
     })
 }
 
@@ -719,6 +723,7 @@ fn safe_mode_activates_what_does_not_disrupt_and_holds_a_restart_until_the_mode_
             reason: None,
             revision: Some(sha256('2')),
             failed_revision: None,
+            forced: false,
         })
     );
     // It is staged, and what runs is what ran.
@@ -992,6 +997,7 @@ fn blocked(reason: &str, letter: char) -> Option<Update> {
         reason: Some(reason.into()),
         revision: Some(sha256(letter)),
         failed_revision: None,
+        forced: false,
     })
 }
 
@@ -1133,6 +1139,7 @@ fn removal_held() -> Option<Update> {
         reason: Some("removal".into()),
         revision: None,
         failed_revision: None,
+        forced: false,
     })
 }
 
@@ -1811,6 +1818,73 @@ fn an_activation_that_was_interrupted_before_systemd_was_told_is_finished_by_the
     qm.stand_ins.forget_calls();
     qm.restart();
     assert_eq!(qm.reconcile(&second), entries);
+    assert_eq!(qm.changes(), [""; 0]);
+}
+
+#[test]
+fn a_forced_activation_that_was_interrupted_is_finished_and_still_told_as_forced() {
+    let mut qm = Qm::quick();
+    let (one, two) = (image("ticker-extra", 'a'), image("ticker-extra", 'b'));
+    qm.reconcile(&automatic(&[app("ticker-extra", Some(&one), "one\n", '1')]));
+    // Nobody approves the restart; the desired state carries force.
+    let second = {
+        let answer = json!({
+            "change": 1,
+            "release": "r",
+            "update_mode": "safe",
+            "os_image": null,
+            "apps": [app("ticker-extra", Some(&two), "two\n", '2')],
+            "force": true,
+        });
+        desired::parse(answer.to_string().as_bytes()).expect("a desired state")
+    };
+    let forced = |letter: char| {
+        updated(letter).map(|update| Update {
+            forced: true,
+            ..update
+        })
+    };
+
+    // The directories as an agent left them that ended while systemd was
+    // about to be told.
+    let (state, units) = (qm.config.state_dir.clone(), qm.config.units_dir.clone());
+    let interrupted = qm.dir.path().join("interrupted");
+    qm.stand_ins.forget_calls();
+    qm.reconcile_and_check_during(&second, "systemctl daemon-reload", |_| {
+        copy_dir(&state, &interrupted.join("state"));
+        copy_dir(&units, &interrupted.join("units"));
+    });
+    for (dir, name) in [(&state, "state"), (&units, "units")] {
+        std::fs::remove_dir_all(dir).expect("the directory removed");
+        std::fs::rename(interrupted.join(name), dir).expect("the directory as it was");
+    }
+    qm.stand_ins.answer("systemctl daemon-reload", 0, "");
+    qm.stand_ins.forget_calls();
+
+    qm.restart();
+    let entries = qm.reconcile(&second);
+
+    assert_eq!(
+        qm.changes(),
+        [
+            "systemctl daemon-reload",
+            "systemctl restart ticker-extra.service"
+        ]
+    );
+    assert_eq!(entry(&entries, "ticker-extra").update, forced('2'));
+
+    // It stays forced for as long as the desired state names the revision,
+    // with or without force, and no longer.
+    qm.stand_ins.forget_calls();
+    qm.restart();
+    let same = desired("safe", &[app("ticker-extra", Some(&two), "two\n", '2')]);
+    let entries = qm.reconcile(&same);
+    assert_eq!(entry(&entries, "ticker-extra").update, forced('2'));
+    let next = desired("safe", &[app("ticker-extra", Some(&two), "three\n", '3')]);
+    let entries = qm.reconcile(&next);
+    assert_eq!(entry(&entries, "ticker-extra").update, awaiting('3'));
+    let entries = qm.reconcile(&same);
+    assert_eq!(entry(&entries, "ticker-extra").update, updated('2'));
     assert_eq!(qm.changes(), [""; 0]);
 }
 

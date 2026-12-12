@@ -207,8 +207,10 @@ func (c *brokerClient) send(ctx context.Context, conn *autopaho.ConnectionManage
 
 // answerDesired answers the request m, a device asking for its desired
 // state, with the desired state of the device the request came from, as
-// fleets.Delivered gives it, and the operator's decisions on the changes the
-// device holds back as its approvals. The device is the authority of the request's
+// fleets.Delivered gives it, the operator's decisions on the changes the
+// device holds back as its approvals, and force while an operator's forced
+// update is for the change number the desired state has: a desired state
+// that came after the command is not forced by it. The device is the authority of the request's
 // source, which is the DID the broker let it publish under. A DID no device
 // has is answered with the status NOT_FOUND. It stores nothing.
 func (c *brokerClient) answerDesired(ctx context.Context, m uplink.Message) (string, error) {
@@ -226,6 +228,10 @@ func (c *brokerClient) answerDesired(ctx context.Context, m uplink.Message) (str
 		return reasonNotRead, err
 	}
 	if delivered.Approvals, err = c.approvals.Decisions(ctx, did); err != nil {
+		c.outbox.put(outgoing{message: m.Fail(uplink.StatusInternal)})
+		return reasonNotRead, err
+	}
+	if delivered.Force, err = c.approvals.Forced(ctx, did, delivered.Change); err != nil {
 		c.outbox.put(outgoing{message: m.Fail(uplink.StatusInternal)})
 		return reasonNotRead, err
 	}

@@ -97,6 +97,10 @@ pub struct DesiredState {
     /// What an operator decided of the changes the device holds back; none
     /// in an answer without the key.
     pub approvals: Vec<Approval>,
+    /// Whether an operator forced this desired state: every change of it
+    /// that disturbs the device is activated without an approval, except
+    /// one an operator denied. False in an answer without the key.
+    pub force: bool,
 }
 
 impl DesiredState {
@@ -129,6 +133,10 @@ struct Answer {
     /// does a desired state the device kept from one.
     #[serde(default)]
     approvals: Vec<Approval>,
+    /// The fleet service names the key only while it is true, for the
+    /// change number an operator forced.
+    #[serde(default)]
+    force: bool,
 }
 
 /// An app of the desired state.
@@ -185,6 +193,7 @@ pub fn parse(payload: &[u8]) -> Result<DesiredState, String> {
         os_image: answer.os_image,
         apps: answer.apps,
         approvals: answer.approvals,
+        force: answer.force,
     })
 }
 
@@ -583,6 +592,7 @@ mod tests {
                     config_digest: format!("sha256:{}", "d".repeat(64)),
                 }],
                 approvals: vec![],
+                force: false,
             })
         );
         // An operator's decisions come as a list, each for the id of a
@@ -609,6 +619,16 @@ mod tests {
         );
         assert_eq!(
             read(&with(&["approvals"], Some(json!([])))),
+            read(&answered())
+        );
+        // An operator's force is a key that is there while it holds; an
+        // answer that says false says what one without the key does.
+        assert_eq!(
+            read(&with(&["force"], Some(json!(true)))).map(|state| state.force),
+            Ok(true)
+        );
+        assert_eq!(
+            read(&with(&["force"], Some(json!(false)))),
             read(&answered())
         );
         // A device without a release has no OS image and no apps, and an
@@ -654,7 +674,13 @@ mod tests {
             ),
             ("no apps", with(&["apps"], None)),
             ("apps that are null", with(&["apps"], Some(Value::Null))),
-            ("a key nobody knows", with(&["force"], Some(json!(true)))),
+            ("a key nobody knows", with(&["forced"], Some(json!(true)))),
+            (
+                "a force that is a text",
+                with(&["force"], Some("true".into())),
+            ),
+            ("a force that is a number", with(&["force"], Some(json!(1)))),
+            ("a force that is null", with(&["force"], Some(Value::Null))),
             (
                 "approvals that are null",
                 with(&["approvals"], Some(Value::Null)),

@@ -424,6 +424,11 @@ pub struct Update {
     pub revision: Option<String>,
     /// The revision the app returned from.
     pub failed_revision: Option<String>,
+    /// Whether the revision was activated without the approvals it needed,
+    /// because an operator forced the desired state. The inventory names
+    /// the key only while it is true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub forced: bool,
 }
 
 impl Update {
@@ -434,6 +439,7 @@ impl Update {
             reason: None,
             revision: Some(revision.into()),
             failed_revision: None,
+            forced: false,
         }
     }
 
@@ -819,6 +825,12 @@ struct Kept {
     /// activated.
     #[serde(default)]
     activating: Option<String>,
+    /// The revision that was activated without the approvals it needed,
+    /// because an operator forced the desired state that named it. It is
+    /// kept for as long as the desired state names that revision, so that
+    /// the inventory says so whichever agent makes it.
+    #[serde(default)]
+    forced: Option<String>,
 }
 
 impl Kept {
@@ -1259,9 +1271,14 @@ fn blocked(app: &App, booted_os_version: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// The entry of an app with what is kept of it.
+/// The entry of an app with what is kept of it: its update is told as
+/// forced when it is for the revision kept as that.
 fn entry(app: &App, class: Class, kept: &Kept, update: Update) -> Entry {
     let running = kept.running.as_ref();
+    let update = Update {
+        forced: kept.forced.is_some() && kept.forced == update.revision,
+        ..update
+    };
     Entry {
         name: app.name.clone(),
         class: app.class.clone(),
@@ -1276,11 +1293,13 @@ fn entry(app: &App, class: Class, kept: &Kept, update: Update) -> Entry {
 }
 
 /// What decides whether a change that disturbs what runs is held back: the
-/// update mode and the operator's decisions of a desired state, and where
-/// the device's approval is read when a change is ready.
+/// update mode, the operator's decisions and the operator's force of a
+/// desired state, and where the device's approval is read when a change is
+/// ready.
 struct Hold<'a> {
     mode: UpdateMode,
     decisions: &'a [Approval],
+    force: bool,
     device: &'a dyn Fn() -> Device,
 }
 
@@ -1288,7 +1307,8 @@ impl Hold<'_> {
     /// The approvals a change needs, with the device's as it is now; none
     /// in the update mode `automatic`, which holds nothing.
     fn approvals(&self) -> Option<Approvals<'_>> {
-        (self.mode == UpdateMode::Safe).then(|| Approvals::new(self.decisions, (self.device)()))
+        (self.mode == UpdateMode::Safe)
+            .then(|| Approvals::new(self.decisions, (self.device)()).forcing(self.force))
     }
 }
 
@@ -1349,7 +1369,10 @@ impl Reconciler {
     /// wait for the operator's approval, which `desired` carries, and for
     /// the device's, which `device` reads at the time the change is ready:
     /// a revision that took long to stage is not activated on what the
-    /// device said before.
+    /// device said before. A desired state that carries force waits for
+    /// neither, for a change that is held when it is taken in and for one
+    /// that is staged later; only a change the operator denied stays held.
+    /// A revision that is restarted so is kept, and told, as forced.
     ///
     /// [`reports`]: Reconciler::reports
     pub fn reconcile(
@@ -1361,6 +1384,7 @@ impl Reconciler {
         let hold = Hold {
             mode: desired.update_mode,
             decisions: &desired.approvals,
+            force: desired.force,
             device,
         };
         let mut held: Vec<Entry> = Vec::new();
@@ -1399,13 +1423,18 @@ impl Reconciler {
                 self.remove_images(kept);
                 self.keep(&app.name, kept);
             }
-            let staging = Update::of(UpdateState::Staging, &app.revision);
-            if entries[index].update.as_ref() != Some(&staging) {
+            // An activation that was forced and did not settle is staged
+            // again as a forced one, so the state alone says what is to do.
+            let staging = entries[index]
+                .update
+                .as_ref()
+                .is_some_and(|update| update.state == UpdateState::Staging);
+            if !staging {
                 continue;
             }
             let mut restart = None;
-            let update = self.bring(app, *class, &hold, kept, &mut restart, &mut |state| {
-                entries[index].update = Some(Update::of(state, &app.revision));
+            let update = self.bring(app, *class, &hold, kept, &mut restart, &mut |update| {
+                entries[index].update = Some(update);
                 self.tell(desired.change, &entries, &pending(&waiting, &removals));
             });
             waiting[index] = restart;
@@ -1476,12 +1505,14 @@ impl Reconciler {
     /// without the revisions that failed when the desired state names
     /// another one, which may be tried again when it names them again, and
     /// without a staged revision that is another one, whose config files
-    /// go and whose image is noted for removal.
+    /// go and whose image is noted for removal. That another revision was
+    /// forced is forgotten too.
     fn kept_for(&self, app: &App, class: Class) -> Kept {
         let mut kept = self.kept(&app.name);
         kept.class = Some(class);
         let found = kept.clone();
         kept.failed.retain(|failed| failed.revision == app.revision);
+        kept.forced.take_if(|forced| *forced != app.revision);
         if let Some(stale) = kept
             .staged
             .take_if(|staged| staged.revision != app.revision)
@@ -1514,6 +1545,9 @@ impl Reconciler {
     /// the app is not running and healthy in time. `told` hears of each state
     /// the update passes before the one returned, in which it rests. A
     /// restart that is held is left in `held`, as the inventory lists it.
+    /// A restart that goes on only because the desired state was forced
+    /// leaves its revision in `kept` as forced, before anything is put in
+    /// place.
     ///
     /// An app whose name, image or config paths do not fit a unit, or whose
     /// unit is one the agent did not write, fails before anything is pulled
@@ -1528,7 +1562,7 @@ impl Reconciler {
         hold: &Hold,
         kept: &mut Kept,
         held: &mut Option<Change>,
-        told: &mut dyn FnMut(UpdateState),
+        told: &mut dyn FnMut(Update),
     ) -> Update {
         let failed =
             |reason: &str| Update::because(UpdateState::Failed, reason, app.revision.as_str());
@@ -1593,17 +1627,22 @@ impl Reconciler {
         if activation == Activation::Restart && !interrupted {
             // Asked only now that the revision is staged: what the device
             // said while its image was pulled may be true no more.
-            let waits = hold
-                .approvals()
-                .and_then(|approvals| approvals.restart(&app.name, &app.revision));
-            if let Some(change) = waits {
-                let update = Update::of(change.state.into(), &app.revision);
-                *held = Some(change);
-                return update;
+            if let Some(approvals) = hold.approvals() {
+                if let Some(change) = approvals.restart(&app.name, &app.revision) {
+                    let update = Update::of(change.state.into(), &app.revision);
+                    *held = Some(change);
+                    return update;
+                }
+                if approvals.forces(&approval::app_id(&app.name, &app.revision)) {
+                    kept.forced = Some(wanted.revision.clone());
+                }
             }
         }
 
-        told(UpdateState::Activating);
+        told(Update {
+            forced: kept.forced.as_ref() == Some(&wanted.revision),
+            ..Update::of(UpdateState::Activating, &app.revision)
+        });
         kept.activating = Some(wanted.revision.clone());
         self.keep(&app.name, kept);
         if let Err(reason) = self.place(&app.name, &wanted, &unit) {
@@ -1845,6 +1884,7 @@ impl Reconciler {
                 reason: Some(REMOVAL.into()),
                 revision: None,
                 failed_revision: None,
+                forced: false,
             }),
         };
         Some((entry, change))

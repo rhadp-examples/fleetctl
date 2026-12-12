@@ -10,6 +10,14 @@
 // a report no longer lists the change. The ids a device ever listed are kept
 // until the device is deleted, so that a change that is over can be told
 // from one that never was.
+//
+// An operator with the permission to can also force a device's desired
+// state: the device then activates every change of that desired state that
+// disturbs it without an approval, except one an operator denied. The store
+// keeps the change number of the desired state a force is for, and which
+// changes of a device the audit log was given as forced, so that each is
+// recorded once: by the command for the changes that waited then, and from
+// the device's reports for the ones it forced later.
 package approvals
 
 import (
@@ -18,6 +26,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -103,9 +112,29 @@ type Store struct {
 // device last reported them; pending, 1 while the device's last report
 // lists the change; and decision, decided_by and decided_at, each NULL
 // without a decision.
+//
+// The table approval_forces has one row for each device an operator forced:
+// did, and change, the number of the change of its desired state the force
+// is for. The table approval_forced has one row for each change of a device
+// that the audit log was given as forced: did and change_id.
 func NewStore(db *apikit.DB, now func() time.Time) (*Store, error) {
 	if now == nil {
 		now = time.Now
+	}
+	for _, table := range []string{
+		`CREATE TABLE IF NOT EXISTS approval_forces (
+			did    TEXT PRIMARY KEY,
+			change INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS approval_forced (
+			did       TEXT NOT NULL,
+			change_id TEXT NOT NULL,
+			PRIMARY KEY (did, change_id)
+		)`,
+	} {
+		if _, err := db.SqlDB.Exec(table); err != nil {
+			return nil, fmt.Errorf("creating the tables of the forced changes: %w", err)
+		}
 	}
 	if _, err := db.SqlDB.Exec(`CREATE TABLE IF NOT EXISTS approvals (
 		did        TEXT NOT NULL,
@@ -291,14 +320,23 @@ func same(stored map[string]kept, listed []held) bool {
 //
 // The ids of the changes that are over are kept, until the device has more
 // than maxKept ids: those of its changes that are over are forgotten then.
-func (s *Store) Observe(ctx context.Context, did string, report []byte) error {
+//
+// It returns the ids of the changes the report shows as forced
+// (forcedChanges) that were not noted for the device yet, in the report's
+// order, and notes them: the caller records each in the audit log, once.
+// With an error it may still return the ids it noted.
+func (s *Store) Observe(ctx context.Context, did string, report []byte) ([]string, error) {
+	forced, err := s.noteForced(ctx, did, forcedChanges(report))
+	if err != nil {
+		return nil, err
+	}
 	listed := heldChanges(report)
 	stored, err := keptOf(ctx, s.db.SqlDB, did)
 	if err != nil {
-		return fmt.Errorf("reading the held changes of device %s: %w", did, err)
+		return forced, fmt.Errorf("reading the held changes of device %s: %w", did, err)
 	}
 	if same(stored, listed) {
-		return nil
+		return forced, nil
 	}
 	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
 		exists, err := fleets.DeviceExists(ctx, tx, did)
@@ -347,16 +385,275 @@ func (s *Store) Observe(ctx context.Context, did string, report []byte) error {
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("keeping the held changes of device %s: %w", did, err)
+		return forced, fmt.Errorf("keeping the held changes of device %s: %w", did, err)
 	}
-	return nil
+	return forced, nil
 }
 
-// DeviceDeleted forgets every change of the device did, inside the
-// transaction tx that deletes the device.
+// forcedChanges returns the ids of the changes the report shows as forced,
+// in the report's order, each once: for an app whose update carries forced,
+// the JSON true, the change that brings the app to the update's revision
+// (app-<name>-<the first 12 characters of the revision after "sha256:">),
+// or, for an update whose revision is null, the app's removal
+// (app-<name>-removal); for an OS update that carries it, the reboot into
+// the image of its digest (os-<the first 12 characters of the digest>).
+// These are the ids the device gives the changes it holds back. An id that
+// is none a held change can have (ValidID) is left out, as is every id
+// after MaxChanges of them: the report is the device's word.
+func forcedChanges(report []byte) []string {
+	var inventory struct {
+		Apps     json.RawMessage `json:"apps"`
+		OSUpdate json.RawMessage `json:"os_update"`
+	}
+	if err := json.Unmarshal(report, &inventory); err != nil {
+		return nil
+	}
+	var found []string
+	seen := map[string]bool{}
+	add := func(id string) {
+		if len(found) < MaxChanges && ValidID(id) && !seen[id] {
+			seen[id] = true
+			found = append(found, id)
+		}
+	}
+	// forced reads an update: whether it carries forced as true, and what it
+	// holds under key, with whether that is JSON null.
+	forced := func(raw json.RawMessage, key string) (value string, null, ok bool) {
+		var update map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &update); err != nil || string(update["forced"]) != "true" {
+			return "", false, false
+		}
+		if string(update[key]) == "null" {
+			return "", true, true
+		}
+		value, isText := text(update[key])
+		return value, false, isText
+	}
+	var apps []json.RawMessage
+	// Apps that are no list are none.
+	_ = json.Unmarshal(inventory.Apps, &apps)
+	for _, raw := range apps {
+		var app map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &app); err != nil {
+			continue
+		}
+		name, named := text(app["name"])
+		revision, removal, ok := forced(app["update"], "revision")
+		switch {
+		case !named || !ok:
+		case removal:
+			add("app-" + name + "-removal")
+		default:
+			add("app-" + name + "-" + short(revision))
+		}
+	}
+	if digest, null, ok := forced(inventory.OSUpdate, "digest"); ok && !null {
+		add("os-" + short(digest))
+	}
+	return found
+}
+
+// shortLength is how many characters of a revision or a digest name a
+// change.
+const shortLength = 12
+
+// short returns the first shortLength characters of a revision or a digest,
+// after the "sha256:" it begins with if it does, as the device names a
+// change.
+func short(digest string) string {
+	digest = strings.TrimPrefix(digest, "sha256:")
+	n := 0
+	for i := range digest {
+		if n == shortLength {
+			return digest[:i]
+		}
+		n++
+	}
+	return digest
+}
+
+// noteForced notes the changes ids of the device did as given to the audit
+// log as forced, and returns those that were not noted before, in their
+// order. Nothing is noted for a DID no device has. A device with more than
+// maxKept noted ids keeps those of ids alone.
+func (s *Store) noteForced(ctx context.Context, did string, ids []string) ([]string, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	noted, err := s.notedForced(ctx, s.db.SqlDB, did)
+	if err != nil {
+		return nil, err
+	}
+	unnoted := false
+	for _, id := range ids {
+		unnoted = unnoted || !noted[id]
+	}
+	if !unnoted {
+		return nil, nil
+	}
+	var added []string
+	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		added = nil
+		exists, err := fleets.DeviceExists(ctx, tx, did)
+		if err != nil || !exists {
+			return err
+		}
+		// The rows are read again: a forced update may have noted one since.
+		noted, err := s.notedForced(ctx, tx, did)
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if noted[id] {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO approval_forced (did, change_id) VALUES (?, ?)`, did, id); err != nil {
+				return err
+			}
+			added = append(added, id)
+		}
+		if len(noted)+len(added) > maxKept {
+			shown := map[string]bool{}
+			for _, id := range ids {
+				shown[id] = true
+			}
+			for id := range noted {
+				if shown[id] {
+					continue
+				}
+				if _, err := tx.ExecContext(ctx, `DELETE FROM approval_forced WHERE did = ? AND change_id = ?`, did, id); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("noting the forced changes of device %s: %w", did, err)
+	}
+	return added, nil
+}
+
+// notedForced reads the ids of the changes of the device did that the audit
+// log was given as forced.
+func (s *Store) notedForced(ctx context.Context, q querier, did string) (map[string]bool, error) {
+	rows, err := q.QueryContext(ctx, `SELECT change_id FROM approval_forced WHERE did = ?`, did)
+	if err != nil {
+		return nil, fmt.Errorf("reading the forced changes of device %s: %w", did, err)
+	}
+	defer rows.Close()
+	noted := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("reading the forced changes of device %s: %w", did, err)
+		}
+		noted[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("reading the forced changes of device %s: %w", did, err)
+	}
+	return noted, nil
+}
+
+// Forcing is a device an operator forces: its DID, and the number of the
+// change that made the desired state the force is for.
+type Forcing struct {
+	DID    string
+	Change int64
+}
+
+// Force stores, for each of devices, that an operator forced the desired
+// state of the device that the change numbered Change made, in place of the
+// force stored for the device before, all of them or none. It returns, in
+// the order of devices, the ids of the changes each force disturbs the
+// device with at once: those pending in the state AwaitingApproval, in the
+// order of the ids, empty for none. A change an operator denied is not
+// forced. Each id returned is noted as given to the audit log as forced, so
+// that a report that shows it as forced later adds nothing (Observe). For a
+// DID no device has nothing is stored, and its ids are nil.
+func (s *Store) Force(ctx context.Context, devices []Forcing) ([][]string, error) {
+	var forced [][]string
+	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		forced = make([][]string, len(devices))
+		for i, d := range devices {
+			exists, err := fleets.DeviceExists(ctx, tx, d.DID)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO approval_forces (did, change) VALUES (?, ?)
+				 ON CONFLICT (did) DO UPDATE SET change = excluded.change`, d.DID, d.Change); err != nil {
+				return fmt.Errorf("device %s: %w", d.DID, err)
+			}
+			ids, err := awaiting(ctx, tx, d.DID)
+			if err != nil {
+				return fmt.Errorf("device %s: %w", d.DID, err)
+			}
+			for _, id := range ids {
+				if _, err := tx.ExecContext(ctx,
+					`INSERT INTO approval_forced (did, change_id) VALUES (?, ?) ON CONFLICT DO NOTHING`, d.DID, id); err != nil {
+					return fmt.Errorf("device %s: %w", d.DID, err)
+				}
+			}
+			forced[i] = ids
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("storing the force of a desired state: %w", err)
+	}
+	return forced, nil
+}
+
+// awaiting reads the ids of the pending changes of the device did that wait
+// for an approval, in their order; an empty list for none.
+func awaiting(ctx context.Context, q querier, did string) ([]string, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT change_id FROM approvals WHERE did = ? AND pending = 1 AND state = ? ORDER BY change_id`,
+		did, StateAwaitingApproval)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// Forced reports whether an operator forced the desired state of the device
+// did that the change numbered change made. A force stored for another
+// change number is none for this one: a desired state that came later is
+// not forced by a command from before.
+func (s *Store) Forced(ctx context.Context, did string, change int64) (bool, error) {
+	var stored int64
+	err := s.db.SqlDB.QueryRowContext(ctx, `SELECT change FROM approval_forces WHERE did = ?`, did).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading the force of device %s: %w", did, err)
+	}
+	return stored == change, nil
+}
+
+// DeviceDeleted forgets every change of the device did, the force stored
+// for it and the changes noted as forced, inside the transaction tx that
+// deletes the device.
 func (s *Store) DeviceDeleted(ctx context.Context, tx *sql.Tx, did string) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM approvals WHERE did = ?`, did); err != nil {
-		return fmt.Errorf("deleting the held changes of device %s: %w", did, err)
+	for _, table := range []string{"approvals", "approval_forces", "approval_forced"} {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE did = ?`, did); err != nil {
+			return fmt.Errorf("deleting the held changes of device %s: %w", did, err)
+		}
 	}
 	return nil
 }

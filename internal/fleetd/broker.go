@@ -224,6 +224,8 @@ type brokerClient struct {
 	// approvals holds the changes the devices hold back and the operator's
 	// decisions on them.
 	approvals *approvals.Store
+	// audit takes the entry of each change a device reports as forced.
+	audit *auditRecorder
 	// changed holds one token while a list is due.
 	changed chan struct{}
 	// up holds one token while a connection that came up is not subscribed
@@ -251,8 +253,8 @@ type brokerClient struct {
 	sent chan struct{}
 }
 
-func newBrokerClient(cfg *brokerConfig, fl *fleets.Store, appr *approvals.Store) *brokerClient {
-	c := &brokerClient{cfg: cfg, fleets: fl, approvals: appr, changed: make(chan struct{}, 1), up: make(chan struct{}, 1), outbox: newOutbox()}
+func newBrokerClient(cfg *brokerConfig, fl *fleets.Store, appr *approvals.Store, recorder *auditRecorder) *brokerClient {
+	c := &brokerClient{cfg: cfg, fleets: fl, approvals: appr, audit: recorder, changed: make(chan struct{}, 1), up: make(chan struct{}, 1), outbox: newOutbox()}
 	c.routes = c.uplinkRoutes()
 	return c
 }

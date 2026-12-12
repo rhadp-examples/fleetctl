@@ -548,7 +548,7 @@ func answersThatAreNoDesiredState(t *testing.T, change int64) []noDesiredState {
 	extraInApp := desiredStatePayload(change, "safe")
 	extraInApp["apps"].([]any)[0].(map[string]any)["priority"] = "high"
 	unknownKey := desiredStatePayload(change, "safe")
-	unknownKey["force"] = true
+	unknownKey["forced"] = true
 	return []noDesiredState{
 		{"no JSON", []byte(`{"change": 1`)},
 		{"no payload", nil},

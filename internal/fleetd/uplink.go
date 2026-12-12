@@ -27,6 +27,10 @@ const eventMessageDropped = "message-dropped"
 // for a report that was kept while the changes it holds back were not.
 const eventHeldChangesNotKept = "held-changes-not-kept"
 
+// auditForced is the action of the audit entry of a change a device reports
+// as forced.
+const auditForced = "approval.forced"
+
 // maxInventory is the size of the largest inventory the fleet service keeps,
 // in bytes: 256 KiB.
 const maxInventory = 256 << 10
@@ -144,7 +148,10 @@ func (c *brokerClient) drop(topic, reason string, err error) {
 // The changes a kept inventory lists as held back are then worked in
 // (approvals.Store.Observe): those are the changes an operator decides. A
 // failure of that is logged and leaves the report kept; the device's next
-// report is worked in again.
+// report is worked in again. A change the inventory shows as forced, in an
+// app's update or in the OS update, that was not recorded for the device
+// yet is recorded in the audit log, once, as approval.forced on
+// approvals/<did>/<change>: by the device, not by an operator.
 func (c *brokerClient) keepInventory(ctx context.Context, m uplink.Message) (string, error) {
 	did := m.Source.Authority
 	if m.Source != uplink.Device(did, uplink.ResourceInventory) {
@@ -170,7 +177,11 @@ func (c *brokerClient) keepInventory(ctx context.Context, m uplink.Message) (str
 	case err != nil:
 		return reasonNotStored, err
 	}
-	if err := c.approvals.Observe(ctx, did, m.Payload); err != nil && ctx.Err() == nil {
+	forced, err := c.approvals.Observe(ctx, did, m.Payload)
+	for _, id := range forced {
+		c.audit.recordReported(ctx, did, auditForced, auditForceResource+"/"+did+"/"+id)
+	}
+	if err != nil && ctx.Err() == nil {
 		c.log(eventHeldChangesNotKept).WithField("did", did).WithField("error", err.Error()).
 			Warn("the changes a report holds back were not kept")
 	}

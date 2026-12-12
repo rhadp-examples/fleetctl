@@ -258,7 +258,7 @@ pub async fn run(socket: &Path, options: &Options) {
     };
     let observer = apps::Observer::new(config.clone());
     let reconciler = apps::Reconciler::new(config);
-    let driver = os::Driver::new();
+    let driver = os::Driver::keeping(&options.state_dir);
     let (told_apps, platform_apps) = watch::channel(Vec::new());
     let fleet = Fleet {
         host,

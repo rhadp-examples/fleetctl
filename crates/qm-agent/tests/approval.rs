@@ -26,6 +26,9 @@ const SOON: Duration = Duration::from_secs(10);
 /// The app the tests change.
 const EXTRA: &str = "ticker-extra";
 
+/// A second app, which the tests of a forced desired state bring in.
+const MORE: &str = "ticker-more";
+
 /// What restarts [`EXTRA`].
 const RESTART: &str = "systemctl restart ticker-extra.service";
 
@@ -228,16 +231,16 @@ fn extra(image: char, content: &str, letter: char) -> Value {
     })
 }
 
-/// A desired state as the agent takes one in: with these decisions of the
-/// operator, or, for none, as a fleet service answers that knows of no
-/// decisions.
-fn decided(
+/// The fleet service's answer to a device that asks for its desired state:
+/// with these decisions of the operator, or, for none, as a fleet service
+/// answers that knows of no decisions.
+fn answer(
     change: u64,
     update_mode: &str,
     os_image: Option<&str>,
     apps: &[Value],
     approvals: Option<&[(&str, &str)]>,
-) -> DesiredState {
+) -> Value {
     let mut answer = json!({
         "change": change,
         "release": "r",
@@ -251,7 +254,33 @@ fn decided(
             .map(|(id, decision)| json!({"id": id, "decision": decision}))
             .collect();
     }
+    answer
+}
+
+/// A desired state as the agent takes one in, of an [`answer`].
+fn decided(
+    change: u64,
+    update_mode: &str,
+    os_image: Option<&str>,
+    apps: &[Value],
+    approvals: Option<&[(&str, &str)]>,
+) -> DesiredState {
+    let answer = answer(change, update_mode, os_image, apps, approvals);
     desired::parse(answer.to_string().as_bytes()).expect("a desired state")
+}
+
+/// A desired state as the agent takes one in after an operator forced it:
+/// an [`answer`] with these decisions that carries `force`.
+fn forcing(
+    change: u64,
+    update_mode: &str,
+    os_image: Option<&str>,
+    apps: &[Value],
+    approvals: &[(&str, &str)],
+) -> DesiredState {
+    let mut answer = answer(change, update_mode, os_image, apps, Some(approvals));
+    answer["force"] = true.into();
+    desired::parse(answer.to_string().as_bytes()).expect("a desired state that carries force")
 }
 
 /// A desired state without a decision of the operator.
@@ -275,6 +304,29 @@ fn update(inventory: &Value) -> &Value {
         .as_array()
         .and_then(|apps| apps.iter().find(|app| app["name"] == EXTRA))
         .map_or(&Value::Null, |app| &app["update"])
+}
+
+/// What the inventory says of the update of the app `name`.
+fn update_of<'a>(inventory: &'a Value, name: &str) -> &'a Value {
+    inventory["apps"]
+        .as_array()
+        .and_then(|apps| apps.iter().find(|app| app["name"] == name))
+        .map_or(&Value::Null, |app| &app["update"])
+}
+
+/// A second app of a desired state, [`MORE`]: an independent app with the
+/// image `image` and no config file, as the revision `letter`.
+fn more(image: char, letter: char) -> Value {
+    json!({
+        "name": MORE,
+        "class": "independent",
+        "image": format!("quay.io/ns/{MORE}@{}", sha256(image)),
+        "config_files": [],
+        "activation": "restart",
+        "min_os_version": null,
+        "revision": sha256(letter),
+        "config_digest": sha256('c'),
+    })
 }
 
 /// The entry of the inventory's `changes` with the id `id`, or null.
@@ -889,4 +941,218 @@ async fn asks_for_no_approval_in_automatic_mode_for_what_restarts_nothing_and_fo
     assert_eq!(update(&inventory)["failed_revision"], sha256('4'));
     assert_eq!(agent.called(RESTART).len(), 1);
     assert_eq!(inventory["changes"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn activates_every_held_and_later_change_of_a_desired_state_that_carries_force_and_marks_each_as_forced(
+) {
+    let (device, _state, _host) = device_with(&["safe-to-update=false"]);
+    let agent = Agent::start(&device);
+    agent.runs_the_first_revision().await;
+
+    // Nobody approves: the operator decided nothing, and the device says it
+    // is not safe.
+    agent.take_in(desired(2, "safe", None, &[extra('b', "two\n", '2')]));
+    let waiting = held_restart(
+        '2',
+        "AwaitingApproval",
+        "device-not-safe",
+        "none",
+        "not-safe",
+    );
+    agent
+        .until("the restart waits", SOON, |inventory| {
+            inventory["changes"] == json!([waiting])
+        })
+        .await;
+    assert_eq!(agent.called("systemctl restart"), [""; 0]);
+
+    // The next desired state carries force, and names a second app whose
+    // image takes seconds to pull: that one is staged after the first was
+    // activated.
+    let pull_more = format!("podman pull quay.io/ns/{MORE}@{}", sha256('d'));
+    let restart_more = format!("systemctl restart {MORE}.service");
+    device
+        .stand_ins()
+        .answer_after(&pull_more, Duration::from_secs(3), 0, "");
+    let both = [extra('b', "two\n", '2'), more('d', '7')];
+    agent.take_in(forcing(3, "safe", None, &both, &[]));
+
+    let took = agent.until_called(RESTART, SOON).await;
+    assert!(took <= SOON, "restarted after {took:?}");
+    let inventory = agent
+        .until("the forced change runs", SOON, |inventory| {
+            update(inventory)["state"] == "Updated" && update(inventory)["revision"] == sha256('2')
+        })
+        .await;
+    assert_eq!(
+        update(&inventory),
+        &json!({
+            "state": "Updated",
+            "reason": null,
+            "revision": sha256('2'),
+            "failed_revision": null,
+            "forced": true,
+        })
+    );
+    assert_eq!(change(&inventory, &restart_of('2')), &Value::Null);
+    assert_eq!(inventory["signals"]["values"]["safe-to-update"], "false");
+
+    // The second app never waits: it is restarted as soon as it is staged.
+    let more_change = format!("app-{MORE}-{}", short('7'));
+    let inventory = agent
+        .until(
+            "the app that was staged later runs",
+            Duration::from_secs(20),
+            |inventory| {
+                assert_eq!(change(inventory, &more_change), &Value::Null);
+                let state = &update_of(inventory, MORE)["state"];
+                assert!(
+                    state != "AwaitingApproval" && state != "Denied",
+                    "{inventory:#}"
+                );
+                state == "Updated"
+            },
+        )
+        .await;
+    assert_eq!(
+        update_of(&inventory, MORE),
+        &json!({
+            "state": "Updated",
+            "reason": null,
+            "revision": sha256('7'),
+            "failed_revision": null,
+            "forced": true,
+        })
+    );
+    assert_eq!(inventory["changes"], json!([]));
+    assert_eq!(update(&inventory)["forced"], true);
+    let made = agent.stand_ins.calls();
+    let at = |call: &str| made.iter().position(|made| made == call);
+    assert!(
+        at(RESTART) < at(&pull_more) || at(RESTART) < at(&restart_more),
+        "{made:?}"
+    );
+    assert!(at(&pull_more) < at(&restart_more), "{made:?}");
+    assert_eq!(agent.called(RESTART).len(), 1);
+    assert_eq!(agent.called(&restart_more).len(), 1);
+
+    // An agent that starts again on what this one kept says the same of
+    // both, and restarts neither.
+    drop(agent);
+    let agent = Agent::start(&device);
+    agent.stand_ins.forget_calls();
+    agent.take_in(forcing(3, "safe", None, &both, &[]));
+    let inventory = agent
+        .until("the agent that started again reports", SOON, |inventory| {
+            update(inventory)["state"] == "Updated"
+                && update_of(inventory, MORE)["state"] == "Updated"
+        })
+        .await;
+    assert_eq!(update(&inventory)["forced"], true);
+    assert_eq!(update_of(&inventory, MORE)["forced"], true);
+    assert_eq!(agent.called("systemctl restart"), [""; 0]);
+
+    // The desired state after it comes without force: its change waits, and
+    // is not forced. The app it leaves alone is still the one that was.
+    agent.take_in(desired(
+        4,
+        "safe",
+        None,
+        &[extra('e', "three\n", '3'), more('d', '7')],
+    ));
+    let waiting = held_restart(
+        '3',
+        "AwaitingApproval",
+        "device-not-safe",
+        "none",
+        "not-safe",
+    );
+    let inventory = agent
+        .until("the next change waits", SOON, |inventory| {
+            inventory["changes"] == json!([waiting])
+        })
+        .await;
+    assert_eq!(
+        update(&inventory),
+        &json!({
+            "state": "AwaitingApproval",
+            "reason": null,
+            "revision": sha256('3'),
+            "failed_revision": null,
+        })
+    );
+    assert_eq!(update_of(&inventory, MORE)["forced"], true);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(agent.inventory()["changes"], json!([waiting]));
+    assert_eq!(agent.called("systemctl restart"), [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forced_desired_state_reboots_into_a_held_image_marks_the_os_update_and_leaves_a_denied_change_denied(
+) {
+    let (device, _state, _host) = device_with(&["safe-to-update=false"]);
+    let agent = Agent::start(&device);
+    agent.runs_the_first_revision().await;
+    let restart = restart_of('2');
+    let decisions = [(restart.as_str(), "denied")];
+    let apps = [extra('b', "two\n", '2')];
+    let os_image = pinned('b');
+
+    agent.take_in(decided(2, "safe", Some(&os_image), &apps, Some(&decisions)));
+    let denied = held_restart('2', "Denied", "device-not-safe", "denied", "not-safe");
+    let waiting = json!([
+        denied,
+        held_reboot(
+            'b',
+            "AwaitingApproval",
+            "device-not-safe",
+            "none",
+            "not-safe"
+        ),
+    ]);
+    agent
+        .until(
+            "the restart is denied and the reboot waits",
+            Duration::from_secs(20),
+            |inventory| inventory["changes"] == waiting,
+        )
+        .await;
+    assert_eq!(calls(&device, "systemctl reboot"), [""; 0]);
+
+    // The same desired state with force: the reboot nobody approved is
+    // issued, and the restart an operator denied is not.
+    let began = Instant::now();
+    agent.take_in(forcing(2, "safe", Some(&os_image), &apps, &decisions));
+    while calls(&device, "systemctl reboot").is_empty() {
+        assert!(
+            began.elapsed() < SOON,
+            "no reboot after {SOON:?}; the inventory is {:#}",
+            agent.inventory()
+        );
+        tokio::time::sleep(POLL).await;
+    }
+    let inventory = agent
+        .until("the reboot is under way", SOON, |inventory| {
+            inventory["os_update"]["state"] == "Activating"
+                && inventory["changes"] == json!([denied])
+        })
+        .await;
+    assert_eq!(inventory["os_update"]["digest"], digest('b'));
+    assert_eq!(inventory["os_update"]["forced"], true);
+    assert_eq!(
+        update(&inventory),
+        &json!({
+            "state": "Denied",
+            "reason": null,
+            "revision": sha256('2'),
+            "failed_revision": null,
+        })
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let inventory = agent.inventory();
+    assert_eq!(inventory["changes"], json!([denied]));
+    assert_eq!(inventory["os_update"]["forced"], true);
+    assert_eq!(agent.called("systemctl restart"), [""; 0]);
+    assert_eq!(calls(&device, "systemctl reboot").len(), 1);
 }

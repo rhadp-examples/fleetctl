@@ -245,7 +245,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	// asks for its desired state.
 	var decided func(did string)
 	if brokerCfg != nil {
-		broker = newBrokerClient(brokerCfg, fl, appr)
+		broker = newBrokerClient(brokerCfg, fl, appr, recorder)
 		decided = broker.approvalDecided
 		// The store tells of a device added or deleted once the change is
 		// committed, so the list published then holds it.
@@ -277,7 +277,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	// Routes added after MountHandlers run behind apikit's auth middleware.
 	registerCA(api.APIGroup(), settings)
 	registerStatus(api.APIGroup(), fl, broker)
-	registerUpdates(api.APIGroup(), fl, broker)
+	registerUpdates(api.APIGroup(), fl, broker, appr, recorder)
 	registerAudit(api.APIGroup(), store)
 	catalog.Register(api.APIGroup(), cat)
 	fleets.Register(api.APIGroup(), fl)

@@ -8,6 +8,10 @@
 //! value `true` and nothing else. [`decide`] is the whole rule, and
 //! [`Approvals`] applies it to the changes of one desired state.
 //!
+//! A desired state an operator forced needs neither: every change of it is
+//! activated, held until then or staged later, but one the operator denied,
+//! which takes an approval to take back ([`Approvals::forcing`]).
+//!
 //! A change is named by an id the device makes of what the change disturbs
 //! and of what it brings, so that the fleet service and the device mean the
 //! same change without asking each other: [`app_id`], [`removal_id`] and
@@ -186,11 +190,13 @@ pub fn os_id(digest: &str) -> String {
 const OS: &str = "os";
 
 /// The approvals a desired state's changes are decided with: the operator's
-/// decisions it carries, and the device's approval as it was last read.
+/// decisions it carries, the device's approval as it was last read, and
+/// whether an operator forced the desired state.
 #[derive(Clone, Copy, Debug)]
 pub struct Approvals<'a> {
     decisions: &'a [Approval],
     device: Device,
+    force: bool,
 }
 
 impl<'a> Approvals<'a> {
@@ -198,7 +204,28 @@ impl<'a> Approvals<'a> {
     /// device whose own approval is `device`.
     #[must_use]
     pub fn new(decisions: &'a [Approval], device: Device) -> Approvals<'a> {
-        Approvals { decisions, device }
+        Approvals {
+            decisions,
+            device,
+            force: false,
+        }
+    }
+
+    /// The same approvals for a desired state an operator forced, when
+    /// `force` says so: no change of it is held back but one the operator
+    /// denied.
+    #[must_use]
+    pub fn forcing(self, force: bool) -> Approvals<'a> {
+        Approvals { force, ..self }
+    }
+
+    /// Whether the change `id` is activated only because the desired state
+    /// was forced: the operator did not deny it, and the operator and the
+    /// device have not both approved it.
+    #[must_use]
+    pub fn forces(&self, id: &str) -> bool {
+        let operator = self.operator(id);
+        self.force && operator != Operator::Denied && decide(operator, self.device).is_some()
     }
 
     /// The operator's approval of the change `id`: the first decision the
@@ -215,7 +242,8 @@ impl<'a> Approvals<'a> {
     }
 
     /// The restart of the app `name` for `revision` as a change that is
-    /// held back, or none when both approved it.
+    /// held back, or none when both approved it or the desired state was
+    /// forced and the operator did not deny it.
     #[must_use]
     pub fn restart(&self, name: &str, revision: &str) -> Option<Change> {
         let summary = format!("restart {name} for revision {}", short(revision));
@@ -223,14 +251,16 @@ impl<'a> Approvals<'a> {
     }
 
     /// The removal of the app `name`, which runs, as a change that is held
-    /// back, or none when both approved it.
+    /// back, or none when both approved it or the desired state was forced
+    /// and the operator did not deny it.
     #[must_use]
     pub fn removal(&self, name: &str) -> Option<Change> {
         self.held(removal_id(name), Kind::App, name, format!("remove {name}"))
     }
 
     /// The reboot into the OS image of `digest` as a change that is held
-    /// back, or none when both approved it.
+    /// back, or none when both approved it or the desired state was forced
+    /// and the operator did not deny it.
     #[must_use]
     pub fn reboot(&self, digest: &str) -> Option<Change> {
         let summary = format!("reboot into {}", short(digest));
@@ -240,6 +270,9 @@ impl<'a> Approvals<'a> {
     /// The change `id` as the inventory lists it while it is held back.
     fn held(&self, id: String, kind: Kind, target: &str, summary: String) -> Option<Change> {
         let operator = self.operator(&id);
+        if self.force && operator != Operator::Denied {
+            return None;
+        }
         let (state, reason) = decide(operator, self.device)?;
         Some(Change {
             id,
@@ -417,6 +450,24 @@ mod tests {
                 "device": "not-safe",
             })
         );
+        // Force lets every change go but the one the operator denied, and is
+        // what activates only a change that would wait without it.
+        let forced = unsafe_now.forcing(true);
+        assert_eq!(forced.reboot(&revision), None);
+        assert_eq!(forced.removal("ticker-extra"), None);
+        assert_eq!(
+            forced.restart("ticker-extra", &revision),
+            unsafe_now.restart("ticker-extra", &revision)
+        );
+        assert_eq!(forced.restart("ticker", &revision), None);
+        assert!(forced.forces("os-222222222222"));
+        assert!(forced.forces("app-ticker-222222222222"));
+        assert!(!forced.forces("app-ticker-extra-222222222222"));
+        assert!(!safe.forcing(true).forces("os-222222222222"));
+        assert!(safe.forcing(true).forces("app-ticker-222222222222"));
+        assert!(!unsafe_now.forces("os-222222222222"));
+        assert!(!unsafe_now.forcing(false).forces("os-222222222222"));
+
         let undecided = Approvals::new(&[], Device::Unavailable);
         assert_eq!(
             serde_json::to_value(undecided.removal("ticker-extra")).expect("JSON"),

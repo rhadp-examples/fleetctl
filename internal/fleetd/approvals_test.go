@@ -226,25 +226,32 @@ type auditedDecision struct {
 		Kind string `json:"kind"`
 		ID   string `json:"id"`
 	} `json:"credential"`
-	Action   string `json:"action"`
-	Resource string `json:"resource"`
+	Action    string `json:"action"`
+	Resource  string `json:"resource"`
+	RequestID string `json:"request_id"`
+}
+
+// auditLog returns the audit log's entries, oldest first.
+func auditLog(t *testing.T, svc *fleetdtest.Service) []auditedDecision {
+	t.Helper()
+	var page struct {
+		Items []auditedDecision `json:"items"`
+	}
+	fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/audit?limit=1000", nil, http.StatusOK), &page)
+	slices.Reverse(page.Items)
+	return page.Items
 }
 
 // auditedDecisions returns the audit log's entries of the actions approval.…,
 // oldest first.
 func auditedDecisions(t *testing.T, svc *fleetdtest.Service) []auditedDecision {
 	t.Helper()
-	var page struct {
-		Items []auditedDecision `json:"items"`
-	}
-	fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/audit?limit=1000", nil, http.StatusOK), &page)
 	found := []auditedDecision{}
-	for _, e := range page.Items {
+	for _, e := range auditLog(t, svc) {
 		if strings.HasPrefix(e.Action, "approval.") {
 			found = append(found, e)
 		}
 	}
-	slices.Reverse(found)
 	return found
 }
 
@@ -764,6 +771,328 @@ func TestATokenCanCarryEachOfTheApprovalPermissions(t *testing.T) {
 		fleetdtest.Decode(t, raw, &tok)
 		if !slices.Equal(tok.Permissions, []string{permission}) {
 			t.Errorf("the token made with %s carries %v, want that permission alone", permission, tok.Permissions)
+		}
+	}
+}
+
+// deliveredForce asks for the desired state of the client's device and
+// returns its change number and whether it tells the device to activate
+// without approval. It fails the test when the desired state carries force
+// as anything but true: the key is there only while it holds.
+func deliveredForce(t *testing.T, device *fleetdtest.Client) (change int64, force bool) {
+	t.Helper()
+	state, raw := desiredOf(t, device, device.CommonName)
+	var keys map[string]json.RawMessage
+	fleetdtest.Decode(t, raw, &keys)
+	value, carried := keys["force"]
+	if carried && string(value) != "true" {
+		t.Fatalf("the desired state %s carries force as %s, want true or no such key", raw, value)
+	}
+	return state.Change, carried
+}
+
+// forceBody is the body of an update on demand that forces, and waits a
+// second for the devices' responses, which the tests' devices do not send.
+var forceBody = map[string]any{"force": true, "wait_seconds": 1}
+
+// forcedUpdate is an app's update, or the OS update, as a report shows one
+// the device activated without approval: of the revision, or the digest,
+// under the key named.
+func forcedUpdate(key, value string) string {
+	return fmt.Sprintf(`{"state":"Updated","reason":null,%q:%q,"forced":true}`, key, value)
+}
+
+// worksIn has the device report a change it holds back that no report
+// before listed, and waits until the fleet service lists it: every report
+// the device sent before is worked in by then.
+func worksIn(t *testing.T, svc *fleetdtest.Service, device *fleetdtest.Client, id string, more ...string) {
+	t.Helper()
+	marker := held(id, "app", "marker", "restart marker", "AwaitingApproval", "operator-approval-missing")
+	reports(t, device, report(device.CommonName, append(more, `"changes":[`+marker+`]`)...))
+	waitForApprovals(t, svc, device.CommonName+"/"+id)
+}
+
+func TestAForcedUpdateOnDemandHasEachDeviceActivateWithoutApprovalUntilItsDesiredStateChangesAndRecordsWhatItForces(t *testing.T) {
+	clock := newStepClock()
+	deniedAPI := held(apiChange, "app", "api", "restart api for revision ba9876543210", "Denied", "operator-denied")
+	b, svc, device := startHolding(t, clock, heldWeb, heldOS, deniedAPI)
+	waitForApprovals(t, svc, firstApproved+"/"+apiChange, firstApproved+"/"+webChange, firstApproved+"/"+osChange)
+	createRelease(t, svc, "r1", osDigest("a"))
+	createRelease(t, svc, "r2", osDigest("b"))
+	createFleet(t, svc, "r1", "info")
+	approve(t, svc, secondApproved)
+	second := b.Connect(t, secondApproved)
+	second.Subscribe(t, "fleet/"+secondApproved)
+	operator := svc.CreateLocalUser(t, "operator")
+	token, tokenID := tokenWithID(t, svc, operator, "devices:write", "fleets:write", "approvals:force")
+
+	// Without force an update on demand nudges, and tells the device nothing
+	// more.
+	plain, _ := updateNow(t, svc, devicePath(firstApproved), token, map[string]any{"wait_seconds": 1})
+	nextNudge(t, device, nudgePatience)
+	current, forced := deliveredForce(t, device)
+	if forced {
+		t.Fatalf("after an update without force the desired state carries force, want no such key")
+	}
+	if got := auditedDecisions(t, svc); len(got) != 0 {
+		t.Fatalf("after an update without force the audit log holds %+v, want no entry of the approvals", got)
+	}
+
+	// With force the answer is the same list, the device is nudged once, and
+	// the desired state it fetches says so for the change number it has.
+	nudges, _ := updateNow(t, svc, devicePath(firstApproved), token, forceBody)
+	if !reflect.DeepEqual(nudges, plain) || !reflect.DeepEqual(nudges, []nudgeOutcome{outcome(firstApproved, "Sent")}) {
+		t.Errorf("the forced update answered %v, want what the update without force answered, %v", nudges, plain)
+	}
+	nextNudge(t, device, nudgePatience)
+	expectNothing(t, device, "after the one nudge of the forced update")
+	if change, forced := deliveredForce(t, device); !forced || change != current {
+		t.Errorf("after the forced update the desired state has the change %d and force %v, want the change %d with force", change, forced, current)
+	}
+	if _, forced := deliveredForce(t, second); forced {
+		t.Errorf("after the forced update of another device the desired state of %s carries force", secondApproved)
+	}
+
+	// One entry names the device and the changes that waited when the command
+	// came, not the one an operator denied, beside the entry of the request
+	// itself.
+	log := auditLog(t, svc)
+	if len(log) < 2 {
+		t.Fatalf("the audit log holds %+v, want the entries of the forced update", log)
+	}
+	force, update := log[len(log)-2], log[len(log)-1]
+	wantForce := "approvals/" + firstApproved + "/" + webChange + "," + osChange
+	if force.Action != "approval.force" || force.Resource != wantForce || force.User != operator ||
+		force.Credential.Kind != "pat" || force.Credential.ID != tokenID || force.RequestID == "" {
+		t.Errorf("the force is recorded as %+v, want approval.force on %s by %s with the token %s and a request id", force, wantForce, operator, tokenID)
+	}
+	if update.Action != "device.update" || update.Resource != "devices/"+firstApproved || update.RequestID != force.RequestID {
+		t.Errorf("the request is recorded as %+v, want device.update on devices/%s under the request id %q", update, firstApproved, force.RequestID)
+	}
+	if got := auditedDecisions(t, svc); len(got) != 1 {
+		t.Errorf("the audit log holds the entries %+v of the approvals, want the one of the force", got)
+	}
+
+	// A fleet's forced update tells every member, and records each once: the
+	// one that holds nothing back without a change.
+	members := []string{firstApproved, secondApproved}
+	sort.Strings(members)
+	nudges, _ = updateNow(t, svc, fleetPath("all"), token, forceBody)
+	if want := []nudgeOutcome{outcome(members[0], "Sent"), outcome(members[1], "Sent")}; !reflect.DeepEqual(nudges, want) {
+		t.Errorf("the fleet's forced update answered %v, want %v", nudges, want)
+	}
+	nextNudge(t, device, nudgePatience)
+	nextNudge(t, second, nudgePatience)
+	for _, member := range []*fleetdtest.Client{device, second} {
+		if _, forced := deliveredForce(t, member); !forced {
+			t.Errorf("after the fleet's forced update the desired state of %s carries no force", member.CommonName)
+		}
+	}
+	wantResources := map[string]string{firstApproved: wantForce, secondApproved: "approvals/" + secondApproved}
+	recorded := auditedDecisions(t, svc)
+	if len(recorded) != 3 {
+		t.Fatalf("the audit log holds the entries %+v of the approvals, want one more for each member", recorded)
+	}
+	for i, member := range members {
+		e := recorded[1+i]
+		if e.Action != "approval.force" || e.Resource != wantResources[member] || e.User != operator || e.Credential.ID != tokenID {
+			t.Errorf("the fleet's force of %s is recorded as %+v, want approval.force on %s by %s", member, e, wantResources[member], operator)
+		}
+	}
+	if log := auditLog(t, svc); log[len(log)-1].Action != "fleet.update" || log[len(log)-1].RequestID != recorded[2].RequestID {
+		t.Errorf("the fleet's request is recorded as %+v, want fleet.update under the request id of its forces", log[len(log)-1])
+	}
+
+	// The force is for the desired state it was given for: the next one, by
+	// another change number, comes without it, also after a restart.
+	mustDo(t, svc, http.MethodPatch, "/api/v1/fleets/all", map[string]any{"release": "r2"}, http.StatusOK)
+	for _, member := range []*fleetdtest.Client{device, second} {
+		if change, forced := deliveredForce(t, member); forced || change <= current {
+			t.Errorf("after the fleet's release changed the desired state of %s has the change %d and force %v, want a change after %d without force",
+				member.CommonName, change, forced, current)
+		}
+	}
+	if got := auditedDecisions(t, svc); len(got) != 3 {
+		t.Errorf("after the fleet's release changed the audit log holds %+v, want no new entry of the approvals", got)
+	}
+
+	// Forced again, the new desired state carries it, and still does when the
+	// fleet service has started again.
+	updateNow(t, svc, devicePath(firstApproved), token, forceBody)
+	nextNudge(t, device, nudgePatience)
+	latest, forced := deliveredForce(t, device)
+	if !forced || latest <= current {
+		t.Errorf("forced again, the desired state has the change %d and force %v, want a change after %d with force", latest, forced, current)
+	}
+	svc.Stop(t)
+	svc = fleetdtest.StartWith(t, fleetdtest.Config{Dir: svc.Dir, AdminToken: svc.AdminToken, Broker: b, NoNudges: true, Now: clock.Now})
+	waitUntilConnected(t, svc)
+	if change, forced := deliveredForce(t, device); !forced || change != latest {
+		t.Errorf("after a restart the desired state has the change %d and force %v, want the change %d with force", change, forced, latest)
+	}
+}
+
+func TestAChangeAReportShowsAsForcedIsRecordedOnceForItsDeviceUnlessTheCommandNamedIt(t *testing.T) {
+	_, svc, device := startHolding(t, newStepClock(), heldWeb)
+	waitForApprovals(t, svc, firstApproved+"/"+webChange)
+	updateNow(t, svc, devicePath(firstApproved), svc.AdminToken, forceBody)
+	nextNudge(t, device, nudgePatience)
+	if got := audited(t, svc, "approval.force"); !slices.Equal(got, []string{"approvals/" + firstApproved + "/" + webChange}) {
+		t.Fatalf("the forced update is recorded on %v, want on the change that waited", got)
+	}
+
+	// The device activated the change that waited and two that did not wait
+	// when the command came: an app's that it staged later, and the reboot.
+	// What says forced in another way, or names no change, is none.
+	sha := func(short string) string { return "sha256:" + short + strings.Repeat("0", 52) }
+	shows := []string{
+		`"apps":[` + strings.Join([]string{
+			`{"name":"web","update":` + forcedUpdate("revision", sha("0123456789ab")) + `}`,
+			`{"name":"api","update":` + forcedUpdate("revision", sha("ba9876543210")) + `}`,
+			`{"name":"quiet","update":{"state":"Updated","revision":"` + sha("cccccccccccc") + `"}}`,
+			`{"name":"said","update":{"state":"Updated","revision":"` + sha("dddddddddddd") + `","forced":"true"}}`,
+			`{"name":"not/a name","update":` + forcedUpdate("revision", sha("eeeeeeeeeeee")) + `}`,
+			`{"name":"unnamed","update":{"state":"Updated","revision":7,"forced":true}}`,
+			`{"update":` + forcedUpdate("revision", sha("ffffffffffff")) + `}`,
+			`"api"`,
+		}, ",") + `]`,
+		`"os_update":` + forcedUpdate("digest", sha("aaaaaaaaaaaa")),
+	}
+	reports(t, device, report(firstApproved, shows...))
+	worksIn(t, svc, device, "app-marker-000000000001", shows...)
+
+	want := []string{"approvals/" + firstApproved + "/" + apiChange, "approvals/" + firstApproved + "/" + osChange}
+	check := func(when string) {
+		t.Helper()
+		found := []string{}
+		for _, e := range auditedDecisions(t, svc) {
+			if e.Action != "approval.forced" {
+				continue
+			}
+			found = append(found, e.Resource)
+			// The entry is the device's word, and looks like nobody else's.
+			if e.User != "device" || e.Credential.Kind != "device" || e.Credential.ID != firstApproved || e.RequestID != "" {
+				t.Errorf("%s the forced change %s is recorded as %+v, want by the user device with the credential device %s and no request id",
+					when, e.Resource, e, firstApproved)
+			}
+		}
+		if !slices.Equal(found, want) {
+			t.Errorf("%s the audit log holds the forced changes %v, want %v", when, found, want)
+		}
+	}
+	check("after the report that shows them")
+
+	// The same report again, a report that shows none of them, and one that
+	// shows them again add nothing.
+	reports(t, device, report(firstApproved, shows...))
+	worksIn(t, svc, device, "app-marker-000000000002", shows...)
+	check("after the same report")
+	worksIn(t, svc, device, "app-marker-000000000003")
+	worksIn(t, svc, device, "app-marker-000000000004", shows...)
+	check("after a report without them and one with them again")
+
+	// An app the device removed without approval is the change of its
+	// removal.
+	gone := `"apps":[{"name":"old","update":{"state":"Activating","reason":"removal","revision":null,"forced":true}}]`
+	worksIn(t, svc, device, "app-marker-000000000005", gone)
+	want = append(want, "approvals/"+firstApproved+"/app-old-removal")
+	check("after a forced removal")
+}
+
+func TestRefusesAForcedUpdateOnDemandWholeWithoutThePermissionToForce(t *testing.T) {
+	b, svc, device := startHolding(t, newStepClock(), heldWeb)
+	waitForApprovals(t, svc, firstApproved+"/"+webChange)
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{"name": "f", "device_type": "demo-a"}, http.StatusCreated)
+	watch := watchFleetSide(t, b)
+	agent := svc.CreateLocalUser(t, "agent")
+	token := svc.CreateToken(t, agent, "devices:write", "fleets:write")
+	// Neither does the permission to decide a change force one.
+	decider := svc.CreateToken(t, agent, "devices:write", "fleets:write", "approvals:read", "approvals:write")
+	before := auditCount(t, svc)
+
+	for _, path := range []string{devicePath(firstApproved), fleetPath("f"), devicePath(neverEnrolled), fleetPath("nope")} {
+		for name, credential := range map[string]string{"the endpoint's permission alone": token, "the permission to decide": decider} {
+			status, raw := svc.Do(t, http.MethodPost, path, credential, map[string]any{"force": true})
+			expectRefused(t, "POST "+path+" with force and "+name, status, raw, http.StatusForbidden, "forbidden")
+		}
+	}
+	expectNoneSent(t, watch, "after the refused forced updates")
+	if after := auditCount(t, svc); after != before {
+		t.Errorf("the audit log holds %d entries, %d before the refused forced updates; want no new one", after, before)
+	}
+	if _, forced := deliveredForce(t, device); forced {
+		t.Error("after the refused forced updates the desired state carries force, want nothing stored")
+	}
+
+	// The same token is answered when it does not force: without the key, and
+	// with force false.
+	for _, path := range []string{devicePath(firstApproved), fleetPath("f")} {
+		for _, body := range []map[string]any{{"wait_seconds": 1}, {"force": false, "wait_seconds": 1}} {
+			nudges, _ := updateNow(t, svc, path, token, body)
+			if want := []nudgeOutcome{outcome(firstApproved, "Sent")}; !reflect.DeepEqual(nudges, want) {
+				t.Errorf("POST %s with %v answered %v, want %v", path, body, nudges, want)
+			}
+			nextNudge(t, device, nudgePatience)
+		}
+	}
+	if _, forced := deliveredForce(t, device); forced {
+		t.Error("after the updates without force the desired state carries force")
+	}
+	if got := auditedDecisions(t, svc); len(got) != 0 {
+		t.Errorf("after the updates without force the audit log holds %+v, want no entry of the approvals", got)
+	}
+}
+
+func TestRefusesAnUpdateOnDemandWhoseForceIsNoBooleanAndTakesTrueAndFalse(t *testing.T) {
+	b, svc, device := startHolding(t, newStepClock(), heldWeb)
+	waitForApprovals(t, svc, firstApproved+"/"+webChange)
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{"name": "f", "device_type": "demo-a"}, http.StatusCreated)
+	watch := watchFleetSide(t, b)
+	before := auditCount(t, svc)
+	paths := []string{devicePath(firstApproved), fleetPath("f")}
+
+	for _, tt := range []struct{ name, body string }{
+		{"a string", `{"force": "yes"}`},
+		{"the string true", `{"force": "true"}`},
+		{"a number", `{"force": 1}`},
+		{"null", `{"force": null}`},
+		{"an object", `{"force": {"now": true}}`},
+		{"a string beside a time in its range", `{"ttl_seconds": 5, "force": "yes"}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, path := range paths {
+				status, raw := svc.Do(t, http.MethodPost, path, svc.AdminToken, []byte(tt.body))
+				e := fleetdtest.DecodeError(t, raw)
+				if status != http.StatusBadRequest || e.Error.ErrorType != "invalid-request" ||
+					!strings.Contains(e.Error.Message, "force") || !strings.Contains(e.Error.Message, "true or false") {
+					t.Errorf("POST %s with %s: status %d, error type %q, message %q; want 400 invalid-request naming force and what it takes",
+						path, tt.body, status, e.Error.ErrorType, e.Error.Message)
+				}
+			}
+		})
+	}
+	expectNoneSent(t, watch, "after the refused updates")
+	if after := auditCount(t, svc); after != before {
+		t.Errorf("the audit log holds %d entries, %d before the refused updates; want no new one", after, before)
+	}
+	if _, forced := deliveredForce(t, device); forced {
+		t.Error("after the refused updates the desired state carries force, want nothing stored")
+	}
+
+	// The two booleans are taken, each as what it says.
+	for _, tt := range []struct {
+		body string
+		want bool
+	}{{`{"force": false, "wait_seconds": 1}`, false}, {`{"force": true, "wait_seconds": 1}`, true}} {
+		for _, path := range paths {
+			nudges, _ := updateNow(t, svc, path, svc.AdminToken, []byte(tt.body))
+			if want := []nudgeOutcome{outcome(firstApproved, "Sent")}; !reflect.DeepEqual(nudges, want) {
+				t.Errorf("POST %s with %s answered %v, want %v", path, tt.body, nudges, want)
+			}
+			nextNudge(t, device, nudgePatience)
+			if _, forced := deliveredForce(t, device); forced != tt.want {
+				t.Errorf("after POST %s with %s the desired state carries force: %v, want %v", path, tt.body, forced, tt.want)
+			}
 		}
 	}
 }
