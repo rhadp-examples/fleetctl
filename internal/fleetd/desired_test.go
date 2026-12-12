@@ -272,6 +272,45 @@ func TestAnswersADeviceWithoutAReleaseNoOSImageAndNoAppsAndADIDNoDeviceHasThatTh
 	}
 }
 
+// loseTable takes the table away from the fleet service's database, so that
+// every read of it fails, and returns what puts it back.
+func loseTable(t *testing.T, svc *fleetdtest.Service, table string) (restore func()) {
+	t.Helper()
+	db := svc.Server.DB().SqlDB
+	if _, err := db.Exec(`ALTER TABLE ` + table + ` RENAME TO ` + table + `_away`); err != nil {
+		t.Fatalf("take the table %s away: %v", table, err)
+	}
+	return func() {
+		t.Helper()
+		if _, err := db.Exec(`ALTER TABLE ` + table + `_away RENAME TO ` + table); err != nil {
+			t.Fatalf("put the table %s back: %v", table, err)
+		}
+	}
+}
+
+func TestAnswersThatTheRequestFailedAndLogsWhyWhenTheDatabaseDoesNotGiveTheDesiredState(t *testing.T) {
+	log := fleetdtest.CaptureLog(t)
+	_, svc, device := startWithDevice(t, fleetdtest.Config{})
+	device.Subscribe(t, "fleet/"+firstApproved)
+	restore := loseTable(t, svc, "devices")
+
+	failed := askDesired(t, device, firstApproved)
+	if status := fleetdtest.UserProperty(failed, "8"); status != "13" || len(failed.Payload) != 0 {
+		t.Errorf("the request is answered with the status %q and the payload %q, want 13, INTERNAL, and none", status, failed.Payload)
+	}
+	line := waitForDrops(t, log, 1)[0]
+	if line["reason"] != "not-read" || line["topic"] != firstApproved+"/fleet" || line["error"] == nil {
+		t.Errorf("the request was dropped as %v, want for not-read on %s/fleet with the error of the read", line, firstApproved)
+	}
+
+	// The next request finds the database again.
+	restore()
+	if state, _ := desiredOf(t, device, firstApproved); state.Change == 0 {
+		t.Errorf("the desired state read after the failure has no change number: %+v", state)
+	}
+	waitForDrops(t, log, 1)
+}
+
 // expectNudge fails the test unless the next thing the broker sends the
 // client within nudgePatience is a nudge for the device did: a request from
 // the fleet service to the device's method 1 that lives 300 s.
