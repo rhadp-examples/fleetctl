@@ -8,12 +8,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -23,9 +21,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/eclipse/paho.golang/packets"
 	"github.com/eclipse/paho.golang/paho"
 	"github.com/txsvc/fleetctl/internal/broker"
+	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/txsvc/fleetctl/internal/pki"
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
@@ -201,8 +199,22 @@ func TestADeviceRetriesABrokerThatIsAwayAndConnectsAgainOnceItIsBack(t *testing.
 	d, qm, _ := connectedDevice(t, c, "--retry-cap-seconds", "2")
 
 	c.Broker.Stop(t)
-	// The lost connection, and the attempts 1 s and 2 s after it.
-	failures := qm.WaitCount(t, 10*time.Second, 3, "broker-unreachable", nil)
+	// The lost connection, and the attempts 1 s, 2 s and 2 s after it.
+	failures := qm.WaitCount(t, 10*time.Second, 4, "broker-unreachable", nil)
+	// The waits double from 1 s to the cap. An attempt at a port nothing
+	// listens on fails at once, so the lines are as far apart as the waits.
+	for i, want := range []float64{1, 2, 2} {
+		if said := failures[i].Fields["retry_seconds"]; said != want {
+			t.Errorf("failure %d says the next attempt comes after %v s, want %v", i+1, said, want)
+		}
+		gap := failures[i+1].At.Sub(failures[i].At)
+		if off := gap - time.Duration(want)*time.Second; off < -500*time.Millisecond || off > 500*time.Millisecond {
+			t.Errorf("attempt %d came %s after the failure before it, want %v s", i+1, gap, want)
+		}
+	}
+	if reason := failures[0].Fields["reason"]; reason != "connection-lost" {
+		t.Errorf("the first failure has the reason %v, want connection-lost", reason)
+	}
 	for _, line := range failures {
 		if line.Fields["level"] != "warn" {
 			t.Errorf("broker-unreachable has the level %v, want warn", line.Fields["level"])
@@ -252,11 +264,8 @@ func TestADeletedDeviceIsDroppedAndRefusedByTheBrokerAndKeepsItsKeyAndCertificat
 	key, certificate := d.State(t, "device.key"), d.State(t, "device.crt")
 
 	c.Fleetctl(t, "device", "delete", d.DID, "--confirm")
-	deleted := time.Now()
-	dropped := c.Broker.Log.Wait(t, dropLimit, map[string]any{"event": "disconnected", "did": d.DID, "reason": "not-enrolled"})
-	if took := time.Since(deleted); took > dropLimit {
-		t.Errorf("the broker closed the device's connection %s after the deletion, want within %s: %v", took, dropLimit, dropped)
-	}
+	// The limit runs from the command's answer, which is now.
+	c.Broker.Log.Wait(t, dropLimit, map[string]any{"event": "disconnected", "did": d.DID, "reason": "not-enrolled"})
 
 	// The device tries again with its back-off, and is told each time that
 	// it is not authorized.
@@ -409,34 +418,27 @@ func TestAConnectedDeviceHoldsNoSocketButToTheBrokerAndListensOnNone(t *testing.
 func retainedList(t *testing.T, c *cloud) []string {
 	t.Helper()
 	const patience = 5 * time.Second
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: patience}, "tcp", c.Broker.Addr,
-		c.Broker.ClientTLS(c.Broker.ClientCert(t, broker.FleetService)))
-	if err != nil {
-		t.Fatalf("connect to the broker: %v", err)
-	}
 	retained := make(chan []byte, 1)
-	client := paho.NewClient(paho.ClientConfig{
-		// The client's keep-alive writes beside the test's calls.
-		Conn:          packets.NewThreadSafeConn(conn),
-		PacketTimeout: patience,
-		OnPublishReceived: []func(paho.PublishReceived) (bool, error){
-			func(r paho.PublishReceived) (bool, error) {
-				if r.Packet.Topic == broker.ListTopic && r.Packet.Retain {
-					select {
-					case retained <- r.Packet.Payload:
-					default:
+	client, _, err := fleetdtest.ConnectMQTT(c.Broker.Addr, c.Broker.ClientTLS(c.Broker.ClientCert(t, broker.FleetService)), patience,
+		&paho.Connect{ClientID: "retained-list", KeepAlive: 30, CleanStart: true},
+		paho.ClientConfig{
+			OnPublishReceived: []func(paho.PublishReceived) (bool, error){
+				func(r paho.PublishReceived) (bool, error) {
+					if r.Packet.Topic == broker.ListTopic && r.Packet.Retain {
+						select {
+						case retained <- r.Packet.Payload:
+						default:
+						}
 					}
-				}
-				return true, nil
+					return true, nil
+				},
 			},
-		},
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), patience)
-	defer cancel()
-	if _, err := client.Connect(ctx, &paho.Connect{ClientID: "retained-list", KeepAlive: 30, CleanStart: true}); err != nil {
-		conn.Close()
+		})
+	if err != nil {
 		t.Fatalf("connect to the broker as %s: %v", broker.FleetService, err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	defer cancel()
 	defer func() { _ = client.Disconnect(&paho.Disconnect{}) }()
 	if _, err := client.Subscribe(ctx, &paho.Subscribe{Subscriptions: []paho.SubscribeOptions{
 		{Topic: broker.ListTopic, QoS: 1},

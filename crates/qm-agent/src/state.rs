@@ -1,7 +1,8 @@
-//! The QM agent's state directory: the device's key, and once the device is
-//! enrolled its certificate, the CA certificates the fleet service trusts
-//! and the broker's address, with the SHA-256 of the enrollment token they
-//! were made with. Every file is readable by its owner alone.
+//! The QM agent's state directory: the device's key and the certificate
+//! request for it, and once the device is enrolled its certificate, the CA
+//! certificates the fleet service trusts and the broker's address, with the
+//! SHA-256 of the enrollment token they were made with, or of the one the
+//! fleet service refused. Every file is readable by its owner alone.
 
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write;
@@ -29,8 +30,29 @@ pub const BROKER: &str = "broker";
 /// service took, as 64 hexadecimal characters on one line.
 pub const TOKEN_HASH: &str = "token.sha256";
 
-/// Every file of the state directory.
-const FILES: [&str; 5] = [KEY, CERTIFICATE, CA, BROKER, TOKEN_HASH];
+/// The certificate request for the device's key as PEM, as it is sent to
+/// the fleet service: written with the key, before anything is sent.
+pub const REQUEST: &str = "device.csr";
+
+/// The SHA-256 of the enrollment token the certificate request is sent
+/// with, written after the key and the request: with it the two are whole.
+pub const REQUEST_TOKEN_HASH: &str = "request.sha256";
+
+/// The SHA-256 of the enrollment token the fleet service refused.
+pub const REFUSED_TOKEN_HASH: &str = "refused.sha256";
+
+/// Every file of the state directory, in the order they are discarded:
+/// what says that others are whole goes first.
+const FILES: [&str; 8] = [
+    REQUEST_TOKEN_HASH,
+    TOKEN_HASH,
+    REFUSED_TOKEN_HASH,
+    CERTIFICATE,
+    CA,
+    BROKER,
+    REQUEST,
+    KEY,
+];
 
 /// The state directory.
 pub struct State {
@@ -93,7 +115,8 @@ impl State {
         let _ = std::fs::remove_file(self.dir.join(name));
     }
 
-    /// Removes every file: the key, and what an enrollment with it left.
+    /// Removes every file: the key, and what an enrollment with it left or
+    /// a refusal of its token.
     pub fn discard(&self) {
         for name in FILES {
             self.remove(name);

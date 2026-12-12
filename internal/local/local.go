@@ -178,50 +178,10 @@ func Up(ctx context.Context, opts Options) (*Endpoint, error) {
 		return nil, err
 	}
 
-	// The broker comes first, so that the fleet service finds it at its
-	// first attempt and a device that is approved is not kept waiting.
-	brokerProc, err := o.start("fleetd broker", BrokerLogFile, BrokerPIDFile,
-		[]string{
-			"FLEETD_BROKER_ADDR=:" + strconv.Itoa(o.BrokerPort),
-			"FLEETD_BROKER_CERT_FILE=" + o.path(BrokerCertFile),
-			"FLEETD_BROKER_KEY_FILE=" + o.path(BrokerKeyFile),
-			"FLEETD_CA_CERT_FILE=" + o.path(CACertFile),
-		},
-		"broker")
+	brokerProc, serve, proxy, err := o.startAll(ctx, ca)
 	if err != nil {
 		return nil, err
 	}
-	if err := o.waitBroker(ctx, ca, brokerProc); err != nil {
-		o.stop(brokerProc)
-		return nil, err
-	}
-
-	devicePort := net.JoinHostPort(o.DeviceAddress, strconv.Itoa(o.BrokerPort))
-	serve, err := o.start("fleetd serve", FleetdLogFile, FleetdPIDFile,
-		[]string{
-			"FLEETD_CA_CERT_FILE=" + o.path(CACertFile),
-			"FLEETD_CA_KEY_FILE=" + o.path(CAKeyFile),
-			// The fleet service reaches the broker on this machine; a
-			// device is told the address it reaches the machine by.
-			"FLEETD_BROKER_URL=tls://" + loopbackAddr(o.BrokerPort),
-			"FLEETD_BROKER_CLIENT_CERT_FILE=" + o.path(ClientCertFile),
-			"FLEETD_BROKER_CLIENT_KEY_FILE=" + o.path(ClientKeyFile),
-			"FLEETD_BROKER_PUBLIC_URL=tls://" + devicePort,
-		},
-		"serve", "--db", o.path(DBFile), "--addr", loopbackAddr(o.PlainPort))
-	if err != nil {
-		o.stop(brokerProc)
-		return nil, err
-	}
-	proxy, err := o.start("fleetd proxy", ProxyLogFile, ProxyPIDFile, nil,
-		"proxy", "--listen", ":"+strconv.Itoa(o.TLSPort), "--upstream", loopbackAddr(o.PlainPort),
-		"--cert", o.path(ServerCertFile), "--key", o.path(ServerKeyFile))
-	if err != nil {
-		o.stop(serve)
-		o.stop(brokerProc)
-		return nil, err
-	}
-
 	ep := &Endpoint{
 		EndpointURL:    "https://localhost:" + strconv.Itoa(o.TLSPort),
 		AdminTokenFile: o.path(AdminTokenFile),
@@ -235,6 +195,56 @@ func Up(ctx context.Context, opts Options) (*Endpoint, error) {
 		return nil, err
 	}
 	return ep, nil
+}
+
+// startAll starts the broker, the fleet service and the TLS proxy, in that
+// order, and returns once the broker accepts a TLS connection under ca. When
+// one of them does not start it stops those it started before.
+func (o Options) startAll(ctx context.Context, ca *pki.KeyPair) (brokerProc, serve, proxy *child, err error) {
+	// The broker comes first, so that the fleet service finds it at its
+	// first attempt and a device that is approved is not kept waiting.
+	brokerProc, err = o.start("fleetd broker", BrokerLogFile, BrokerPIDFile,
+		[]string{
+			"FLEETD_BROKER_ADDR=:" + strconv.Itoa(o.BrokerPort),
+			"FLEETD_BROKER_CERT_FILE=" + o.path(BrokerCertFile),
+			"FLEETD_BROKER_KEY_FILE=" + o.path(BrokerKeyFile),
+			"FLEETD_CA_CERT_FILE=" + o.path(CACertFile),
+		},
+		"broker")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := o.waitBroker(ctx, ca, brokerProc); err != nil {
+		o.stop(brokerProc)
+		return nil, nil, nil, err
+	}
+
+	devicePort := net.JoinHostPort(o.DeviceAddress, strconv.Itoa(o.BrokerPort))
+	serve, err = o.start("fleetd serve", FleetdLogFile, FleetdPIDFile,
+		[]string{
+			"FLEETD_CA_CERT_FILE=" + o.path(CACertFile),
+			"FLEETD_CA_KEY_FILE=" + o.path(CAKeyFile),
+			// The fleet service reaches the broker on this machine; a
+			// device is told the address it reaches the machine by.
+			"FLEETD_BROKER_URL=tls://" + loopbackAddr(o.BrokerPort),
+			"FLEETD_BROKER_CLIENT_CERT_FILE=" + o.path(ClientCertFile),
+			"FLEETD_BROKER_CLIENT_KEY_FILE=" + o.path(ClientKeyFile),
+			"FLEETD_BROKER_PUBLIC_URL=tls://" + devicePort,
+		},
+		"serve", "--db", o.path(DBFile), "--addr", loopbackAddr(o.PlainPort))
+	if err != nil {
+		o.stop(brokerProc)
+		return nil, nil, nil, err
+	}
+	proxy, err = o.start("fleetd proxy", ProxyLogFile, ProxyPIDFile, nil,
+		"proxy", "--listen", ":"+strconv.Itoa(o.TLSPort), "--upstream", loopbackAddr(o.PlainPort),
+		"--cert", o.path(ServerCertFile), "--key", o.path(ServerKeyFile))
+	if err != nil {
+		o.stop(serve)
+		o.stop(brokerProc)
+		return nil, nil, nil, err
+	}
+	return brokerProc, serve, proxy, nil
 }
 
 // Down stops the TLS proxy, the fleet service and the broker from their

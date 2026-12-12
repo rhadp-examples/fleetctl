@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 use ureq::tls::{parse_pem, PemItem, RootCerts, TlsConfig, TlsProvider};
 use ureq::Agent;
 
+use crate::reach;
+
 /// How long one request may take, from the connection to the answer's end.
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 
@@ -95,8 +97,7 @@ impl FleetService {
     /// The seed's file that cannot be used: `endpoint` when it is not an
     /// `https://` address, `ca.crt` when it holds no certificate.
     pub fn new(endpoint: &str, ca: &str) -> Result<FleetService, &'static str> {
-        let host = endpoint.strip_prefix("https://").unwrap_or_default();
-        if host.is_empty() || host.contains(['/', '?', '#', ' ']) {
+        if reach::host(endpoint, &["https://"]).is_none() {
             return Err("endpoint");
         }
         let roots: Vec<_> = parse_pem(ca.as_bytes())

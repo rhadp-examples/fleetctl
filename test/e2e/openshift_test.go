@@ -6,7 +6,6 @@ package e2e_test
 
 import (
 	"bytes"
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -32,9 +31,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/eclipse/paho.golang/packets"
-	"github.com/eclipse/paho.golang/paho"
-
+	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
@@ -1832,22 +1829,7 @@ func (d *deployment) connectToBroker(t *testing.T, host string, certificate *tls
 	if certificate != nil {
 		cfg.Certificates = []tls.Certificate{*certificate}
 	}
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: httpTimeout}, "tcp", net.JoinHostPort(host, "443"), cfg)
-	if err != nil {
-		return 0, err
-	}
-	defer conn.Close()
-	client := paho.NewClient(paho.ClientConfig{Conn: packets.NewThreadSafeConn(conn), PacketTimeout: httpTimeout})
-	ctx, cancel := context.WithTimeout(context.Background(), httpTimeout)
-	defer cancel()
-	ack, err := client.Connect(ctx, &paho.Connect{ClientID: "e2e-" + randomHex(t, 4), KeepAlive: 30, CleanStart: true})
-	if ack == nil {
-		return 0, err
-	}
-	if err == nil {
-		_ = client.Disconnect(&paho.Disconnect{})
-	}
-	return ack.ReasonCode, nil
+	return fleetdtest.ConnackReason(net.JoinHostPort(host, "443"), cfg, httpTimeout, "e2e-"+randomHex(t, 4))
 }
 
 // waitLogged waits until the log of the Deployment name holds text, at most

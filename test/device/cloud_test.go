@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
 	"path/filepath"
@@ -227,40 +228,38 @@ func (e exchange) State() string {
 
 // asked collects the exchanges of one cloud.
 type asked struct {
+	// Lose, when a test sets it before the device starts, is asked about
+	// every exchange the fleet service has answered: an answer it claims
+	// never reaches the device, whose connection is cut instead.
+	Lose func(exchange) bool
+
 	mu   sync.Mutex
 	list []exchange
 }
 
-// recording passes every request on to next and keeps it with its answer.
+// recording passes every request on to next and keeps it with its answer,
+// which it passes on unless Lose claims it.
 func (a *asked) recording(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		e := exchange{At: time.Now(), Method: r.Method, Path: r.URL.Path}
 		e.Body, _ = io.ReadAll(r.Body)
 		r.Body = io.NopCloser(bytes.NewReader(e.Body))
-		rec := &answerRecorder{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(rec, r)
-		e.Status, e.Answer = rec.status, rec.body.Bytes()
+		answer := httptest.NewRecorder()
+		next.ServeHTTP(answer, r)
+		e.Status, e.Answer = answer.Code, answer.Body.Bytes()
 		a.mu.Lock()
 		a.list = append(a.list, e)
 		a.mu.Unlock()
+		if a.Lose != nil && a.Lose(e) {
+			// The server ends the connection without an answer.
+			panic(http.ErrAbortHandler)
+		}
+		for name, values := range answer.Header() {
+			w.Header()[name] = values
+		}
+		w.WriteHeader(answer.Code)
+		_, _ = w.Write(e.Answer)
 	})
-}
-
-// answerRecorder keeps the status and the body of an answer it passes on.
-type answerRecorder struct {
-	http.ResponseWriter
-	status int
-	body   bytes.Buffer
-}
-
-func (r *answerRecorder) WriteHeader(status int) {
-	r.status = status
-	r.ResponseWriter.WriteHeader(status)
-}
-
-func (r *answerRecorder) Write(p []byte) (int, error) {
-	r.body.Write(p)
-	return r.ResponseWriter.Write(p)
 }
 
 // Of returns the exchanges of a device with the fleet service so far, in

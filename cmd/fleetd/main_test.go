@@ -377,27 +377,30 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-// brokerRun is a run of `fleetd broker` in a goroutine of the test.
-type brokerRun struct {
-	stderr *lockedBuffer
-	exit   chan int
+// commandRun is a run of a fleetd subcommand that serves until it is
+// stopped, such as `fleetd broker`, in a goroutine of the test.
+type commandRun struct {
+	command string
+	stderr  *lockedBuffer
+	exit    chan int
 }
 
-func startBrokerCommand(args ...string) *brokerRun {
-	r := &brokerRun{stderr: &lockedBuffer{}, exit: make(chan int, 1)}
-	go func() { r.exit <- run(append([]string{"broker"}, args...), io.Discard, r.stderr) }()
+// startCommand runs `fleetd <command>` with args.
+func startCommand(command string, args ...string) *commandRun {
+	r := &commandRun{command: command, stderr: &lockedBuffer{}, exit: make(chan int, 1)}
+	go func() { r.exit <- run(append([]string{command}, args...), io.Discard, r.stderr) }()
 	return r
 }
 
 // wait returns the run's exit code, and fails the test when the command has
 // not ended after limit.
-func (r *brokerRun) wait(t *testing.T, limit time.Duration) int {
+func (r *commandRun) wait(t *testing.T, limit time.Duration) int {
 	t.Helper()
 	select {
 	case exit := <-r.exit:
 		return exit
 	case <-time.After(limit):
-		t.Fatalf("fleetd broker is still running after %s; stderr: %s", limit, r.stderr)
+		t.Fatalf("fleetd %s is still running after %s; stderr: %s", r.command, limit, r.stderr)
 		return -1
 	}
 }
@@ -484,7 +487,7 @@ func TestBrokerCommandRefusesToStartOnSettingsItCannotUse(t *testing.T) {
 			_, addr := brokerSettings(t)
 			want := tc.change(t, addr)
 
-			r := startBrokerCommand()
+			r := startCommand("broker")
 			exit := r.wait(t, 10*time.Second)
 			stderr := r.stderr.String()
 
@@ -508,7 +511,7 @@ func TestBrokerCommandExitsTwoOnAMisusedFlag(t *testing.T) {
 	_, addr := brokerSettings(t)
 
 	for _, args := range [][]string{{"--no-such-flag"}, {"stray"}} {
-		r := startBrokerCommand(args...)
+		r := startCommand("broker", args...)
 		if exit := r.wait(t, 10*time.Second); exit != 2 {
 			t.Errorf("fleetd broker %v: exit code = %d, want 2; stderr: %s", args, exit, r.stderr)
 		}
@@ -524,7 +527,7 @@ func TestBrokerCommandExitsTwoOnAMisusedFlag(t *testing.T) {
 func TestBrokerCommandServesWithItsCertificateUntilSIGTERMAndExitsZero(t *testing.T) {
 	ca, addr := brokerSettings(t)
 
-	r := startBrokerCommand()
+	r := startCommand("broker")
 	deadline := time.Now().Add(10 * time.Second)
 	for !strings.Contains(r.stderr.String(), `"event":"listening"`) {
 		select {
@@ -573,18 +576,6 @@ const (
 	brokerClientCertSetting = "FLEETD_BROKER_CLIENT_CERT_FILE"
 	brokerClientKeySetting  = "FLEETD_BROKER_CLIENT_KEY_FILE"
 )
-
-// serveRun is a run of `fleetd serve` in a goroutine of the test.
-type serveRun struct {
-	stderr *lockedBuffer
-	exit   chan int
-}
-
-func startServeCommand(args ...string) *serveRun {
-	r := &serveRun{stderr: &lockedBuffer{}, exit: make(chan int, 1)}
-	go func() { r.exit <- run(append([]string{"serve"}, args...), io.Discard, r.stderr) }()
-	return r
-}
 
 func TestServeRefusesToStartWithABrokerAndAClientCertificateItCannotRead(t *testing.T) {
 	unset := func(*testing.T) string { return "" }
@@ -643,7 +634,7 @@ func TestServeRefusesToStartWithABrokerAndAClientCertificateItCannotRead(t *test
 			addr := ln.Addr().String()
 			ln.Close()
 
-			r := startServeCommand("--addr", addr, "--db", db)
+			r := startCommand("serve", "--addr", addr, "--db", db)
 			var exit int
 			select {
 			case exit = <-r.exit:

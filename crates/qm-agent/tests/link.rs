@@ -213,6 +213,72 @@ fn looks_again_every_10_s_for_what_kept_it_from_enrolling() {
     assert_eq!((said("no-seed"), said("incomplete-seed")), (1, 1));
 }
 
+/// An approval that names no broker leaves an enrolled device with nowhere
+/// to connect. It says so, once, instead of waiting without a word.
+#[test]
+fn says_that_it_was_told_no_broker_and_keeps_running() {
+    let fleet_service = TcpListener::bind("127.0.0.1:0").expect("a listener");
+    fleet_service.set_nonblocking(true).expect("non-blocking");
+    let endpoint = format!(
+        "https://127.0.0.1:{}\n",
+        fleet_service.local_addr().expect("an address").port()
+    );
+    let device = Device::new();
+    device.set_device_type("demo-a");
+    device.write_seed(&[
+        ("endpoint", endpoint.as_str()),
+        (
+            "ca.crt",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        ),
+        ("token", "a-token\n"),
+    ]);
+    // What an approval without a broker's address left: the key, the
+    // certificate and the hash of the seed's token.
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a key");
+    let token_hash: String = ring::digest::digest(&ring::digest::SHA256, b"a-token")
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    std::fs::create_dir(device.state_dir()).expect("the state directory");
+    for (name, content) in [
+        ("device.key", key.serialize_pem()),
+        ("device.crt", "a certificate\n".to_string()),
+        ("ca.crt", "the CA certificates\n".to_string()),
+        ("token.sha256", token_hash),
+    ] {
+        std::fs::write(device.state_dir().join(name), content).expect("a file of the state");
+    }
+    let _state = device.device_state();
+    let _host = device.host_agent();
+    let mut qm = device.qm_agent();
+
+    let (_, logged) = event(&qm, "broker-unknown", Duration::from_secs(5))
+        .unwrap_or_else(|| panic!("no broker-unknown in {:?}", qm.stderr()));
+    assert_eq!(logged["level"], "warn", "{logged}");
+    assert_eq!(logged["did"], DID, "{logged}");
+
+    // Long enough for a request that was on its way to arrive.
+    thread::sleep(Duration::from_millis(500));
+    if let Some(sockets) = network_sockets(qm.id()) {
+        assert_eq!(sockets, "", "the QM agent holds network sockets");
+    }
+    match fleet_service.accept() {
+        Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+        other => panic!("the QM agent connected to the seed's endpoint: {other:?}"),
+    }
+    let said = qm
+        .stderr()
+        .iter()
+        .filter(|line| line.text.contains("broker-unknown"))
+        .count();
+    assert_eq!(said, 1, "{:?}", qm.stderr());
+    assert!(qm.is_running(), "the QM agent gave up");
+    qm.signal(SIGTERM);
+    assert_eq!(qm.exit_code(Duration::from_secs(2)), Some(0));
+}
+
 #[test]
 fn ends_on_a_signal_whether_or_not_the_host_agent_is_reachable() {
     // The four cases wait a second each; they share nothing, so they run

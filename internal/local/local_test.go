@@ -2,7 +2,6 @@ package local
 
 import (
 	"bytes"
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -26,9 +25,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/eclipse/paho.golang/packets"
-	"github.com/eclipse/paho.golang/paho"
-
+	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/txsvc/fleetctl/internal/pki"
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
@@ -852,17 +849,6 @@ func approveNewDevice(t *testing.T, ep Endpoint) (did string, key *ecdsa.Private
 	return did, key
 }
 
-func TestUpGivesTheFleetServiceTheCAKeyToSignDeviceCertificates(t *testing.T) {
-	stateDir := filepath.Join(t.TempDir(), "state")
-	plain, tlsPort := freePort(t), freePort(t)
-
-	stdout, stderr, exit := localUp(t, fleetdEnv("ADMIN_EMAIL="+testAdminEmail), stateDir, plain, tlsPort)
-	if exit != 0 {
-		t.Fatalf("fleetd local up exit = %d; stderr: %s", exit, stderr)
-	}
-	approveNewDevice(t, decodeEndpoint(t, stdout))
-}
-
 // approvedOutcome asks, as the device does, for the outcome of did's
 // enrollment request, signed with key, and returns the broker's address and
 // the device's certificate of the answer.
@@ -901,31 +887,6 @@ func approvedOutcome(t *testing.T, ep Endpoint, did string, key *ecdsa.PrivateKe
 	return outcome.BrokerURL, tls.Certificate{Certificate: [][]byte{block.Bytes}, PrivateKey: key}
 }
 
-// connectToBroker connects to the broker on port as an MQTT 5 client with
-// certificate, calling the broker name, and returns the reason code of the
-// CONNACK, or the error when there was none.
-func connectToBroker(t *testing.T, stateDir string, port int, name string, certificate tls.Certificate) (byte, error) {
-	t.Helper()
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", loopback(port), &tls.Config{
-		RootCAs: caPool(t, stateDir), ServerName: name, Certificates: []tls.Certificate{certificate},
-	})
-	if err != nil {
-		return 0, err
-	}
-	defer conn.Close()
-	client := paho.NewClient(paho.ClientConfig{Conn: packets.NewThreadSafeConn(conn), PacketTimeout: 5 * time.Second})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	ack, err := client.Connect(ctx, &paho.Connect{ClientID: "local-test", KeepAlive: 30, CleanStart: true})
-	if ack == nil {
-		return 0, err
-	}
-	if err == nil {
-		_ = client.Disconnect(&paho.Disconnect{})
-	}
-	return ack.ReasonCode, nil
-}
-
 func TestUpTellsAnApprovedDeviceTheBrokerAtTheAddressDevicesReachTheMachineBy(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -945,6 +906,8 @@ func TestUpTellsAnApprovedDeviceTheBrokerAtTheAddressDevicesReachTheMachineBy(t 
 				t.Fatalf("fleetd local up exit = %d; stderr: %s", exit, stderr)
 			}
 			ep := decodeEndpoint(t, stdout)
+			// The approval signs the device's certificate: the fleet
+			// service was given the CA key of the state directory.
 			did, key := approveNewDevice(t, ep)
 
 			brokerURL, certificate := approvedOutcome(t, ep, did, key)
@@ -962,7 +925,9 @@ func TestUpTellsAnApprovedDeviceTheBrokerAtTheAddressDevicesReachTheMachineBy(t 
 			var code byte
 			var err error
 			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
-				code, err = connectToBroker(t, stateDir, brokerPort, tc.address, certificate)
+				code, err = fleetdtest.ConnackReason(loopback(brokerPort), &tls.Config{
+					RootCAs: caPool(t, stateDir), ServerName: tc.address, Certificates: []tls.Certificate{certificate},
+				}, 5*time.Second, "local-test")
 				if (err == nil && code == 0) || time.Now().After(deadline) {
 					break
 				}

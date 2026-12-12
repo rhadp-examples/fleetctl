@@ -7,7 +7,6 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/url"
@@ -23,6 +22,7 @@ import (
 	"github.com/txsvc/fleetctl/internal/broker"
 	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleets"
+	"github.com/txsvc/fleetctl/internal/pki"
 )
 
 // The settings of the fleet service's connection to the MQTT broker. The
@@ -118,32 +118,16 @@ func newBrokerConfig(opts Options) (*brokerConfig, error) {
 // clientCert reads the fleet service's client certificate and its key. Its
 // error names the setting of the file that cannot be used.
 func (cfg *brokerConfig) clientCert() (tls.Certificate, error) {
-	fail := func(env string, err error) (tls.Certificate, error) {
-		return tls.Certificate{}, fmt.Errorf("%s: %w", env, err)
+	cert, err := pki.LoadTLSCertificate(cfg.certFile, cfg.keyFile)
+	var file *pki.FileError
+	if errors.As(err, &file) {
+		env := BrokerClientCertFileEnv
+		if file.Key {
+			env = BrokerClientKeyFileEnv
+		}
+		return cert, fmt.Errorf("%s: %w", env, file.Err)
 	}
-	certPEM, err := os.ReadFile(cfg.certFile)
-	if err != nil {
-		return fail(BrokerClientCertFileEnv, fmt.Errorf("reading the certificate: %w", err))
-	}
-	block, _ := pem.Decode(certPEM)
-	if block == nil || block.Type != "CERTIFICATE" {
-		return fail(BrokerClientCertFileEnv, fmt.Errorf("%s holds no PEM certificate", cfg.certFile))
-	}
-	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-		return fail(BrokerClientCertFileEnv, fmt.Errorf("parsing the certificate in %s: %w", cfg.certFile, err))
-	}
-	keyPEM, err := os.ReadFile(cfg.keyFile)
-	if err != nil {
-		return fail(BrokerClientKeyFileEnv, fmt.Errorf("reading the private key: %w", err))
-	}
-	if block, _ := pem.Decode(keyPEM); block == nil {
-		return fail(BrokerClientKeyFileEnv, fmt.Errorf("%s holds no PEM private key", cfg.keyFile))
-	}
-	cert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		return fail(BrokerClientKeyFileEnv, fmt.Errorf("using the private key in %s with the certificate in %s: %w", cfg.keyFile, cfg.certFile, err))
-	}
-	return cert, nil
+	return cert, err
 }
 
 // tlsConfig is the TLS configuration of a connection to the broker. The
@@ -181,13 +165,9 @@ func verifyBroker(cs tls.ConnectionState, host string) error {
 	if path == "" {
 		return fmt.Errorf("%s is not set", enrollment.CACertFileEnv)
 	}
-	caPEM, err := os.ReadFile(path)
+	roots, err := pki.ReadCAs(path)
 	if err != nil {
-		return fmt.Errorf("reading the file %s names: %w", enrollment.CACertFileEnv, err)
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(caPEM) {
-		return fmt.Errorf("the file %s names holds no PEM certificate", enrollment.CACertFileEnv)
+		return fmt.Errorf("%s: %w", enrollment.CACertFileEnv, err)
 	}
 	intermediates := x509.NewCertPool()
 	for _, cert := range cs.PeerCertificates[1:] {

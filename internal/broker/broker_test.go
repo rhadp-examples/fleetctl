@@ -149,6 +149,12 @@ func startBroker(t *testing.T) *testBroker {
 // names that address and names, and stops it when the test ends.
 func startBrokerNamed(t *testing.T, names ...string) *testBroker {
 	t.Helper()
+	return startBrokerWith(t, broker.Options{}, names...)
+}
+
+// startBrokerWith is startBrokerNamed for a broker with the limits of opts.
+func startBrokerWith(t *testing.T, opts broker.Options, names ...string) *testBroker {
+	t.Helper()
 	ca := newCA(t)
 	server, err := pki.NewServerCert(ca, time.Now(), names, []net.IP{net.ParseIP("127.0.0.1")})
 	if err != nil {
@@ -164,13 +170,8 @@ func startBrokerNamed(t *testing.T, names ...string) *testBroker {
 		t.Fatalf("write the server certificate: %v", err)
 	}
 
-	b, err := broker.Start(broker.Options{
-		Addr:     "127.0.0.1:0",
-		CertFile: certFile,
-		KeyFile:  keyFile,
-		CAFile:   tb.caFile,
-		Log:      tb.log,
-	})
+	opts.Addr, opts.CertFile, opts.KeyFile, opts.CAFile, opts.Log = "127.0.0.1:0", certFile, keyFile, tb.caFile, tb.log
+	b, err := broker.Start(opts)
 	if err != nil {
 		t.Fatalf("start the broker: %v", err)
 	}
@@ -755,6 +756,138 @@ func TestSendsADevicesWillOnItsOwnTopicOnly(t *testing.T) {
 		message{deviceD + "/fleet", "gone"},
 		message{"tests/end", "end of " + deviceD + "/fleet"},
 	)
+}
+
+// A device is enrolled, not trusted: what it can make the broker hold has an
+// end. A packet over the limit ends the connection before it is read.
+func TestClosesTheConnectionOfAClientThatSendsAPacketOverTheLimitItTellsInTheCONNACK(t *testing.T) {
+	tb := startBroker(t)
+	fleet := tb.connect(t, broker.FleetService)
+	fleet.publishList(t, deviceD)
+	fleet.mustSubscribe(t, "+/fleet")
+
+	device, ack, err := tb.attempt(t, certFor(t, tb.ca, time.Now(), deviceD), newConnect())
+	if err != nil {
+		t.Fatalf("connect as the device: %v (CONNACK %+v)", err, ack)
+	}
+	if limit := ack.Properties.MaximumPacketSize; limit == nil || *limit != broker.MaxPacketSize {
+		t.Fatalf("the CONNACK tells the maximum packet size %v, want %d", limit, broker.MaxPacketSize)
+	}
+	if resp, err := device.publish(deviceD+"/fleet", strings.Repeat("x", broker.MaxPacketSize), 1, false); err == nil {
+		t.Fatalf("the broker took a packet over its limit (PUBACK %+v)", resp)
+	}
+	select {
+	case <-device.paho.Done():
+	case <-time.After(patience):
+		t.Fatalf("the connection that sent a packet over the limit was not closed within %s", patience)
+	}
+	tb.log.expect(t, map[string]any{"event": "disconnected", "did": deviceD, "reason": "packet-too-large", "level": "warn"})
+
+	// The limit ends a connection, not the device's place in the fleet: it
+	// connects again, a packet within the limit passes, and its topics are
+	// still its own alone.
+	again := tb.connect(t, deviceD)
+	large := strings.Repeat("y", broker.MaxPacketSize/2)
+	again.mustPublish(t, deviceD+"/fleet", large)
+	if resp, err := again.publish(deviceE+"/fleet", "x", 1, false); err == nil || resp == nil || resp.ReasonCode != notAuthorized {
+		t.Errorf("a publication on another device's topic: PUBACK %+v (%v), want the reason 0x%02X", resp, err, notAuthorized)
+	}
+	fleet.expectExactly(t, "the fleet service", message{deviceD + "/fleet", large})
+}
+
+func TestKeepsTheSessionOfADisconnectedClientForAnHourAtMost(t *testing.T) {
+	tb := startBroker(t)
+	fleet := tb.connect(t, broker.FleetService)
+	fleet.publishList(t, deviceD)
+
+	connect := newConnect()
+	week := uint32(7 * 24 * 60 * 60)
+	connect.Properties = &paho.ConnectProperties{SessionExpiryInterval: &week}
+	_, ack, err := tb.attempt(t, certFor(t, tb.ca, time.Now(), deviceD), connect)
+	if err != nil {
+		t.Fatalf("connect as the device: %v (CONNACK %+v)", err, ack)
+	}
+	if kept := ack.Properties.SessionExpiryInterval; kept == nil || *kept != 3600 {
+		t.Errorf("the CONNACK tells the session expiry %v for a client that asked for a week, want 3600 s", kept)
+	}
+}
+
+func TestRefusesADeviceWhileAsManyClientsAreConnectedAsItTakesAndStillAdmitsTheFleetService(t *testing.T) {
+	tb := startBrokerWith(t, broker.Options{MaxClients: 2})
+	fleet := tb.connect(t, broker.FleetService)
+	fleet.publishList(t, deviceD, deviceE)
+	device := tb.connect(t, deviceD)
+
+	const serverBusy = 0x89
+	c, ack, err := tb.attempt(t, certFor(t, tb.ca, time.Now(), deviceE), newConnect())
+	if err == nil || c != nil {
+		t.Fatalf("the broker admitted a third client (CONNACK %+v)", ack)
+	}
+	if ack == nil || ack.ReasonCode != serverBusy {
+		t.Fatalf("CONNACK %+v (%v), want the reason 0x%02X", ack, err, serverBusy)
+	}
+	tb.log.expect(t, map[string]any{"event": "refused", "common_name": deviceE, "reason": "too-many-clients"})
+
+	// The devices cannot keep the fleet service out, which is who takes a
+	// device off the list.
+	second := tb.connect(t, broker.FleetService)
+	second.publishList(t, deviceE)
+	device.expectDropped(t, 2*time.Second)
+	if err := second.paho.Disconnect(&paho.Disconnect{}); err != nil {
+		t.Fatalf("disconnect the second client of the fleet service: %v", err)
+	}
+	waitFor(t, "the broker to admit the other device in the place of the one that left", func() bool {
+		c, _, err := tb.attempt(t, certFor(t, tb.ca, time.Now(), deviceE), newConnect())
+		return err == nil && c != nil
+	})
+}
+
+// What a device left at the broker goes with its place in the list: a
+// device that is enrolled again later is a new device to the fleet.
+func TestForgetsTheSessionAndTheRetainedMessageOfADeviceThatLeftTheList(t *testing.T) {
+	tb := startBroker(t)
+	fleet := tb.connect(t, broker.FleetService)
+	fleet.publishList(t, deviceD)
+
+	hour := uint32(3600)
+	session := func() *paho.Connect {
+		return &paho.Connect{
+			ClientID: "kept", KeepAlive: 30,
+			Properties: &paho.ConnectProperties{SessionExpiryInterval: &hour},
+		}
+	}
+	cert := certFor(t, tb.ca, time.Now(), deviceD)
+	device, ack, err := tb.attempt(t, cert, session())
+	if err != nil {
+		t.Fatalf("connect as the device: %v (CONNACK %+v)", err, ack)
+	}
+	device.mustSubscribe(t, "fleet/"+deviceD)
+	if resp, err := device.publish(deviceD+"/fleet", "last words", 1, true); err != nil {
+		t.Fatalf("publish a retained message: %v (PUBACK %+v)", err, resp)
+	}
+
+	fleet.publishList(t)
+	device.expectDropped(t, 2*time.Second)
+	// A session that was kept would be sent this once the device is back.
+	fleet.mustPublish(t, "fleet/"+deviceD, "while it was away")
+	fleet.publishList(t, deviceD)
+
+	again, ack, err := tb.attempt(t, cert, session())
+	if err != nil {
+		t.Fatalf("connect again as the device: %v (CONNACK %+v)", err, ack)
+	}
+	if ack.SessionPresent {
+		t.Errorf("the broker kept the session of the device that left the list")
+	}
+	fleet.mustSubscribe(t, "#")
+	fleet.mustPublish(t, "tests/end", "end")
+	fleet.expectExactly(t, "the fleet service",
+		message{broker.ListTopic, `{"devices":["` + deviceD + `"]}`},
+		message{"tests/end", "end"},
+	)
+	if got := again.received(); len(got) != 0 {
+		t.Errorf("the device that is listed again received %v, published while it was not", got)
+	}
 }
 
 func TestRefusesAClientThatDoesNotSpeakMQTT5(t *testing.T) {

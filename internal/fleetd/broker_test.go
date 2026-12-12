@@ -2,18 +2,19 @@ package fleetd_test
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
-	"net"
+	"io"
 	"net/http"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/eclipse/paho.golang/packets"
 	"github.com/eclipse/paho.golang/paho"
 
 	"github.com/txsvc/fleetctl/internal/broker"
+	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 )
 
@@ -46,30 +47,24 @@ type listWatch struct {
 // topic with QoS 1, keeping the retain flag of what is published.
 func watchList(t *testing.T, b *fleetdtest.Broker) *listWatch {
 	t.Helper()
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: listPatience}, "tcp", b.Addr, b.ClientTLS(b.ClientCert(t, broker.FleetService)))
-	if err != nil {
-		t.Fatalf("connect to the broker: %v", err)
-	}
 	w := &listWatch{lists: make(chan publishedList, 64)}
-	client := paho.NewClient(paho.ClientConfig{
-		// The client's keep-alive writes beside the test's calls.
-		Conn:          packets.NewThreadSafeConn(conn),
-		PacketTimeout: listPatience,
-		OnPublishReceived: []func(paho.PublishReceived) (bool, error){
-			func(r paho.PublishReceived) (bool, error) {
-				if r.Packet.Topic == broker.ListTopic {
-					w.lists <- publishedList{string(r.Packet.Payload), r.Packet.Retain, r.Packet.QoS}
-				}
-				return true, nil
+	client, _, err := fleetdtest.ConnectMQTT(b.Addr, b.ClientTLS(b.ClientCert(t, broker.FleetService)), listPatience,
+		&paho.Connect{ClientID: "list-watch-" + t.Name(), KeepAlive: 30, CleanStart: true},
+		paho.ClientConfig{
+			OnPublishReceived: []func(paho.PublishReceived) (bool, error){
+				func(r paho.PublishReceived) (bool, error) {
+					if r.Packet.Topic == broker.ListTopic {
+						w.lists <- publishedList{string(r.Packet.Payload), r.Packet.Retain, r.Packet.QoS}
+					}
+					return true, nil
+				},
 			},
-		},
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), listPatience)
-	defer cancel()
-	if _, err := client.Connect(ctx, &paho.Connect{ClientID: "list-watch-" + t.Name(), KeepAlive: 30, CleanStart: true}); err != nil {
-		conn.Close()
+		})
+	if err != nil {
 		t.Fatalf("connect to the broker as %s: %v", broker.FleetService, err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), listPatience)
+	defer cancel()
 	t.Cleanup(func() { _ = client.Disconnect(&paho.Disconnect{}) })
 	if _, err := client.Subscribe(ctx, &paho.Subscribe{Subscriptions: []paho.SubscribeOptions{
 		{Topic: broker.ListTopic, QoS: 1, RetainAsPublished: true},
@@ -188,6 +183,33 @@ func TestPublishesTheDevicesItHoldsRetainedOnConnectingAndAfterEachApprovalAndDe
 	watchList(t, b).expect(t, secondApproved)
 }
 
+// listTools asks the MCP server at /mcp for its tools with the admin's
+// credential and returns the body of the answer, which must be 200.
+func listTools(t *testing.T, svc *fleetdtest.Service) string {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, svc.URL+"/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+svc.AdminToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /mcp: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read the answer of /mcp: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /mcp without the broker: status %d, want 200: %s", resp.StatusCode, raw)
+	}
+	return string(raw)
+}
+
 func TestKeepsAnsweringWhileTheBrokerCannotBeReachedAndPublishesTheListOnceItCan(t *testing.T) {
 	b := fleetdtest.NewBroker(t)
 	log := fleetdtest.CaptureLog(t)
@@ -198,6 +220,9 @@ func TestKeepsAnsweringWhileTheBrokerCannotBeReachedAndPublishesTheListOnceItCan
 	}
 	createDeviceType(t, svc)
 	approve(t, svc, firstApproved)
+	if tools := listTools(t, svc); !strings.Contains(tools, `"tools"`) {
+		t.Errorf("the MCP server without the broker does not list its tools: %s", tools)
+	}
 	unreachable := log.Wait(t, listPatience, map[string]any{"event": "broker-unreachable"})
 	if unreachable["broker"] != b.URL || unreachable["error"] == nil {
 		t.Errorf("the line %v does not name the broker %s and why it was not reached", unreachable, b.URL)
@@ -214,6 +239,39 @@ func TestKeepsAnsweringWhileTheBrokerCannotBeReachedAndPublishesTheListOnceItCan
 	log.Wait(t, listPatience, map[string]any{"event": "broker-connected"})
 	if status, raw := svc.Do(t, http.MethodGet, "/readyz", "", nil); status != http.StatusOK {
 		t.Errorf("/readyz with the broker: status %d, want 200: %s", status, raw)
+	}
+}
+
+func TestAnswersWithoutABrokerAndLogsNothingOfOneWhenNoBrokerIsNamed(t *testing.T) {
+	// Not set at all, whatever the environment of the test run holds.
+	t.Setenv(fleetd.BrokerURLEnv, "")
+	if err := os.Unsetenv(fleetd.BrokerURLEnv); err != nil {
+		t.Fatalf("unset %s: %v", fleetd.BrokerURLEnv, err)
+	}
+	log := fleetdtest.CaptureLog(t)
+	svc := fleetdtest.Start(t)
+
+	if status, raw := svc.Do(t, http.MethodGet, "/readyz", "", nil); status != http.StatusOK {
+		t.Errorf("/readyz without a broker: status %d, want 200: %s", status, raw)
+	}
+	createDeviceType(t, svc)
+	approve(t, svc, firstApproved)
+	if listed, want := listedDevices(t, svc), []string{firstApproved}; !slices.Equal(listed, want) {
+		t.Errorf("the device list holds %v, want %v", listed, want)
+	}
+	mustDo(t, svc, http.MethodDelete, "/api/v1/devices/"+firstApproved, nil, http.StatusNoContent)
+	if tools := listTools(t, svc); !strings.Contains(tools, `"tools"`) {
+		t.Errorf("the MCP server without a broker does not list its tools: %s", tools)
+	}
+
+	// The approval and the deletion are what a fleet service with a broker
+	// tells it of: one without says nothing of a broker.
+	svc.Stop(t)
+	for _, line := range log.Lines() {
+		event, _ := line["event"].(string)
+		if _, names := line["broker"]; names || strings.HasPrefix(event, "broker-") {
+			t.Errorf("the fleet service without a broker logged %v", line)
+		}
 	}
 }
 

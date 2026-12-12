@@ -22,4 +22,6 @@ ureq.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Tests of the agent's waits run on a clock they move themselves.
+tokio = { workspace = true, features = ["test-util"] }
 testkit = { path = "../testkit" }

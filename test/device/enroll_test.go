@@ -237,9 +237,10 @@ func TestAnApprovedDeviceStoresItsCertificateTheCAAndTheBrokersAddress(t *testin
 	}
 	checkEnrolled(t, c, d, token)
 
-	// An enrolled device has nothing left to ask the fleet service.
+	// An enrolled device has nothing left to ask the fleet service: not
+	// when the next request for the outcome would be due either.
 	asked := len(c.Asked.Of(d.DID, ""))
-	time.Sleep(2 * time.Second)
+	time.Sleep(1500 * time.Millisecond)
 	if now := len(c.Asked.Of(d.DID, "")); now != asked {
 		t.Errorf("the enrolled device sent %d more requests to the fleet service", now-asked)
 	}
@@ -320,6 +321,20 @@ func TestADeviceWhoseTokenIsRefusedStopsAskingAndKeepsRunning(t *testing.T) {
 	if code := qm.Stop(t); code != 0 {
 		t.Errorf("the QM agent ended on SIGTERM with the exit code %d, want 0", code)
 	}
+
+	// The refusal holds for the token, not for the process that was told:
+	// started again with the same seed, the agent sends nothing either.
+	again := d.StartQM(t, "--outcome-interval-seconds", "1", "--retry-cap-seconds", "1")
+	again.Wait(t, startLimit, "host-status", nil)
+	// The request of an agent that forgot the refusal follows its host's
+	// status at once.
+	time.Sleep(time.Second)
+	if after := c.Asked.ToDevices(); len(after) != len(before) {
+		t.Errorf("started again, the device sent %d more requests with the token that was refused: %+v", len(after)-len(before), after[len(before):])
+	}
+	if code := again.Stop(t); code != 0 {
+		t.Errorf("the QM agent that was started again ended on SIGTERM with the exit code %d, want 0", code)
+	}
 }
 
 func TestADeviceRetriesAnUnreachableFleetServiceWithACappedBackOff(t *testing.T) {
@@ -327,26 +342,36 @@ func TestADeviceRetriesAnUnreachableFleetServiceWithACappedBackOff(t *testing.T)
 	c := newCloud(t)
 	d, qm, _ := enrollingDevice(t, c, "--retry-cap-seconds", "4")
 
-	// The waits double from 1 s to the cap: 1, 2, 4, 4.
-	failures := qm.WaitCount(t, requestLimit+12*time.Second, 5, "fleet-service-unreachable", map[string]any{"reason": "connect"})
-	for i, want := range []time.Duration{1, 2, 4, 4} {
-		gap := failures[i+1].At.Sub(failures[i].At)
-		if off := gap - want*time.Second; off < -500*time.Millisecond || off > 500*time.Millisecond {
-			t.Errorf("attempt %d came %s after the one before, want %d s", i+2, gap, want)
+	// The waits double from 1 s to the cap: 1, 2, 4, 4. Four failures say
+	// the four waits and are the first three apart.
+	failures := qm.WaitCount(t, requestLimit+8*time.Second, 4, "fleet-service-unreachable", map[string]any{"reason": "connect"})
+	apart := func(attempt int, gap time.Duration, want float64) {
+		t.Helper()
+		if off := gap - time.Duration(want)*time.Second; off < -500*time.Millisecond || off > 500*time.Millisecond {
+			t.Errorf("attempt %d came %s after the one before, want %v s", attempt, gap, want)
 		}
 	}
-	for _, line := range failures {
+	waits := []float64{1, 2, 4, 4}
+	for i, line := range failures {
 		if line.Fields["level"] != "warn" {
 			t.Errorf("fleet-service-unreachable has the level %v, want warn", line.Fields["level"])
+		}
+		if said := line.Fields["retry_seconds"]; said != waits[i] {
+			t.Errorf("failure %d says the next attempt comes after %v s, want %v", i+1, said, waits[i])
+		}
+		if i > 0 {
+			apart(i+1, line.At.Sub(failures[i-1].At), waits[i-1])
 		}
 	}
 	if d.HasState("device.crt") {
 		t.Errorf("the device holds a certificate without a fleet service")
 	}
 
-	// Once a fleet service listens there, the next attempt reaches it.
+	// Once a fleet service listens there, the next attempt reaches it: the
+	// fifth, after the fourth wait, which is the cap again.
 	c.Listen(t, c.Broker.CA)
-	qm.Wait(t, 5*time.Second, "enrollment-requested", map[string]any{"did": d.DID})
+	requested := qm.Wait(t, 5*time.Second, "enrollment-requested", map[string]any{"did": d.DID})
+	apart(5, requested.At.Sub(failures[3].At), waits[3])
 	if sent := c.Asked.Of(d.DID, http.MethodPost); len(sent) != 1 || sent[0].Status != http.StatusAccepted {
 		t.Errorf("the fleet service took %+v, want one enrollment request answered 202", sent)
 	}
@@ -430,5 +455,89 @@ func TestARestartedDeviceAsksForTheOutcomeOfTheRequestItSent(t *testing.T) {
 	}
 	if string(d.State(t, "device.key")) != string(key) {
 		t.Errorf("the restarted device replaced its key")
+	}
+}
+
+// sameRequestTwice asserts that the fleet service took two enrollment
+// requests of the device and that the second was the first sent again: the
+// fleet service takes a request for a token that is used up only as a repeat
+// of the one that used it.
+func sameRequestTwice(t *testing.T, c *cloud, d *device) {
+	t.Helper()
+	sent := c.Asked.Of(d.DID, http.MethodPost)
+	if len(sent) != 2 || sent[0].Status != http.StatusAccepted || sent[1].Status != http.StatusAccepted {
+		t.Fatalf("the fleet service answered the device's enrollment requests %+v, want two answered 202", sent)
+	}
+	if string(sent[0].Body) != string(sent[1].Body) {
+		t.Errorf("the device's second enrollment request is not its first sent again:\n%s\n%s", sent[0].Body, sent[1].Body)
+	}
+}
+
+// approvalReaches asserts that the device asks for the outcome of its
+// pending request, beyond the asked times it had before, and that the
+// operator's approval reaches it.
+func approvalReaches(t *testing.T, c *cloud, d *device, qm *process, token string, asked int) {
+	t.Helper()
+	eventually(t, requestLimit, func() string {
+		polls := c.Asked.Of(d.DID, http.MethodGet)
+		if len(polls) <= asked {
+			return "the device has not asked for its outcome; its log:\n" + qm.Log()
+		}
+		if last := polls[len(polls)-1]; last.Status != http.StatusOK || last.State() != "Pending" {
+			t.Fatalf("the device's request for the outcome was answered %d %s, want 200 Pending", last.Status, last.Answer)
+		}
+		return ""
+	})
+	c.Fleetctl(t, "enrollment", "approve", d.DID)
+	qm.Wait(t, 2*time.Second, "enrolled", nil)
+	checkEnrolled(t, c, d, token)
+}
+
+func TestADeviceThatNeverGotTheAnswerToItsRequestSendsTheSameRequestAgain(t *testing.T) {
+	c := startCloud(t)
+	// The fleet service takes the request, and its first answer is lost on
+	// the way.
+	lost := false
+	c.Asked.Lose = func(e exchange) bool {
+		if lost || e.Method != http.MethodPost || e.Status != http.StatusAccepted {
+			return false
+		}
+		lost = true
+		return true
+	}
+	d, qm, token := enrollingDevice(t, c, "--outcome-interval-seconds", "1")
+
+	qm.Wait(t, requestLimit, "enrollment-requested", map[string]any{"did": d.DID})
+	sameRequestTwice(t, c, d)
+	approvalReaches(t, c, d, qm, token, 0)
+	if said := qm.Events("enrollment-refused", nil); len(said) != 0 {
+		t.Errorf("the device took its own request for one that was refused: %v", said[0].Text)
+	}
+}
+
+func TestADeviceThatStoppedBeforeItNotedThatItsRequestWasTakenSendsTheSameRequestAgain(t *testing.T) {
+	c := startCloud(t)
+	d, qm, token := enrollingDevice(t, c, "--outcome-interval-seconds", "1")
+	qm.Wait(t, requestLimit, "enrollment-requested", nil)
+	key := d.State(t, "device.key")
+	if code := qm.Stop(t); code != 0 {
+		t.Fatalf("the QM agent ended on SIGTERM with the exit code %d, want 0", code)
+	}
+	// As an agent leaves its state that ends between the fleet service's
+	// answer and the note of it.
+	if err := os.Remove(filepath.Join(d.StateDir, "token.sha256")); err != nil {
+		t.Fatalf("remove the note of the request: %v", err)
+	}
+
+	asked := len(c.Asked.Of(d.DID, http.MethodGet))
+	again := d.StartQM(t, "--outcome-interval-seconds", "1")
+	again.Wait(t, requestLimit, "enrollment-requested", map[string]any{"did": d.DID})
+	sameRequestTwice(t, c, d)
+	if string(d.State(t, "device.key")) != string(key) {
+		t.Errorf("the device that was started again replaced the key of its pending request")
+	}
+	approvalReaches(t, c, d, again, token, asked)
+	if said := again.Events("enrollment-refused", nil); len(said) != 0 {
+		t.Errorf("the device took its own request for one that was refused: %v", said[0].Text)
 	}
 }

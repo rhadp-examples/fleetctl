@@ -6,7 +6,8 @@
 // first start writes the admin token, so it cannot run in parallel.
 //
 // NewBroker and StartBroker give a test the MQTT broker beside the fleet
-// service, both under one CA, and CaptureLog what the fleet service logs.
+// service, both under one CA, CaptureLog what the fleet service logs, and
+// ConnectMQTT a client of a broker.
 package fleetdtest
 
 import (
@@ -32,6 +33,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eclipse/paho.golang/packets"
+	"github.com/eclipse/paho.golang/paho"
 	"github.com/sirupsen/logrus"
 
 	"github.com/txsvc/fleetctl/internal/broker"
@@ -486,6 +489,51 @@ func (b *Broker) ClientTLS(cert *pki.KeyPair) *tls.Config {
 		MinVersion:   tls.VersionTLS12,
 		Certificates: []tls.Certificate{{Certificate: [][]byte{cert.Cert.Raw}, PrivateKey: cert.Key}},
 	}
+}
+
+// ConnectMQTT connects an MQTT 5 client to the broker at addr, host:port,
+// over TLS as tlsConfig says: the certificate the client shows, the CAs it
+// trusts and the name it knows the broker by. The client sends connect and
+// has the handlers of config, whose connection and packet timeout are set
+// here; the dial, the CONNECT and every later packet get timeout each. It
+// returns the client once the broker has admitted it, and the caller
+// disconnects it; otherwise it returns the CONNACK, if the broker sent one,
+// and the error.
+func ConnectMQTT(addr string, tlsConfig *tls.Config, timeout time.Duration, connect *paho.Connect, config paho.ClientConfig) (*paho.Client, *paho.Connack, error) {
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: timeout}, "tcp", addr, tlsConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+	// A packet is several writes, and the client's keep-alive writes beside
+	// the test's calls: without the lock of this wrapper a PINGREQ lands in
+	// the middle of another packet.
+	config.Conn = packets.NewThreadSafeConn(conn)
+	config.PacketTimeout = timeout
+	client := paho.NewClient(config)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	ack, err := client.Connect(ctx, connect)
+	if err != nil {
+		conn.Close()
+		return nil, ack, err
+	}
+	return client, ack, nil
+}
+
+// ConnackReason connects to the broker at addr as ConnectMQTT does, with
+// clientID and nothing kept of an earlier session, and disconnects again. It
+// returns the reason code of the CONNACK, 0 when the broker admitted the
+// client, or the error when there was no CONNACK.
+func ConnackReason(addr string, tlsConfig *tls.Config, timeout time.Duration, clientID string) (byte, error) {
+	client, ack, err := ConnectMQTT(addr, tlsConfig, timeout,
+		&paho.Connect{ClientID: clientID, KeepAlive: 30, CleanStart: true}, paho.ClientConfig{})
+	if ack == nil {
+		return 0, err
+	}
+	if err == nil {
+		_ = client.Disconnect(&paho.Disconnect{})
+	}
+	return ack.ReasonCode, nil
 }
 
 // Log collects a log of one JSON object per line: the broker's, or the fleet

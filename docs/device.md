@@ -220,7 +220,7 @@ verify under it. Then it asks for the outcome with the signed
 | `enrollment-requested` | info | the fleet service took the request | `did` |
 | `enrolled` | info | the outcome is `Approved` and what it holds is stored | `did`, `broker` |
 | `enrollment-rejected` | warn | the outcome is `Rejected`; logged once per rejection, and the agent asks again every `--rejected-interval-seconds` (default 300), so a reopened and approved request still reaches it | `reason` |
-| `enrollment-refused` | error | the request was refused, as a revoked or used token is with 401 `invalid-enrollment-token`; logged once, and nothing more is sent until the seed holds another token | `status`, `error_type`, `message` |
+| `enrollment-refused` | error | the request was refused, as a revoked or used token is with 401 `invalid-enrollment-token`; logged once, and nothing more is sent until the seed holds another token, by an agent that is started again either | `status`, `error_type`, `message` |
 | `fleet-service-unreachable` | warn | no connection, a certificate that does not verify, or an answer the agent retries; the waits are 1 s, 2 s, 4 s and so on up to `--retry-cap-seconds` (default 300) | `reason` (`connect`, `untrusted-certificate`, `status-<code>` or `invalid-answer`), `retry_seconds`, `error` |
 | `not-enrolled` | info | the agent cannot enroll; it looks again every 10 s and logs when the reason changes | `reason`: `no-seed`, `incomplete-seed` with the `file`, or `device-type-unknown` |
 
@@ -233,16 +233,23 @@ mode 0700), each file with mode 0600:
 | File | Content |
 |---|---|
 | `device.key` | the device's key, PKCS#8 PEM; written before the request is sent |
+| `device.csr` | the certificate request for the key, PEM, as it is sent; written before the request is sent |
+| `request.sha256` | the SHA-256 of the token the certificate request is sent with, 64 hexadecimal characters; written before the request is sent |
 | `device.crt` | the device's certificate, PEM; its common name is the DID |
 | `ca.crt` | the CA certificates of the approved outcome, PEM |
 | `broker` | the broker's address as the fleet service gave it, `tls://host:port` |
-| `token.sha256` | the SHA-256 of the token the request was sent with, 64 hexadecimal characters |
+| `token.sha256` | the SHA-256 of the token the request was sent with, 64 hexadecimal characters; written when the fleet service has taken the request |
+| `refused.sha256` | the SHA-256 of the token the fleet service refused, 64 hexadecimal characters |
 
-What the state directory holds counts for one token. Started with a key, no
-certificate and the token it last sent, the agent asks for the outcome and
-sends no new request. When the seed holds another token, at the start or when
-the broker refuses the device, it discards the five files and enrolls with a
-new key: that is how a deleted device joins again.
+What the state directory holds counts for one token. Until the fleet service
+has answered the request, the agent sends the stored request again
+unchanged, after a restart as well: the fleet service takes a request for a
+token that is used up only as a repeat of the one that used it, so a request
+whose answer was lost is not refused. Started with a key, no certificate and
+the token whose request was taken, the agent asks for the outcome and sends
+no new request. When the seed holds another token, at the start or when the
+broker refuses the device, it discards the files and enrolls with a new key:
+that is how a deleted device joins again.
 
 On a device the state directory is QM's `/var/lib/qm-agent`, mounted into
 the agent's container, so it outlasts the container and an update of the OS
@@ -264,6 +271,7 @@ device may publish on `<did>/fleet` and subscribe to `fleet/<did>`
 | `connected` | info | the broker admitted the device | `did`, `broker` |
 | `broker-unreachable` | warn | the broker cannot be reached or the connection was lost; the agent tries again after 1 s, 2 s, 4 s and so on up to `--retry-cap-seconds` | `reason` (`connect`, `connection-lost`, `invalid-address` or `client`), `retry_seconds`, `error` |
 | `broker-refused` | warn | the broker answered and refused the connection: the device counts as not enrolled. The agent keeps its key and certificate, keeps trying with the same waits, sends nothing to the fleet service, and looks at its seed's token every 10 s | `broker`, `retry_seconds` |
+| `broker-unknown` | warn | the device is enrolled and its approval named no broker; logged once. The agent connects to nothing and looks at its seed's token every 10 s | `did` |
 
 Three things differ from what one might expect
 ([ADR 12](adr/12-reconnect-to-the-broker-in-the-qm-agent-not-in-the-mqtt-transport.md)):

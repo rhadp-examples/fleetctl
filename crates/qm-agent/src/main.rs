@@ -38,6 +38,7 @@ mod broker;
 mod enroll;
 mod fleet;
 mod host;
+mod reach;
 mod seed;
 mod state;
 

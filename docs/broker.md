@@ -30,6 +30,7 @@ refused in one of two ways, and logged with its reason:
 | `expired` | showed a certificate under the CA that is not valid now | the TLS session fails |
 | `no-device-list` | is a device, and the fleet service has published no list yet | CONNACK with the reason Not authorized (0x87) |
 | `not-enrolled` | is a device whose DID is not in the list | CONNACK with the reason Not authorized (0x87) |
+| `too-many-clients` | is a device, and 10 000 clients are connected | CONNACK with the reason Server busy (0x89) |
 
 With TLS 1.3 a client learns of a failed session at its first read, not
 from the handshake.
@@ -53,6 +54,23 @@ subscription is answered with Not authorized and delivers nothing; the device
 stays connected. A device's will on another topic is dropped when it
 connects.
 
+## Limits
+
+An enrolled device is admitted, not trusted, so what a client can make the
+broker hold has an end:
+
+- A packet may be 1 MiB at most, which the CONNACK tells (Maximum Packet
+  Size). The connection of a client that sends a larger one is closed
+  before the packet is read, and logged as `disconnected` with the reason
+  `packet-too-large`. The list of enrolled devices is one packet: about
+  29 000 DIDs fit.
+- The session of a client that disconnected is kept for an hour at most,
+  and only when the client asked for it; a client that asks for longer is
+  told the hour in the CONNACK.
+- 10 000 clients may be connected at once. A device beyond that is refused
+  until another client has left; the fleet service is always admitted, so
+  that it can take a device off the list.
+
 ## The list of enrolled devices
 
 The fleet service publishes the DIDs of all devices it holds on
@@ -68,8 +86,11 @@ names, and disconnects a connected device that is no longer in it, with the
 reason Not authorized, within 2 s. That is how a deleted device loses its
 connection: `fleetctl device delete <did> --confirm` removes the device, the
 fleet service publishes the list without it, and the broker drops it and
-refuses it from then on. A payload that is not such a list is refused
-(reason `invalid-device-list`) and the list before it stays.
+refuses it from then on. With its place in the list a device loses what it
+had at the broker: its sessions, with their subscriptions and the messages
+kept for them, and the message retained on `<did>/fleet`. A payload that is
+not such a list is refused (reason `invalid-device-list`) and the list
+before it stays.
 
 The broker keeps the list in memory. After a restart it admits no device
 until the fleet service has connected again and published.
@@ -115,7 +136,7 @@ The broker writes one JSON object per line to stderr, each with `time`,
 | `listening` | `address` | the broker accepts connections |
 | `connected` | `common_name`, `remote`, and `did` for a device | a client was admitted |
 | `refused` | `common_name` where there is one, `reason`; for a topic also `did`, `action` (`publish`, `subscribe` or `will`) and `topic` | a connection, a publication, a subscription or a list was refused |
-| `disconnected` | `did`, `reason` `not-enrolled` | a device was dropped because it left the list |
+| `disconnected` | `common_name`, `remote`, `did` for a device, and a `reason` when the broker ended the connection: `not-enrolled` or `packet-too-large` | a client's connection ended; with `not-enrolled`, a device was dropped because it left the list |
 | `device-list` | `devices` | a list arrived from the fleet service |
 | `ca-unreadable` | | the CA file could not be read for a connection |
 | `stopped` | | the broker ended |

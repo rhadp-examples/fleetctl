@@ -1,12 +1,14 @@
 // Package pki makes the certificate authority of a local fleet service, the
 // server certificates its TLS proxy and its broker present, and the client
-// certificates the broker admits.
+// certificates the broker admits, and reads the certificate files of the
+// two ends of a TLS session.
 package pki
 
 import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -283,4 +285,80 @@ func containsIP(ips []net.IP, ip net.IP) bool {
 		}
 	}
 	return false
+}
+
+// FileError says which of its two files LoadTLSCertificate cannot use.
+type FileError struct {
+	// Key says that the file is the private key's, not the certificate's.
+	Key bool
+	// Path is the file.
+	Path string
+	Err  error
+}
+
+func (e *FileError) Error() string { return e.Err.Error() }
+
+func (e *FileError) Unwrap() error { return e.Err }
+
+// LoadTLSCertificate reads the certificate in certFile and the private key
+// in keyFile, both PEM, as a TLS server or client shows them. A file that
+// cannot be used is a *FileError.
+func LoadTLSCertificate(certFile, keyFile string) (tls.Certificate, error) {
+	fail := func(key bool, path string, err error) (tls.Certificate, error) {
+		return tls.Certificate{}, &FileError{Key: key, Path: path, Err: err}
+	}
+	certPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		return fail(false, certFile, fmt.Errorf("reading the certificate: %w", err))
+	}
+	block, _ := pem.Decode(certPEM)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return fail(false, certFile, fmt.Errorf("%s holds no PEM certificate", certFile))
+	}
+	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+		return fail(false, certFile, fmt.Errorf("parsing the certificate in %s: %w", certFile, err))
+	}
+	keyPEM, err := os.ReadFile(keyFile)
+	if err != nil {
+		return fail(true, keyFile, fmt.Errorf("reading the private key: %w", err))
+	}
+	if block, _ := pem.Decode(keyPEM); block == nil {
+		return fail(true, keyFile, fmt.Errorf("%s holds no PEM private key", keyFile))
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return fail(true, keyFile, fmt.Errorf("using the private key in %s with the certificate in %s: %w", keyFile, certFile, err))
+	}
+	return cert, nil
+}
+
+// ReadCAs reads the CA certificates in caFile, PEM, which must hold one at
+// least.
+func ReadCAs(caFile string) (*x509.CertPool, error) {
+	caPEM, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("reading the CA certificates: %w", err)
+	}
+	pool := x509.NewCertPool()
+	found := false
+	for {
+		var block *pem.Block
+		block, caPEM = pem.Decode(caPEM)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parsing a CA certificate in %s: %w", caFile, err)
+		}
+		pool.AddCert(cert)
+		found = true
+	}
+	if !found {
+		return nil, fmt.Errorf("%s holds no PEM certificate", caFile)
+	}
+	return pool, nil
 }

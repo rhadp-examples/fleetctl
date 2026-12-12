@@ -7,12 +7,18 @@
 //! approval answers: the device's certificate, the CA certificates and the
 //! broker's address.
 //!
-//! What the state directory holds counts for one token only, the one whose
-//! SHA-256 `token.sha256` holds, which is written when the fleet service has
-//! taken the request. An agent that starts with a key and that token's hash
-//! asks for the outcome and sends no second request; with another token in
-//! the seed, or a key without a hash, it discards what it holds and enrolls
-//! anew with a new key.
+//! What the state directory holds counts for one token only. The request is
+//! stored with the key before it is sent, with the SHA-256 of its token in
+//! `request.sha256`, and is sent unchanged until the fleet service answers
+//! it, by an agent that was started again as well: the fleet service takes a
+//! request for a token that is used up only as a repeat of the one that used
+//! it. `token.sha256` is written when the fleet service has taken the
+//! request. An agent that starts with a key and that token's hash asks for
+//! the outcome and sends no second request; with another token in the seed
+//! it discards what it holds and enrolls anew with a new key.
+//!
+//! A token the fleet service refused is remembered by its SHA-256 in
+//! `refused.sha256`: nothing is sent until the seed holds another token.
 //!
 //! Every wait is one step of [`Enrollment::until_enrolled`]: the seed is
 //! read again at each, so that a seed that appears, or changes, is seen at
@@ -29,18 +35,18 @@ use time::OffsetDateTime;
 use tokio::time::{sleep_until, Instant};
 
 use crate::fleet::{outcome_message, Answer, EnrollmentRequest, FleetService, Unreachable};
+use crate::reach::BackOff;
 use crate::seed::{self, Missing, Seed};
-use crate::state::{sha256_hex, Key, State, BROKER, CA, CERTIFICATE, KEY, TOKEN_HASH};
+use crate::state::{
+    sha256_hex, Key, State, BROKER, CA, CERTIFICATE, KEY, REFUSED_TOKEN_HASH, REQUEST,
+    REQUEST_TOKEN_HASH, TOKEN_HASH,
+};
 use crate::{host, Options};
 
 /// The pause before a device that does not enroll looks again at what kept
 /// it from enrolling: its seed, its device type, or the token that was
 /// refused.
 pub const CHECK_AGAIN: Duration = Duration::from_secs(10);
-
-/// The first wait after the fleet service could not be reached; each later
-/// one is twice the one before, up to the cap.
-const FIRST_RETRY: Duration = Duration::from_secs(1);
 
 /// What one step leaves to do.
 enum Next {
@@ -62,15 +68,18 @@ pub struct Enrollment<'a> {
     fleet: Option<(String, String, Arc<FleetService>)>,
     /// Why the device did not enroll at the last step, as it was logged.
     not_enrolled: Option<(&'static str, Option<&'static str>)>,
-    /// The hash of a token, and the key made for a request with it that the
-    /// fleet service has not taken yet.
-    unsent: Option<(String, Key)>,
+    /// The hash of a token, and the certificate request that is sent with
+    /// it until the fleet service answers: the state directory holds both.
+    unanswered: Option<(String, String)>,
+    /// The hash of the token whose request the fleet service took, should
+    /// the state directory not hold it.
+    taken: Option<String>,
     /// The hash of the token the fleet service refused.
     refused: Option<String>,
     /// The reason of the rejection that was logged last.
     rejected: Option<String>,
-    /// The wait after the next failure to reach the fleet service.
-    retry: Duration,
+    /// The waits after the failures to reach the fleet service.
+    back_off: BackOff,
 }
 
 impl<'a> Enrollment<'a> {
@@ -85,10 +94,11 @@ impl<'a> Enrollment<'a> {
             status,
             fleet: None,
             not_enrolled: None,
-            unsent: None,
+            unanswered: None,
+            taken: None,
             refused: None,
             rejected: None,
-            retry: FIRST_RETRY.min(options.retry_cap),
+            back_off: BackOff::new(options.retry_cap),
         }
     }
 
@@ -131,13 +141,14 @@ impl<'a> Enrollment<'a> {
         self.not_enrolled = None;
 
         let token_hash = sha256_hex(&seed.token);
-        if self.refused.as_deref() == Some(token_hash.as_str()) {
+        if self.was_refused(&token_hash) {
             // Not before the seed holds another token.
             return Next::After(CHECK_AGAIN);
         }
-        self.refused = None;
 
-        if self.state.read(TOKEN_HASH).as_deref() == Some(token_hash.as_str()) {
+        let taken = self.taken.as_deref() == Some(token_hash.as_str())
+            || self.state.read(TOKEN_HASH).as_deref() == Some(token_hash.as_str());
+        if taken {
             let stored = self.state.read(KEY).map(|pem| Key::from_pem(&pem));
             if let Some(Ok(key)) = stored {
                 if self.state.holds(CERTIFICATE) {
@@ -177,9 +188,27 @@ impl<'a> Enrollment<'a> {
         Ok(fleet)
     }
 
-    /// Sends the enrollment request for a new key, which is stored before
-    /// anything is sent. A request the fleet service could not be reached
-    /// for is sent again with the same key.
+    /// Whether the fleet service refused the token with this hash, as this
+    /// agent or one before it noted. The note of another token is removed.
+    fn was_refused(&mut self, token_hash: &str) -> bool {
+        if self.refused.is_none() {
+            self.refused = self.state.read(REFUSED_TOKEN_HASH);
+        }
+        match self.refused.as_deref() {
+            Some(refused) if refused == token_hash => true,
+            Some(_) => {
+                self.refused = None;
+                self.state.remove(REFUSED_TOKEN_HASH);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Sends the enrollment request for the token: the one that was made
+    /// for it before and has not been answered, by this agent or by one
+    /// before it, or else one for a new key. Key and request are stored
+    /// before anything is sent.
     async fn send_request(
         &mut self,
         fleet: Arc<FleetService>,
@@ -188,19 +217,18 @@ impl<'a> Enrollment<'a> {
         device_type: &str,
     ) -> Next {
         let did = self.status.did.clone();
-        let made = match self.unsent.take() {
-            Some((hash, key)) if hash == token_hash => Ok(key),
-            _ => self.new_key(),
+        let unanswered = match self.unanswered.take() {
+            Some((hash, csr)) if hash == token_hash => Some(csr),
+            _ => self.stored_request(&token_hash),
         };
-        let request = made.and_then(|key| Ok((key.certificate_request(&did)?, key)));
-        let (csr, key) = match request {
-            Ok(request) => request,
+        let csr = match unanswered.map_or_else(|| self.new_request(&did, &token_hash), Ok) {
+            Ok(csr) => csr,
             Err(reason) => {
                 hostlink::log("error", "key-not-stored", json!({"reason": reason}));
                 return Next::After(CHECK_AGAIN);
             }
         };
-        self.unsent = Some((token_hash.clone(), key));
+        self.unanswered = Some((token_hash.clone(), csr.clone()));
 
         let (token, device_type) = (token.to_string(), device_type.to_string());
         let architecture = self.status.architecture.clone();
@@ -228,8 +256,9 @@ impl<'a> Enrollment<'a> {
                 if let Err(reason) = self.state.write(TOKEN_HASH, &token_hash) {
                     hostlink::log("error", "state-not-written", json!({"reason": reason}));
                 }
-                self.unsent = None;
-                self.reached();
+                self.unanswered = None;
+                self.taken = Some(token_hash);
+                self.back_off.reset();
                 hostlink::log("info", "enrollment-requested", json!({"did": did}));
                 Next::After(self.options.outcome_interval)
             }
@@ -240,8 +269,12 @@ impl<'a> Enrollment<'a> {
                 // The token admits no request, or the request is one the
                 // fleet service does not take: the same request again would
                 // be answered the same.
+                if let Err(reason) = self.state.write(REFUSED_TOKEN_HASH, &token_hash) {
+                    hostlink::log("error", "state-not-written", json!({"reason": reason}));
+                }
+                self.unanswered = None;
                 self.refused = Some(token_hash);
-                self.reached();
+                self.back_off.reset();
                 hostlink::log(
                     "error",
                     "enrollment-refused",
@@ -257,12 +290,28 @@ impl<'a> Enrollment<'a> {
         }
     }
 
-    /// Discards what the state directory holds and stores a new key.
-    fn new_key(&self) -> Result<Key, String> {
+    /// The certificate request the state directory holds for the token with
+    /// this hash, if it holds one with its key.
+    fn stored_request(&self, token_hash: &str) -> Option<String> {
+        if self.state.read(REQUEST_TOKEN_HASH).as_deref() != Some(token_hash) {
+            return None;
+        }
+        Key::from_pem(&self.state.read(KEY)?).ok()?;
+        self.state.read(REQUEST)
+    }
+
+    /// Discards what the state directory holds, and stores a new key and
+    /// the certificate request for it, which is returned.
+    fn new_request(&mut self, did: &str, token_hash: &str) -> Result<String, String> {
         self.state.discard();
+        self.taken = None;
         let key = Key::generate()?;
+        // As the state directory gives it back.
+        let csr = key.certificate_request(did)?.trim().to_string();
         self.state.write(KEY, &key.pem())?;
-        Ok(key)
+        self.state.write(REQUEST, &csr)?;
+        self.state.write(REQUEST_TOKEN_HASH, token_hash)?;
+        Ok(csr)
     }
 
     /// Asks for the outcome of the request that was sent with `key`.
@@ -294,12 +343,12 @@ impl<'a> Enrollment<'a> {
         }
         match answer.body["state"].as_str() {
             Some("Pending") => {
-                self.reached();
+                self.back_off.reset();
                 self.rejected = None;
                 Next::After(self.options.outcome_interval)
             }
             Some("Rejected") => {
-                self.reached();
+                self.back_off.reset();
                 let reason = answer.body["reason"].as_str().unwrap_or_default();
                 if self.rejected.as_deref() != Some(reason) {
                     hostlink::log("warn", "enrollment-rejected", json!({"reason": reason}));
@@ -310,7 +359,7 @@ impl<'a> Enrollment<'a> {
             }
             Some("Approved") => match self.store(&answer) {
                 Ok(broker) => {
-                    self.reached();
+                    self.back_off.reset();
                     hostlink::log("info", "enrolled", json!({"did": did, "broker": broker}));
                     Next::Enrolled
                 }
@@ -343,18 +392,11 @@ impl<'a> Enrollment<'a> {
         Ok(broker.map(ToString::to_string))
     }
 
-    /// The fleet service answered: the next failure waits the first wait
-    /// again.
-    fn reached(&mut self) {
-        self.retry = FIRST_RETRY.min(self.options.retry_cap);
-    }
-
     /// Logs that the fleet service gave no answer the device can use, and
     /// waits before the next attempt: twice as long after each failure, up
     /// to the cap.
     fn unreachable(&mut self, reason: &str, detail: &str) -> Next {
-        let wait = self.retry;
-        self.retry = (wait * 2).min(self.options.retry_cap);
+        let wait = self.back_off.wait();
         let mut fields = json!({"reason": reason, "retry_seconds": wait.as_secs()});
         if !detail.is_empty() {
             fields["error"] = detail.into();

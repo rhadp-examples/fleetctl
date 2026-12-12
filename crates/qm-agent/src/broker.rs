@@ -13,7 +13,8 @@
 //! tells a device that it is not enrolled any more: the agent keeps its key
 //! and its certificate, keeps trying, and looks at its seed every 10 s, where
 //! a token other than the one it enrolled with ends [`hold`], so that the
-//! device enrolls anew.
+//! device enrolls anew. A device whose approval named no broker says so once
+//! and looks at its seed in the same way.
 //!
 //! The transport tries by itself to connect again when its connection is
 //! lost, with waits of its own and without saying why it fails. The agent
@@ -34,13 +35,10 @@ use up_transport_mqtt5::{
 };
 
 use crate::enroll::CHECK_AGAIN;
+use crate::reach::{self, BackOff};
 use crate::seed;
 use crate::state::{sha256_hex, State, BROKER, CA, CERTIFICATE, KEY, TOKEN_HASH};
 use crate::Options;
-
-/// The first wait after the broker could not be reached; each later one is
-/// twice the one before, up to the cap.
-const FIRST_RETRY: Duration = Duration::from_secs(1);
 
 /// The pause between two looks at whether the connection is still up.
 const LOOK_AGAIN: Duration = Duration::from_millis(250);
@@ -211,50 +209,25 @@ fn failure(message: &str) -> Failure {
 /// names the broker as `tls://host:port`, which the client calls `ssl://`.
 /// An address without TLS is no broker of a fleet: `None`.
 fn client_uri(address: &str) -> Option<String> {
-    let host = ["tls://", "ssl://", "mqtts://"]
-        .iter()
-        .find_map(|scheme| address.strip_prefix(scheme))?;
-    if host.is_empty() || host.contains(['/', '?', '#', ' ']) {
-        return None;
-    }
+    let host = reach::host(address, &["tls://", "ssl://", "mqtts://"])?;
     Some(format!("ssl://{host}"))
-}
-
-/// The waits between attempts: 1 s, 2 s, 4 s and so on, up to the cap.
-struct BackOff {
-    next: Duration,
-    cap: Duration,
-}
-
-impl BackOff {
-    fn new(cap: Duration) -> BackOff {
-        BackOff {
-            next: FIRST_RETRY.min(cap),
-            cap,
-        }
-    }
-
-    /// The wait after a failure; the one after the next is twice as long.
-    fn wait(&mut self) -> Duration {
-        let wait = self.next;
-        self.next = (wait * 2).min(self.cap);
-        wait
-    }
-
-    /// The broker was reached: the next failure waits the first wait again.
-    fn reset(&mut self) {
-        self.next = FIRST_RETRY.min(self.cap);
-    }
 }
 
 /// Holds the connection of the enrolled device `did` to the broker the state
 /// directory names. Returns when the broker has refused the device and the
 /// seed holds another token than the one the device enrolled with: the
-/// device has to enroll anew. A device that was told no broker waits.
+/// device has to enroll anew. A device that was told no broker says so and
+/// connects to nothing; it returns when the seed holds another token as well.
 pub async fn hold(options: &Options, did: &str) {
     let state = State::new(&options.state_dir);
     let Some(address) = state.read(BROKER) else {
-        return std::future::pending().await;
+        hostlink::log("warn", "broker-unknown", json!({"did": did}));
+        loop {
+            sleep(CHECK_AGAIN).await;
+            if token_changed(options, &state) {
+                return;
+            }
+        }
     };
     let mut back_off = BackOff::new(options.retry_cap);
     // When the seed is looked at next, while the broker refuses the device.
@@ -382,12 +355,51 @@ mod tests {
         }
     }
 
-    #[test]
-    fn waits_twice_as_long_after_each_failure_up_to_the_cap() {
-        let mut back_off = BackOff::new(Duration::from_secs(5));
-        let waits: Vec<u64> = (0..5).map(|_| back_off.wait().as_secs()).collect();
-        assert_eq!(waits, [1, 2, 4, 5, 5]);
-        back_off.reset();
-        assert_eq!(back_off.wait().as_secs(), 1);
+    /// An approval may name no broker. The device then has nowhere to
+    /// connect, and a new token in its seed is the one thing that changes
+    /// that: it must be seen as a refused device sees it.
+    #[tokio::test(start_paused = true)]
+    async fn a_device_that_was_told_no_broker_looks_at_its_seed_every_10_s_for_a_new_token() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let options = Options {
+            socket: None,
+            answer_limit: Duration::from_secs(5),
+            ask_again: Duration::from_secs(10),
+            seed_dir: dir.path().join("seed"),
+            state_dir: dir.path().join("state"),
+            outcome_interval: Duration::from_secs(10),
+            rejected_interval: Duration::from_secs(300),
+            retry_cap: Duration::from_secs(300),
+        };
+        std::fs::create_dir(&options.seed_dir).expect("the seed's directory");
+        for (name, content) in [
+            ("endpoint", "https://h"),
+            ("ca.crt", "c"),
+            ("token", "first"),
+        ] {
+            std::fs::write(options.seed_dir.join(name), content).expect("a file of the seed");
+        }
+        State::new(&options.state_dir)
+            .write(TOKEN_HASH, &sha256_hex("first"))
+            .expect("the token's hash");
+
+        let held = hold(&options, "0123456789abcdef0123456789abcdef");
+        tokio::pin!(held);
+        let with_its_token = tokio::time::timeout(Duration::from_secs(25), &mut held).await;
+        assert!(
+            with_its_token.is_err(),
+            "ended with the token it enrolled with"
+        );
+
+        std::fs::write(options.seed_dir.join("token"), "second").expect("a new token");
+        let began = Instant::now();
+        tokio::time::timeout(Duration::from_secs(60), &mut held)
+            .await
+            .expect("the device does not see the new token");
+        assert!(
+            began.elapsed() <= CHECK_AGAIN,
+            "saw the new token after {:?}",
+            began.elapsed()
+        );
     }
 }

@@ -15,17 +15,17 @@ package broker
 import (
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"sync"
 	"time"
 
 	mqtt "github.com/mochi-mqtt/server/v2"
 	"github.com/mochi-mqtt/server/v2/packets"
+
+	"github.com/txsvc/fleetctl/internal/pki"
 )
 
 // FleetService is the common name of the fleet service's certificate.
@@ -37,6 +37,19 @@ const ListTopic = "fleet/broker"
 
 // DefaultAddr is where the broker listens unless Options.Addr says otherwise.
 const DefaultAddr = ":8883"
+
+// MaxPacketSize is the largest MQTT packet the broker reads, in bytes. The
+// list of the fleet service is one packet: about 29 000 DIDs fit.
+const MaxPacketSize = 1 << 20
+
+// DefaultMaxClients is how many clients may be connected at once unless
+// Options.MaxClients says otherwise. A list of that many DIDs is well within
+// MaxPacketSize.
+const DefaultMaxClients = 10000
+
+// maxSessionExpiry is how long the broker keeps the session of a client
+// that disconnected and asked for it to be kept, in seconds.
+const maxSessionExpiry = 60 * 60
 
 // Options are what a broker is started with.
 type Options struct {
@@ -50,6 +63,10 @@ type Options struct {
 	// CAFile holds the CA certificates a client's certificate must be
 	// under, PEM. It is read anew for each connection.
 	CAFile string
+	// MaxClients is how many clients may be connected at once;
+	// DefaultMaxClients when 0. A device that connects beyond it is refused
+	// until another client has left; the fleet service is admitted always.
+	MaxClients int
 	// Log receives the broker's log, one JSON object per line; nothing is
 	// logged when nil.
 	Log io.Writer
@@ -91,7 +108,7 @@ func Start(opts Options) (*Broker, error) {
 	}
 	// The file is read for each connection; reading it here as well makes
 	// a broker that could admit nobody fail when it is started.
-	if _, err := readCAs(opts.CAFile); err != nil {
+	if _, err := pki.ReadCAs(opts.CAFile); err != nil {
 		return nil, &FileError{Field: "CAFile", Path: opts.CAFile, Err: err}
 	}
 
@@ -100,12 +117,23 @@ func Start(opts Options) (*Broker, error) {
 	// A client of MQTT 3 cannot be told that one publication was refused:
 	// the library disconnects it instead.
 	capabilities.MinimumProtocolVersion = 5
+	// What an enrolled device can make the broker hold has an end. The
+	// library closes the connection of a client whose packet is larger,
+	// before it reads the packet, and answers a client that asks for a
+	// longer session with the one it gets. The limit on clients is the
+	// hook's, which admits the fleet service beyond it.
+	capabilities.MaximumPacketSize = MaxPacketSize
+	capabilities.MaximumSessionExpiryInterval = maxSessionExpiry
 	server := mqtt.New(&mqtt.Options{
 		Capabilities: capabilities,
 		// The library's own log is text and prints whole packets.
 		Logger: slog.New(slog.DiscardHandler),
 	})
-	if err := server.AddHook(&hook{server: server, log: log}, nil); err != nil {
+	maxClients := opts.MaxClients
+	if maxClients == 0 {
+		maxClients = DefaultMaxClients
+	}
+	if err := server.AddHook(&hook{server: server, log: log, maxClients: int64(maxClients)}, nil); err != nil {
 		return nil, fmt.Errorf("starting the broker: %w", err)
 	}
 	listener := newListener("tls", addr, serverTLS(cert, opts.CAFile, log), func() {
@@ -143,62 +171,16 @@ func (b *Broker) Close() error {
 
 // loadServerCert reads the broker's server certificate and its key.
 func loadServerCert(certFile, keyFile string) (tls.Certificate, error) {
-	fail := func(field, path string, err error) (tls.Certificate, error) {
-		return tls.Certificate{}, &FileError{Field: field, Path: path, Err: err}
-	}
-	certPEM, err := os.ReadFile(certFile)
-	if err != nil {
-		return fail("CertFile", certFile, fmt.Errorf("reading the certificate: %w", err))
-	}
-	block, _ := pem.Decode(certPEM)
-	if block == nil || block.Type != "CERTIFICATE" {
-		return fail("CertFile", certFile, fmt.Errorf("%s holds no PEM certificate", certFile))
-	}
-	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-		return fail("CertFile", certFile, fmt.Errorf("parsing the certificate in %s: %w", certFile, err))
-	}
-	keyPEM, err := os.ReadFile(keyFile)
-	if err != nil {
-		return fail("KeyFile", keyFile, fmt.Errorf("reading the private key: %w", err))
-	}
-	if block, _ := pem.Decode(keyPEM); block == nil {
-		return fail("KeyFile", keyFile, fmt.Errorf("%s holds no PEM private key", keyFile))
-	}
-	cert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		return fail("KeyFile", keyFile, fmt.Errorf("using the private key in %s with the certificate in %s: %w", keyFile, certFile, err))
-	}
-	return cert, nil
-}
-
-// readCAs reads the CA certificates in caFile, which must hold one at least.
-func readCAs(caFile string) (*x509.CertPool, error) {
-	caPEM, err := os.ReadFile(caFile)
-	if err != nil {
-		return nil, fmt.Errorf("reading the CA certificates: %w", err)
-	}
-	pool := x509.NewCertPool()
-	found := false
-	for {
-		var block *pem.Block
-		block, caPEM = pem.Decode(caPEM)
-		if block == nil {
-			break
+	cert, err := pki.LoadTLSCertificate(certFile, keyFile)
+	var file *pki.FileError
+	if errors.As(err, &file) {
+		field := "CertFile"
+		if file.Key {
+			field = "KeyFile"
 		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("parsing a CA certificate in %s: %w", caFile, err)
-		}
-		pool.AddCert(cert)
-		found = true
+		return cert, &FileError{Field: field, Path: file.Path, Err: file.Err}
 	}
-	if !found {
-		return nil, fmt.Errorf("%s holds no PEM certificate", caFile)
-	}
-	return pool, nil
+	return cert, err
 }
 
 // serverTLS is the listener's TLS configuration. Every connection gets a
@@ -210,7 +192,7 @@ func serverTLS(cert tls.Certificate, caFile string, log *logger) *tls.Config {
 		MinVersion:   tls.VersionTLS12,
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			remote := hello.Conn.RemoteAddr().String()
-			roots, err := readCAs(caFile)
+			roots, err := pki.ReadCAs(caFile)
 			if err != nil {
 				log.write(entry{Level: levelError, Event: "ca-unreadable", Remote: remote, Error: err.Error()})
 				return nil, err
