@@ -279,6 +279,7 @@ mode 0700), each file with mode 0600:
 | `broker` | the broker's address as the fleet service gave it, `tls://host:port` |
 | `token.sha256` | the SHA-256 of the token the request was sent with, 64 hexadecimal characters; written when the fleet service has taken the request |
 | `refused.sha256` | the SHA-256 of the token the fleet service refused, 64 hexadecimal characters |
+| `desired.json` | the desired state the device last took in, as the fleet service answered it ([below](#the-desired-state)) |
 
 What the state directory holds counts for one token. Until the fleet service
 has answered the request, the agent sends the stored request again
@@ -369,7 +370,7 @@ with an inventory.
 | Event | Level | When | Fields |
 |---|---|---|---|
 | `inventory-sent` | info | the broker took an inventory | `did`, `why` (`connected`, `changed` or `interval`) |
-| `inventory-not-sent` | warn | an inventory could not be sent over a connection that is up; the next is sent after the interval or with the next change | `did`, `reason` |
+| `inventory-not-sent` | warn | an inventory could not be sent over a connection that is up; it is sent again after 5 s, or with the next change | `did`, `reason` |
 
 ### The desired state
 
@@ -406,7 +407,7 @@ requests from the nudges itself
 | `nudged` | info | a nudge arrived | `did` |
 | `desired-state-taken` | info | an answer was taken in | `did`, `why` (`connected`, `nudge` or `interval`), `change`, `update_mode` |
 | `invalid-desired-state` | warn | an answer was no desired state | `did`, `why`, `reason` |
-| `desired-state-unavailable` | warn | the request could not be sent, was answered with a status that is not OK (`status-<code>`), or was not answered within 5 s (`no-answer`); the next nudge, connection or interval is the next try | `did`, `why`, `reason` |
+| `desired-state-unavailable` | warn | the request could not be sent, was answered with a status that is not OK (`status-<name>`, as `status-INTERNAL`), or was not answered within 5 s (`no-answer`), and the next nudge, connection or interval is the next try; or the agent could not listen on a new connection, which it tries again after 5 s | `did`, `why`, `reason` |
 | `desired-state-not-kept` | warn | `desired.json` could not be written; the desired state is held in memory all the same | `did`, `reason` |
 | `nudge-not-acknowledged` | warn | the response to a nudge could not be sent | `did`, `reason` |
 | `message-dropped` | warn | the fleet service sent something that is neither a nudge nor an answer the agent waits for | `did`, `reason` (`unexpected-message`), `source`, `sink` |

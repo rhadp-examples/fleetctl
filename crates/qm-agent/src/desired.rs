@@ -57,6 +57,10 @@ const REPLIES: u16 = 0;
 /// How long the fleet service has to answer a request for the desired state.
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
+/// The pause before a connection the agent could not listen on is tried
+/// again: a device that hears nothing is not left so for a whole interval.
+const LISTEN_AGAIN: Duration = Duration::from_secs(5);
+
 /// How a device takes an update.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -238,6 +242,8 @@ pub async fn run(
     // asks next without being told to: never while it has no connection.
     let mut listening = false;
     let mut again: Option<Instant> = None;
+    // Why the device asks at `again` when that is a try it still owes.
+    let mut owed: Option<&'static str> = None;
     loop {
         let why = tokio::select! {
             () = changed(&mut connections) => {
@@ -250,9 +256,15 @@ pub async fn run(
                 }
                 "nudge"
             }
-            () = at(again) => "interval",
+            () = at(again) => owed.unwrap_or("interval"),
         };
-        again = Some(Instant::now() + interval);
+        owed = None;
+        // A connection that began while the agent was busy has no listener
+        // either, whatever it is that asks now.
+        if connections.has_changed().unwrap_or(false) {
+            connections.borrow_and_update();
+            listening = false;
+        }
         if !listening {
             // Before anything is asked: the answer comes where the
             // listener listens.
@@ -264,6 +276,8 @@ pub async fn run(
                 }
                 Err(Unanswered::Unavailable(reason)) => {
                     reconciler.unavailable(why, &reason);
+                    owed = Some(why);
+                    again = Some(Instant::now() + LISTEN_AGAIN.min(interval));
                     continue;
                 }
             }
@@ -375,8 +389,10 @@ impl Reconciler<'_> {
             .build()
             .map_err(|err| unavailable(&err))?;
         let id: Option<UUID> = request.id().cloned();
-        let deadline = Instant::now() + ANSWER_LIMIT;
         self.uplink.send(request).await?;
+        // The limit is the fleet service's, from when the broker has the
+        // request.
+        let deadline = Instant::now() + ANSWER_LIMIT;
         loop {
             let message = match timeout_at(deadline, self.received.recv()).await {
                 Ok(Some(message)) => message,
@@ -485,6 +501,30 @@ mod tests {
 
     fn read(value: &Value) -> Result<DesiredState, String> {
         parse(value.to_string().as_bytes())
+    }
+
+    #[test]
+    fn an_agent_that_starts_names_the_desired_state_it_kept_or_none() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let state = State::new(dir.path());
+        assert_eq!(held(dir.path()), inventory::Desired::default());
+
+        state
+            .write(DESIRED, &answered().to_string())
+            .expect("written");
+        assert_eq!(
+            held(dir.path()),
+            inventory::Desired {
+                change: 12,
+                update_mode: "safe".into(),
+                invalid: false,
+            }
+        );
+
+        // A file that is no desired state is none, and no failure either:
+        // the fleet service's next answer says whether there is one.
+        state.write(DESIRED, "{\"change\": 12").expect("written");
+        assert_eq!(held(dir.path()), inventory::Desired::default());
     }
 
     #[test]

@@ -105,7 +105,7 @@ list whenever it connects and within 5 s of an approval or a deletion; a
 change made while it is not connected is in the list of the next connection.
 
 On every connection it subscribes to `+/fleet`, before it publishes the
-list, and takes the uProtocol messages the devices send there: a device's
+list (until it has, the status says `unreachable` and no nudge is sent), and takes the uProtocol messages the devices send there: a device's
 inventory, a device's request for its desired state, and a device's response
 to a nudge ([device.md](device.md#the-inventory),
 [desired-state.md](desired-state.md#delivering-it-to-the-device)). It writes
@@ -137,11 +137,11 @@ The reasons of `message-dropped`:
 | `not-uprotocol` | has no user property `uP` = `1` |
 | `invalid-id`, `invalid-type`, `invalid-source`, `invalid-sink`, `invalid-attributes` | lacks that attribute, or holds one that is malformed or that its message type does not allow |
 | `source-mismatch`, `sink-mismatch` | names a source or a sink authority other than the one its topic names |
-| `unknown-sink` | is for a resource the fleet service does not have |
-| `unexpected-type` | is of a type its sink does not take, or a response nothing waits for, as one to a nudge that expired |
+| `unknown-sink` | is for an entity or a version of `fleet` that the fleet service is not |
+| `unexpected-type` | is of a type its sink does not take, is for a resource the fleet service does not have, or is a response nothing waits for, as one to a nudge that expired |
 | `unknown-source` | is from a resource of the device that does not send such a message |
 | `too-large` | is an inventory of more than 256 KiB |
-| `not-an-object` | is an inventory that is no JSON object |
+| `not-an-object` | is an inventory that is no JSON object, or is not UTF-8 |
 | `did-mismatch` | is an inventory whose `did` is not the DID it was sent under |
 | `unknown-device` | is an inventory of a DID no device has |
 | `not-stored`, `not-read` | could not be worked in: the database did not take the inventory, or did not give the desired state |

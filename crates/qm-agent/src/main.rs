@@ -270,6 +270,15 @@ async fn fleet_side(
         let mut enrollment = Enrollment::new(options, socket.into(), status);
         loop {
             enrollment.until_enrolled().await;
+            // A device that enrolled anew discarded the desired state it
+            // kept: what the device before it took in is not this one's.
+            if desired::held(&options.state_dir) == Desired::default() {
+                taken_in.send_if_modified(|held| {
+                    let other = *held != Desired::default();
+                    *held = Desired::default();
+                    other
+                });
+            }
             broker::hold(options, &did, &uplink).await;
         }
     };

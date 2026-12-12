@@ -218,9 +218,10 @@ func writeWorkedOut(ctx context.Context, tx *sql.Tx, d Device) error {
 
 // readDevices reads the devices the clause where (empty for all) with args
 // chooses, through tx, in the order of their DIDs, each in the state it is
-// in at now.
+// in at now and without its last report: a desired state rests on nothing a
+// device reports, and working one out reads every device.
 func readDevices(ctx context.Context, tx *sql.Tx, now time.Time, where string, args ...any) ([]Device, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT `+deviceColumns+` FROM devices `+where+` ORDER BY did`, args...)
+	rows, err := tx.QueryContext(ctx, `SELECT `+deviceColumnsWithoutReport+` FROM devices `+where+` ORDER BY did`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reading devices: %w", err)
 	}

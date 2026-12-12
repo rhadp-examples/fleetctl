@@ -223,8 +223,10 @@ type brokerClient struct {
 	// up holds one token while a connection that came up is not subscribed
 	// yet.
 	up chan struct{}
-	// connected says whether the connection is up, for the status.
-	connected atomic.Bool
+	// connected says whether the connection is up, and subscribed whether
+	// that connection is subscribed to what the devices send.
+	connected  atomic.Bool
+	subscribed atomic.Bool
 	// routes are the messages the fleet service takes.
 	routes map[uplinkRoute]uplinkHandler
 	// lost is why the connection that was up went down, for the log; nil
@@ -281,6 +283,7 @@ func (c *brokerClient) start() error {
 		ReconnectBackoff:              brokerBackoff(c.cfg.retryCap),
 		ConnectTimeout:                brokerConnectTimeout,
 		OnConnectionUp: func(*autopaho.ConnectionManager, *paho.Connack) {
+			c.subscribed.Store(false)
 			c.connected.Store(true)
 			c.log(eventBrokerConnected).Info("connected to the broker")
 			// The connection starts clean, so the subscription of the one
@@ -391,6 +394,7 @@ func (c *brokerClient) run(ctx context.Context, conn *autopaho.ConnectionManager
 			switch {
 			case err == nil:
 				subscribeDue = false
+				c.subscribed.Store(true)
 			case ctx.Err() != nil:
 				return
 			case errors.Is(err, autopaho.ConnectionDownError):
@@ -426,6 +430,14 @@ func (c *brokerClient) run(ctx context.Context, conn *autopaho.ConnectionManager
 	}
 }
 
+// reachesDevices says whether the fleet service can send a device a message
+// and hear its answer: the connection is up and subscribed to what the
+// devices send. Until then a nudge's acknowledgement would be lost, and the
+// status does not say connected.
+func (c *brokerClient) reachesDevices() bool {
+	return c.connected.Load() && c.subscribed.Load()
+}
+
 // subscribe subscribes the connection to what the devices send the fleet
 // service, with QoS 1.
 func (c *brokerClient) subscribe(ctx context.Context, conn *autopaho.ConnectionManager) error {
@@ -444,17 +456,15 @@ func (c *brokerClient) publish(ctx context.Context, conn *autopaho.ConnectionMan
 
 	dids := []string{}
 	for after := ""; ; {
-		page, err := c.fleets.ListDevices(ctx, fleets.DeviceFilter{}, after, brokerListPage)
+		page, err := c.fleets.ListDIDs(ctx, fleets.DeviceFilter{}, after, brokerListPage)
 		if err != nil {
 			return 0, err
 		}
-		for _, d := range page {
-			dids = append(dids, d.DID)
-		}
+		dids = append(dids, page...)
 		if len(page) < brokerListPage {
 			break
 		}
-		after = page[len(page)-1].DID
+		after = page[len(page)-1]
 	}
 	payload, err := json.Marshal(struct {
 		Devices []string `json:"devices"`

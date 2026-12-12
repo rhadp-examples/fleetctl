@@ -36,14 +36,20 @@ func user(pairs ...string) paho.UserProperties {
 // seconds is a Message Expiry Interval.
 func seconds(n uint32) *uint32 { return &n }
 
-func TestAMessageBecomesThePublicationTheDevicesTransportWritesAndComesBackUnchanged(t *testing.T) {
+// written is a message and the publication the device's transport writes
+// for it.
+type written struct {
+	name    string
+	message uplink.Message
+	want    paho.Publish
+}
+
+// writtenMessages are a message of each kind the fleet service and a device
+// exchange, each with its publication.
+func writtenMessages() []written {
 	id, reqID := uuid.MustParse(messageID), uuid.MustParse(requestID)
 	payload := []byte(`{"did":"` + did + `"}`)
-	tests := []struct {
-		name    string
-		message uplink.Message
-		want    paho.Publish
-	}{
+	return []written{
 		{
 			name: "a notification",
 			message: uplink.Message{
@@ -123,7 +129,10 @@ func TestAMessageBecomesThePublicationTheDevicesTransportWritesAndComesBackUncha
 			},
 		},
 	}
-	for _, tt := range tests {
+}
+
+func TestAMessageBecomesThePublicationTheDevicesTransportWritesAndComesBackUnchanged(t *testing.T) {
+	for _, tt := range writtenMessages() {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := tt.message.Publication()
 			if err != nil {

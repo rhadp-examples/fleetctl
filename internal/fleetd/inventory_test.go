@@ -208,6 +208,7 @@ func TestDoesNotKeepAnInventoryThatIsNotTheDevicesOwnJSONObjectOfAtMost256KiB(t 
 		{"a string", device, firstApproved, `"` + firstApproved + `"`, "not-an-object"},
 		{"no JSON", device, firstApproved, `{"did":"` + firstApproved + `"`, "not-an-object"},
 		{"an empty payload", device, firstApproved, ``, "not-an-object"},
+		{"a text that is no UTF-8", device, firstApproved, `{"did":"` + firstApproved + `","x":"` + "\xff" + `"}`, "not-an-object"},
 		{"more than 256 KiB", device, firstApproved, tooLarge, "too-large"},
 		{"a DID of no device", stranger, neverEnrolled, report(neverEnrolled), "unknown-device"},
 	}

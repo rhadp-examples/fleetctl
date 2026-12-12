@@ -28,6 +28,9 @@ pub const INVENTORY: u16 = 0x8001;
 /// The fleet service's resource that takes the devices' inventories.
 pub const REPORTS: u16 = 0;
 
+/// The pause before an inventory the broker did not take is sent again.
+const SEND_AGAIN: Duration = Duration::from_secs(5);
+
 /// The key of the time an inventory is sent at.
 const SENT_AT: &str = "sent_at";
 
@@ -142,7 +145,7 @@ pub async fn run(
                     json!({"did": did, "reason": reason}),
                 );
                 sent = None;
-                again = Some(Instant::now() + interval);
+                again = Some(Instant::now() + SEND_AGAIN.min(interval));
             }
         }
     }

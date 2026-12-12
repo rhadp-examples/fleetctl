@@ -147,17 +147,15 @@ func (u *updates) updateFleet(c echo.Context) error {
 	}
 	dids := []string{}
 	for after := ""; ; {
-		page, err := u.fleets.ListDevices(ctx, fleets.DeviceFilter{Fleet: name}, after, updateMembersPage)
+		page, err := u.fleets.ListDIDs(ctx, fleets.DeviceFilter{Fleet: name}, after, updateMembersPage)
 		if err != nil {
 			return updateReadFailed(c, err)
 		}
-		for _, d := range page {
-			dids = append(dids, d.DID)
-		}
+		dids = append(dids, page...)
 		if len(page) < updateMembersPage {
 			break
 		}
-		after = page[len(page)-1].DID
+		after = page[len(page)-1]
 	}
 	answer := updateAnswer{Nudges: u.nudge(ctx, dids, ttl, wait)}
 	audit.Name(c, "fleet.update", "fleets/"+name)

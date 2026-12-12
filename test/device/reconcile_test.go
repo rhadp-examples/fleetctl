@@ -442,28 +442,8 @@ func TestADeviceKeepsItsDesiredStateAndSaysSoWhenTheAnswerIsNoneItCanTakeIn(t *t
 	// Whatever is not the whole shape is none: each is said in the log, and
 	// nothing of it is taken in.
 	good := desiredStatePayload(held+7, "safe")
-	wrongApp := desiredStatePayload(held+7, "safe")
-	wrongApp["apps"].([]any)[0].(map[string]any)["revision"] = 7
-	extraInApp := desiredStatePayload(held+7, "safe")
-	extraInApp["apps"].([]any)[0].(map[string]any)["priority"] = "high"
-	unknownKey := desiredStatePayload(held+7, "safe")
-	unknownKey["force"] = true
 	refused := 1
-	for _, tt := range []struct {
-		name    string
-		payload []byte
-	}{
-		{"no JSON", []byte(`{"change": 1`)},
-		{"no payload", nil},
-		{"an array", []byte(`[]`)},
-		{"a key it does not know", encoded(t, unknownKey)},
-		{"no apps", encoded(t, without(good, "apps"))},
-		{"no OS image, where null says none", encoded(t, without(good, "os_image"))},
-		{"an update mode that is none", encoded(t, desiredStatePayload(held+7, "manual"))},
-		{"a negative change number", encoded(t, desiredStatePayload(-1, "safe"))},
-		{"an app whose revision is no string", encoded(t, wrongApp)},
-		{"an app with a key it does not know", encoded(t, extraInApp)},
-	} {
+	for _, tt := range answersThatAreNoDesiredState(t, held+7) {
 		t.Run(tt.name, func(t *testing.T) {
 			fleet.send(t, fleet.Nudge(t).Respond(tt.payload))
 			refused++
@@ -509,9 +489,10 @@ func TestADeviceKeepsItsDesiredStateAndSaysSoWhenTheAnswerIsNoneItCanTakeIn(t *t
 			t.Errorf("the line %s, want the level warn and a reason", line.Text)
 		}
 	}
-	// An answer that comes after the limit is none.
+	// An answer that comes after the limit is none: the device sees it and
+	// drops it.
 	fleet.send(t, unanswered.Respond(encoded(t, desiredStatePayload(held+8, "automatic"))))
-	time.Sleep(time.Second)
+	qm.Wait(t, 5*time.Second, "message-dropped", nil)
 	fleetdtest.Decode(t, d.State(t, "desired.json"), &kept)
 	if !reflect.DeepEqual(kept, want) {
 		t.Errorf("the device keeps %v after an answer that failed, one that did not come and one that came late, want %v", kept, want)
@@ -524,6 +505,39 @@ func TestADeviceKeepsItsDesiredStateAndSaysSoWhenTheAnswerIsNoneItCanTakeIn(t *t
 	})
 	if !reflect.DeepEqual(last["changes"], []any{}) || last["update_mode"] != "automatic" {
 		t.Errorf("the inventory after the next try has the changes %v and the update mode %v, want none and automatic", last["changes"], last["update_mode"])
+	}
+}
+
+// noDesiredState is an answer a device cannot take in, and what is wrong
+// with it.
+type noDesiredState struct {
+	name    string
+	payload []byte
+}
+
+// answersThatAreNoDesiredState are answers that are not the whole shape of
+// a desired state, each but for one thing the desired state of the change
+// numbered change.
+func answersThatAreNoDesiredState(t *testing.T, change int64) []noDesiredState {
+	t.Helper()
+	good := desiredStatePayload(change, "safe")
+	wrongApp := desiredStatePayload(change, "safe")
+	wrongApp["apps"].([]any)[0].(map[string]any)["revision"] = 7
+	extraInApp := desiredStatePayload(change, "safe")
+	extraInApp["apps"].([]any)[0].(map[string]any)["priority"] = "high"
+	unknownKey := desiredStatePayload(change, "safe")
+	unknownKey["force"] = true
+	return []noDesiredState{
+		{"no JSON", []byte(`{"change": 1`)},
+		{"no payload", nil},
+		{"an array", []byte(`[]`)},
+		{"a key it does not know", encoded(t, unknownKey)},
+		{"no apps", encoded(t, without(good, "apps"))},
+		{"no OS image, where null says none", encoded(t, without(good, "os_image"))},
+		{"an update mode that is none", encoded(t, desiredStatePayload(change, "manual"))},
+		{"a negative change number", encoded(t, desiredStatePayload(-1, "safe"))},
+		{"an app whose revision is no string", encoded(t, wrongApp)},
+		{"an app with a key it does not know", encoded(t, extraInApp)},
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/eclipse/paho.golang/paho"
 
@@ -143,8 +144,10 @@ func (c *brokerClient) keepInventory(ctx context.Context, m uplink.Message) (str
 	if len(m.Payload) > maxInventory {
 		return reasonTooLarge, fmt.Errorf("the inventory is %d bytes, more than %d", len(m.Payload), maxInventory)
 	}
+	// encoding/json reads bytes that are no UTF-8 as if they were, and the
+	// inventory is shown as it was sent.
 	var inventory map[string]json.RawMessage
-	if err := json.Unmarshal(m.Payload, &inventory); err != nil || inventory == nil {
+	if err := json.Unmarshal(m.Payload, &inventory); err != nil || inventory == nil || !utf8.Valid(m.Payload) {
 		return reasonNotAnObject, errors.New("the inventory is no JSON object")
 	}
 	var reported string

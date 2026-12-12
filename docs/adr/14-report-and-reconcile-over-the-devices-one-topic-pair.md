@@ -53,6 +53,26 @@ nudge per device into its outbox. A change is answered without the broker
 having been asked. `fleetd.Options.NoNudges` turns these nudges off, for
 tests of the device's own interval; a build of `fleetd` never sets it.
 
+**A response goes out before the nudges that wait.** Everything the fleet
+service sends goes through one outbox, one message at a time. A device
+waits 5 s for its desired state and a change of a large fleet queues a nudge
+per member, so responses are sent first, and each kind in its order.
+
+**Connected means subscribed.** The fleet service counts as connected to the
+broker, for the status and for nudges, once the connection is subscribed to
+`+/fleet`: before that a device's acknowledgement would be lost.
+
+**A nudge is remembered until it expires.** An update that answered `Sent`
+keeps its nudges until their time-to-live ends, so that a late
+acknowledgement is taken and not logged as a dropped message; they are
+forgotten when a later nudge is sent after that time. Any response to a
+nudge acknowledges it, whatever status it carries: it says the device heard.
+
+**Whoever needs the DIDs reads the DIDs.** The list for the broker, the
+members of a fleet for an update, and the working-out of desired states do
+not read the devices' inventories (`Store.ListDIDs`, and the work-out's own
+read), which are up to 256 KiB each.
+
 **Without a broker connection there is nothing to wait for.** An update on
 demand answers `Expired` for every device at once, and the status says
 `unreachable`, also for a fleet service that was given no broker.
@@ -90,6 +110,13 @@ agent that answers is asked every `--poll-interval-seconds` (2 s); one that
 did not answer is asked again over a new connection after the pause that
 was there before (10 s), so a host agent that comes back is whole in the
 inventory up to about 10 s later.
+
+**What failed is tried again after 5 s.** An inventory the broker did not
+take, and a connection the QM agent could not register its listener on, are
+tried again after 5 s, not after the inventory's or the reconcile interval.
+The 5 s a desired state has to be answered count from when the broker has
+the request. A device that enrolls anew names no desired state until it has
+taken one in.
 
 **The tests of `fleetctl`'s commands run the built binary.** They are in
 `cmd/fleetctl`, where the earlier ones are; `internal/cli` has no tests of

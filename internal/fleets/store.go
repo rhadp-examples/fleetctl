@@ -936,6 +936,11 @@ func (s *Store) changeDevice(ctx context.Context, did string, change func(tx *sq
 // deviceColumns are the columns scanDevice reads, in its order.
 const deviceColumns = `did, device_type, labels, fleet, override_release, override_update_mode, conditions, desired, actual, last_seen_ns, last_change, created_ns`
 
+// deviceColumnsWithoutReport are deviceColumns for a reader that does not
+// need the device's last report, which can be large: scanDevice reads the
+// device as one that has none.
+const deviceColumnsWithoutReport = `did, device_type, labels, fleet, override_release, override_update_mode, conditions, desired, NULL, last_seen_ns, last_change, created_ns`
+
 // scanDevice reads a device from row, whose columns are deviceColumns, in
 // the state it is in at now.
 func scanDevice(row rowScanner, now time.Time) (Device, error) {

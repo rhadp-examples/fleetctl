@@ -148,7 +148,7 @@ func desiredOf(t *testing.T, client *fleetdtest.Client, did string) (deliveredSt
 
 func TestAnswersADevicesRequestWithItsDesiredStateTheOSImageAndEachAppsRevision(t *testing.T) {
 	log := fleetdtest.CaptureLog(t)
-	b, svc, device := startWithDevice(t, fleetdtest.Config{})
+	_, svc, device := startWithDevice(t, fleetdtest.Config{})
 	createRelease(t, svc, "r1", osDigest("a"))
 	createFleet(t, svc, "r1", "1")
 	device.Subscribe(t, "fleet/"+firstApproved)
@@ -234,6 +234,16 @@ func TestAnswersADevicesRequestWithItsDesiredStateTheOSImageAndEachAppsRevision(
 		t.Errorf("logger has the revision %q and the config digest %q, want them unchanged, %q and %q",
 			l.Revision, l.ConfigDigest, again.Apps[1].Revision, again.Apps[1].ConfigDigest)
 	}
+	if dropped := log.With(map[string]any{"event": "message-dropped"}); len(dropped) != 0 {
+		t.Errorf("the fleet service dropped %v, want every request answered", dropped)
+	}
+}
+
+func TestAnswersADeviceWithoutAReleaseNoOSImageAndNoAppsAndADIDNoDeviceHasThatThereIsNone(t *testing.T) {
+	log := fleetdtest.CaptureLog(t)
+	b, svc, _ := startWithDevice(t, fleetdtest.Config{})
+	createRelease(t, svc, "r1", osDigest("a"))
+	createFleet(t, svc, "r1", "1")
 
 	// A device without a release has no OS image and no apps.
 	approve(t, svc, secondApproved)

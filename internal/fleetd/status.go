@@ -42,7 +42,7 @@ func registerStatus(api *echo.Group, fl *fleets.Store, broker *brokerClient) {
 			return apikit.WriteAPIErrorWithType(c, http.StatusInternalServerError, "internal server error", "internal")
 		}
 		answer := statusAnswer{Broker: brokerUnreachable, Devices: devices}
-		if broker != nil && broker.connected.Load() {
+		if broker != nil && broker.reachesDevices() {
 			answer.Broker = brokerConnected
 		}
 		return c.JSON(http.StatusOK, answer)

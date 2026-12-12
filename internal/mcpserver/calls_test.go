@@ -642,6 +642,16 @@ func TestStatusAndTheTwoUpdatesAreToolsOfTheirCommandsAndAnUpdateReturnsTheNudge
 			t.Errorf("the audit log holds %v on %s, want %s for the tool's call and for the REST request", actions, resource, action)
 		}
 	}
+}
+
+func TestAnUpdateToolSendsNothingWithoutNowOrWithATimeTheEndpointDoesNotTake(t *testing.T) {
+	b := fleetdtest.StartBroker(t)
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, NoNudges: true})
+	createDeviceType(t, svc, "demo-a")
+	enrollDevice(t, svc, did(1), "demo-a")
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{"name": "prod", "device_type": "demo-a"}, http.StatusCreated)
+	session := connect(t, svc, svc.AdminToken)
+	nudged := b.Connect(t, did(1)).AnswerNudges(t, 0)
 
 	// An update is sent only when now is true, as the command needs --now,
 	// and with times the endpoint takes.

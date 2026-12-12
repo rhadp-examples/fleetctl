@@ -264,9 +264,10 @@ type revised struct {
 // an app without an image. The bytes are JSON without white space, as
 // encoding/json writes it when it does not escape for HTML: in a string, the
 // quote and the backslash have a backslash before them, a line feed, a
-// carriage return and a tab are \n, \r and \t, the other characters below
-// U+0020 are \u00XX in lowercase hex, U+2028 and U+2029 are \u2028 and
-// \u2029, and everything else, <, > and & included, is its UTF-8.
+// carriage return and a tab are \n, \r and \t, a backspace and a form feed
+// are \b and \f, the other characters below U+0020 are \u00XX in lowercase
+// hex, U+2028 and U+2029 are \u2028 and \u2029, and everything else, <, >
+// and & included, is its UTF-8.
 //
 // A change of the image or of a config file is a new revision, and nothing
 // else of an app is: what names a revision elsewhere rests on these bytes.

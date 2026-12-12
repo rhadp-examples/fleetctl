@@ -597,3 +597,44 @@ func TestADeviceTableMadeBeforeDevicesReportedTakesReportsAfterAStart(t *testing
 		t.Errorf("%s later the device is %s and the counts are %+v, %v; want it Offline and counted so", fleets.OnlineFor, d.State, counts, err)
 	}
 }
+
+func TestListsTheDIDsOfTheDevicesAFilterChoosesInTheirOrderAndInPages(t *testing.T) {
+	svc := startWithCatalog(t)
+	store := svc.Server.Fleets()
+	ctx := context.Background()
+	for _, n := range []int{3, 1, 2} {
+		mustAddDevice(t, svc, didOf(n), "demo-a", nil)
+	}
+	for _, tt := range []struct {
+		name   string
+		filter fleets.DeviceFilter
+		after  string
+		limit  int
+		want   []string
+	}{
+		{"every device", fleets.DeviceFilter{}, "", 10, []string{didOf(1), didOf(2), didOf(3)}},
+		{"a first page", fleets.DeviceFilter{}, "", 2, []string{didOf(1), didOf(2)}},
+		{"the page after it", fleets.DeviceFilter{}, didOf(2), 2, []string{didOf(3)}},
+		{"a state every device is in", fleets.DeviceFilter{State: fleets.StateEnrolled}, "", 10, []string{didOf(1), didOf(2), didOf(3)}},
+		{"a state none is in", fleets.DeviceFilter{State: fleets.StateOnline}, "", 10, []string{}},
+		{"a state that is none", fleets.DeviceFilter{State: "Sleeping"}, "", 10, []string{}},
+		{"a fleet without members", fleets.DeviceFilter{Fleet: "none"}, "", 10, []string{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := store.ListDIDs(ctx, tt.filter, tt.after, tt.limit)
+			if err != nil {
+				t.Fatalf("list the DIDs: %v", err)
+			}
+			if got == nil || !slices.Equal(got, tt.want) {
+				t.Errorf("the DIDs are %v, want %v", got, tt.want)
+			}
+			devices, err := store.ListDevices(ctx, tt.filter, tt.after, tt.limit)
+			if err != nil {
+				t.Fatalf("list the devices: %v", err)
+			}
+			if len(devices) != len(got) {
+				t.Errorf("%d devices are listed for %d DIDs, want as many", len(devices), len(got))
+			}
+		})
+	}
+}

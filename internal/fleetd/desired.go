@@ -105,11 +105,14 @@ type outgoing struct {
 	notSent func()
 }
 
-// outbox holds the messages that wait to be sent, in their order. Putting
-// one in never blocks.
+// outbox holds the messages that wait to be sent. A response goes before
+// everything else that waits, and each of the two kinds in its order: the
+// device that asked waits seconds for its answer, and the nudges of one
+// change of a large fleet are many. Putting one in never blocks.
 type outbox struct {
-	mu      sync.Mutex
-	waiting []outgoing
+	mu        sync.Mutex
+	responses []outgoing
+	others    []outgoing
 	// ready holds one token while messages wait.
 	ready chan struct{}
 }
@@ -119,7 +122,13 @@ func newOutbox() *outbox { return &outbox{ready: make(chan struct{}, 1)} }
 // put adds messages to those that wait.
 func (o *outbox) put(messages ...outgoing) {
 	o.mu.Lock()
-	o.waiting = append(o.waiting, messages...)
+	for _, out := range messages {
+		if out.message.Type == uplink.Response {
+			o.responses = append(o.responses, out)
+		} else {
+			o.others = append(o.others, out)
+		}
+	}
 	o.mu.Unlock()
 	select {
 	case o.ready <- struct{}{}:
@@ -127,13 +136,24 @@ func (o *outbox) put(messages ...outgoing) {
 	}
 }
 
-// take returns the messages that wait, and leaves none.
-func (o *outbox) take() []outgoing {
+// next takes the message that is sent next out of those that wait; false
+// when none waits.
+func (o *outbox) next() (outgoing, bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	waiting := o.waiting
-	o.waiting = nil
-	return waiting
+	from := &o.responses
+	if len(*from) == 0 {
+		from = &o.others
+	}
+	if len(*from) == 0 {
+		return outgoing{}, false
+	}
+	out := (*from)[0]
+	// The array that held it is let go once it is empty.
+	if *from = (*from)[1:]; len(*from) == 0 {
+		*from = nil
+	}
+	return out, true
 }
 
 // sendWaiting sends what is put into the outbox, one message after the
@@ -148,7 +168,11 @@ func (c *brokerClient) sendWaiting(ctx context.Context, conn *autopaho.Connectio
 			return
 		case <-c.outbox.ready:
 		}
-		for _, out := range c.outbox.take() {
+		for {
+			out, waits := c.outbox.next()
+			if !waits {
+				break
+			}
 			err := c.send(ctx, conn, out.message)
 			if err == nil {
 				continue
@@ -235,7 +259,7 @@ func (c *brokerClient) desiredChanged(dids []string) {
 // either. Without await answered is nil, and the response is taken and
 // dropped.
 func (c *brokerClient) nudge(did string, ttl time.Duration, await bool) (id uuid.UUID, answered <-chan uplink.Message, sent bool) {
-	if !c.connected.Load() {
+	if !c.reachesDevices() {
 		return uuid.Nil, nil, false
 	}
 	m := uplink.NewRequest(uplink.Fleet(uplink.ResourceResponse), uplink.Device(did, uplink.MethodReconcile), ttl, nil)

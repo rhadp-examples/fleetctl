@@ -139,7 +139,7 @@ vouches for. A device cannot ask for another's.
  "release": "r1",
  "update_mode": "automatic",
  "os_image": "quay.io/ns/demo-a-os@sha256:22…",
- "apps": [{"name": "radio", "class": "qm", "image": "quay.io/ns/radio@sha256:…",
+ "apps": [{"name": "radio", "class": "independent", "image": "quay.io/ns/radio@sha256:…",
            "config_files": [{"path": "/etc/radio.conf", "content": "…"}],
            "activation": "…", "min_os_version": null,
            "revision": "sha256:…", "config_digest": "sha256:…"}]}
@@ -160,10 +160,10 @@ with the files in the byte order of their paths, `[]` for none, and
 `"image":null` for an app without an image. The bytes are JSON without white
 space, as Go's `encoding/json` writes it when it does not escape for HTML:
 in a string, `"` and `\` have a backslash before them; a line feed, a
-carriage return and a tab are `\n`, `\r` and `\t`; the other characters
-below U+0020 are `\u00XX` in lowercase hexadecimal; U+2028 and U+2029 are
-`\u2028` and `\u2029`; everything else, `<`, `>` and `&` included, is its
-UTF-8. A change of an app's image or of one of its config files is a new
+carriage return and a tab are `\n`, `\r` and `\t`; a backspace and a form
+feed are `\b` and `\f`; the other characters below U+0020 are `\u00XX` in
+lowercase hexadecimal; U+2028 and U+2029 are `\u2028` and `\u2029`;
+everything else, `<`, `>` and `&` included, is its UTF-8. A change of an app's image or of one of its config files is a new
 revision, and nothing else of an app is.
 
 A request from a DID no device has is answered with the status `NOT_FOUND`,

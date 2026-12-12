@@ -587,6 +587,14 @@ func TestAnAppsRevisionIsTheSHA256OfItsImageAndConfigFilesInPathOrderAsCompactJS
 			configured:     `[{"path":"a/1","content":"<a & \"b\">"},{"path":"b","content":"é\ttab"}]`,
 			wantConfigured: "sha256:9e63f33ea06cdcdb500f0ca7a82bfd8c09c826f8c7f075267d459aa5a630baf2",
 		},
+		{
+			// A toolchain that wrote these otherwise would give every
+			// such app another revision.
+			name:           "the characters below a space and the two line separators",
+			app:            catalog.App{Name: "c", ConfigFiles: []catalog.ConfigFile{{Path: "c", Content: "\x00\b\f\x1f\u2028"}}},
+			configured:     `[{"path":"c","content":"\u0000\b\f\u001f\u2028"}]`,
+			wantConfigured: "sha256:39093ade8167edbc8b371844dfe5674e542110d7ec004bb982829758e37890e1",
+		},
 	}
 	sum := func(text string) string { return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(text))) }
 	for _, tt := range tests {
