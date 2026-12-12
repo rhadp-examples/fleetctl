@@ -235,16 +235,30 @@ type DeliveredApp struct {
 	ConfigDigest string `json:"config_digest"`
 }
 
+// DeliveredApproval is an operator's decision on a change the device holds
+// back, as the device is given it: the id the device gave the change, and
+// approved or denied.
+type DeliveredApproval struct {
+	ID       string `json:"id"`
+	Decision string `json:"decision"`
+}
+
 // Delivered is the desired state as a device is given it: the stored one,
 // with the OS image of its release as one reference, nil without a release,
 // and each app with its revision and its config digest. Nothing of it is
 // stored: it is worked out when a device asks.
+//
+// Approvals are the operator's decisions on the changes the device holds
+// back, in the order of their ids. They are no part of the stored desired
+// state and Deliver leaves them empty: whoever answers the device adds the
+// decisions kept for it.
 type Delivered struct {
-	Change     int64          `json:"change"`
-	Release    *string        `json:"release"`
-	UpdateMode string         `json:"update_mode"`
-	OSImage    *string        `json:"os_image"`
-	Apps       []DeliveredApp `json:"apps"`
+	Change     int64               `json:"change"`
+	Release    *string             `json:"release"`
+	UpdateMode string              `json:"update_mode"`
+	OSImage    *string             `json:"os_image"`
+	Apps       []DeliveredApp      `json:"apps"`
+	Approvals  []DeliveredApproval `json:"approvals"`
 }
 
 // revised is what an app's revision is the digest of: its image, nil for an
@@ -304,6 +318,7 @@ func Deliver(d Desired, repository, osImageDigest string) Delivered {
 		Release:    d.Release,
 		UpdateMode: d.UpdateMode,
 		Apps:       make([]DeliveredApp, 0, len(d.Apps)),
+		Approvals:  []DeliveredApproval{},
 	}
 	if d.Release != nil {
 		image := repository + "@" + osImageDigest

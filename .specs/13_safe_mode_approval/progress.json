@@ -3,7 +3,7 @@
   "spec_id": "13",
   "spec_name": "safe_mode_approval",
   "schema_version": 3,
-  "updated_at": "2026-12-12T20:55:43Z",
+  "updated_at": "2026-12-12T21:09:05Z",
   "tasks": [
     {
       "id": 1,
@@ -155,7 +155,154 @@
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestListsTheHeldChangesOfTheDevicesLastReportsInTheOrderOfDeviceAndChange",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestTakesAsHeldOnlyTheWellFormedChangesOfAReportAndNoMoreThanItsLimit",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestADecisionIsStoredWithWhoMadeItAndWhenRecordedNudgedAndDeliveredToTheDevice",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestADecisionIsStoredAndAnsweredWithoutABrokerConnection",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestADecisionHoldsThroughTimeAndARestartUntilAReportNoLongerListsTheChange",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestRefusesADecisionOnAChangeTheDevicesLastReportNoLongerLists",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.5",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestRefusesADecisionOnAChangeNeverListedAndOnNoDeviceAndForgetsADeletedDevicesChanges",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.6",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestRefusesTheListAndADecisionWithoutTheirPermissionAndTakesTheAdminTokenAndAnAPIKeyForAll",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.3",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestPermissionsNameReadingDecidingAndForcingApprovals",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestATokenCanCarryEachOfTheApprovalPermissions",
+              "failed": {
+                "at": "2026-12-12T21:00:52Z",
+                "tree": "b43bc36d0d6faaa2bc71580b3a297d7dab0908b9"
+              },
+              "passed": {
+                "at": "2026-12-12T21:08:50Z",
+                "tree": "efd0ad987f76e02d51d15a9ddfd99440c5950c85"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,

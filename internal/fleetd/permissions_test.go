@@ -14,6 +14,22 @@ var fleetPermissions = []string{
 	"devices:read", "devices:write",
 	"enrollments:read", "enrollments:write",
 	"audit:read",
+	"approvals:read", "approvals:write", "approvals:force",
+}
+
+func TestPermissionsNameReadingDecidingAndForcingApprovals(t *testing.T) {
+	listed := []string{}
+	for _, p := range Permissions() {
+		listed = append(listed, p.Resource+":"+p.Action)
+	}
+	for _, want := range []string{"approvals:read", "approvals:write", "approvals:force"} {
+		if !slices.Contains(listed, want) {
+			t.Errorf("the permissions are %v, want them to name %s", listed, want)
+		}
+	}
+	if !slices.Equal(listed, fleetPermissions) {
+		t.Errorf("the permissions are %v, want %v", listed, fleetPermissions)
+	}
 }
 
 func TestTokenAcceptsEachFleetPermission(t *testing.T) {

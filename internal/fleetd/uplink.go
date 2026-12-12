@@ -23,6 +23,10 @@ const uplinkFilter = "+/" + uplink.FleetAuthority
 // a publication it does nothing with.
 const eventMessageDropped = "message-dropped"
 
+// eventHeldChangesNotKept is the "event" of the line the fleet service logs
+// for a report that was kept while the changes it holds back were not.
+const eventHeldChangesNotKept = "held-changes-not-kept"
+
 // maxInventory is the size of the largest inventory the fleet service keeps,
 // in bytes: 256 KiB.
 const maxInventory = 256 << 10
@@ -136,6 +140,11 @@ func (c *brokerClient) drop(topic, reason string, err error) {
 // larger than maxInventory, is no JSON object, names another DID than its
 // device's as its did, or is of no device the fleet service holds is not
 // kept.
+//
+// The changes a kept inventory lists as held back are then worked in
+// (approvals.Store.Observe): those are the changes an operator decides. A
+// failure of that is logged and leaves the report kept; the device's next
+// report is worked in again.
 func (c *brokerClient) keepInventory(ctx context.Context, m uplink.Message) (string, error) {
 	did := m.Source.Authority
 	if m.Source != uplink.Device(did, uplink.ResourceInventory) {
@@ -160,6 +169,10 @@ func (c *brokerClient) keepInventory(ctx context.Context, m uplink.Message) (str
 		return reasonUnknownDevice, fmt.Errorf("no device has the DID %s", did)
 	case err != nil:
 		return reasonNotStored, err
+	}
+	if err := c.approvals.Observe(ctx, did, m.Payload); err != nil && ctx.Err() == nil {
+		c.log(eventHeldChangesNotKept).WithField("did", did).WithField("error", err.Error()).
+			Warn("the changes a report holds back were not kept")
 	}
 	return "", nil
 }

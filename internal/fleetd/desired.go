@@ -207,7 +207,8 @@ func (c *brokerClient) send(ctx context.Context, conn *autopaho.ConnectionManage
 
 // answerDesired answers the request m, a device asking for its desired
 // state, with the desired state of the device the request came from, as
-// fleets.Delivered gives it. The device is the authority of the request's
+// fleets.Delivered gives it, and the operator's decisions on the changes the
+// device holds back as its approvals. The device is the authority of the request's
 // source, which is the DID the broker let it publish under. A DID no device
 // has is answered with the status NOT_FOUND. It stores nothing.
 func (c *brokerClient) answerDesired(ctx context.Context, m uplink.Message) (string, error) {
@@ -221,6 +222,10 @@ func (c *brokerClient) answerDesired(ctx context.Context, m uplink.Message) (str
 		c.outbox.put(outgoing{message: m.Fail(uplink.StatusNotFound)})
 		return "", nil
 	case err != nil:
+		c.outbox.put(outgoing{message: m.Fail(uplink.StatusInternal)})
+		return reasonNotRead, err
+	}
+	if delivered.Approvals, err = c.approvals.Decisions(ctx, did); err != nil {
 		c.outbox.put(outgoing{message: m.Fail(uplink.StatusInternal)})
 		return reasonNotRead, err
 	}
@@ -245,6 +250,17 @@ func (c *brokerClient) desiredChanged(dids []string) {
 	for _, did := range dids {
 		c.nudge(did, nudgeTTL, false)
 	}
+}
+
+// approvalDecided nudges the device did, for which an operator's decision on
+// a change it holds back was stored, so that it fetches its desired state
+// and the decision with it. It never blocks. The nudge is sent whatever
+// keeps the nudges of desired-state changes back: the device is not told of
+// a change of its desired state but asked to read a decision an operator
+// just made. While the fleet service is not connected to the broker it
+// sends nothing: the device finds the decision when it connects.
+func (c *brokerClient) approvalDecided(did string) {
+	c.nudge(did, nudgeTTL, false)
 }
 
 // nudge sends the device did a nudge, a request to its method

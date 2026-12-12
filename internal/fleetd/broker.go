@@ -19,6 +19,7 @@ import (
 	"github.com/eclipse/paho.golang/paho"
 	"github.com/sirupsen/logrus"
 
+	"github.com/txsvc/fleetctl/internal/approvals"
 	"github.com/txsvc/fleetctl/internal/broker"
 	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleets"
@@ -211,13 +212,18 @@ func brokerBackoff(limit time.Duration) func(attempt int) time.Duration {
 // the DIDs of the devices the store holds, retained, each time it connects
 // and each time it is told that the devices changed. On every connection it
 // subscribes to what the devices send the fleet service, and works each
-// message in (receive): it keeps a device's inventory and answers a device
-// that asks for its desired state. It nudges each device whose desired state
-// changed (desiredChanged), and whatever it sends the devices goes through
+// message in (receive): it keeps a device's inventory, with the changes the
+// device holds back, and answers a device that asks for its desired state,
+// with the operator's decisions on those changes. It nudges each device
+// whose desired state changed (desiredChanged) or for which a decision was
+// stored (approvalDecided), and whatever it sends the devices goes through
 // its outbox.
 type brokerClient struct {
 	cfg    *brokerConfig
 	fleets *fleets.Store
+	// approvals holds the changes the devices hold back and the operator's
+	// decisions on them.
+	approvals *approvals.Store
 	// changed holds one token while a list is due.
 	changed chan struct{}
 	// up holds one token while a connection that came up is not subscribed
@@ -245,8 +251,8 @@ type brokerClient struct {
 	sent chan struct{}
 }
 
-func newBrokerClient(cfg *brokerConfig, fl *fleets.Store) *brokerClient {
-	c := &brokerClient{cfg: cfg, fleets: fl, changed: make(chan struct{}, 1), up: make(chan struct{}, 1), outbox: newOutbox()}
+func newBrokerClient(cfg *brokerConfig, fl *fleets.Store, appr *approvals.Store) *brokerClient {
+	c := &brokerClient{cfg: cfg, fleets: fl, approvals: appr, changed: make(chan struct{}, 1), up: make(chan struct{}, 1), outbox: newOutbox()}
 	c.routes = c.uplinkRoutes()
 	return c
 }
