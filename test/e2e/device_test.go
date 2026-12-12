@@ -52,7 +52,8 @@ const (
 	// builder, builds the device programs and the build container.
 	imageBuildTimeout = 90 * time.Minute
 	// deviceBootTimeout is how long two devices have, after `make vm-up`
-	// returned, to boot and to show what the checks look for.
+	// returned, to boot, to show what the checks look for and to have their
+	// enrollment requests Pending at the fleet service.
 	deviceBootTimeout = 180 * time.Second
 	// hostStatusTimeout is how long the QM agent of a booted device has to
 	// log the host agent's answer.
@@ -158,9 +159,11 @@ func TestOperatorBuildsTheImageAndStartsTwoDevicesThatBootWithTheirSeed(t *testi
 	if _, err := os.Stat(vmDir); err == nil {
 		t.Fatalf("%s exists: run `make vm-down` first", vmDir)
 	}
-	fleetd := filepath.Join(root, "bin", "fleetd")
-	if _, err := os.Stat(fleetd); err != nil {
-		t.Fatalf("%s is not built: `make e2e-device` builds it: %v", fleetd, err)
+	fleetd, fleetctl := filepath.Join(root, "bin", "fleetd"), filepath.Join(root, "bin", "fleetctl")
+	for _, built := range []string{fleetd, fleetctl} {
+		if _, err := os.Stat(built); err != nil {
+			t.Fatalf("%s is not built: `make e2e-device` builds it: %v", built, err)
+		}
 	}
 	env := testutil.MakeEnv(deviceMakeSettings)
 
@@ -189,9 +192,80 @@ func TestOperatorBuildsTheImageAndStartsTwoDevicesThatBootWithTheirSeed(t *testi
 	}
 	t.Logf("two devices booted with their seed %s after make vm-up returned", time.Since(started).Round(time.Second))
 
+	// Within the same time, each device has asked to enroll by itself, as a
+	// device of the type the image was built for.
+	for {
+		pending = notPending(t, fleetctl, stateDir, token, deviceType, devices)
+		if pending == "" {
+			break
+		}
+		if time.Since(started) > deviceBootTimeout {
+			for _, d := range devices {
+				journal, _, _ := onDevice(d.SSHPort, "qmc exec -- journalctl -b --no-pager -o cat -u qm-agent | tail -n 20")
+				t.Logf("device %d: the end of the QM agent's journal:\n%s", d.Index, journal)
+			}
+			t.Fatalf("%s after make vm-up returned: %s", deviceBootTimeout, pending)
+		}
+		time.Sleep(5 * time.Second)
+	}
+	t.Logf("both enrollment requests were Pending %s after make vm-up returned", time.Since(started).Round(time.Second))
+
 	for _, d := range devices {
 		checkSeedToken(t, vmDir, d)
 		checkHostStatus(t, d)
+		checkStoredKey(t, d)
+	}
+}
+
+// notPending says which of the devices has no enrollment request that is
+// Pending under deviceType at the local fleet service of stateDir, as the
+// built fleetctl lists them with the admin's token; it returns "" when each
+// has one.
+func notPending(t *testing.T, fleetctl, stateDir, token, deviceType string, devices []listedDevice) string {
+	t.Helper()
+	stdout, stderr, exit := testutil.Run(t, fleetctl, testutil.FleetctlEnv(t.TempDir()), nil, deviceMakeTimeout,
+		"enrollment", "list", "--endpoint-url", "https://localhost:8443",
+		"--ca-file", filepath.Join(stateDir, "ca.crt"), "--api-key", token)
+	if exit != 0 {
+		t.Fatalf("fleetctl enrollment list: exit %d: %s", exit, stderr)
+	}
+	var listed struct {
+		Items []struct {
+			DID        string `json:"did"`
+			State      string `json:"state"`
+			DeviceType string `json:"device_type"`
+		} `json:"items"`
+	}
+	testutil.DecodeOneJSON(t, stdout, &listed)
+	for _, d := range devices {
+		found := false
+		for _, r := range listed.Items {
+			if r.DID != *d.DID {
+				continue
+			}
+			found = true
+			if r.State != "Pending" || r.DeviceType != deviceType {
+				t.Fatalf("device %d: its enrollment request is %s under the device type %q, want Pending under %s",
+					d.Index, r.State, r.DeviceType, deviceType)
+			}
+		}
+		if !found {
+			return fmt.Sprintf("fleetctl enrollment list shows no request of device %d, %s", d.Index, *d.DID)
+		}
+	}
+	return ""
+}
+
+// checkStoredKey asserts that the QM agent of the device d keeps its key in
+// QM's own /var/lib/qm-agent, outside its container, for its owner alone: a
+// container that is started again asks for the outcome with the key the
+// request was made for.
+func checkStoredKey(t *testing.T, d listedDevice) {
+	t.Helper()
+	mode, ok, err := onDevice(d.SSHPort, "qmc exec -- stat -c %a /var/lib/qm-agent/device.key")
+	if err != nil || !ok || strings.TrimSpace(mode) != "600" {
+		t.Errorf("device %d: QM's /var/lib/qm-agent/device.key has the mode %q (exit 0: %t, error %v), want 600",
+			d.Index, strings.TrimSpace(mode), ok, err)
 	}
 }
 

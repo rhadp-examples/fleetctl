@@ -56,7 +56,7 @@ pub const DEVICE_STATE_UNAVAILABLE: &str = "device-state-unavailable";
 /// host agent refuses every other resource of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
-    /// The device's DID and architecture.
+    /// The device's DID, architecture and device type.
     ReadStatus,
     /// Stage an OS image.
     Stage,
@@ -117,6 +117,10 @@ pub struct Status {
     pub did: String,
     /// `aarch64` or `x86_64`.
     pub architecture: String,
+    /// The device type of the booted image, a name of the catalog; `None`,
+    /// which is `null` on the link, when the host holds no device-type file.
+    #[serde(default)]
+    pub device_type: Option<String>,
 }
 
 /// The answer to read signals.

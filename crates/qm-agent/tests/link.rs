@@ -1,10 +1,13 @@
 //! `qm-agent` and the link to the host agent: a silent host agent, the
-//! socket it uses, and its end.
+//! socket it uses, a start without what enrolling needs, and its end.
 
+use std::io::ErrorKind;
+use std::net::TcpListener;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use testkit::{event, Device, Program, DID, SIGINT, SIGTERM};
+use serde_json::json;
+use testkit::{event, network_sockets, Device, Program, DID, SIGINT, SIGTERM};
 
 const QM_AGENT: &str = env!("CARGO_BIN_EXE_qm-agent");
 
@@ -76,6 +79,138 @@ fn takes_the_socket_from_the_flag_then_from_the_variable() {
         "the variable won over the flag: {:?}",
         by_flag.stderr()
     );
+}
+
+/// A device that was given no seed, half a seed, or whose host knows no
+/// device type must not knock at the fleet service: it says why it does not
+/// enroll, and is otherwise the agent that reads the host's status and
+/// signals.
+#[test]
+fn does_not_enroll_without_a_seed_or_a_device_type_and_still_reads_the_host() {
+    // A complete seed names this listener as the fleet service: an agent
+    // that enrolled against the rule would connect to it.
+    let fleet_service = TcpListener::bind("127.0.0.1:0").expect("a listener");
+    fleet_service.set_nonblocking(true).expect("non-blocking");
+    let endpoint = format!(
+        "https://127.0.0.1:{}\n",
+        fleet_service.local_addr().expect("an address").port()
+    );
+    let seed = [
+        ("endpoint", endpoint.as_str()),
+        ("ca.crt", "-----BEGIN CERTIFICATE-----\n"),
+        ("token", "a-token\n"),
+    ];
+
+    let cases = [
+        (
+            "no seed directory",
+            None,
+            &seed[..0],
+            json!({"reason": "no-seed"}),
+        ),
+        (
+            "an empty seed directory",
+            Some("demo-a"),
+            &seed[..0],
+            json!({"reason": "no-seed"}),
+        ),
+        (
+            "a seed without its token",
+            Some("demo-a"),
+            &seed[..2],
+            json!({"reason": "incomplete-seed", "file": "token"}),
+        ),
+        (
+            "a seed without its endpoint",
+            Some("demo-a"),
+            &seed[1..],
+            json!({"reason": "incomplete-seed", "file": "endpoint"}),
+        ),
+        (
+            "a host without a device type",
+            None,
+            &seed[..],
+            json!({"reason": "device-type-unknown"}),
+        ),
+    ];
+    for (index, (case, device_type, files, want)) in cases.into_iter().enumerate() {
+        let device = Device::new();
+        if let Some(name) = device_type {
+            device.set_device_type(name);
+        }
+        // The first case has no directory at all, as on a machine that is
+        // no device; a device's directory is there and may be empty.
+        if index > 0 {
+            device.write_seed(files);
+        }
+        let _state = device.device_state();
+        let _host = device.host_agent();
+        let mut qm = device.qm_agent();
+
+        let (_, logged) = event(&qm, "not-enrolled", Duration::from_secs(5))
+            .unwrap_or_else(|| panic!("{case}: no not-enrolled in {:?}", qm.stderr()));
+        for (field, value) in want.as_object().expect("an object") {
+            assert_eq!(&logged[field], value, "{case}: {logged}");
+        }
+
+        let (_, status) = event(&qm, "host-status", Duration::from_secs(5))
+            .unwrap_or_else(|| panic!("{case}: no host-status in {:?}", qm.stderr()));
+        assert_eq!(status["did"], DID, "{case}");
+        assert_eq!(status["device_type"], json!(device_type), "{case}");
+        assert!(
+            event(&qm, "signals", Duration::from_secs(5)).is_some(),
+            "{case}: no signals in {:?}",
+            qm.stderr()
+        );
+
+        // Long enough for a request that was on its way to arrive.
+        thread::sleep(Duration::from_millis(500));
+        if let Some(sockets) = network_sockets(qm.id()) {
+            assert_eq!(sockets, "", "{case}: the QM agent holds network sockets");
+        }
+        match fleet_service.accept() {
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+            other => panic!("{case}: the QM agent connected to the seed's endpoint: {other:?}"),
+        }
+        assert!(
+            !device.state_dir().join("device.key").exists(),
+            "{case}: the QM agent made a key"
+        );
+        assert!(qm.is_running(), "{case}: the QM agent gave up");
+        qm.signal(SIGTERM);
+        assert_eq!(qm.exit_code(Duration::from_secs(2)), Some(0), "{case}");
+    }
+}
+
+/// What keeps a device from enrolling may change while the agent runs: a
+/// seed is copied late, or completed. The agent looks again every 10 s.
+#[test]
+fn looks_again_every_10_s_for_what_kept_it_from_enrolling() {
+    let device = Device::new();
+    device.set_device_type("demo-a");
+    let _host = device.host_agent();
+    let qm = device.qm_agent();
+    let (first, _) = event(&qm, "not-enrolled", Duration::from_secs(5))
+        .unwrap_or_else(|| panic!("no not-enrolled in {:?}", qm.stderr()));
+
+    device.write_seed(&[("endpoint", "https://127.0.0.1:9\n")]);
+    let incomplete = |line: &str| line.contains("incomplete-seed");
+    let again = qm
+        .wait_stderr(Duration::from_secs(12), incomplete)
+        .unwrap_or_else(|| panic!("the seed was not read again: {:?}", qm.stderr()));
+    let waited = again.at.saturating_sub(first.at);
+    assert!(
+        waited >= Duration::from_secs(9) && waited <= Duration::from_secs(11),
+        "looked again after {waited:?}"
+    );
+    // The reason is logged when it changes, not at every look.
+    let said = |reason: &str| {
+        qm.stderr()
+            .iter()
+            .filter(|line| line.text.contains("not-enrolled") && line.text.contains(reason))
+            .count()
+    };
+    assert_eq!((said("no-seed"), said("incomplete-seed")), (1, 1));
 }
 
 #[test]

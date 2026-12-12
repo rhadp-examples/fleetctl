@@ -1,6 +1,12 @@
 # The QM agent, run by QM's Podman from the image the device image holds. Of
 # QM it is shown the directory of the socket it reaches the host agent on,
-# and the device's seed, read-only.
+# the device's seed, read-only, and a directory of QM's own /var for its key
+# and certificate.
+#
+# The container is removed whenever it stops, and its files with it. The key
+# is the device's identity at the fleet service, which answers the outcome of
+# an enrollment request only to the key the request was made for: it has to
+# be the same key after every restart, so it is kept outside the container.
 
 [Unit]
 Description=QM agent
@@ -11,8 +17,13 @@ Image=localhost/fleet-qm-agent:latest
 Pull=never
 Volume=/run/hostlink:/run/hostlink
 Volume=/etc/fleet/seed:/etc/fleet/seed:ro
+Volume=/var/lib/qm-agent:/var/lib/qm-agent
 
 [Service]
+# QM's systemd makes /var/lib/qm-agent before the container starts and keeps
+# it when the container stops.
+StateDirectory=qm-agent
+StateDirectoryMode=0700
 Restart=always
 RestartSec=5
 

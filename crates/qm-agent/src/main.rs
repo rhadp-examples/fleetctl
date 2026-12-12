@@ -2,28 +2,49 @@
 //!
 //! ```text
 //! qm-agent [--socket <path>] [--answer-limit-seconds <n>]
-//!          [--ask-again-seconds <n>]
+//!          [--ask-again-seconds <n>] [--seed-dir <path>] [--state-dir <path>]
+//!          [--outcome-interval-seconds <n>] [--rejected-interval-seconds <n>]
+//!          [--retry-cap-seconds <n>]
 //! ```
 //!
-//! In this version it proves the link to the host agent: it connects to the
-//! shared socket (`--socket`, else `$HOSTLINK_SOCKET`, else
-//! `/run/hostlink/hostlink.sock`), listens on nothing and connects to
-//! nothing else, asks the host agent for its status and its signals, and
-//! logs both. While the host agent is silent it says so and asks again:
-//! it waits `--answer-limit-seconds` (default 5) for an answer and
-//! `--ask-again-seconds` (default 10) before the next request.
+//! It connects to the socket shared with the host agent (`--socket`, else
+//! `$HOSTLINK_SOCKET`, else `/run/hostlink/hostlink.sock`), asks the host
+//! agent for its status and its signals, and logs both. While the host agent
+//! is silent it says so and asks again: it waits `--answer-limit-seconds`
+//! (default 5) for an answer and `--ask-again-seconds` (default 10) before
+//! the next request.
+//!
+//! With a seed in `--seed-dir` (default `/etc/fleet/seed`) and a device type
+//! in the host agent's status, it enrolls the device with the fleet service
+//! the seed names, and keeps the device's key and certificate in
+//! `--state-dir` (default `/var/lib/qm-agent`): see [`enroll`]. It asks for
+//! the outcome of a pending request every `--outcome-interval-seconds`
+//! (default 10) and of a rejected one every `--rejected-interval-seconds`
+//! (default 300), and tries a fleet service it cannot reach again after 1 s,
+//! 2 s, 4 s and so on, up to `--retry-cap-seconds` (default 300). Without a
+//! seed or a device type it connects to nothing but the shared socket. It
+//! never listens.
+//!
 //! Exit code 2 is a mistake in how it was called, 0 the end on SIGTERM or
 //! SIGINT.
 
-use std::path::Path;
+mod enroll;
+mod fleet;
+mod host;
+mod seed;
+mod state;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use hostlink::Link;
+use hostlink::Status;
 use serde_json::json;
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::time::{sleep, timeout, Instant};
-use up_rust::communication::ServiceInvocationError;
+use tokio::sync::oneshot;
+
+use enroll::Enrollment;
 
 /// How long the host agent has to answer before it counts as unreachable,
 /// unless `--answer-limit-seconds` says otherwise.
@@ -33,68 +54,103 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 /// `--ask-again-seconds` says otherwise.
 const ASK_AGAIN: Duration = Duration::from_secs(10);
 
-/// The pause between two tries to connect while the answer limit runs.
-const CONNECT_AGAIN: Duration = Duration::from_millis(250);
+/// Where the seed is unless `--seed-dir` says otherwise.
+const SEED_DIR: &str = "/etc/fleet/seed";
 
-const USAGE: &str =
-    "usage: qm-agent [--socket <path>] [--answer-limit-seconds <n>] [--ask-again-seconds <n>]";
+/// Where the agent keeps its key and certificate unless `--state-dir` says
+/// otherwise.
+const STATE_DIR: &str = "/var/lib/qm-agent";
+
+/// The pause between two requests for the outcome of a pending enrollment
+/// request, unless `--outcome-interval-seconds` says otherwise.
+const OUTCOME_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The pause between two requests for the outcome of a rejected enrollment
+/// request, unless `--rejected-interval-seconds` says otherwise.
+const REJECTED_INTERVAL: Duration = Duration::from_secs(300);
+
+/// The longest pause before the fleet service is tried again, unless
+/// `--retry-cap-seconds` says otherwise.
+const RETRY_CAP: Duration = Duration::from_secs(300);
+
+const USAGE: &str = "usage: qm-agent [--socket <path>] [--answer-limit-seconds <n>] \
+[--ask-again-seconds <n>] [--seed-dir <path>] [--state-dir <path>] \
+[--outcome-interval-seconds <n>] [--rejected-interval-seconds <n>] [--retry-cap-seconds <n>]";
+
+/// The flags that take a path.
+const PATH_FLAGS: [&str; 3] = ["--socket", "--seed-dir", "--state-dir"];
+
+/// The flags that take a wait in whole seconds.
+const WAIT_FLAGS: [&str; 5] = [
+    "--answer-limit-seconds",
+    "--ask-again-seconds",
+    "--outcome-interval-seconds",
+    "--rejected-interval-seconds",
+    "--retry-cap-seconds",
+];
 
 /// What the command line says.
 #[derive(Debug, PartialEq)]
-struct Options {
+pub struct Options {
     /// The socket the `--socket` flag names, if any.
     socket: Option<String>,
-    answer_limit: Duration,
-    ask_again: Duration,
+    pub answer_limit: Duration,
+    pub ask_again: Duration,
+    pub seed_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub outcome_interval: Duration,
+    pub rejected_interval: Duration,
+    pub retry_cap: Duration,
 }
 
 /// Reads the command line, without the program's name. Each flag is given
-/// at most once; the two waits are whole seconds, at least 1.
+/// at most once; the waits are whole seconds, at least 1.
 fn parse_args(args: &[String]) -> Result<Options, String> {
-    let mut socket = None;
-    let mut answer_limit = None;
-    let mut ask_again = None;
+    let mut paths: HashMap<&str, &str> = HashMap::new();
+    let mut waits: HashMap<&str, Duration> = HashMap::new();
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
-        let seen = match flag.as_str() {
-            "--socket" => socket.is_some(),
-            "--answer-limit-seconds" => answer_limit.is_some(),
-            "--ask-again-seconds" => ask_again.is_some(),
-            _ => return Err(format!("unexpected argument {flag:?}")),
-        };
-        if seen {
+        let flag = flag.as_str();
+        let is_path = PATH_FLAGS.contains(&flag);
+        if !is_path && !WAIT_FLAGS.contains(&flag) {
+            return Err(format!("unexpected argument {flag:?}"));
+        }
+        if paths.contains_key(flag) || waits.contains_key(flag) {
             return Err(format!("{flag} is given twice"));
         }
         let Some(value) = rest.next() else {
-            let what = if flag == "--socket" {
+            let what = if is_path {
                 "a path"
             } else {
                 "a number of seconds"
             };
             return Err(format!("{flag} needs {what}"));
         };
-        if flag == "--socket" {
-            socket = Some(value.clone());
+        if is_path {
+            paths.insert(flag, value);
             continue;
         }
-        let wait = match value.parse::<u64>() {
-            Ok(seconds) if seconds >= 1 => Duration::from_secs(seconds),
+        match value.parse::<u64>() {
+            Ok(seconds) if seconds >= 1 => waits.insert(flag, Duration::from_secs(seconds)),
             _ => {
                 return Err(format!(
                     "{flag} needs a whole number of seconds, at least 1"
                 ))
             }
         };
-        if flag == "--answer-limit-seconds" {
-            answer_limit = Some(wait);
-        } else {
-            ask_again = Some(wait);
-        }
     }
+    let path =
+        |flag: &str, default: &str| PathBuf::from(paths.get(flag).copied().unwrap_or(default));
+    let wait = |flag: &str, default: Duration| waits.get(flag).copied().unwrap_or(default);
     Ok(Options {
-        socket,
-        answer_limit: answer_limit.unwrap_or(ANSWER_LIMIT),
-        ask_again: ask_again.unwrap_or(ASK_AGAIN),
+        socket: paths.get("--socket").map(ToString::to_string),
+        answer_limit: wait("--answer-limit-seconds", ANSWER_LIMIT),
+        ask_again: wait("--ask-again-seconds", ASK_AGAIN),
+        seed_dir: path("--seed-dir", SEED_DIR),
+        state_dir: path("--state-dir", STATE_DIR),
+        outcome_interval: wait("--outcome-interval-seconds", OUTCOME_INTERVAL),
+        rejected_interval: wait("--rejected-interval-seconds", REJECTED_INTERVAL),
+        retry_cap: wait("--retry-cap-seconds", RETRY_CAP),
     })
 }
 
@@ -128,80 +184,27 @@ async fn main() -> ExitCode {
     std::process::exit(0);
 }
 
-/// Asks the host agent until its status and its signals are logged, then
-/// keeps the link and waits. It ends only with the process.
+/// The agent's two jobs side by side, each of which ends only with the
+/// process: the link to the host agent, and the device's way into the fleet,
+/// which starts when the host agent has said what the device is.
 async fn run(socket: &Path, options: &Options) {
-    let mut status_logged = false;
-    let _link = loop {
-        if let Some(link) = ask(socket, options.answer_limit, &mut status_logged).await {
-            break link;
-        }
-        sleep(options.ask_again).await;
-    };
+    let (told, status) = oneshot::channel();
+    tokio::join!(
+        host::run(socket, options.answer_limit, options.ask_again, told),
+        fleet_side(socket, options, status),
+    );
+}
+
+/// Enrolls the device once the host agent's status is known, and then
+/// waits.
+async fn fleet_side(socket: &Path, options: &Options, status: oneshot::Receiver<Status>) {
+    if let Ok(status) = status.await {
+        Enrollment::new(options, socket.into(), status)
+            .until_enrolled()
+            .await;
+    }
+    // An enrolled device has nothing more to ask the fleet service.
     std::future::pending::<()>().await;
-}
-
-/// One round: connect, read the status unless it is logged already, read
-/// the signals. Returns the link when both answers are logged, and `None`,
-/// having logged why, when the host agent has to be asked again.
-async fn ask(socket: &Path, answer_limit: Duration, status_logged: &mut bool) -> Option<Link> {
-    let Some(link) = connect(socket, answer_limit).await else {
-        unreachable_host_agent("no connection to the shared socket");
-        return None;
-    };
-    if !*status_logged {
-        match link.read_status().await {
-            Ok(status) => {
-                hostlink::log(
-                    "info",
-                    "host-status",
-                    json!({"did": status.did, "architecture": status.architecture}),
-                );
-                *status_logged = true;
-            }
-            Err(err) => {
-                unreachable_host_agent(&err.to_string());
-                return None;
-            }
-        }
-    }
-    match link.read_signals().await {
-        Ok(signals) => {
-            hostlink::log("info", "signals", json!({"signals": signals.signals}));
-            Some(link)
-        }
-        Err(ServiceInvocationError::Unavailable(reason)) => {
-            hostlink::log("warn", "signals-unavailable", json!({"reason": reason}));
-            None
-        }
-        Err(err) => {
-            unreachable_host_agent(&err.to_string());
-            None
-        }
-    }
-}
-
-fn unreachable_host_agent(reason: &str) {
-    hostlink::log("warn", "host-agent-unreachable", json!({"reason": reason}));
-}
-
-/// Connects to the shared socket, trying again until the answer limit has
-/// passed: a host agent that is not listening yet is one that has not
-/// answered yet.
-async fn connect(socket: &Path, answer_limit: Duration) -> Option<Link> {
-    let deadline = Instant::now() + answer_limit;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return None;
-        }
-        if socket.exists() {
-            if let Ok(Ok(link)) = timeout(left, Link::connect(socket)).await {
-                return Some(link);
-            }
-        }
-        sleep(CONNECT_AGAIN.min(deadline.saturating_duration_since(Instant::now()))).await;
-    }
 }
 
 #[cfg(test)]
@@ -217,6 +220,11 @@ mod tests {
             socket: socket.map(Into::into),
             answer_limit: Duration::from_secs(answer_limit),
             ask_again: Duration::from_secs(ask_again),
+            seed_dir: "/etc/fleet/seed".into(),
+            state_dir: "/var/lib/qm-agent".into(),
+            outcome_interval: Duration::from_secs(10),
+            rejected_interval: Duration::from_secs(300),
+            retry_cap: Duration::from_secs(300),
         }
     }
 
@@ -245,6 +253,33 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_seed_and_keeps_its_state_where_it_is_told_and_waits_as_it_is_told() {
+        let read = parse_args(&args(&[
+            "--seed-dir",
+            "/seed",
+            "--state-dir",
+            "/state",
+            "--outcome-interval-seconds",
+            "1",
+            "--rejected-interval-seconds",
+            "2",
+            "--retry-cap-seconds",
+            "4",
+        ]));
+        assert_eq!(
+            read,
+            Ok(Options {
+                seed_dir: "/seed".into(),
+                state_dir: "/state".into(),
+                outcome_interval: Duration::from_secs(1),
+                rejected_interval: Duration::from_secs(2),
+                retry_cap: Duration::from_secs(4),
+                ..options(None, 5, 10)
+            })
+        );
+    }
+
+    #[test]
     fn refuses_a_command_line_it_cannot_read() {
         for bad in [
             &["--socket"][..],
@@ -257,6 +292,12 @@ mod tests {
             &["--answer-limit-seconds", "1", "--answer-limit-seconds", "2"],
             &["--ask-again-seconds", "-1"],
             &["--ask-again-seconds", "soon"],
+            &["--seed-dir"],
+            &["--state-dir", "/a", "--state-dir", "/b"],
+            &["--outcome-interval-seconds", "0"],
+            &["--rejected-interval-seconds", "often"],
+            &["--retry-cap-seconds"],
+            &["--retry-cap-seconds", "4", "--retry-cap-seconds", "4"],
         ] {
             assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
         }
