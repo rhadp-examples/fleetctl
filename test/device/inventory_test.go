@@ -113,10 +113,11 @@ func TestAConnectedDeviceSendsItsInventoryOnConnectingAndWithin5sOfAChangedSigna
 	if sent := sentAt(t, first.Actual); sent.Before(qm.Started) || sent.After(time.Now()) {
 		t.Errorf("the inventory was sent at %s, want a time since the QM agent started at %s", sent, qm.Started)
 	}
-	// A device that took no desired state in yet names none.
-	if first.Actual["desired_change"] != float64(0) || first.Actual["update_mode"] != "automatic" {
-		t.Errorf("the inventory names the desired change %v and the update mode %v, want 0 and automatic",
-			first.Actual["desired_change"], first.Actual["update_mode"])
+	// A device that took no desired state in yet names none, and one that
+	// has, which it does on connecting, names that one.
+	if change := first.Actual["desired_change"]; (change != float64(0) && change != float64(first.Desired.Change)) || first.Actual["update_mode"] != "automatic" {
+		t.Errorf("the inventory names the desired change %v and the update mode %v, want 0 or the device's, %d, and automatic",
+			change, first.Actual["update_mode"], first.Desired.Change)
 	}
 	for _, list := range []string{"apps", "changes", "features"} {
 		if got, _ := json.Marshal(first.Actual[list]); string(got) != "[]" {
@@ -160,6 +161,9 @@ func TestAConnectedDeviceSendsItsInventoryAgainAtItsIntervalWhileNothingChanges(
 		last = c.Stored(t, d.DID).Actual
 		return differs(last, standInOS(), "Running", knownSignals(map[string]any{}))
 	})
+	// The desired state the device takes in on connecting changes its
+	// inventory once; from then on nothing does.
+	last = takenIn(t, c, d.DID, inventoryLimit).Actual
 
 	// Every report that arrives within 7 s, read often enough to miss none.
 	var reports []map[string]any

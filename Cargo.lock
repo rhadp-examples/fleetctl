@@ -2658,11 +2658,13 @@ dependencies = [
 name = "qm-agent"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "hostlink",
  "rcgen",
  "ring",
  "rustls",
+ "serde",
  "serde_json",
  "tempfile",
  "testkit",

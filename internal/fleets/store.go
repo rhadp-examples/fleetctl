@@ -74,11 +74,19 @@ type Store struct {
 	now func() time.Time
 
 	// mu guards deleteHooks, what DeleteDevice tells of every device it
-	// removes, and changeHooks, what is told once a device was added or
-	// deleted.
-	mu          sync.RWMutex
-	deleteHooks []DeviceDeleteHook
-	changeHooks []func()
+	// removes, changeHooks, what is told once a device was added or deleted,
+	// and desiredHooks, what is told once the desired state of devices
+	// changed.
+	mu           sync.RWMutex
+	deleteHooks  []DeviceDeleteHook
+	changeHooks  []func()
+	desiredHooks []func(dids []string)
+
+	// workedMu guards worked: for each transaction that is working devices
+	// out, the devices whose desired state it gave another change number,
+	// kept until the transaction has ended (settle).
+	workedMu sync.Mutex
+	worked   map[*sql.Tx][]string
 
 	// held is set while HoldWorkingOut holds the working-out of desired
 	// state back.
@@ -117,6 +125,63 @@ func (s *Store) DevicesChanged() {
 	for _, fn := range hooks {
 		fn()
 	}
+}
+
+// OnDesiredChange adds fn to what is told once the desired state of devices
+// got another change number and the change that did it is committed: the
+// DIDs of those devices, in ascending order. A device that keeps its desired
+// state through a change, as one in a fleet conflict does, is not among
+// them, and neither is a device that was just added. fn must not block.
+func (s *Store) OnDesiredChange(fn func(dids []string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.desiredHooks = append(s.desiredHooks, fn)
+}
+
+// noteWorked keeps, for the time after tx, that tx gave the desired state of
+// the device did another change number.
+func (s *Store) noteWorked(tx *sql.Tx, did string) {
+	s.workedMu.Lock()
+	defer s.workedMu.Unlock()
+	if s.worked == nil {
+		s.worked = map[*sql.Tx][]string{}
+	}
+	s.worked[tx] = append(s.worked[tx], did)
+}
+
+// settle ends what noteWorked kept for tx, which has ended: when it was
+// committed, it tells every function registered with OnDesiredChange the
+// devices whose desired state tx changed. Every transaction that works
+// devices out is settled, committed or not.
+func (s *Store) settle(tx *sql.Tx, committed bool) {
+	s.workedMu.Lock()
+	dids := s.worked[tx]
+	delete(s.worked, tx)
+	s.workedMu.Unlock()
+	if !committed || len(dids) == 0 {
+		return
+	}
+	slices.Sort(dids)
+	s.mu.RLock()
+	hooks := slices.Clone(s.desiredHooks)
+	s.mu.RUnlock()
+	for _, fn := range hooks {
+		fn(slices.Clone(dids))
+	}
+}
+
+// withTx runs fn in a transaction, as the database's WithTx does, and
+// settles what the working-out kept for it once it has ended.
+func (s *Store) withTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	var ran *sql.Tx
+	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		ran = tx
+		return fn(tx)
+	})
+	if ran != nil {
+		s.settle(ran, err == nil)
+	}
+	return err
 }
 
 // NewStore returns the fleets and the devices in db, creating their tables
@@ -176,6 +241,9 @@ func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time) (*Store, 
 	}
 	if cat != nil {
 		cat.OnDefaultReleaseChange(s.defaultReleaseChanged)
+		// The catalog's transaction is the one the devices were worked out
+		// in.
+		cat.OnDefaultReleaseDone(s.settle)
 		registerReferences(cat)
 	}
 	return s, nil
@@ -234,7 +302,7 @@ func (s *Store) CreateFleet(ctx context.Context, f Fleet) (Fleet, error) {
 	if err != nil {
 		return Fleet{}, err
 	}
-	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
 		if err := catalog.DeviceTypeExists(ctx, tx, f.DeviceType); err != nil {
 			return err
 		}
@@ -290,7 +358,7 @@ func (s *Store) Fleet(ctx context.Context, name string) (Fleet, error) {
 // fleet's a *catalog.TypeMismatchError; each changes nothing.
 func (s *Store) SetFleet(ctx context.Context, name string, ch FleetChange) (Fleet, error) {
 	var f Fleet
-	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		var err error
 		f, err = scanFleet(tx.QueryRowContext(ctx, `SELECT `+fleetColumns+` FROM fleets WHERE name = ?`, name))
 		if errors.Is(err, sql.ErrNoRows) {
@@ -342,7 +410,7 @@ func (s *Store) SetFleet(ctx context.Context, name string, ch FleetChange) (Flee
 // its members remain, in no fleet. A fleet that does not exist is
 // ErrUnknownFleet.
 func (s *Store) DeleteFleet(ctx context.Context, name string) error {
-	return s.db.WithTx(ctx, func(tx *sql.Tx) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
 		before, err := scanFleet(tx.QueryRowContext(ctx, `SELECT `+fleetColumns+` FROM fleets WHERE name = ?`, name))
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrUnknownFleet
@@ -617,6 +685,10 @@ func (s *Store) AddDeviceIn(ctx context.Context, tx *sql.Tx, d Device) (Device, 
 	if err := s.workOutDevice(ctx, tx, change, dev.DID); err != nil {
 		return Device{}, err
 	}
+	// A device that was just added has no connection to be told over, and
+	// asks for its desired state when it makes one: its first working-out
+	// is kept for nobody.
+	s.settle(tx, false)
 	stored, err := scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, dev.DID), s.now())
 	if err != nil {
 		return Device{}, fmt.Errorf("reading device %s: %w", dev.DID, err)
@@ -818,7 +890,7 @@ func (s *Store) DeleteDevice(ctx context.Context, did string) error {
 // writes nothing.
 func (s *Store) changeDevice(ctx context.Context, did string, change func(tx *sql.Tx, d *Device) error) (Device, error) {
 	var d Device
-	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		var err error
 		d, err = scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, did), s.now())
 		if errors.Is(err, sql.ErrNoRows) {

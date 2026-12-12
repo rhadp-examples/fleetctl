@@ -7,11 +7,13 @@
 //! broker by the stored CA certificates and by nothing else, and only when
 //! its certificate names the address the agent connects to.
 //!
-//! What the agent sends the fleet service goes through an [`Uplink`], which
-//! [`hold`] gives the connection of the moment and takes it from again: a
-//! sender never holds a connection of its own, and learns from
-//! [`Uplink::connections`] that there is a new one. Nothing is subscribed
-//! to here.
+//! What the agent sends the fleet service, and what it hears from it, goes
+//! through an [`Uplink`], which [`hold`] gives the connection of the moment
+//! and takes it from again: neither a sender nor a listener holds a
+//! connection of its own, and each learns from [`Uplink::connections`] that
+//! there is a new one, which knows no listener of the one before. The broker
+//! lets a device subscribe to `fleet/<its DID>` alone, so that is the one
+//! thing a listener can be registered for: see [`Uplink::listen`].
 //!
 //! [`hold`] connects, and connects again whenever the broker cannot be
 //! reached or the connection is lost, after 1 s, 2 s, 4 s and so on, up to
@@ -30,6 +32,7 @@
 //! own may still end, so a transport that is done is kept for a while: see
 //! [`Connection::retire`].
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -38,7 +41,7 @@ use serde_json::json;
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::watch;
 use tokio::time::{sleep, sleep_until, timeout, Instant};
-use up_rust::{UMessage, UTransport, UUri, UUriError};
+use up_rust::{UListener, UMessage, UStatus, UTransport, UUri, UUriError};
 use up_transport_mqtt5::{
     Mqtt5Transport, Mqtt5TransportOptions, MqttClientOptions, SslOptions, TransportMode,
 };
@@ -98,10 +101,11 @@ pub enum Unsent {
 /// The device's way to the fleet service: the connection to the broker that
 /// [`hold`] holds at the moment, if it holds one.
 ///
-/// Every connection is a new transport, so nothing that sends keeps one:
-/// it sends through here, and takes [`Uplink::connections`] to learn that a
-/// connection began. A message is sent on the runtime of its connection and
-/// ends with it.
+/// Every connection is a new transport, so nothing that sends or listens
+/// keeps one: it sends and registers its listener through here, and takes
+/// [`Uplink::connections`] to learn that a connection began. A message is
+/// sent, and a listener registered, on the runtime of its connection, and
+/// the work ends with it.
 #[derive(Clone)]
 pub struct Uplink {
     live: Arc<Mutex<Option<Live>>>,
@@ -139,24 +143,57 @@ impl Uplink {
     /// when the connection did not take the message within [`SEND_LIMIT`]
     /// or ended first.
     pub async fn send(&self, message: UMessage) -> Result<(), Unsent> {
-        let mut sending = {
+        self.over(|transport| async move { transport.send(message).await })
+            .await
+    }
+
+    /// Registers `listener` on the connection of the moment for the
+    /// messages from `source` to `sink`, and returns when the broker has
+    /// taken the subscription. A listener is registered for one connection:
+    /// the next one knows nothing of it.
+    ///
+    /// # Errors
+    ///
+    /// [`Unsent::NotConnected`] without a connection, and [`Unsent::Failed`]
+    /// when the broker did not take the subscription within [`SEND_LIMIT`],
+    /// refused it, or the connection ended first.
+    pub async fn listen(
+        &self,
+        source: UUri,
+        sink: UUri,
+        listener: Arc<dyn UListener>,
+    ) -> Result<(), Unsent> {
+        self.over(|transport| async move {
+            transport
+                .register_listener(&source, Some(&sink), listener)
+                .await
+        })
+        .await
+    }
+
+    /// Runs `work` with the transport of the connection of the moment, and
+    /// returns what it did within [`SEND_LIMIT`].
+    async fn over<W, F>(&self, work: W) -> Result<(), Unsent>
+    where
+        W: FnOnce(Arc<Mqtt5Transport>) -> F,
+        F: Future<Output = Result<(), UStatus>> + Send + 'static,
+    {
+        let mut working = {
             let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(live) = live.as_ref() else {
                 return Err(Unsent::NotConnected);
             };
-            let transport = live.transport.clone();
-            // On the connection's own runtime: a send that is under way
-            // when the connection is retired ends with that runtime, and
-            // with it the send's hold on the transport.
-            live.runtime
-                .spawn(async move { transport.send(message).await })
+            // On the connection's own runtime: work that is under way when
+            // the connection is retired ends with that runtime, and with
+            // it the work's hold on the transport.
+            live.runtime.spawn(work(live.transport.clone()))
         };
-        match timeout(SEND_LIMIT, &mut sending).await {
+        match timeout(SEND_LIMIT, &mut working).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(status))) => Err(Unsent::Failed(status.get_message())),
             Ok(Err(_)) => Err(Unsent::Failed("the connection ended".into())),
             Err(_) => {
-                sending.abort();
+                working.abort();
                 Err(Unsent::Failed("the broker did not take it in time".into()))
             }
         }
@@ -243,8 +280,8 @@ impl Connection {
                 client_id: Some(did.to_string()),
                 broker_uri: uri,
                 // Nothing of an earlier connection is worth keeping: the
-                // agent subscribes to nothing, and what it sends it sends
-                // again.
+                // agent subscribes again on every connection, and what it
+                // sends it sends again.
                 clean_start: true,
                 ssl_options: Some(SslOptions {
                     ca_path: None,
@@ -537,6 +574,7 @@ mod tests {
             rejected_interval: Duration::from_secs(300),
             retry_cap: Duration::from_secs(300),
             inventory_interval: Duration::from_secs(60),
+            reconcile_interval: Duration::from_secs(900),
         };
         std::fs::create_dir(&options.seed_dir).expect("the seed's directory");
         for (name, content) in [

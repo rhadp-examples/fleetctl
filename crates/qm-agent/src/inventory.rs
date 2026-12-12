@@ -4,8 +4,9 @@
 //! An inventory is one JSON object with the keys `did`, `sent_at` (RFC 3339,
 //! UTC), `desired_change` and `update_mode` (of the desired state the device
 //! last took in), `os`, `qm` and `signals` (what the host agent last
-//! answered, see [`Reading`]), and `apps`, `changes` and `features`, which
-//! are empty lists. It is a uProtocol notification from the device's
+//! answered, see [`Reading`]), `changes`, which holds one entry while the
+//! fleet service's last answer was no desired state the device could take
+//! in, and `apps` and `features`, which are empty lists. It is a uProtocol notification from the device's
 //! resource [`INVENTORY`] to the fleet service's resource [`REPORTS`], sent
 //! over whatever connection to the broker the agent holds: see [`run`].
 
@@ -37,6 +38,9 @@ pub struct Desired {
     pub change: u64,
     /// Its update mode; `automatic` before any was taken in.
     pub update_mode: String,
+    /// Whether the fleet service's last answer was no desired state the
+    /// device could take in: the one above is then an older one.
+    pub invalid: bool,
 }
 
 impl Default for Desired {
@@ -44,13 +48,15 @@ impl Default for Desired {
         Desired {
             change: 0,
             update_mode: "automatic".into(),
+            invalid: false,
         }
     }
 }
 
 /// The inventory of the device `did` apart from the time it is sent at: the
-/// desired state it took in, what the host agent last answered, and the
-/// lists that nothing fills yet.
+/// desired state it took in, what the host agent last answered, whether the
+/// last desired state could be taken in, and the lists that nothing fills
+/// yet.
 ///
 /// Whatever the device holds is named as it holds it: a signal is a name and
 /// a value under `signals.values`, and nothing here knows one signal from
@@ -64,9 +70,19 @@ pub fn content(did: &str, desired: &Desired, host: &Reading) -> Value {
         "qm": host.qm,
         "signals": host.signals,
         "apps": [],
-        "changes": [],
+        "changes": changes(desired),
         "features": [],
     })
+}
+
+/// The changes the device has to tell of: none, or that the fleet service's
+/// last answer was no desired state it could take in.
+fn changes(desired: &Desired) -> Value {
+    if desired.invalid {
+        json!([{"kind": "desired-state", "state": "Failed", "reason": "invalid-desired-state"}])
+    } else {
+        json!([])
+    }
 }
 
 /// The inventory as it is sent: `content` with the time `sent_at`.
@@ -151,14 +167,14 @@ async fn send(did: &str, content: &Value, uplink: &Uplink) -> Result<(), Unsent>
 
 /// Returns when the value of `receiver` has changed. A value nobody can
 /// change any more never does.
-async fn changed<T>(receiver: &mut watch::Receiver<T>) {
+pub async fn changed<T>(receiver: &mut watch::Receiver<T>) {
     if receiver.changed().await.is_err() {
         std::future::pending::<()>().await;
     }
 }
 
 /// Returns at `time`, and never when there is none.
-async fn at(time: Option<Instant>) {
+pub async fn at(time: Option<Instant>) {
     match time {
         Some(time) => sleep_until(time).await,
         None => std::future::pending().await,
@@ -293,6 +309,7 @@ mod tests {
         let desired = Desired {
             change: 7,
             update_mode: "manual".into(),
+            invalid: false,
         };
         let taken = stamped(&content(DID, &desired, &host), "t");
         assert_eq!(taken["desired_change"], 7);
@@ -319,5 +336,32 @@ mod tests {
         );
         assert_eq!(without_signals["qm"], "Running");
         assert_eq!(without_signals["os"]["booted"]["image"], "quay.io/ns/os:2");
+    }
+
+    #[test]
+    fn an_inventory_says_that_the_last_desired_state_could_not_be_taken_in_until_one_is() {
+        let host = Reading::answered(&status(), None);
+        let held = Desired {
+            change: 7,
+            update_mode: "safe".into(),
+            invalid: true,
+        };
+        let failed = content(DID, &held, &host);
+        assert_eq!(
+            failed["changes"],
+            json!([{"kind": "desired-state", "state": "Failed", "reason": "invalid-desired-state"}])
+        );
+        // What the device held before is what it still holds.
+        assert_eq!(failed["desired_change"], 7);
+        assert_eq!(failed["update_mode"], "safe");
+
+        let taken = Desired {
+            change: 8,
+            invalid: false,
+            ..held
+        };
+        let whole = content(DID, &taken, &host);
+        assert_eq!(whole["changes"], json!([]));
+        assert_eq!(whole["desired_change"], 8);
     }
 }

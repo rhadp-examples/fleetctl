@@ -36,7 +36,7 @@ const (
 	// service's own entity.
 	reasonUnknownSink = "unknown-sink"
 	// reasonUnexpectedType: nothing takes a message of this type at the
-	// resource it is for.
+	// resource it is for, or the message is a response nothing waits for.
 	reasonUnexpectedType = "unexpected-type"
 	// reasonUnknownSource: the notification is from a resource the fleet
 	// service takes none from.
@@ -70,13 +70,17 @@ type uplinkHandler func(ctx context.Context, m uplink.Message) (reason string, e
 func (c *brokerClient) uplinkRoutes() map[uplinkRoute]uplinkHandler {
 	return map[uplinkRoute]uplinkHandler{
 		{uplink.ResourceResponse, uplink.Notification}: c.keepInventory,
+		{uplink.MethodDesiredState, uplink.Request}:    c.answerDesired,
+		{uplink.ResourceResponse, uplink.Response}:     c.nudgeAnswered,
 	}
 }
 
 // receive works in a publication of uplinkFilter: it reads the uProtocol
 // message, checks that it is for the fleet service, and hands it to what
-// takes its type at its resource. A publication that is no such message is
-// dropped: nothing is stored, nothing is answered, and one line says why.
+// takes its type at its resource: an inventory is kept, a request for the
+// desired state is answered, and the response to a nudge is told to whoever
+// waits for it. A publication that is no such message is dropped: nothing is
+// stored, nothing is answered, and one line says why.
 // stopped is done once the fleet service stops. It runs where the
 // connection reads, one publication after the other, so
 // the messages of a device are worked in in their order.

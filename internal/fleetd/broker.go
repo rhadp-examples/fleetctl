@@ -78,6 +78,9 @@ type brokerConfig struct {
 	// settings name the CA file the broker's certificate is verified
 	// against.
 	settings enrollment.Settings
+	// noNudges keeps the fleet service from nudging a device whose desired
+	// state changed; only tests set it.
+	noNudges bool
 }
 
 // newBrokerConfig reads the broker's settings from opts and the environment.
@@ -100,6 +103,7 @@ func newBrokerConfig(opts Options, settings enrollment.Settings) (*brokerConfig,
 		keyFile:  firstOf(opts.BrokerClientKeyFile, os.Getenv(BrokerClientKeyFileEnv)),
 		retryCap: opts.BrokerRetryCap,
 		settings: settings,
+		noNudges: opts.NoNudges,
 	}
 	if cfg.retryCap <= 0 {
 		cfg.retryCap = DefaultBrokerRetryCap
@@ -207,7 +211,10 @@ func brokerBackoff(limit time.Duration) func(attempt int) time.Duration {
 // the DIDs of the devices the store holds, retained, each time it connects
 // and each time it is told that the devices changed. On every connection it
 // subscribes to what the devices send the fleet service, and works each
-// message in (receive).
+// message in (receive): it keeps a device's inventory and answers a device
+// that asks for its desired state. It nudges each device whose desired state
+// changed (desiredChanged), and whatever it sends the devices goes through
+// its outbox.
 type brokerClient struct {
 	cfg    *brokerConfig
 	fleets *fleets.Store
@@ -223,15 +230,21 @@ type brokerClient struct {
 	// lost is why the connection that was up went down, for the log; nil
 	// when nothing said why.
 	lost atomic.Pointer[string]
+	// outbox holds the messages that wait to be sent to devices.
+	outbox *outbox
+	// nudges are the nudges whose responses may still come.
+	nudges nudges
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
 	conn   *autopaho.ConnectionManager
-	done   chan struct{}
+	// done is closed when run has ended, and sent when sendWaiting has.
+	done chan struct{}
+	sent chan struct{}
 }
 
 func newBrokerClient(cfg *brokerConfig, fl *fleets.Store) *brokerClient {
-	c := &brokerClient{cfg: cfg, fleets: fl, changed: make(chan struct{}, 1), up: make(chan struct{}, 1)}
+	c := &brokerClient{cfg: cfg, fleets: fl, changed: make(chan struct{}, 1), up: make(chan struct{}, 1), outbox: newOutbox()}
 	c.routes = c.uplinkRoutes()
 	return c
 }
@@ -315,8 +328,9 @@ func (c *brokerClient) start() error {
 		cancel()
 		return fmt.Errorf("connecting to the broker: %w", err)
 	}
-	c.cancel, c.conn, c.done = cancel, conn, make(chan struct{})
+	c.cancel, c.conn, c.done, c.sent = cancel, conn, make(chan struct{}), make(chan struct{})
 	go c.run(ctx, conn, c.done)
+	go c.sendWaiting(ctx, conn, c.sent)
 	return nil
 }
 
@@ -324,8 +338,8 @@ func (c *brokerClient) start() error {
 // nothing when the client was not started or is stopped already.
 func (c *brokerClient) stop() {
 	c.mu.Lock()
-	cancel, conn, done := c.cancel, c.conn, c.done
-	c.cancel, c.conn, c.done = nil, nil, nil
+	cancel, conn, done, sent := c.cancel, c.conn, c.done, c.sent
+	c.cancel, c.conn, c.done, c.sent = nil, nil, nil, nil
 	c.mu.Unlock()
 	if cancel == nil {
 		return
@@ -335,6 +349,7 @@ func (c *brokerClient) stop() {
 	// The store is closed after this returns, so the publishing has to
 	// have ended; the connection is given a moment to say goodbye.
 	<-done
+	<-sent
 	select {
 	case <-conn.Done():
 	case <-time.After(brokerStopTimeout):

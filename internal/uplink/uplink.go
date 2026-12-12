@@ -86,6 +86,25 @@ const (
 	ResourceInventory uint16 = 0x8001
 )
 
+// The methods the two ends ask each other.
+const (
+	// MethodDesiredState is the method of the fleet service a device asks
+	// for its desired state.
+	MethodDesiredState uint16 = 1
+	// MethodReconcile is the method of a device the fleet service nudges:
+	// the device answers at once and asks for its desired state.
+	MethodReconcile uint16 = 1
+)
+
+// The status codes of uProtocol the fleet service answers a request with
+// that failed.
+const (
+	// StatusNotFound: what the request is about does not exist.
+	StatusNotFound = 5
+	// StatusInternal: the request could not be worked on.
+	StatusInternal = 13
+)
+
 // maxFormat is the highest payload format uProtocol defines.
 const maxFormat = 6
 

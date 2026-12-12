@@ -3,7 +3,7 @@
   "spec_id": "10",
   "spec_name": "device_reconcile",
   "schema_version": 3,
-  "updated_at": "2026-12-12T02:31:59Z",
+  "updated_at": "2026-12-12T02:52:41Z",
   "tasks": [
     {
       "id": 1,
@@ -348,7 +348,149 @@
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestAnswersADevicesRequestWithItsDesiredStateTheOSImageAndEachAppsRevision",
+              "failed": {
+                "at": "2026-12-12T02:42:19Z",
+                "tree": "e46131a48b8b6d332fbefaaa577f424dc089b8bf"
+              },
+              "passed": {
+                "at": "2026-12-12T02:52:03Z",
+                "tree": "51c5a4aafe635b31bbbc99287faeea14a155a8d7"
+              }
+            },
+            {
+              "test": "./internal/fleets:TestAnAppsRevisionIsTheSHA256OfItsImageAndConfigFilesInPathOrderAsCompactJSON",
+              "failed": {
+                "at": "2026-12-12T02:42:19Z",
+                "tree": "e46131a48b8b6d332fbefaaa577f424dc089b8bf"
+              },
+              "passed": {
+                "at": "2026-12-12T02:52:03Z",
+                "tree": "51c5a4aafe635b31bbbc99287faeea14a155a8d7"
+              }
+            },
+            {
+              "test": "./internal/fleets:TestADeviceIsGivenItsDesiredStateWithTheOSImageAsOneReferenceAndEachAppsRevision",
+              "failed": {
+                "at": "2026-12-12T02:42:19Z",
+                "tree": "e46131a48b8b6d332fbefaaa577f424dc089b8bf"
+              },
+              "passed": {
+                "at": "2026-12-12T02:52:03Z",
+                "tree": "51c5a4aafe635b31bbbc99287faeea14a155a8d7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestNudgesADeviceOnceWhenItsDesiredStateChangesAndNoOtherDevice",
+              "failed": {
+                "at": "2026-12-12T02:42:19Z",
+                "tree": "e46131a48b8b6d332fbefaaa577f424dc089b8bf"
+              },
+              "passed": {
+                "at": "2026-12-12T02:52:03Z",
+                "tree": "51c5a4aafe635b31bbbc99287faeea14a155a8d7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.3",
+          "tests": [
+            {
+              "test": "./test/device:TestADeviceTakesItsDesiredStateInOnConnectingAndWithin10sOfEachChange",
+              "failed": {
+                "at": "2026-12-12T02:42:19Z",
+                "tree": "e46131a48b8b6d332fbefaaa577f424dc089b8bf"
+              },
+              "passed": {
+                "at": "2026-12-12T02:52:03Z",
+                "tree": "51c5a4aafe635b31bbbc99287faeea14a155a8d7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.4",
+          "tests": [
+            {
+              "test": "./test/device:TestADeviceFindsAChangeAtItsReconcileIntervalWhenNoNudgeArrives",
+              "failed": {
+                "at": "2026-12-12T02:42:19Z",
+                "tree": "e46131a48b8b6d332fbefaaa577f424dc089b8bf"
+              },
+              "passed": {
+                "at": "2026-12-12T02:52:03Z",
+                "tree": "51c5a4aafe635b31bbbc99287faeea14a155a8d7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.5",
+          "tests": [
+            {
+              "test": "./test/device:TestADeviceKeepsItsDesiredStateAndSaysSoWhenTheAnswerIsNoneItCanTakeIn",
+              "failed": {
+                "at": "2026-12-12T02:42:19Z",
+                "tree": "e46131a48b8b6d332fbefaaa577f424dc089b8bf"
+              },
+              "passed": {
+                "at": "2026-12-12T02:52:03Z",
+                "tree": "51c5a4aafe635b31bbbc99287faeea14a155a8d7"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:bin:desired::tests::takes_a_desired_state_of_the_whole_shape_and_nothing_else",
+              "failed": {
+                "at": "2026-12-12T02:42:19Z",
+                "tree": "e46131a48b8b6d332fbefaaa577f424dc089b8bf"
+              },
+              "passed": {
+                "at": "2026-12-12T02:52:03Z",
+                "tree": "51c5a4aafe635b31bbbc99287faeea14a155a8d7"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:bin:inventory::tests::an_inventory_says_that_the_last_desired_state_could_not_be_taken_in_until_one_is",
+              "failed": {
+                "at": "2026-12-12T02:42:19Z",
+                "tree": "e46131a48b8b6d332fbefaaa577f424dc089b8bf"
+              },
+              "passed": {
+                "at": "2026-12-12T02:52:03Z",
+                "tree": "51c5a4aafe635b31bbbc99287faeea14a155a8d7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.6",
+          "tests": [
+            {
+              "test": "./test/device:TestAChangeMadeWhileTheBrokerIsAwayIsStoredAndTakenInOnceTheDeviceConnectsAgain",
+              "failed": {
+                "at": "2026-12-12T02:42:19Z",
+                "tree": "e46131a48b8b6d332fbefaaa577f424dc089b8bf"
+              },
+              "passed": {
+                "at": "2026-12-12T02:52:03Z",
+                "tree": "51c5a4aafe635b31bbbc99287faeea14a155a8d7"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,

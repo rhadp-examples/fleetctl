@@ -2,6 +2,8 @@ package fleets_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"net/http"
@@ -547,4 +549,121 @@ func shuffle[T any](rng *rand.Rand, xs []T) []T {
 	out := append([]T(nil), xs...)
 	rng.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
 	return out
+}
+
+func TestAnAppsRevisionIsTheSHA256OfItsImageAndConfigFilesInPathOrderAsCompactJSON(t *testing.T) {
+	image := "quay.io/ns/a@" + digest
+	tests := []struct {
+		name string
+		app  catalog.App
+		// revised and configured are the bytes each digest is of.
+		revised, configured          string
+		wantRevision, wantConfigured string
+	}{
+		{
+			name: "an image and one file",
+			app:  catalog.App{Name: "a", Image: &image, ConfigFiles: []catalog.ConfigFile{{Path: "/etc/a.conf", Content: "level=1\n"}}},
+			revised: `{"image":"quay.io/ns/a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",` +
+				`"config_files":[{"path":"/etc/a.conf","content":"level=1\n"}]}`,
+			configured:     `[{"path":"/etc/a.conf","content":"level=1\n"}]`,
+			wantRevision:   "sha256:e8d62149b2e014ce82c2564beffb346b90d0783a653a68960ffc2a267781ba63",
+			wantConfigured: "sha256:cd2e601fc8346804581072cd0cc5591775dac4e66805a2d07cf008f9ea6c3e03",
+		},
+		{
+			name:           "no image and no file, as a platform-bound app has",
+			app:            catalog.App{Name: "p"},
+			revised:        `{"image":null,"config_files":[]}`,
+			configured:     `[]`,
+			wantRevision:   "sha256:4dbcae4c1cda698ff766c2d18ef789798ad97d53d7942c9736445d163da1db28",
+			wantConfigured: "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+		},
+		{
+			// The files are taken in the order of their paths, and the
+			// characters of HTML are written as they are.
+			name: "files out of order with characters JSON escapes",
+			app: catalog.App{Name: "c", ConfigFiles: []catalog.ConfigFile{
+				{Path: "b", Content: "é\ttab"}, {Path: "a/1", Content: `<a & "b">`},
+			}},
+			configured:     `[{"path":"a/1","content":"<a & \"b\">"},{"path":"b","content":"é\ttab"}]`,
+			wantConfigured: "sha256:9e63f33ea06cdcdb500f0ca7a82bfd8c09c826f8c7f075267d459aa5a630baf2",
+		},
+	}
+	sum := func(text string) string { return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(text))) }
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sum(tt.configured); got != tt.wantConfigured {
+				t.Fatalf("the test's own digest of %s is %s, want %s", tt.configured, got, tt.wantConfigured)
+			}
+			revision, configured := fleets.AppRevision(tt.app)
+			if configured != tt.wantConfigured {
+				t.Errorf("the config digest is %q, want %s, the SHA-256 of %s", configured, tt.wantConfigured, tt.configured)
+			}
+			if tt.revised != "" && (sum(tt.revised) != tt.wantRevision || revision != tt.wantRevision) {
+				t.Errorf("the revision is %q, want %s, the SHA-256 of %s", revision, tt.wantRevision, tt.revised)
+			}
+		})
+	}
+
+	// Only the image and the config files make a revision: the same two under
+	// another name, class, activation and OS version are the same revision,
+	// and the order the files are stored in does not matter.
+	first := configApp("a", "/etc/a.conf", "level=1\n")
+	other := first
+	minimum := "2.0"
+	other.Name, other.Class, other.Activation, other.MinOSVersion = "b", catalog.ClassPlatformBound, catalog.ActivationNone, &minimum
+	firstRevision, firstConfigured := fleets.AppRevision(first)
+	if revision, configured := fleets.AppRevision(other); revision != firstRevision || configured != firstConfigured {
+		t.Errorf("an app that differs in neither image nor config files has the revision %q and the config digest %q, want %q and %q",
+			revision, configured, firstRevision, firstConfigured)
+	}
+	newImage := "quay.io/ns/a@sha256:" + strings.Repeat("b", 64)
+	other = first
+	other.Image = &newImage
+	if revision, configured := fleets.AppRevision(other); revision == firstRevision || configured != firstConfigured {
+		t.Errorf("another image gives the revision %q and the config digest %q, want a new revision and the same config digest %q",
+			revision, configured, firstConfigured)
+	}
+	other = configApp("a", "/etc/a.conf", "level=2\n")
+	if revision, configured := fleets.AppRevision(other); revision == firstRevision || configured == firstConfigured {
+		t.Errorf("another config file gives the revision %q and the config digest %q, want both new", revision, configured)
+	}
+	two := first
+	two.ConfigFiles = []catalog.ConfigFile{{Path: "z", Content: "1"}, {Path: "a", Content: "2"}}
+	swapped := first
+	swapped.ConfigFiles = []catalog.ConfigFile{{Path: "a", Content: "2"}, {Path: "z", Content: "1"}}
+	r1, c1 := fleets.AppRevision(two)
+	if r2, c2 := fleets.AppRevision(swapped); r1 != r2 || c1 != c2 {
+		t.Errorf("the same files stored in another order give %q and %q, then %q and %q; want the same", r1, c1, r2, c2)
+	}
+	if len(two.ConfigFiles) != 2 || two.ConfigFiles[0].Path != "z" {
+		t.Errorf("working out a revision changed the order of the app's files: %v", two.ConfigFiles)
+	}
+}
+
+func TestADeviceIsGivenItsDesiredStateWithTheOSImageAsOneReferenceAndEachAppsRevision(t *testing.T) {
+	release := "r1"
+	app := configApp("a", "/etc/a.conf", "level=1\n")
+	desired := fleets.Desired{Release: &release, UpdateMode: fleets.UpdateModeSafe, Apps: []catalog.App{app}, Change: 7}
+
+	got := fleets.Deliver(desired, "quay.io/ns/os", digest)
+	revision, configured := fleets.AppRevision(app)
+	if got.Change != 7 || got.Release == nil || *got.Release != "r1" || got.UpdateMode != fleets.UpdateModeSafe {
+		t.Errorf("delivered %+v, want the change 7, the release r1 and the update mode safe", got)
+	}
+	if got.OSImage == nil || *got.OSImage != "quay.io/ns/os@"+digest {
+		t.Errorf("the OS image is %v, want quay.io/ns/os@%s", got.OSImage, digest)
+	}
+	if len(got.Apps) != 1 || !reflect.DeepEqual(got.Apps[0].App, app) || got.Apps[0].Revision != revision || got.Apps[0].ConfigDigest != configured || revision == "" {
+		t.Errorf("the apps are %+v, want the app as stored with the revision %q and the config digest %q", got.Apps, revision, configured)
+	}
+
+	// Without a release there is no OS image to name, and no app.
+	none := fleets.Deliver(fleets.Desired{UpdateMode: fleets.UpdateModeAutomatic, Apps: []catalog.App{}, Change: 3}, "quay.io/ns/os", "")
+	raw, err := json.Marshal(none)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if want := `{"change":3,"release":null,"update_mode":"automatic","os_image":null,"apps":[]}`; string(raw) != want {
+		t.Errorf("a desired state without a release is delivered as %s, want %s", raw, want)
+	}
 }

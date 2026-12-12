@@ -45,6 +45,10 @@ type cloud struct {
 	// Asked is every request that arrived at the fleet service through the
 	// TLS proxy, with its answer.
 	Asked *asked
+	// Log is what this cloud's fleet service logged about its broker and the
+	// devices' messages, such as message-dropped: its own lines alone, though
+	// the tests share one process and its log goes nowhere.
+	Log *fleetdtest.Log
 
 	addr string
 }
@@ -66,13 +70,22 @@ func startCloud(t *testing.T) *cloud {
 // shared with another test.
 func newCloud(t *testing.T) *cloud {
 	t.Helper()
+	return newCloudWith(t, fleetdtest.Config{})
+}
+
+// newCloudWith is newCloud with a fleet service started as cfg says, beside
+// the broker and the wait newCloud gives every fleet service.
+func newCloudWith(t *testing.T, cfg fleetdtest.Config) *cloud {
+	t.Helper()
 	build(t)
 	t.Parallel()
 	broker := fleetdtest.StartBroker(t)
+	followed := broker.FollowLog(t)
 	// A fleet service that lost its broker tries again within a second, so
 	// that a test of a broker that comes back does not wait a minute for the
 	// list of devices.
-	service := fleetdtest.StartWith(t, fleetdtest.Config{Broker: broker, BrokerRetryCap: time.Second})
+	cfg.Broker, cfg.BrokerRetryCap = broker, time.Second
+	service := fleetdtest.StartWith(t, cfg)
 	status, raw := service.Do(t, http.MethodPost, "/api/v1/device-types", service.AdminToken, map[string]any{
 		"name": deviceType, "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
 	})
@@ -90,7 +103,7 @@ func newCloud(t *testing.T) *cloud {
 	c := &cloud{
 		Service: service, Broker: broker,
 		Endpoint: "https://" + addr, CAFile: broker.CAFile,
-		Asked: &asked{}, addr: addr,
+		Asked: &asked{}, Log: followed, addr: addr,
 	}
 	return c
 }
@@ -205,11 +218,17 @@ func (c *cloud) Enrollment(t *testing.T, did string) (enrollmentRequest, bool) {
 	return enrollmentRequest{}, false
 }
 
-// shownDevice is a device as the fleet service shows it: its state, and its
-// last inventory with the time it arrived, both nil before the first one.
+// shownDevice is a device as the fleet service shows it: its state, its
+// desired state, and its last inventory with the time it arrived, both nil
+// before the first one.
 type shownDevice struct {
-	DID      string         `json:"did"`
-	State    string         `json:"state"`
+	DID     string `json:"did"`
+	State   string `json:"state"`
+	Desired struct {
+		Change     int64   `json:"change"`
+		Release    *string `json:"release"`
+		UpdateMode string  `json:"update_mode"`
+	} `json:"desired"`
 	Actual   map[string]any `json:"actual"`
 	LastSeen *time.Time     `json:"last_seen"`
 }

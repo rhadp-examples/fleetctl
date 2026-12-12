@@ -17,7 +17,9 @@ import (
 // fleet, the conditions and the desired state of every device it can affect,
 // with WorkOut, and stores them under its number. A change of a fleet or of a
 // device does so inside its own transaction, so its answer is already worked
-// in; a change of a device type's default release does so inside the
+// in, and once that transaction is committed the devices whose desired state
+// got another change number are told to whoever registered with
+// OnDesiredChange; a change of a device type's default release does so inside the
 // catalog's transaction of the change (defaultReleaseChanged); and NewStore
 // works in whatever a stop left out (catchUp). A test can hold the
 // working-out back (HoldWorkingOut).
@@ -76,9 +78,23 @@ func (s *Store) workOutAll(ctx context.Context, tx *sql.Tx, change int64, device
 		return err
 	}
 	for _, d := range devices {
-		if err := writeWorkedOut(ctx, tx, WorkOut(d, in, change)); err != nil {
+		if err := s.storeWorkedOut(ctx, tx, d, WorkOut(d, in, change)); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// storeWorkedOut stores worked, the device before as it was worked out, and
+// keeps for the time after tx whether its desired state got another change
+// number: a device that keeps its desired state through a change keeps the
+// number as well.
+func (s *Store) storeWorkedOut(ctx context.Context, tx *sql.Tx, before, worked Device) error {
+	if err := writeWorkedOut(ctx, tx, worked); err != nil {
+		return err
+	}
+	if worked.Desired.Change != before.Desired.Change {
+		s.noteWorked(tx, worked.DID)
 	}
 	return nil
 }
@@ -123,7 +139,7 @@ func (s *Store) defaultReleaseChanged(ctx context.Context, tx *sql.Tx, deviceTyp
 // other than stored is behind, and every one behind is worked out under one
 // new change number. When none is behind it takes no number.
 func (s *Store) catchUp(ctx context.Context) error {
-	return s.db.WithTx(ctx, func(tx *sql.Tx) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
 		devices, err := readDevices(ctx, tx, s.now(), ``)
 		if err != nil {
 			return err
@@ -153,7 +169,7 @@ func (s *Store) catchUp(ctx context.Context) error {
 			return err
 		}
 		for _, d := range behind {
-			if err := writeWorkedOut(ctx, tx, WorkOut(d, in, change)); err != nil {
+			if err := s.storeWorkedOut(ctx, tx, d, WorkOut(d, in, change)); err != nil {
 				return err
 			}
 		}

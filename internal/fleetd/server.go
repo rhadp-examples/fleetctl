@@ -75,6 +75,10 @@ type Options struct {
 	// BrokerRetryCap is the longest wait between two attempts to connect to
 	// the broker; DefaultBrokerRetryCap, 60 s, when 0.
 	BrokerRetryCap time.Duration
+	// NoNudges keeps the fleet service from telling a device that its desired
+	// state changed. Only tests set it, to see a device find a change by
+	// itself.
+	NoNudges bool
 	// Extensions are parts of the fleet service beyond its own, each with
 	// its permissions, its routes and the MCP tools of its actions.
 	Extensions []Extension
@@ -141,7 +145,9 @@ type Server struct {
 // enrollment endpoints under /enroll; the routes of opts.Extensions; and the
 // MCP server at /mcp, with a tool for each action. With a broker, the
 // started fleet service keeps it told of the devices it holds and keeps the
-// inventory each device sends as the device's last report; GET
+// inventory each device sends as the device's last report, answers a device
+// that asks for its desired state, and nudges a device whose desired state
+// changed; GET
 // /api/v1/status says whether the broker is connected and counts the devices
 // of each state. Nothing it answers waits for the broker or needs it. A tool registered twice,
 // or without a fleetctl command of its name, is an error naming it, and the
@@ -223,6 +229,9 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 		// The store tells of a device added or deleted once the change is
 		// committed, so the list published then holds it.
 		fl.OnDevicesChanged(broker.devicesChanged)
+		// Likewise of the devices whose desired state changed, each of which
+		// is nudged.
+		fl.OnDesiredChange(broker.desiredChanged)
 	}
 
 	enroll, err := enrollment.NewStore(db, fl, now, signer, signTimeout)

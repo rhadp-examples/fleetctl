@@ -1,9 +1,15 @@
 package fleets
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"text/template"
 
@@ -218,4 +224,126 @@ func conditionsOfType(conditions []Condition, typ string) []Condition {
 		}
 	}
 	return found
+}
+
+// DeliveredApp is an app of the desired state as a device is given it: the
+// app as stored, with its revision and the digest of its config files
+// (AppRevision).
+type DeliveredApp struct {
+	catalog.App
+	Revision     string `json:"revision"`
+	ConfigDigest string `json:"config_digest"`
+}
+
+// Delivered is the desired state as a device is given it: the stored one,
+// with the OS image of its release as one reference, nil without a release,
+// and each app with its revision and its config digest. Nothing of it is
+// stored: it is worked out when a device asks.
+type Delivered struct {
+	Change     int64          `json:"change"`
+	Release    *string        `json:"release"`
+	UpdateMode string         `json:"update_mode"`
+	OSImage    *string        `json:"os_image"`
+	Apps       []DeliveredApp `json:"apps"`
+}
+
+// revised is what an app's revision is the digest of: its image, nil for an
+// app without one, and its config files in the order of their paths.
+type revised struct {
+	Image       *string              `json:"image"`
+	ConfigFiles []catalog.ConfigFile `json:"config_files"`
+}
+
+// AppRevision returns the revision of the app a and the digest of its config
+// files, each "sha256:" and the SHA-256, in lowercase hex, of these bytes:
+//
+//	config digest  [{"path":"<path>","content":"<content>"},...]
+//	revision       {"image":"<image>","config_files":<the same array>}
+//
+// with the files in the byte order of their paths, [] for none, and null for
+// an app without an image. The bytes are JSON without white space, as
+// encoding/json writes it when it does not escape for HTML: in a string, the
+// quote and the backslash have a backslash before them, a line feed, a
+// carriage return and a tab are \n, \r and \t, the other characters below
+// U+0020 are \u00XX in lowercase hex, U+2028 and U+2029 are \u2028 and
+// \u2029, and everything else, <, > and & included, is its UTF-8.
+//
+// A change of the image or of a config file is a new revision, and nothing
+// else of an app is: what names a revision elsewhere rests on these bytes.
+func AppRevision(a catalog.App) (revision, configDigest string) {
+	files := slices.Clone(a.ConfigFiles)
+	if files == nil {
+		files = []catalog.ConfigFile{}
+	}
+	slices.SortStableFunc(files, func(x, y catalog.ConfigFile) int { return strings.Compare(x.Path, y.Path) })
+	return digestOf(revised{Image: a.Image, ConfigFiles: files}), digestOf(files)
+}
+
+// digestOf is "sha256:" and the SHA-256 of v as compact JSON that is not
+// escaped for HTML.
+func digestOf(v any) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	// Strings, nil pointers and slices of them always encode.
+	if err := enc.Encode(v); err != nil {
+		panic(fmt.Sprintf("encoding what a revision is of: %v", err))
+	}
+	// The encoder ends what it writes with a line feed, which is no part of
+	// the JSON.
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))))
+}
+
+// Deliver returns the desired state d as a device is given it. repository is
+// the OS image repository of the device's type and osImageDigest the digest
+// of the OS image of d's release; without a release there is no OS image.
+func Deliver(d Desired, repository, osImageDigest string) Delivered {
+	out := Delivered{
+		Change:     d.Change,
+		Release:    d.Release,
+		UpdateMode: d.UpdateMode,
+		Apps:       make([]DeliveredApp, 0, len(d.Apps)),
+	}
+	if d.Release != nil {
+		image := repository + "@" + osImageDigest
+		out.OSImage = &image
+	}
+	for _, a := range d.Apps {
+		revision, configDigest := AppRevision(a)
+		out.Apps = append(out.Apps, DeliveredApp{App: a, Revision: revision, ConfigDigest: configDigest})
+	}
+	return out
+}
+
+// Delivered returns the desired state of the device did as the device is
+// given it, read in one transaction with the device type and the release it
+// names. A device that does not exist is ErrUnknownDevice. It stores
+// nothing.
+func (s *Store) Delivered(ctx context.Context, did string) (Delivered, error) {
+	var out Delivered
+	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		d, err := scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, did), s.now())
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrUnknownDevice
+		}
+		if err != nil {
+			return fmt.Errorf("reading device %s: %w", did, err)
+		}
+		var repository, digest string
+		if d.Desired.Release != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT os_image_repository FROM device_types WHERE name = ?`, d.DeviceType).Scan(&repository); err != nil {
+				return fmt.Errorf("reading the device type of device %s: %w", did, err)
+			}
+			// What refers to a release keeps it from being deleted.
+			if err := tx.QueryRowContext(ctx, `SELECT os_image_digest FROM releases WHERE name = ?`, *d.Desired.Release).Scan(&digest); err != nil {
+				return fmt.Errorf("reading the release of device %s: %w", did, err)
+			}
+		}
+		out = Deliver(d.Desired, repository, digest)
+		return nil
+	})
+	if err != nil {
+		return Delivered{}, err
+	}
+	return out, nil
 }
