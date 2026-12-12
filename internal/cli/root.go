@@ -26,6 +26,7 @@ func NewRoot() *cobra.Command {
 		apikit.TokensCmd(),
 		apikit.AdminCmd(),
 		newCACmd(),
+		newStatusCmd(),
 		newAuditCmd(),
 		newDeviceTypeCmd(),
 		newReleaseCmd(),

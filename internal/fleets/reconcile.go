@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/txsvc/fleetctl/internal/catalog"
 )
@@ -46,7 +47,7 @@ func (s *Store) HoldWorkingOut() (release func(context.Context) error) {
 // workOutDevice works out the device did, inside tx, by the change numbered
 // change, and stores the result.
 func (s *Store) workOutDevice(ctx context.Context, tx *sql.Tx, change int64, did string) error {
-	devices, err := readDevices(ctx, tx, `WHERE did = ?`, did)
+	devices, err := readDevices(ctx, tx, s.now(), `WHERE did = ?`, did)
 	if err != nil {
 		return err
 	}
@@ -56,7 +57,7 @@ func (s *Store) workOutDevice(ctx context.Context, tx *sql.Tx, change int64, did
 // workOutDevices works out every device affected reports true for, inside tx,
 // by the change numbered change, and stores the results.
 func (s *Store) workOutDevices(ctx context.Context, tx *sql.Tx, change int64, affected func(Device) bool) error {
-	all, err := readDevices(ctx, tx, ``)
+	all, err := readDevices(ctx, tx, s.now(), ``)
 	if err != nil {
 		return err
 	}
@@ -123,7 +124,7 @@ func (s *Store) defaultReleaseChanged(ctx context.Context, tx *sql.Tx, deviceTyp
 // new change number. When none is behind it takes no number.
 func (s *Store) catchUp(ctx context.Context) error {
 	return s.db.WithTx(ctx, func(tx *sql.Tx) error {
-		devices, err := readDevices(ctx, tx, ``)
+		devices, err := readDevices(ctx, tx, s.now(), ``)
 		if err != nil {
 			return err
 		}
@@ -200,8 +201,9 @@ func writeWorkedOut(ctx context.Context, tx *sql.Tx, d Device) error {
 }
 
 // readDevices reads the devices the clause where (empty for all) with args
-// chooses, through tx, in the order of their DIDs.
-func readDevices(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]Device, error) {
+// chooses, through tx, in the order of their DIDs, each in the state it is
+// in at now.
+func readDevices(ctx context.Context, tx *sql.Tx, now time.Time, where string, args ...any) ([]Device, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT `+deviceColumns+` FROM devices `+where+` ORDER BY did`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("reading devices: %w", err)
@@ -209,7 +211,7 @@ func readDevices(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]
 	defer rows.Close()
 	var devices []Device
 	for rows.Next() {
-		d, err := scanDevice(rows)
+		d, err := scanDevice(rows, now)
 		if err != nil {
 			return nil, fmt.Errorf("reading devices: %w", err)
 		}

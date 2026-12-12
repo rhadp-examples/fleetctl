@@ -3,8 +3,9 @@
 // tests import it.
 //
 // NewBroker and StartBroker give a test the MQTT broker beside the fleet
-// service, both under one CA, CaptureLog what the fleet service logs, and
-// ConnectMQTT a client of a broker.
+// service, both under one CA, CaptureLog what the fleet service logs,
+// ConnectMQTT a client of a broker, and Broker.Connect one that publishes as
+// a device does, such as an InventoryPublication.
 //
 // A test that starts the fleet service with a broker may run in parallel
 // with others that do: the fleet service is given the CA and the broker's
@@ -40,6 +41,7 @@ import (
 
 	"github.com/eclipse/paho.golang/packets"
 	"github.com/eclipse/paho.golang/paho"
+	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 
 	"github.com/txsvc/fleetctl/internal/broker"
@@ -568,6 +570,80 @@ func ConnackReason(addr string, tlsConfig *tls.Config, timeout time.Duration, cl
 		_ = client.Disconnect(&paho.Disconnect{})
 	}
 	return ack.ReasonCode, nil
+}
+
+// connectPatience is how long Connect waits for the broker to admit a client:
+// a device is admitted once the fleet service has published a list with it.
+const connectPatience = 10 * time.Second
+
+// Client is a test's own client of the broker, connected with a certificate
+// for CommonName.
+type Client struct {
+	CommonName string
+	client     *paho.Client
+}
+
+// Connect connects a client that shows a certificate for commonName, a
+// device's DID or the fleet service's name, to the running broker, and waits
+// until the broker admits it: a device that was just approved is refused
+// until the fleet service has told the broker of it. The client is
+// disconnected when the test ends.
+func (b *Broker) Connect(t testing.TB, commonName string) *Client {
+	t.Helper()
+	tlsConfig := b.ClientTLS(b.ClientCert(t, commonName))
+	suffix := make([]byte, 8)
+	if _, err := rand.Read(suffix); err != nil {
+		t.Fatalf("make a client id: %v", err)
+	}
+	deadline := time.Now().Add(connectPatience)
+	for {
+		client, _, err := ConnectMQTT(b.Addr, tlsConfig, connectPatience,
+			&paho.Connect{ClientID: fmt.Sprintf("test-%x", suffix), KeepAlive: 30, CleanStart: true}, paho.ClientConfig{})
+		if err == nil {
+			t.Cleanup(func() { _ = client.Disconnect(&paho.Disconnect{}) })
+			return &Client{CommonName: commonName, client: client}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the broker did not admit %s within %s: %v", commonName, connectPatience, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// Publish publishes p and fails the test unless the broker takes it.
+func (c *Client) Publish(t testing.TB, p *paho.Publish) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), connectPatience)
+	defer cancel()
+	if _, err := c.client.Publish(ctx, p); err != nil {
+		t.Fatalf("%s publishes on %s: %v", c.CommonName, p.Topic, err)
+	}
+}
+
+// InventoryPublication is the publication the QM agent of the device did
+// sends payload as its inventory with: what up-transport-mqtt5 writes for a
+// notification from //<did>/2/1/8001 to //fleet/1/1/0 with a JSON payload,
+// under a new message id. It is written out here, not made by the fleet
+// service's own mapping, so that a test of the fleet service holds it to the
+// device's side.
+func InventoryPublication(did string, payload []byte) *paho.Publish {
+	id, err := uuid.NewV7()
+	if err != nil {
+		panic(fmt.Sprintf("make a message id: %v", err))
+	}
+	return &paho.Publish{
+		QoS: 1, Topic: did + "/fleet", Payload: payload,
+		Properties: &paho.PublishProperties{
+			ContentType: "3",
+			User: paho.UserProperties{
+				{Key: "uP", Value: "1"},
+				{Key: "1", Value: id.String()},
+				{Key: "2", Value: "up-not.v1"},
+				{Key: "3", Value: "//" + did + "/2/1/8001"},
+				{Key: "4", Value: "//fleet/1/1/0"},
+			},
+		},
+	}
 }
 
 // Log collects a log of one JSON object per line: the broker's, or the fleet

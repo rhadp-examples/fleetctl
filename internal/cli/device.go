@@ -16,7 +16,7 @@ func newDeviceCmd() *cobra.Command {
 		Use:   "device",
 		Short: "List and show devices, label them and override their release or update mode",
 	}
-	show := newCatalogShowCmd("/devices", "Show a device with its desired state")
+	show := newCatalogShowCmd("/devices", "Show a device with its desired state and, as actual, its last report")
 	show.Use = "show <did>"
 	show.Annotations["path"] = "/devices/:did"
 	del := newCatalogDeleteCmd("/devices", "device", "Delete a device")
@@ -40,7 +40,7 @@ func newDeviceListCmd() *cobra.Command {
 		catalogFilter{name: "fleet", usage: "Only the members of this fleet"},
 		catalogFilter{name: "type", usage: "Only devices of this device type"},
 		catalogFilter{name: "label", usage: "Only devices with this label k=v (repeatable)", repeatable: true},
-		catalogFilter{name: "state", usage: "Only devices in this state"},
+		catalogFilter{name: "state", usage: "Only devices in this state: Enrolled, Online or Offline"},
 	)
 }
 

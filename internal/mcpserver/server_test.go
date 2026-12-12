@@ -61,6 +61,7 @@ var everyTool = []string{
 	"release_delete",
 	"release_list",
 	"release_show",
+	"status",
 }
 
 // bearer is an http.RoundTripper that sends every request with an

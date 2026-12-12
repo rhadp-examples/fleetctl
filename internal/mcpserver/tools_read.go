@@ -20,7 +20,7 @@ func nameArg(noun string) Arg {
 // didArg is the required DID of the device an action is on.
 var didArg = Arg{Name: "did", Kind: KindString, Required: true, Description: "The device's DID, 32 hexadecimal characters."}
 
-// readActions are the actions that only read: the CA, the audit log, and
+// readActions are the actions that only read: the CA, the status, the audit log, and
 // the list and show of device types, releases, fleets, devices, enrollment
 // tokens and enrollment requests.
 func readActions() []Action {
@@ -28,7 +28,8 @@ func readActions() []Action {
 		fleetReadActions(), deviceReadActions(), enrollmentReadActions())
 }
 
-// serviceReadActions read the fleet service's own: its CA and its audit log.
+// serviceReadActions read the fleet service's own: its CA, its status and
+// its audit log.
 func serviceReadActions() []Action {
 	return []Action{
 		{
@@ -36,6 +37,12 @@ func serviceReadActions() []Action {
 			Description: "Show the CA certificates the fleet service runs under, in PEM form, with when each expires. Any credential may call it.",
 			Method:      http.MethodGet,
 			Path:        "/ca",
+		},
+		{
+			Name:        "status",
+			Description: "Show whether the fleet service is connected to the broker (broker: connected or unreachable) and how many devices are in each state (devices: online, offline, enrolled). Needs devices:read.",
+			Method:      http.MethodGet,
+			Path:        "/status",
 		},
 		{
 			Name:        "audit_list",
@@ -127,13 +134,13 @@ func deviceReadActions() []Action {
 				{Name: "fleet", Kind: KindString, Description: "Only the members of this fleet."},
 				{Name: "type", Kind: KindString, Description: "Only devices of this device type."},
 				{Name: "label", Kind: KindStringList, Description: "Only devices with every one of these labels, each k=v."},
-				{Name: "state", Kind: KindString, Description: "Only devices in this state."},
+				{Name: "state", Kind: KindString, Description: "Only devices in this state: Enrolled (never reported), Online (reported less than 180 s ago) or Offline."},
 				limitArg, cursorArg,
 			},
 		},
 		{
 			Name:        "device_show",
-			Description: "Show a device with its labels, override and desired state. Needs devices:read.",
+			Description: "Show a device with its state, labels, override and desired state, and beside it actual, the last inventory the device reported (null before the first), with last_seen, the time that report arrived. Needs devices:read.",
 			Method:      http.MethodGet,
 			Path:        "/devices/:did",
 			Args:        []Arg{didArg},

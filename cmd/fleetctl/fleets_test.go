@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
+	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
@@ -548,4 +550,99 @@ func sameDevices(got, want []waitDevice) bool {
 		}
 	}
 	return true
+}
+
+// startWithReportingDevice starts a broker and the real fleet service beside
+// it, enrolls the device did1 as a device of the device type demo-a, and
+// returns a runner of fleetctl with the admin token, the service, and a
+// client of the broker that holds the device's certificate.
+func startWithReportingDevice(t *testing.T) (run func(want int, args ...string) string, svc *fleetdtest.Service, device *fleetdtest.Client) {
+	t.Helper()
+	logrus.SetOutput(io.Discard)
+	b := fleetdtest.StartBroker(t)
+	svc = fleetdtest.StartWith(t, fleetdtest.Config{Broker: b})
+	run = operator(t, svc.URL, svc.AdminToken)
+	run(0, "device-type", "create", writeFile(t, "demo-a.json",
+		`{"name":"demo-a","os_image_repository":"quay.io/ns/os","architecture":"aarch64"}`))
+	svc.RequestEnrollment(t, did1, "demo-a")
+	run(0, "enrollment", "approve", did1)
+	return run, svc, b.Connect(t, did1)
+}
+
+func TestDeviceShowPrintsTheDevicesLastReportAndWhenItArrivedOrNullForBoth(t *testing.T) {
+	run, svc, device := startWithReportingDevice(t)
+	show := func() map[string]json.RawMessage {
+		t.Helper()
+		stdout := run(0, "device", "show", did1)
+		var shown map[string]json.RawMessage
+		testutil.DecodeOneJSON(t, stdout, &shown)
+		for _, key := range []string{"actual", "last_seen", "desired"} {
+			if _, ok := shown[key]; !ok {
+				t.Fatalf("device show printed no %q: %s", key, stdout)
+			}
+		}
+		return shown
+	}
+
+	if shown := show(); string(shown["actual"]) != "null" || string(shown["last_seen"]) != "null" {
+		t.Errorf("device show of a device that never reported printed actual %s and last_seen %s, want null for both",
+			shown["actual"], shown["last_seen"])
+	}
+
+	report := `{"did":"` + did1 + `","qm":"Running","os":{"booted":{"digest":"sha256:abc"}}}`
+	device.Publish(t, fleetdtest.InventoryPublication(did1, []byte(report)))
+	deadline := time.Now().Add(10 * time.Second)
+	shown := show()
+	for !sameJSON(t, shown["actual"], []byte(report)) {
+		if time.Now().After(deadline) {
+			t.Fatalf("device show printed actual %s 10 s after the report, want %s", shown["actual"], report)
+		}
+		shown = show()
+	}
+	var seen time.Time
+	if err := json.Unmarshal(shown["last_seen"], &seen); err != nil || time.Since(seen).Abs() > 10*time.Second {
+		t.Errorf("device show printed last_seen %s (%v), want the time the report arrived, just now", shown["last_seen"], err)
+	}
+	var state string
+	if err := json.Unmarshal(shown["state"], &state); err != nil || state != "Online" {
+		t.Errorf("device show printed the state %s, want Online", shown["state"])
+	}
+	_, rest := svc.Do(t, http.MethodGet, "/api/v1/devices/"+did1, svc.AdminToken, nil)
+	var answered map[string]json.RawMessage
+	fleetdtest.Decode(t, rest, &answered)
+	if !sameJSON(t, shown["last_seen"], answered["last_seen"]) || !sameJSON(t, shown["actual"], answered["actual"]) {
+		t.Errorf("device show printed actual %s seen at %s, want what the REST API answers, %s at %s",
+			shown["actual"], shown["last_seen"], answered["actual"], answered["last_seen"])
+	}
+}
+
+func TestStatusPrintsWhetherTheBrokerIsConnectedAndTheDevicesOfEachState(t *testing.T) {
+	run, svc, device := startWithReportingDevice(t)
+	svc.RequestEnrollment(t, did2, "demo-a")
+	run(0, "enrollment", "approve", did2)
+	device.Publish(t, fleetdtest.InventoryPublication(did1, []byte(`{"did":"`+did1+`"}`)))
+
+	const want = `{"broker":"connected","devices":{"online":1,"offline":0,"enrolled":1}}`
+	deadline := time.Now().Add(10 * time.Second)
+	stdout := run(0, "status")
+	for !sameJSON(t, []byte(stdout), []byte(want)) {
+		if time.Now().After(deadline) {
+			t.Fatalf("status printed %s 10 s after the device's report, want %s", stdout, want)
+		}
+		stdout = run(0, "status")
+	}
+	status, answered := svc.Do(t, http.MethodGet, "/api/v1/status", svc.AdminToken, nil)
+	if status != http.StatusOK || !sameJSON(t, []byte(stdout), answered) {
+		t.Errorf("status printed %s, want what GET /api/v1/status answers, %d %s", stdout, status, answered)
+	}
+
+	// A credential without devices:read is refused, and fleetctl prints the
+	// refusal and exits 1.
+	token := svc.CreateToken(t, svc.CreateLocalUser(t, "agent"), "fleets:read")
+	refused, stderr, exit := runFleetctl(t, nil, "status", "--endpoint-url", svc.URL, "--api-key", token)
+	var env errorEnvelope
+	testutil.DecodeOneJSON(t, refused, &env)
+	if exit != 1 || env.Error == nil || env.Error.ErrorType != "forbidden" || strings.Contains(refused, "broker") {
+		t.Errorf("status without devices:read: exit %d, stdout %s, stderr %s; want exit 1 and the refusal forbidden alone", exit, refused, stderr)
+	}
 }

@@ -121,7 +121,9 @@ func (s *Store) DevicesChanged() {
 
 // NewStore returns the fleets and the devices in db, creating their tables
 // and the change counter's when they do not exist. cat is the catalog in the same database;
-// now is the clock creation times are taken from, nil for time.Now.
+// now is the clock creation times and the arrival of a device's report are
+// taken from and a device's state is worked out by, nil for time.Now. A
+// device table made before devices reported gets the columns of the report.
 //
 // It works in every change that was written and not worked in before the
 // last stop, registers with cat to work out the devices of a device type
@@ -165,6 +167,9 @@ func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time) (*Store, 
 	)`); err != nil {
 		return nil, fmt.Errorf("creating device table: %w", err)
 	}
+	if err := addReportColumns(db.SqlDB); err != nil {
+		return nil, err
+	}
 	s := &Store{db: db, cat: cat, now: now}
 	if err := s.catchUp(context.Background()); err != nil {
 		return nil, fmt.Errorf("working in the changes left before the last stop: %w", err)
@@ -174,6 +179,37 @@ func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time) (*Store, 
 		registerReferences(cat)
 	}
 	return s, nil
+}
+
+// addReportColumns adds the columns of a device's last report, the report
+// as it came and the time it arrived, to a device table that was made
+// without them. Each is NULL until the device reports.
+func addReportColumns(db *sql.DB) error {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info('devices')`)
+	if err != nil {
+		return fmt.Errorf("reading the columns of the device table: %w", err)
+	}
+	defer rows.Close()
+	has := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return fmt.Errorf("reading the columns of the device table: %w", err)
+		}
+		has[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("reading the columns of the device table: %w", err)
+	}
+	for _, column := range []struct{ name, kind string }{{"actual", "TEXT"}, {"last_seen_ns", "INTEGER"}} {
+		if has[column.name] {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE devices ADD COLUMN ` + column.name + ` ` + column.kind); err != nil {
+			return fmt.Errorf("adding the column %s to the device table: %w", column.name, err)
+		}
+	}
+	return nil
 }
 
 // CreateFleet adds f at the clock's time under a new change number, works
@@ -397,9 +433,36 @@ var ErrUnknownDevice = errors.New("unknown device")
 // an unknown update mode. The error's own message names what it cannot use.
 var ErrInvalidDevice = errors.New("invalid device")
 
-// StateEnrolled is the state of a device from its addition on, the one state
-// a device has until it reports.
-const StateEnrolled = "Enrolled"
+// The states of a device. A device is Enrolled from its addition until its
+// first report, then Online while its last report arrived less than
+// OnlineFor ago, and Offline otherwise. The state is worked out when a
+// device is read, from the time its last report arrived and the clock; the
+// state column of the device table holds Enrolled for every device.
+const (
+	StateEnrolled = "Enrolled"
+	StateOnline   = "Online"
+	StateOffline  = "Offline"
+)
+
+// OnlineFor is how long after its last report a device is Online.
+const OnlineFor = 180 * time.Second
+
+// stateAt is the state at now of a device whose last report arrived at
+// lastSeen, nil for a device that never reported.
+func stateAt(lastSeen *time.Time, now time.Time) string {
+	switch {
+	case lastSeen == nil:
+		return StateEnrolled
+	case lastSeen.After(onlineSince(now)):
+		return StateOnline
+	default:
+		return StateOffline
+	}
+}
+
+// onlineSince is the time after which a report must have arrived for its
+// device to be Online at now.
+func onlineSince(now time.Time) time.Time { return now.Add(-OnlineFor) }
 
 // didPattern is what a DID is: 32 lowercase hexadecimal characters.
 var didPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -407,8 +470,10 @@ var didPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 // Device is one device of the fleet: its DID, its device type and labels, its
 // state, the fleet it belongs to (nil for none), its override (nil for
 // none), the conditions that keep its desired state from being worked out,
-// and its desired state. Change is the number of the device's last change,
-// its addition or a later one.
+// its desired state, and beside it its actual state: the last report the
+// device sent, as it came (nil before the first), and the time that report
+// arrived (nil before the first). Change is the number of the device's last
+// change, its addition or a later one; a report is no change.
 type Device struct {
 	DID        string            `json:"did"`
 	DeviceType string            `json:"device_type"`
@@ -418,6 +483,8 @@ type Device struct {
 	Override   *Override         `json:"override"`
 	Conditions []Condition       `json:"conditions"`
 	Desired    Desired           `json:"desired"`
+	Actual     json.RawMessage   `json:"actual"`
+	LastSeen   *time.Time        `json:"last_seen"`
 	Change     int64             `json:"change"`
 	CreatedAt  time.Time         `json:"created_at"`
 }
@@ -550,7 +617,7 @@ func (s *Store) AddDeviceIn(ctx context.Context, tx *sql.Tx, d Device) (Device, 
 	if err := s.workOutDevice(ctx, tx, change, dev.DID); err != nil {
 		return Device{}, err
 	}
-	stored, err := scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, dev.DID))
+	stored, err := scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, dev.DID), s.now())
 	if err != nil {
 		return Device{}, fmt.Errorf("reading device %s: %w", dev.DID, err)
 	}
@@ -571,7 +638,7 @@ func CheckLabels(labels map[string]string) error {
 
 // Device returns the device did, or ErrUnknownDevice.
 func (s *Store) Device(ctx context.Context, did string) (Device, error) {
-	d, err := scanDevice(s.db.SqlDB.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, did))
+	d, err := scanDevice(s.db.SqlDB.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, did), s.now())
 	if errors.Is(err, sql.ErrNoRows) {
 		return Device{}, ErrUnknownDevice
 	}
@@ -594,6 +661,49 @@ func DeviceExists(ctx context.Context, tx *sql.Tx, did string) (bool, error) {
 		return false, fmt.Errorf("reading device %s: %w", did, err)
 	}
 	return true, nil
+}
+
+// KeepReport keeps report, a JSON object, as the last report of the device
+// did, as it is, in place of the one before, with the clock's time as the
+// time it arrived, which it returns. It is no change of the device: its
+// change number and its desired state stay. A device that does not exist is
+// ErrUnknownDevice, and nothing is kept.
+func (s *Store) KeepReport(ctx context.Context, did string, report json.RawMessage) (time.Time, error) {
+	seen := s.now().UTC()
+	res, err := s.db.SqlDB.ExecContext(ctx, `UPDATE devices SET actual = ?, last_seen_ns = ? WHERE did = ?`,
+		string(report), seen.UnixNano(), did)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("keeping the report of device %s: %w", did, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return time.Time{}, fmt.Errorf("keeping the report of device %s: %w", did, err)
+	}
+	if n == 0 {
+		return time.Time{}, ErrUnknownDevice
+	}
+	return seen, nil
+}
+
+// DeviceCounts is how many devices are in each state.
+type DeviceCounts struct {
+	Online   int `json:"online"`
+	Offline  int `json:"offline"`
+	Enrolled int `json:"enrolled"`
+}
+
+// CountDevices counts the devices of each state at the clock's time, in one
+// read.
+func (s *Store) CountDevices(ctx context.Context) (DeviceCounts, error) {
+	since := onlineSince(s.now()).UnixNano()
+	var c DeviceCounts
+	err := s.db.SqlDB.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(last_seen_ns > ?), 0), COALESCE(SUM(last_seen_ns <= ?), 0), COALESCE(SUM(last_seen_ns IS NULL), 0) FROM devices`,
+		since, since).Scan(&c.Online, &c.Offline, &c.Enrolled)
+	if err != nil {
+		return DeviceCounts{}, fmt.Errorf("counting devices: %w", err)
+	}
+	return c, nil
 }
 
 // LabelDevice changes the labels of the device did under a new change number:
@@ -710,7 +820,7 @@ func (s *Store) changeDevice(ctx context.Context, did string, change func(tx *sq
 	var d Device
 	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
 		var err error
-		d, err = scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, did))
+		d, err = scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, did), s.now())
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrUnknownDevice
 		}
@@ -739,7 +849,7 @@ func (s *Store) changeDevice(ctx context.Context, did string, change func(tx *sq
 		if err := s.workOutDevice(ctx, tx, d.Change, did); err != nil {
 			return err
 		}
-		d, err = scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, did))
+		d, err = scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, did), s.now())
 		if err != nil {
 			return fmt.Errorf("reading device %s: %w", did, err)
 		}
@@ -752,19 +862,29 @@ func (s *Store) changeDevice(ctx context.Context, did string, change func(tx *sq
 }
 
 // deviceColumns are the columns scanDevice reads, in its order.
-const deviceColumns = `did, device_type, labels, state, fleet, override_release, override_update_mode, conditions, desired, last_change, created_ns`
+const deviceColumns = `did, device_type, labels, fleet, override_release, override_update_mode, conditions, desired, actual, last_seen_ns, last_change, created_ns`
 
-// scanDevice reads a device from row, whose columns are deviceColumns.
-func scanDevice(row rowScanner) (Device, error) {
+// scanDevice reads a device from row, whose columns are deviceColumns, in
+// the state it is in at now.
+func scanDevice(row rowScanner, now time.Time) (Device, error) {
 	var (
-		d                           Device
-		labels, conditions, desired string
-		fleet, release, mode        sql.NullString
-		createdNS                   int64
+		d                            Device
+		labels, conditions, desired  string
+		fleet, release, mode, actual sql.NullString
+		lastSeenNS                   sql.NullInt64
+		createdNS                    int64
 	)
-	if err := row.Scan(&d.DID, &d.DeviceType, &labels, &d.State, &fleet, &release, &mode, &conditions, &desired, &d.Change, &createdNS); err != nil {
+	if err := row.Scan(&d.DID, &d.DeviceType, &labels, &fleet, &release, &mode, &conditions, &desired, &actual, &lastSeenNS, &d.Change, &createdNS); err != nil {
 		return Device{}, err
 	}
+	if actual.Valid {
+		d.Actual = json.RawMessage(actual.String)
+	}
+	if lastSeenNS.Valid {
+		seen := time.Unix(0, lastSeenNS.Int64).UTC()
+		d.LastSeen = &seen
+	}
+	d.State = stateAt(d.LastSeen, now)
 	if fleet.Valid {
 		d.Fleet = &fleet.String
 	}

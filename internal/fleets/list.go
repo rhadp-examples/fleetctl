@@ -22,7 +22,7 @@ const (
 
 // deviceStates are the states a device can be in, which a device list may
 // filter by.
-var deviceStates = []string{StateEnrolled}
+var deviceStates = []string{StateEnrolled, StateOnline, StateOffline}
 
 // Label is one pair of a device's labels: its key and its value.
 type Label struct {
@@ -31,7 +31,8 @@ type Label struct {
 
 // DeviceFilter chooses the devices of a list: those that are members of the
 // fleet Fleet, of the device type DeviceType, have every pair of Labels and
-// are in the state State. A part that is empty chooses every device.
+// are in the state State at the time of the list. A part that is empty
+// chooses every device.
 type DeviceFilter struct {
 	Fleet      string
 	DeviceType string
@@ -64,8 +65,10 @@ func (s *Store) ListFleets(ctx context.Context, after string, limit int) ([]Flee
 
 // ListDevices returns at most limit devices that filter chooses and whose
 // DIDs come after after, in the order of their DIDs; an empty after starts
-// at the first.
+// at the first. The devices' states, and those a state filter chooses by,
+// are the ones at the clock's time when the list is read.
 func (s *Store) ListDevices(ctx context.Context, filter DeviceFilter, after string, limit int) ([]Device, error) {
+	now := s.now()
 	where := []string{"did > ?"}
 	args := []any{after}
 	if filter.Fleet != "" {
@@ -80,9 +83,20 @@ func (s *Store) ListDevices(ctx context.Context, filter DeviceFilter, after stri
 		where = append(where, "EXISTS (SELECT 1 FROM json_each(devices.labels) WHERE json_each.key = ? AND json_each.value = ?)")
 		args = append(args, l.Key, l.Value)
 	}
-	if filter.State != "" {
-		where = append(where, "state = ?")
-		args = append(args, filter.State)
+	// The state is not stored: it follows from when the last report
+	// arrived, so the filter is on that, and chooses before the page is cut.
+	switch filter.State {
+	case "":
+	case StateEnrolled:
+		where = append(where, "last_seen_ns IS NULL")
+	case StateOnline:
+		where = append(where, "last_seen_ns > ?")
+		args = append(args, onlineSince(now).UnixNano())
+	case StateOffline:
+		where = append(where, "last_seen_ns <= ?")
+		args = append(args, onlineSince(now).UnixNano())
+	default:
+		return []Device{}, nil
 	}
 	args = append(args, limit)
 	rows, err := s.db.SqlDB.QueryContext(ctx,
@@ -93,7 +107,7 @@ func (s *Store) ListDevices(ctx context.Context, filter DeviceFilter, after stri
 	defer rows.Close()
 	devices := []Device{}
 	for rows.Next() {
-		d, err := scanDevice(rows)
+		d, err := scanDevice(rows, now)
 		if err != nil {
 			return nil, fmt.Errorf("reading device: %w", err)
 		}

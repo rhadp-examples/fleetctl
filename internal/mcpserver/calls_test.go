@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/txsvc/fleetctl/internal/fleetd"
@@ -499,5 +500,52 @@ func TestNothingIsRecordedForReadsRefusalsToolListOrInitialize(t *testing.T) {
 
 	if after := len(auditEntries(t, svc)); after != before {
 		t.Errorf("audit entries: %d, were %d before; want no new entry", after, before)
+	}
+}
+
+func TestDeviceShowReturnsTheDevicesLastReportAndWhenItArrivedBesideItsDesiredState(t *testing.T) {
+	b := fleetdtest.StartBroker(t)
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b})
+	createDeviceType(t, svc, "demo-a")
+	enrollDevice(t, svc, did(1), "demo-a")
+	session := connect(t, svc, svc.AdminToken)
+	show := func() map[string]json.RawMessage {
+		t.Helper()
+		raw := resultJSON(t, callTool(t, session, "device_show", map[string]any{"did": did(1)}))
+		var shown map[string]json.RawMessage
+		fleetdtest.Decode(t, raw, &shown)
+		for _, key := range []string{"actual", "last_seen", "desired"} {
+			if _, ok := shown[key]; !ok {
+				t.Fatalf("device_show returned no %q: %s", key, raw)
+			}
+		}
+		return shown
+	}
+
+	if shown := show(); string(shown["actual"]) != "null" || string(shown["last_seen"]) != "null" {
+		t.Errorf("device_show of a device that never reported returned actual %s and last_seen %s, want null for both",
+			shown["actual"], shown["last_seen"])
+	}
+
+	report := `{"did":"` + did(1) + `","qm":"Running","x":[1,2]}`
+	b.Connect(t, did(1)).Publish(t, fleetdtest.InventoryPublication(did(1), []byte(report)))
+	deadline := time.Now().Add(5 * time.Second)
+	shown := show()
+	for string(shown["actual"]) != report {
+		if time.Now().After(deadline) {
+			t.Fatalf("device_show returned actual %s 5 s after the report, want %s", shown["actual"], report)
+		}
+		time.Sleep(10 * time.Millisecond)
+		shown = show()
+	}
+	var seen time.Time
+	if err := json.Unmarshal(shown["last_seen"], &seen); err != nil || time.Since(seen).Abs() > 5*time.Second {
+		t.Errorf("device_show returned last_seen %s (%v), want the time the report arrived, just now", shown["last_seen"], err)
+	}
+	var rest map[string]json.RawMessage
+	fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/devices/"+did(1), nil, http.StatusOK), &rest)
+	if !bytes.Equal(shown["actual"], rest["actual"]) || !bytes.Equal(shown["last_seen"], rest["last_seen"]) {
+		t.Errorf("device_show returned actual %s seen at %s, want what the REST API answers, %s at %s",
+			shown["actual"], shown["last_seen"], rest["actual"], rest["last_seen"])
 	}
 }

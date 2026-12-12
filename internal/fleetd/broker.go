@@ -50,13 +50,15 @@ const (
 	eventBrokerUnreachable   = "broker-unreachable"
 	eventBrokerListPublished = "broker-list-published"
 	eventBrokerListFailed    = "broker-list-not-published"
+	eventBrokerNotSubscribed = "broker-not-subscribed"
 )
 
 const (
 	// brokerConnectTimeout bounds one attempt to connect, the TLS handshake
 	// and the CONNECT included.
 	brokerConnectTimeout = 10 * time.Second
-	// brokerPublishTimeout bounds reading the devices and publishing them.
+	// brokerPublishTimeout bounds reading the devices and publishing them,
+	// and a subscription.
 	brokerPublishTimeout = 10 * time.Second
 	// brokerStopTimeout bounds how long stopping waits for the connection
 	// to close.
@@ -203,12 +205,21 @@ func brokerBackoff(limit time.Duration) func(attempt int) time.Duration {
 // brokerClient is the fleet service's connection to the broker. It connects
 // in the background, again whenever the connection is lost, and publishes
 // the DIDs of the devices the store holds, retained, each time it connects
-// and each time it is told that the devices changed.
+// and each time it is told that the devices changed. On every connection it
+// subscribes to what the devices send the fleet service, and works each
+// message in (receive).
 type brokerClient struct {
 	cfg    *brokerConfig
 	fleets *fleets.Store
 	// changed holds one token while a list is due.
 	changed chan struct{}
+	// up holds one token while a connection that came up is not subscribed
+	// yet.
+	up chan struct{}
+	// connected says whether the connection is up, for the status.
+	connected atomic.Bool
+	// routes are the messages the fleet service takes.
+	routes map[uplinkRoute]uplinkHandler
 	// lost is why the connection that was up went down, for the log; nil
 	// when nothing said why.
 	lost atomic.Pointer[string]
@@ -220,7 +231,9 @@ type brokerClient struct {
 }
 
 func newBrokerClient(cfg *brokerConfig, fl *fleets.Store) *brokerClient {
-	return &brokerClient{cfg: cfg, fleets: fl, changed: make(chan struct{}, 1)}
+	c := &brokerClient{cfg: cfg, fleets: fl, changed: make(chan struct{}, 1), up: make(chan struct{}, 1)}
+	c.routes = c.uplinkRoutes()
+	return c
 }
 
 // devicesChanged makes a list due. It never blocks: a list that is due
@@ -255,12 +268,20 @@ func (c *brokerClient) start() error {
 		ReconnectBackoff:              brokerBackoff(c.cfg.retryCap),
 		ConnectTimeout:                brokerConnectTimeout,
 		OnConnectionUp: func(*autopaho.ConnectionManager, *paho.Connack) {
+			c.connected.Store(true)
 			c.log(eventBrokerConnected).Info("connected to the broker")
+			// The connection starts clean, so the subscription of the one
+			// before is gone.
+			select {
+			case c.up <- struct{}{}:
+			default:
+			}
 			// The broker keeps no list over a restart, and a change made
 			// while the connection was down was not published.
 			c.devicesChanged()
 		},
 		OnConnectionDown: func() bool {
+			c.connected.Store(false)
 			reason := "the connection was lost"
 			if said := c.lost.Swap(nil); said != nil {
 				reason = *said
@@ -269,6 +290,7 @@ func (c *brokerClient) start() error {
 			return true
 		},
 		OnConnectError: func(err error) {
+			c.connected.Store(false)
 			c.log(eventBrokerUnreachable).WithField("error", err.Error()).Warn("the broker cannot be reached")
 		},
 		ClientConfig: paho.ClientConfig{
@@ -280,6 +302,12 @@ func (c *brokerClient) start() error {
 			OnServerDisconnect: func(d *paho.Disconnect) {
 				reason := fmt.Sprintf("the broker closed the connection with reason 0x%02X", d.ReasonCode)
 				c.lost.Store(&reason)
+			},
+			OnPublishReceived: []func(paho.PublishReceived) (bool, error){
+				func(r paho.PublishReceived) (bool, error) {
+					c.receive(ctx, r.Packet)
+					return true, nil
+				},
 			},
 		},
 	})
@@ -303,6 +331,7 @@ func (c *brokerClient) stop() {
 		return
 	}
 	cancel()
+	c.connected.Store(false)
 	// The store is closed after this returns, so the publishing has to
 	// have ended; the connection is given a moment to say goodbye.
 	<-done
@@ -312,38 +341,83 @@ func (c *brokerClient) stop() {
 	}
 }
 
-// run publishes a list whenever one is due, until ctx is done.
+// run subscribes each connection that came up and publishes a list whenever
+// one is due, until ctx is done.
 func (c *brokerClient) run(ctx context.Context, conn *autopaho.ConnectionManager, done chan<- struct{}) {
 	defer close(done)
-	// A list that was not published over a connection that is up is tried
-	// again, with the waits of the attempts to connect.
+	// What failed over a connection that is up is tried again, with the
+	// waits of the attempts to connect.
 	backoff := brokerBackoff(c.cfg.retryCap)
 	failures := 0
 	var retry <-chan time.Time
+	subscribeDue, listDue := false, false
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-c.up:
+			subscribeDue = true
 		case <-c.changed:
+			listDue = true
 		case <-retry:
 		}
 		retry = nil
-		devices, err := c.publish(ctx, conn)
-		switch {
-		case err == nil:
-			failures = 0
-			c.log(eventBrokerListPublished).WithField("devices", devices).Info("published the devices to the broker")
-		case ctx.Err() != nil:
-			return
-		case errors.Is(err, autopaho.ConnectionDownError):
-			// The next connection publishes the list.
-			failures = 0
+		// A connection is subscribed before its list is published: the
+		// broker admits a device once the list holds it, and what the device
+		// sends then must find the subscription.
+		select {
+		case <-c.up:
+			subscribeDue = true
 		default:
+		}
+		failed := false
+		if subscribeDue {
+			err := c.subscribe(ctx, conn)
+			switch {
+			case err == nil:
+				subscribeDue = false
+			case ctx.Err() != nil:
+				return
+			case errors.Is(err, autopaho.ConnectionDownError):
+				// The next connection is subscribed when it comes up.
+				subscribeDue = false
+			default:
+				failed = true
+				c.log(eventBrokerNotSubscribed).WithField("error", err.Error()).Warn("the devices' messages were not subscribed to")
+			}
+		}
+		if listDue {
+			devices, err := c.publish(ctx, conn)
+			switch {
+			case err == nil:
+				listDue = false
+				c.log(eventBrokerListPublished).WithField("devices", devices).Info("published the devices to the broker")
+			case ctx.Err() != nil:
+				return
+			case errors.Is(err, autopaho.ConnectionDownError):
+				// The next connection publishes the list.
+				listDue = false
+			default:
+				failed = true
+				c.log(eventBrokerListFailed).WithField("error", err.Error()).Warn("the devices were not published to the broker")
+			}
+		}
+		if failed {
 			failures++
-			c.log(eventBrokerListFailed).WithField("error", err.Error()).Warn("the devices were not published to the broker")
 			retry = time.After(backoff(failures))
+		} else {
+			failures = 0
 		}
 	}
+}
+
+// subscribe subscribes the connection to what the devices send the fleet
+// service, with QoS 1.
+func (c *brokerClient) subscribe(ctx context.Context, conn *autopaho.ConnectionManager) error {
+	ctx, cancel := context.WithTimeout(ctx, brokerPublishTimeout)
+	defer cancel()
+	_, err := conn.Subscribe(ctx, &paho.Subscribe{Subscriptions: []paho.SubscribeOptions{{Topic: uplinkFilter, QoS: 1}}})
+	return err
 }
 
 // publish reads the DIDs of every device of the store, in ascending order,

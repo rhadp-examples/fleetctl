@@ -42,7 +42,9 @@ type Options struct {
 	// ADMIN_EMAIL. It is ignored once the database has an admin token.
 	AdminEmail string
 	// Now is the clock enrollment reads, for the creation and the expiry of
-	// enrollment tokens and the validity of device certificates; time.Now
+	// enrollment tokens and the validity of device certificates, and the
+	// clock of the fleets and the devices: their creation times, the time a
+	// device's report arrived, and so whether a device is Online. time.Now
 	// when nil.
 	Now func() time.Time
 	// Signer issues the certificates of approved devices; else the signer
@@ -138,8 +140,10 @@ type Server struct {
 // decisions on enrollment requests under /api/v1; the device's
 // enrollment endpoints under /enroll; the routes of opts.Extensions; and the
 // MCP server at /mcp, with a tool for each action. With a broker, the
-// started fleet service keeps it told of the devices it holds; nothing it
-// answers waits for the broker or needs it. A tool registered twice,
+// started fleet service keeps it told of the devices it holds and keeps the
+// inventory each device sends as the device's last report; GET
+// /api/v1/status says whether the broker is connected and counts the devices
+// of each state. Nothing it answers waits for the broker or needs it. A tool registered twice,
 // or without a fleetctl command of its name, is an error naming it, and the
 // fleet service does not start.
 func New(opts Options) (*Server, error) {
@@ -209,9 +213,16 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 		return nil, err
 	}
 
-	fl, err := fleets.NewStore(db, cat, time.Now)
+	fl, err := fleets.NewStore(db, cat, now)
 	if err != nil {
 		return nil, err
+	}
+	var broker *brokerClient
+	if brokerCfg != nil {
+		broker = newBrokerClient(brokerCfg, fl)
+		// The store tells of a device added or deleted once the change is
+		// committed, so the list published then holds it.
+		fl.OnDevicesChanged(broker.devicesChanged)
 	}
 
 	enroll, err := enrollment.NewStore(db, fl, now, signer, signTimeout)
@@ -235,6 +246,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	}
 	// Routes added after MountHandlers run behind apikit's auth middleware.
 	registerCA(api.APIGroup(), settings)
+	registerStatus(api.APIGroup(), fl, broker)
 	registerAudit(api.APIGroup(), store)
 	catalog.Register(api.APIGroup(), cat)
 	fleets.Register(api.APIGroup(), fl)
@@ -261,13 +273,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	api.Echo().Any("/mcp", echo.WrapHandler(mcpHandler))
 	srv := &Server{
 		api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store, purgeInterval),
-		catalog: cat, fleets: fl, enrollment: enroll,
-	}
-	if brokerCfg != nil {
-		srv.broker = newBrokerClient(brokerCfg, fl)
-		// The store tells of a device added or deleted once the change is
-		// committed, so the list published then holds it.
-		fl.OnDevicesChanged(srv.broker.devicesChanged)
+		catalog: cat, fleets: fl, enrollment: enroll, broker: broker,
 	}
 	return srv, nil
 }
@@ -301,8 +307,8 @@ func Bootstrap(opts Options) (string, error) {
 // every 24 hours. With a broker, it connects to it in the background, with a
 // wait between two attempts that grows to Options.BrokerRetryCap, and
 // publishes the DIDs of the devices on every connection and after every
-// device added or deleted; a broker that cannot be reached changes nothing
-// else. It returns nil after a clean shutdown.
+// device added or deleted, and subscribes on every connection to what the
+// devices send it; a broker that cannot be reached changes nothing else. It returns nil after a clean shutdown.
 func (s *Server) Start() error {
 	s.purger.run()
 	defer s.purger.halt()
