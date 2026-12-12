@@ -983,6 +983,45 @@ func TestAForcedUpdateOnDemandHasEachDeviceActivateWithoutApprovalUntilItsDesire
 	}
 }
 
+func TestAForcedUpdateOnDemandIsStoredWithoutABrokerConnectionAndDeliveredOnceTheDeviceAsks(t *testing.T) {
+	b, svc, device := startWithDevice(t, fleetdtest.Config{NoNudges: true, BrokerRetryCap: time.Second})
+	device.Subscribe(t, "fleet/"+firstApproved)
+	reports(t, device, holding(firstApproved, heldWeb))
+	waitForApprovals(t, svc, firstApproved+"/"+webChange)
+	current, forced := deliveredForce(t, device)
+	if forced {
+		t.Fatalf("before any update the desired state carries force, want no such key")
+	}
+	b.Stop(t)
+	deadline := time.Now().Add(listPatience)
+	for readStatus(t, svc).Broker != "unreachable" {
+		if time.Now().After(deadline) {
+			t.Fatalf("the fleet service still says it is connected %s after its broker stopped", listPatience)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// No nudge leaves: the device is listed as one that was not reached, and
+	// the force is recorded all the same.
+	nudges, _ := updateNow(t, svc, devicePath(firstApproved), svc.AdminToken, forceBody)
+	if want := []nudgeOutcome{outcome(firstApproved, "Expired")}; !reflect.DeepEqual(nudges, want) {
+		t.Errorf("without a broker the forced update answered %v, want %v", nudges, want)
+	}
+	if got, want := audited(t, svc, "approval.force"), []string{"approvals/" + firstApproved + "/" + webChange}; !slices.Equal(got, want) {
+		t.Errorf("without a broker the forces recorded are %v, want %v", got, want)
+	}
+
+	// The device that asks once the broker is back is told to activate
+	// without approval, for the desired state that was forced.
+	b.Start(t)
+	waitUntilConnected(t, svc)
+	device = b.Connect(t, firstApproved)
+	device.Subscribe(t, "fleet/"+firstApproved)
+	if change, forced := deliveredForce(t, device); !forced || change != current {
+		t.Errorf("after the forced update without a broker the desired state has the change %d and force %v, want the change %d with force", change, forced, current)
+	}
+}
+
 func TestAChangeAReportShowsAsForcedIsRecordedOnceForItsDeviceUnlessTheCommandNamedIt(t *testing.T) {
 	_, svc, device := startHolding(t, newStepClock(), heldWeb)
 	waitForApprovals(t, svc, firstApproved+"/"+webChange)

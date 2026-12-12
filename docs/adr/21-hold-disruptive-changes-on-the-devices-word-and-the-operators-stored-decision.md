@@ -156,5 +156,3 @@ in `internal/cli`, which has none (ADR 14, ADR 16).
   logged and not written again.
 - The changes a device that holds no desired state any more last listed
   stay pending until it reports for a desired state again, or is deleted.
-- Not covered by a test: a forced update stored while no nudge leaves, and
-  the removal a forced desired state lets go on the device.

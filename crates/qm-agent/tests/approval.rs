@@ -507,6 +507,56 @@ async fn lists_the_held_removal_of_a_running_app_and_removes_it_once_both_approv
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_forced_desired_state_removes_a_running_app_whose_removal_nobody_approved() {
+    let (device, _state, _host) = device_with(&["safe-to-update=false"]);
+    let agent = Agent::start(&device);
+    agent.runs_the_first_revision().await;
+    let removal = format!("app-{EXTRA}-removal");
+
+    // Nobody approves: the operator decided nothing, and the device says it
+    // is not safe.
+    agent.take_in(desired(2, "safe", None, &[]));
+    let inventory = agent
+        .until("the removal waits", SOON, |inventory| {
+            !change(inventory, &removal).is_null()
+        })
+        .await;
+    assert_eq!(
+        change(&inventory, &removal),
+        &json!({
+            "id": removal,
+            "kind": "app",
+            "target": EXTRA,
+            "summary": format!("remove {EXTRA}"),
+            "state": "AwaitingApproval",
+            "reason": "device-not-safe",
+            "operator": "none",
+            "device": "not-safe",
+        })
+    );
+    assert_eq!(agent.called("systemctl stop"), [""; 0]);
+    let unit = device.units_dir().join(format!("{EXTRA}.container"));
+    assert!(unit.exists(), "the unit {unit:?} of the app that runs");
+
+    // The same desired state with force: the app is stopped and removed,
+    // whatever the device says.
+    agent.take_in(forcing(2, "safe", None, &[], &[]));
+
+    let took = agent
+        .until_called("systemctl stop ticker-extra.service", SOON)
+        .await;
+    assert!(took <= SOON, "stopped after {took:?}");
+    let inventory = agent
+        .until("the app is gone", SOON, |inventory| {
+            inventory["apps"] == json!([])
+        })
+        .await;
+    assert_eq!(inventory["changes"], json!([]));
+    assert_eq!(inventory["signals"]["values"]["safe-to-update"], "false");
+    assert!(!unit.exists(), "the unit {unit:?} is still there");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn takes_the_devices_approval_from_safe_to_update_being_true_and_from_no_other_signal() {
     // Each on a device of its own, all at the same time.
     tokio::join!(
