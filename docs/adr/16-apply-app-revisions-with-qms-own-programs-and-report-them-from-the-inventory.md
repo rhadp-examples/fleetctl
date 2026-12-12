@@ -201,7 +201,9 @@ when the crate has a `src/lib.rs`, so the identifiers recorded for package
   `Online` device whose agent sends no `desired_change` never rests.
 - Removing an app that left does not consult the update mode: in safe mode
   an independent app is stopped, and a platform-bound one restarted, without
-  approval. The package does not say which it should be.
+  approval. The package does not say which it should be. Changed by
+  [ADR 17](17-hold-a-removal-that-stops-or-restarts-an-app-in-safe-mode.md):
+  such a removal now waits.
 - Characters that systemd or quadlet may read specially in a `Volume=`
   (`%`, `$`, quotes, a backslash) are let through in a config path.
 - A reconcile that panics on the same desired state every time is tried at

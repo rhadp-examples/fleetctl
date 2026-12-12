@@ -55,8 +55,12 @@ question), 120 s (a change) or 1800 s (a pull); the package names none.
 
 **Removal.** An image or a volume that cannot be removed when an app leaves
 is not tried again. A unit of the app's name that the agent did not write
-is left alone. Removal does not wait for approval in safe mode. A platform-bound app that left is listed from its baked
-unit, at revision `baked`.
+is left alone. In safe mode a removal that would stop or restart a running
+app waits, which the package does not say: the app stays in the inventory in
+`AwaitingApproval`, reason `removal`, with no revision in its update
+([ADR 17](../adr/17-hold-a-removal-that-stops-or-restarts-an-app-in-safe-mode.md)).
+A platform-bound app that left is listed from its baked unit, at revision
+`baked`.
 
 **The inventory's entry.** `image_digest` is the digest Podman gives for the
 image the app's unit names, which while a revision is on its way can be the

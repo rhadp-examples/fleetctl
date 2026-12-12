@@ -367,7 +367,7 @@ keeps the last one whole and shows it as the device's `actual`
 | `qm` | `Running`, `Stopped`, or `Unknown` |
 | `signals` | `{"state":"Known","values":{...}}` with every signal the device-state service holds, by name, or `{"state":"Unknown","reason":"device-state-unavailable"}` |
 | `changes` | empty, or the one entry `{"kind":"desired-state","state":"Failed","reason":"invalid-desired-state"}` while the fleet service's last answer was no desired state the device could take in |
-| `apps` | one entry for each app of class platform-bound or independent that the desired state names or that QM runs from a unit of the OS image: see [The apps](#the-apps) |
+| `apps` | one entry for each app of class platform-bound or independent that the desired state names, whose removal waits in update mode `safe`, or that QM runs from a unit of the OS image: see [The apps](#the-apps) |
 | `features` | an empty list in this version |
 
 While the host agent is silent, `os` and `signals` are
@@ -551,6 +551,17 @@ app that left loses its drop-in and config, is restarted when it had a
 drop-in, and keeps running from its baked unit. A desired state without apps
 removes every installed app; a device that holds no desired state removes
 nothing.
+
+In update mode `safe`, a removal that would stop or restart what runs is
+held: that of an app with a running revision and a unit of the agent's (an
+independent app) or a drop-in of the agent's (a platform-bound app). Nothing
+of the app is stopped, restarted or deleted, and it stays in the inventory,
+after the apps of the desired state, with the revision that runs and the
+update `{"state": "AwaitingApproval", "reason": "removal", "revision":
+null}`. Nothing approves it in this version: the removal is done once the
+mode is `automatic`, and dropped when the desired state names the app again.
+An independent app that never ran, and a platform-bound app without a
+drop-in, are removed at once in either mode.
 
 An entry of the inventory's `apps`:
 

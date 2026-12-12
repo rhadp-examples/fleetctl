@@ -1116,6 +1116,112 @@ fn an_app_of_the_os_image_that_left_the_desired_state_runs_on_with_its_baked_con
     assert_eq!(read(&qm.unit("ticker")), baked);
 }
 
+/// The update of an app that left the desired state and whose removal is
+/// held.
+fn removal_held() -> Option<Update> {
+    Some(Update {
+        state: UpdateState::AwaitingApproval,
+        reason: Some("removal".into()),
+        revision: None,
+        failed_revision: None,
+    })
+}
+
+#[test]
+fn safe_mode_holds_the_removal_of_a_running_app_until_the_mode_is_automatic() {
+    let mut qm = Qm::quick();
+    let extra = image("ticker-extra", 'a');
+    std::fs::write(qm.unit("ticker"), BAKED_UNIT).expect("the baked unit");
+    qm.reconcile(&automatic(&[
+        app("ticker-extra", Some(&extra), "one\n", '1'),
+        app("ticker", None, "fleet\n", '2'),
+    ]));
+    let unit = read(&qm.unit("ticker-extra"));
+    let drop_in = read(&qm.drop_in("ticker"));
+    qm.stand_ins.forget_calls();
+
+    // Twice, the second time by an agent that started again.
+    for time in 1..=2 {
+        let entries = qm.reconcile(&desired("safe", &[]));
+
+        // Nothing is stopped, restarted or deleted, and both apps are
+        // listed with what runs and what they wait for.
+        assert_eq!(qm.changes(), [""; 0], "time {time}");
+        assert_eq!(qm.calls("podman rmi"), [""; 0], "time {time}");
+        assert_eq!(qm.calls("podman volume"), [""; 0], "time {time}");
+        assert_eq!(read(&qm.unit("ticker-extra")), unit, "time {time}");
+        assert_eq!(read(&qm.drop_in("ticker")), drop_in, "time {time}");
+        assert_eq!(read(&qm.config_file("ticker", CONFIG_PATH)), "fleet\n");
+        assert_eq!(read(&qm.config_file("ticker-extra", CONFIG_PATH)), "one\n");
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["ticker", "ticker-extra"], "time {time}");
+        for (name, class, letter) in [
+            ("ticker-extra", "independent", '1'),
+            ("ticker", "platform-bound", '2'),
+        ] {
+            let held = entry(&entries, name);
+            assert_eq!(held.class, class);
+            assert_eq!(held.revision, Some(sha256(letter)), "time {time}");
+            assert_eq!(held.config_digest, Some(config_digest(letter)));
+            assert_eq!(held.update, removal_held(), "{name}, time {time}");
+        }
+        assert_eq!(qm.reconciler.reports().borrow().apps, entries);
+        qm.restart();
+    }
+
+    // In automatic mode the removal is done.
+    let entries = qm.reconcile(&automatic(&[]));
+    assert_eq!(entries, []);
+    assert_eq!(
+        qm.changes(),
+        [
+            "systemctl daemon-reload",
+            "systemctl restart ticker.service",
+            "systemctl stop ticker-extra.service",
+            "systemctl daemon-reload",
+        ]
+    );
+    assert_eq!(qm.calls("podman rmi"), [format!("podman rmi {extra}")]);
+    assert!(!qm.unit("ticker-extra").exists());
+    assert!(!qm.drop_in("ticker").exists());
+    assert!(!qm.app_dir("ticker-extra").exists());
+    assert!(!qm.app_dir("ticker").exists());
+}
+
+#[test]
+fn safe_mode_holds_no_removal_that_stops_and_restarts_nothing() {
+    let mut qm = Qm::quick();
+    let extra = image("ticker-extra", 'a');
+    std::fs::write(qm.unit("ticker"), BAKED_UNIT).expect("the baked unit");
+    // An independent app that never ran, and an app of the OS image that
+    // the fleet gave no config file, so that its unit has no drop-in.
+    qm.stand_ins
+        .answer(&format!("podman image exists {extra}"), 1, "");
+    qm.stand_ins
+        .answer(&format!("podman pull {extra}"), 1, "no such image");
+    let entries = qm.reconcile(&automatic(&[
+        app("ticker-extra", Some(&extra), "one\n", '1'),
+        with(app("ticker", None, "", '2'), "config_files", json!([])),
+    ]));
+    assert_eq!(
+        entry(&entries, "ticker-extra").update,
+        failed("pull-failed", '1')
+    );
+    assert_eq!(entry(&entries, "ticker").update, updated('2'));
+    assert!(qm.app_dir("ticker-extra").exists());
+    assert!(qm.app_dir("ticker").exists());
+    assert!(!qm.drop_in("ticker").exists());
+    qm.stand_ins.forget_calls();
+
+    let entries = qm.reconcile(&desired("safe", &[]));
+
+    assert_eq!(entries, []);
+    assert_eq!(qm.changes(), [""; 0]);
+    assert!(!qm.app_dir("ticker-extra").exists());
+    assert!(!qm.app_dir("ticker").exists());
+    assert_eq!(read(&qm.unit("ticker")), BAKED_UNIT);
+}
+
 #[test]
 fn holds_an_app_that_needs_a_newer_os_image_until_the_device_has_booted_one() {
     let mut qm = Qm::quick();
