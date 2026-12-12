@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/labstack/echo/v4"
 	"github.com/txsvc/apikit"
@@ -240,6 +241,9 @@ func (b appBody) app(i int) (a App, notPinned, err error) {
 	if strings.TrimSpace(*b.Name) == "" {
 		return App{}, nil, fmt.Errorf("invalid %s: must not be empty", field("name"))
 	}
+	if !usableAppName(*b.Name) {
+		return App{}, nil, fmt.Errorf("invalid %s: %q is not %s", field("name"), *b.Name, appNameRule)
+	}
 	a = App{Name: *b.Name, ConfigFiles: []ConfigFile{}}
 
 	if b.Class == nil {
@@ -277,6 +281,9 @@ func (b appBody) app(i int) (a App, notPinned, err error) {
 			if strings.TrimSpace(*f.Path) == "" {
 				return App{}, nil, fmt.Errorf("invalid %s: must not be empty", path)
 			}
+			if !usableConfigPath(*f.Path) {
+				return App{}, nil, fmt.Errorf("invalid %s: %q is not %s", path, *f.Path, configPathRule)
+			}
 			cf := ConfigFile{Path: *f.Path}
 			if f.Content != nil {
 				cf.Content = *f.Content
@@ -303,6 +310,62 @@ func (b appBody) app(i int) (a App, notPinned, err error) {
 		a.MinOSVersion = &v
 	}
 	return a, notPinned, nil
+}
+
+// appNameRule and configPathRule say, in a refusal, what an app's name and
+// a config file's path must be.
+const (
+	appNameRule    = "letters, digits, '.', '_' and '-', the first of them a letter, a digit or '_'"
+	configPathRule = "an absolute path that names a file, without a '.' or '..' on its way, a control character, white space or any of : % $ \" ' \\"
+)
+
+// usableAppName reports whether a device can use name as an app's: it is the
+// name of a directory and of a unit there, and an argument of podman and
+// systemctl that must not read as an option. The QM agent refuses any other
+// name when it stages the app.
+func usableAppName(name string) bool {
+	if name == "" || name[0] == '.' || name[0] == '-' {
+		return false
+	}
+	for _, c := range name {
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9', c == '.', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// usableConfigPath reports whether a device can use path as a config
+// file's: it stands in a Volume= of the app's unit and below a directory of
+// the QM agent, which refuses a path that is not absolute, names nothing,
+// leads through '.' or '..', or holds a control character, white space or
+// ':'. A '%', a '$', a quote and a backslash are refused here as well:
+// systemd and quadlet may read each of them specially in a unit.
+func usableConfigPath(path string) bool {
+	if !strings.HasPrefix(path, "/") {
+		return false
+	}
+	named := false
+	for _, part := range strings.Split(path, "/") {
+		switch part {
+		case ".", "..":
+			return false
+		case "":
+		default:
+			named = true
+		}
+	}
+	if !named {
+		return false
+	}
+	for _, c := range path {
+		if unicode.IsControl(c) || unicode.IsSpace(c) || strings.ContainsRune(":%$\"'\\", c) {
+			return false
+		}
+	}
+	return true
 }
 
 // releaseResource is the resource the audit log names a release by.

@@ -261,15 +261,24 @@ served. A name no release has is 404 `unknown-release` (`unknown release
 The body of `POST /api/v1/releases` holds `name`, `device_type`,
 `os_image_digest` and `apps` (`[]` for none). Each app has:
 
-- `name`, unique in the release;
+- `name`, unique in the release: letters, digits, `.`, `_` and `-` of
+  ASCII, the first of them neither `.` nor `-`;
 - `class`: `platform-bound` (comes with the OS image, and has no `image`),
   `independent` or `feature-on-demand` (both need an `image`);
 - `image`: a full image reference ending in `@sha256:` and 64 hexadecimal
   characters;
-- `config_files` (optional): a list of `{"path", "content"}`, `path` not
-  empty, `content` `""` when left out;
+- `config_files` (optional): a list of `{"path", "content"}`, `content`
+  `""` when left out. A `path` is absolute and names a file, has no `.` or
+  `..` on its way, and holds no control character, no white space and none
+  of `:`, `%`, `$`, `"`, `'` and `\`;
 - `activation`: `restart`, `reload` or `none`;
 - `min_os_version` (optional): not empty when given.
+
+A name or a path outside these rules is 400 `invalid-request` naming the
+field (`apps[1].name`, `apps[2].config_files[0].path`): a device could not
+use it, and would report the app `Failed`, reason `stage-failed`. A name
+that a unit of the OS image has too is not refused here; the device reports
+that app `Failed`, reason `unit-not-ours`.
 
 In the answer, `config_files` is always a list and `image` and
 `min_os_version` are null when not given.
