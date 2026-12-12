@@ -41,11 +41,14 @@ type deviceHandlers struct {
 	// request for the outcome of an unknown DID is verified against, so that
 	// it takes the time a known DID with a wrong signature takes.
 	standIn string
+	// settings name the CA file and the broker's address an approved device
+	// is answered.
+	settings Settings
 }
 
 // newDeviceHandlers returns the device's handlers on store, with a stand-in
 // signing request for a key made for the purpose.
-func newDeviceHandlers(store *Store) (*deviceHandlers, error) {
+func newDeviceHandlers(store *Store, settings Settings) (*deviceHandlers, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("making the stand-in key: %w", err)
@@ -57,8 +60,9 @@ func newDeviceHandlers(store *Store) (*deviceHandlers, error) {
 		return nil, fmt.Errorf("making the stand-in signing request: %w", err)
 	}
 	return &deviceHandlers{
-		store:   store,
-		standIn: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})),
+		store:    store,
+		standIn:  string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})),
+		settings: settings,
 	}, nil
 }
 
@@ -145,7 +149,7 @@ func (h *deviceHandlers) outcome(c echo.Context) error {
 	case StateRejected:
 		answer.Reason = req.Reason
 	case StateApproved:
-		bundle, err := caCertificates()
+		bundle, err := caCertificates(h.settings.CACert())
 		if err != nil {
 			logrus.WithFields(logrus.Fields{
 				"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
@@ -156,17 +160,17 @@ func (h *deviceHandlers) outcome(c echo.Context) error {
 		}
 		answer.Certificate = req.Certificate
 		answer.CACertificates = bundle
-		answer.BrokerURL = os.Getenv(BrokerPublicURLEnv)
+		answer.BrokerURL = h.settings.brokerURL()
 	}
 	return c.JSON(http.StatusOK, answer)
 }
 
-// caCertificates returns every certificate of the file FLEETD_CA_CERT_FILE
-// names, the CAs the fleet service trusts, as PEM, read at each call so that
-// a changed file is answered without a restart. Its error names the setting
-// and why it gave none.
-func caCertificates() (string, error) {
-	path := os.Getenv(CACertFileEnv)
+// caCertificates returns every certificate of the file at path, the file
+// FLEETD_CA_CERT_FILE names unless the fleet service was started with
+// another: the CAs the fleet service trusts, as PEM, read at each call so
+// that a changed file is answered without a restart. Its error names the
+// setting and why it gave none.
+func caCertificates(path string) (string, error) {
 	if path == "" {
 		return "", fmt.Errorf("%s is not set", CACertFileEnv)
 	}

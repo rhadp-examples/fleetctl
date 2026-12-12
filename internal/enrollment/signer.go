@@ -32,6 +32,45 @@ const (
 	SignerIssuerEnv = "FLEETD_SIGNER_ISSUER"
 )
 
+// Settings are the settings of enrollment that the caller who starts the
+// fleet service may give in place of the environment, as two fleet services
+// of one process need them. An empty field is what its environment variable
+// holds when the setting is read, which is at each use.
+type Settings struct {
+	// CACertFile is the file with the CA certificates; else CACertFileEnv.
+	CACertFile string
+	// CAKeyFile is the file with the CA's private key; else CAKeyFileEnv.
+	CAKeyFile string
+	// BrokerPublicURL is the address devices reach the MQTT broker at; else
+	// BrokerPublicURLEnv.
+	BrokerPublicURL string
+}
+
+// CACert returns the file with the CA certificates, "" when none is set.
+func (s Settings) CACert() string {
+	if s.CACertFile != "" {
+		return s.CACertFile
+	}
+	return os.Getenv(CACertFileEnv)
+}
+
+// caKey returns the file with the CA's private key, "" when none is set.
+func (s Settings) caKey() string {
+	if s.CAKeyFile != "" {
+		return s.CAKeyFile
+	}
+	return os.Getenv(CAKeyFileEnv)
+}
+
+// brokerURL returns the address devices reach the broker at, "" when none
+// is set.
+func (s Settings) brokerURL() string {
+	if s.BrokerPublicURL != "" {
+		return s.BrokerPublicURL
+	}
+	return os.Getenv(BrokerPublicURLEnv)
+}
+
 // The signers there are.
 const (
 	// SignerLocal is the signer by which the fleet service signs with the
@@ -84,13 +123,14 @@ type Signer interface {
 
 // NewSigner returns the signer name names: SignerLocal, or the empty name
 // for it, or SignerCertManager, which asks the Issuer SignerIssuerEnv names
-// from inside a pod. now is the clock the local signer issues certificates
-// at, nil for time.Now. Any other name is an error naming SignerEnv, and
-// SignerCertManager without an issuer one naming SignerIssuerEnv.
-func NewSigner(name string, now func() time.Time) (Signer, error) {
+// from inside a pod. settings name the CA the local signer signs with, and
+// now is the clock it issues certificates at, nil for time.Now. Any other
+// name is an error naming SignerEnv, and SignerCertManager without an issuer
+// one naming SignerIssuerEnv.
+func NewSigner(name string, settings Settings, now func() time.Time) (Signer, error) {
 	switch name {
 	case "", SignerLocal:
-		return NewLocalSigner(now), nil
+		return newLocalSigner(settings, now), nil
 	case SignerCertManager:
 		return NewCertManagerSigner(CertManagerConfig{Issuer: os.Getenv(SignerIssuerEnv)})
 	}
@@ -103,15 +143,22 @@ func NewSigner(name string, now func() time.Time) (Signer, error) {
 // files are used without a restart. now is the clock certificates are
 // issued at, nil for time.Now.
 func NewLocalSigner(now func() time.Time) Signer {
+	return newLocalSigner(Settings{}, now)
+}
+
+// newLocalSigner is NewLocalSigner with the CA files settings name, where
+// they name any.
+func newLocalSigner(settings Settings, now func() time.Time) Signer {
 	if now == nil {
 		now = time.Now
 	}
-	return &localSigner{now: now}
+	return &localSigner{settings: settings, now: now}
 }
 
 // localSigner signs with the CA key on disk.
 type localSigner struct {
-	now func() time.Time
+	settings Settings
+	now      func() time.Time
 }
 
 // Sign issues the certificate for csr's key: the DID as common name, a
@@ -120,7 +167,7 @@ type localSigner struct {
 // is not configured or cannot be read is an error of ErrSignerUnavailable
 // naming its setting.
 func (s *localSigner) Sign(ctx context.Context, csr *x509.CertificateRequest, did string) ([]byte, error) {
-	keyFile, certFile := os.Getenv(CAKeyFileEnv), os.Getenv(CACertFileEnv)
+	keyFile, certFile := s.settings.caKey(), s.settings.CACert()
 	switch {
 	case keyFile == "":
 		return nil, fmt.Errorf("%w: %s is not set", ErrSignerUnavailable, CAKeyFileEnv)

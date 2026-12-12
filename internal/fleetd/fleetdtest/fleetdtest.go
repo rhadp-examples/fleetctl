@@ -2,12 +2,17 @@
 // whose routes it serves, and sends it requests as an operator would. Only
 // tests import it.
 //
-// A test that starts the fleet service sets XDG_CONFIG_HOME, where apikit's
-// first start writes the admin token, so it cannot run in parallel.
-//
 // NewBroker and StartBroker give a test the MQTT broker beside the fleet
 // service, both under one CA, CaptureLog what the fleet service logs, and
 // ConnectMQTT a client of a broker.
+//
+// A test that starts the fleet service with a broker may run in parallel
+// with others that do: the fleet service is given the CA and the broker's
+// address as options, and XDG_CONFIG_HOME, where apikit's first start writes
+// the admin token and which apikit takes from the environment alone, is set
+// only while one fleet service is being started. A test that asks a fleet
+// service without a broker to take an enrollment request, or that captures
+// the log, changes its process and runs alone.
 package fleetdtest
 
 import (
@@ -55,7 +60,37 @@ type Service struct {
 	// Dir is the directory of its database and of apikit's configuration.
 	Dir string
 
-	stop func(testing.TB)
+	// ownCA says that the fleet service was started with the CA of its
+	// broker, whatever the environment names.
+	ownCA bool
+	stop  func(testing.TB)
+}
+
+// starting is held while a fleet service is being started: XDG_CONFIG_HOME
+// names its directory for that long, and no longer.
+var starting sync.Mutex
+
+// withConfigDir runs start with XDG_CONFIG_HOME naming dir, which is where
+// apikit looks for its configuration and writes the admin token of a first
+// start, and then puts back what the variable held. Only one start runs at a
+// time.
+func withConfigDir(t testing.TB, dir string, start func()) {
+	t.Helper()
+	starting.Lock()
+	defer starting.Unlock()
+	const name = "XDG_CONFIG_HOME"
+	before, was := os.LookupEnv(name)
+	if err := os.Setenv(name, dir); err != nil {
+		t.Fatalf("set %s: %v", name, err)
+	}
+	defer func() {
+		if was {
+			_ = os.Setenv(name, before)
+		} else {
+			_ = os.Unsetenv(name)
+		}
+	}()
+	start()
 }
 
 // ErrorBody is the error envelope every refusal of the fleet service carries.
@@ -100,8 +135,9 @@ type Config struct {
 	Commands []string
 	// Broker is the broker the fleet service connects to, running or not,
 	// with the client certificate the broker made for it; none when nil. The
-	// fleet service then tells approved devices the broker's URL, unless
-	// FLEETD_BROKER_PUBLIC_URL names another.
+	// fleet service then runs under the broker's CA, whatever
+	// FLEETD_CA_CERT_FILE and FLEETD_CA_KEY_FILE name, and tells approved
+	// devices the broker's URL, unless FLEETD_BROKER_PUBLIC_URL names another.
 	Broker *Broker
 	// BrokerRetryCap is the longest the fleet service waits between two
 	// attempts to connect to the broker; 60 s when 0.
@@ -118,16 +154,8 @@ func StartWith(t testing.TB, cfg Config) *Service {
 	if dir == "" {
 		dir = t.TempDir()
 	}
-	t.Setenv("XDG_CONFIG_HOME", dir)
 	dbPath := filepath.Join(dir, "fleetd.db")
-
 	token := cfg.AdminToken
-	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
-		token, err = fleetd.Bootstrap(fleetd.Options{DBPath: dbPath, AdminEmail: "admin@example.invalid"})
-		if err != nil {
-			t.Fatalf("first start: %v", err)
-		}
-	}
 	opts := fleetd.Options{
 		DBPath: dbPath, Addr: "127.0.0.1:0", Now: cfg.Now, Signer: cfg.Signer, SignTimeout: cfg.SignTimeout,
 		Extensions: cfg.Extensions, Commands: cfg.Commands, BrokerRetryCap: cfg.BrokerRetryCap,
@@ -135,14 +163,24 @@ func StartWith(t testing.TB, cfg Config) *Service {
 	if b := cfg.Broker; b != nil {
 		opts.BrokerURL = b.URL
 		opts.BrokerClientCertFile, opts.BrokerClientKeyFile = b.ClientCertFile, b.ClientKeyFile
+		opts.CACertFile, opts.CAKeyFile = b.CAFile, b.CAKeyFile
 		if os.Getenv(enrollment.BrokerPublicURLEnv) == "" {
-			t.Setenv(enrollment.BrokerPublicURLEnv, b.URL)
+			opts.BrokerPublicURL = b.URL
 		}
 	}
-	srv, err := fleetd.New(opts)
-	if err != nil {
-		t.Fatalf("fleetd.New: %v", err)
-	}
+	var srv *fleetd.Server
+	withConfigDir(t, dir, func() {
+		if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
+			token, err = fleetd.Bootstrap(fleetd.Options{DBPath: dbPath, AdminEmail: "admin@example.invalid"})
+			if err != nil {
+				t.Fatalf("first start: %v", err)
+			}
+		}
+		var err error
+		if srv, err = fleetd.New(opts); err != nil {
+			t.Fatalf("fleetd.New: %v", err)
+		}
+	})
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Start() }()
 
@@ -169,7 +207,7 @@ func StartWith(t testing.TB, cfg Config) *Service {
 		})
 	}
 	t.Cleanup(func() { stop(t) })
-	return &Service{Server: srv, URL: "http://" + srv.Addr(), AdminToken: token, Dir: dir, stop: stop}
+	return &Service{Server: srv, URL: "http://" + srv.Addr(), AdminToken: token, Dir: dir, ownCA: cfg.Broker != nil, stop: stop}
 }
 
 // Stop shuts the fleet service down and closes its database, so that a test
@@ -301,13 +339,13 @@ func (s *Service) RequestEnrollment(t testing.TB, did, deviceType string) {
 // device of the device type deviceType, for aarch64, with the enrollment token
 // token: it sends the device's enrollment request with a signing request of a
 // new key with did as its common name, and fails the test unless the request
-// is Pending. When FLEETD_CA_CERT_FILE names no CA, it first gives the fleet
-// service a CA of its own, in files of a temporary directory, for the rest of
-// the test, so that an approval of the request with
-// POST /api/v1/enrollments/<did>/approve adds the device.
+// is Pending. When the fleet service has no broker and FLEETD_CA_CERT_FILE
+// names no CA, it first gives the fleet service a CA of its own, in files of
+// a temporary directory, for the rest of the test, so that an approval of the
+// request with POST /api/v1/enrollments/<did>/approve adds the device.
 func (s *Service) RequestEnrollmentWith(t testing.TB, token, did, deviceType string) {
 	t.Helper()
-	if os.Getenv(enrollment.CACertFileEnv) == "" {
+	if !s.ownCA && os.Getenv(enrollment.CACertFileEnv) == "" {
 		ca, err := pki.NewCA(time.Now())
 		if err != nil {
 			t.Fatalf("make CA: %v", err)
@@ -348,8 +386,7 @@ func (s *Service) RequestEnrollmentWith(t testing.TB, token, did, deviceType str
 // fleet service approves.
 type Broker struct {
 	// CA is the CA's certificate and key; CAFile and CAKeyFile hold them as
-	// PEM. FLEETD_CA_CERT_FILE and FLEETD_CA_KEY_FILE name them for the rest
-	// of the test.
+	// PEM. A fleet service started with the broker runs under it.
 	CA        *pki.KeyPair
 	CAFile    string
 	CAKeyFile string
@@ -371,11 +408,10 @@ type Broker struct {
 }
 
 // NewBroker makes the CA, the broker's server certificate for 127.0.0.1 and
-// the fleet service's client certificate in a temporary directory, picks a
-// free port, and sets FLEETD_CA_CERT_FILE and FLEETD_CA_KEY_FILE to the CA
-// for the rest of the test, whatever they named before, so that the fleet
-// service signs device certificates the broker admits. The broker does not
-// run until Start.
+// the fleet service's client certificate in a temporary directory, and picks
+// a free port. A fleet service that StartWith starts with the broker signs
+// device certificates under the CA, which the broker admits. The broker does
+// not run until Start.
 func NewBroker(t testing.TB) *Broker {
 	t.Helper()
 	now := time.Now()
@@ -419,8 +455,6 @@ func NewBroker(t testing.TB) *Broker {
 	b.URL = "tls://" + b.Addr
 	ln.Close()
 
-	t.Setenv(enrollment.CACertFileEnv, b.CAFile)
-	t.Setenv(enrollment.CAKeyFileEnv, b.CAKeyFile)
 	t.Cleanup(func() { b.Stop(t) })
 	return b
 }

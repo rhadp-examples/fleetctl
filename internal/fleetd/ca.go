@@ -11,6 +11,8 @@ import (
 
 	"github.com/labstack/echo/v4"
 	"github.com/txsvc/apikit"
+
+	"github.com/txsvc/fleetctl/internal/enrollment"
 )
 
 // CACertFileEnv names the environment variable that holds the path of the
@@ -32,15 +34,15 @@ type caAnswer struct {
 
 // registerCA adds GET /ca to the authenticated API group: any valid
 // credential may read the CA certificates.
-func registerCA(api *echo.Group) {
-	api.GET("/ca", handleCA)
+func registerCA(api *echo.Group, settings enrollment.Settings) {
+	api.GET("/ca", func(c echo.Context) error { return handleCA(c, settings) })
 }
 
 // handleCA answers the certificates of the file FLEETD_CA_CERT_FILE names,
-// read at each request so a changed file is served without a restart, or 503
-// when there is none.
-func handleCA(c echo.Context) error {
-	certs, err := readCACertificates(os.Getenv(CACertFileEnv))
+// or of the file the fleet service was started with, read at each request so
+// a changed file is served without a restart, or 503 when there is none.
+func handleCA(c echo.Context, settings enrollment.Settings) error {
+	certs, err := readCACertificates(settings.CACert())
 	if err != nil {
 		return apikit.WriteAPIErrorWithType(c, http.StatusServiceUnavailable, err.Error(), "unavailable")
 	}

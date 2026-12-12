@@ -73,13 +73,16 @@ type brokerConfig struct {
 	certFile string
 	keyFile  string
 	retryCap time.Duration
+	// settings name the CA file the broker's certificate is verified
+	// against.
+	settings enrollment.Settings
 }
 
 // newBrokerConfig reads the broker's settings from opts and the environment.
 // It returns nil when none names a broker. With one, a URL that is not
 // tls://host:port, and a client certificate or key that is not set or cannot
 // be used, is an error naming the setting.
-func newBrokerConfig(opts Options) (*brokerConfig, error) {
+func newBrokerConfig(opts Options, settings enrollment.Settings) (*brokerConfig, error) {
 	raw := firstOf(opts.BrokerURL, os.Getenv(BrokerURLEnv))
 	if raw == "" {
 		return nil, nil
@@ -94,6 +97,7 @@ func newBrokerConfig(opts Options) (*brokerConfig, error) {
 		certFile: firstOf(opts.BrokerClientCertFile, os.Getenv(BrokerClientCertFileEnv)),
 		keyFile:  firstOf(opts.BrokerClientKeyFile, os.Getenv(BrokerClientKeyFileEnv)),
 		retryCap: opts.BrokerRetryCap,
+		settings: settings,
 	}
 	if cfg.retryCap <= 0 {
 		cfg.retryCap = DefaultBrokerRetryCap
@@ -150,18 +154,18 @@ func (cfg *brokerConfig) tlsConfig() *tls.Config {
 		// and its name in its place, against the CA file as it is now.
 		InsecureSkipVerify: true,
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			return verifyBroker(cs, host)
+			return verifyBroker(cs, host, cfg.settings.CACert())
 		},
 	}
 }
 
 // verifyBroker checks that the certificate the broker showed is for host and
-// under a CA of the file FLEETD_CA_CERT_FILE names.
-func verifyBroker(cs tls.ConnectionState, host string) error {
+// under a CA of the file at path, which is the file FLEETD_CA_CERT_FILE names
+// unless the fleet service was started with another.
+func verifyBroker(cs tls.ConnectionState, host, path string) error {
 	if len(cs.PeerCertificates) == 0 {
 		return errors.New("the broker showed no certificate")
 	}
-	path := os.Getenv(enrollment.CACertFileEnv)
 	if path == "" {
 		return fmt.Errorf("%s is not set", enrollment.CACertFileEnv)
 	}

@@ -44,9 +44,11 @@ var didPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 // enrollment request, and GET /enroll/requests/:did, which answers its
 // outcome to a request signed with the key the enrollment request carried.
 // They answer their own refusals, with an error_type, since the API group's
-// middleware does not run for them.
-func RegisterDevice(e *echo.Echo, store *Store) error {
-	h, err := newDeviceHandlers(store)
+// middleware does not run for them. settings name the CA file and the
+// broker's address an approved device is answered, where the environment
+// does not.
+func RegisterDevice(e *echo.Echo, store *Store, settings Settings) error {
+	h, err := newDeviceHandlers(store, settings)
 	if err != nil {
 		return err
 	}

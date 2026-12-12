@@ -60,13 +60,14 @@ func startCloud(t *testing.T) *cloud {
 }
 
 // newCloud is startCloud without the TLS proxy: Endpoint names a port
-// nothing listens on until Listen.
+// nothing listens on until Listen. It is the first thing a test does, and
+// from it on the test runs in parallel with the others: what a test waits
+// for is its devices' own timing, and nothing of a cloud or of a device is
+// shared with another test.
 func newCloud(t *testing.T) *cloud {
 	t.Helper()
 	build(t)
-	// The fleet service logs every request; a test reads what it needs from
-	// Asked.
-	fleetdtest.CaptureLog(t)
+	t.Parallel()
 	broker := fleetdtest.StartBroker(t)
 	// A fleet service that lost its broker tries again within a second, so
 	// that a test of a broker that comes back does not wait a minute for the

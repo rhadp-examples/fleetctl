@@ -158,7 +158,7 @@ func TestCertManagerSignerWithoutAnIssuerStopsTheFleetServiceAtStart(t *testing.
 	t.Setenv("FLEETD_SIGNER_ISSUER", "")
 	dbPath := filepath.Join(dir, "fleetd.db")
 
-	if signer, err := enrollment.NewSigner("cert-manager", nil); err == nil || !strings.Contains(err.Error(), "FLEETD_SIGNER_ISSUER") {
+	if signer, err := enrollment.NewSigner("cert-manager", enrollment.Settings{}, nil); err == nil || !strings.Contains(err.Error(), "FLEETD_SIGNER_ISSUER") {
 		t.Errorf("NewSigner(cert-manager) without an issuer: %v, %v; want an error naming FLEETD_SIGNER_ISSUER", signer, err)
 	}
 
@@ -175,7 +175,7 @@ func TestCertManagerSignerWithoutAnIssuerStopsTheFleetServiceAtStart(t *testing.
 	}
 
 	t.Setenv("FLEETD_SIGNER_ISSUER", "fleetd-ca-issuer")
-	if signer, err := enrollment.NewSigner("cert-manager", nil); err != nil || signer == nil {
+	if signer, err := enrollment.NewSigner("cert-manager", enrollment.Settings{}, nil); err != nil || signer == nil {
 		t.Errorf("NewSigner(cert-manager) with an issuer: %v, %v; want a signer", signer, err)
 	}
 }
