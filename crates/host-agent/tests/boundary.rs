@@ -133,6 +133,36 @@ async fn answers_read_status_with_the_os_images_bootc_names_and_whether_qm_is_ac
     assert_eq!(read["qm"], "Running");
 }
 
+/// What `bootc status --json` printed on a device booted from the image of
+/// device type `demo-a`: AutoSD 10 with bootc 1.17.5, on aarch64, with one
+/// deployment and an image that names no version.
+const BOOTC_ON_A_DEVICE: &str = include_str!("fixtures/bootc-1.17.5-status.json");
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_read_status_with_the_image_bootc_prints_on_a_booted_device() {
+    let host = Device::new();
+    host.set_bootc(&printing(BOOTC_ON_A_DEVICE.trim_end()));
+    let _agent = host.host_agent();
+    let link = link(&host).await;
+
+    let status = link.read_status().await.expect("a status");
+    assert_eq!(
+        status.os,
+        Os::Images {
+            booted: Some(Image {
+                image: "localhost/fleet-device-demo-a:latest".into(),
+                digest: "sha256:0c11e629969cd855977fe4de8a4c014201223d5811c84211a3b5c37558ef08cf"
+                    .into(),
+                version: None,
+            }),
+            staged: None,
+            rollback: None,
+        }
+    );
+    // The device's systemctl printed `active` for QM once it had started.
+    assert_eq!(status.qm, Qm::Running);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn answers_read_status_with_an_unknown_os_while_bootc_does_not_tell_its_status() {
     let no_status = json!({"apiVersion": "org.containers.bootc/v1", "kind": "BootcHost"});

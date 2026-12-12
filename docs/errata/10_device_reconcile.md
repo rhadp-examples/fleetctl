@@ -22,7 +22,11 @@ out. A slot bootc prints as null, or with a null image, is null as well.
 
 **bootc's status.** The keys read from `bootc status --json` are the
 package's (`status.<slot>.image.image.image`, `.image.imageDigest`,
-`.image.version`). They were not confirmed on a booted AutoSD device.
+`.image.version`). They are the keys bootc 1.17.5 prints on a device booted
+from the image of `demo-a` (AutoSD 10, aarch64), where the image names no
+version and `version` is null; the host agent's tests hold that output.
+`systemctl is-active qm.service` prints `active` there once QM has started,
+and `inactive`, then `activating`, while the device boots.
 
 **A host agent of an earlier version.** The package names no value for a
 status without `os` and `qm`. The QM agent reads it as
