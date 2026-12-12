@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
 const (
@@ -82,42 +84,34 @@ func printing(text string) string {
 	return "#!/bin/sh\ncat <<'END_OF_ANSWER'\n" + text + "\nEND_OF_ANSWER\n"
 }
 
+// standInFile reads a file of the stand-ins for QM's podman and systemctl
+// from testkit, which holds them once for the Rust tests and these.
+func standInFile(t *testing.T, name string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(testutil.RepoRoot(t), "crates", "testkit", "src", name))
+	if err != nil {
+		t.Fatalf("read the stand-ins' %s: %v", name, err)
+	}
+	return string(raw)
+}
+
 // standIn is what the device's stand-ins for QM's podman and systemctl are,
 // the same as testkit's for the Rust tests: it appends its name and its
 // arguments to the record beside it, and answers with the row of the table
 // whose call is the longest that begins this one, argument by argument. A
 // row is an exit code, a delay in seconds, the call and a line of output,
 // separated by tabs. A call without a row exits 0 and prints nothing.
-const standIn = `#!/bin/sh
-dir=$(dirname "$0")
-call="$(basename "$0") $*"
-printf '%s\n' "$call" >>"$dir/.calls"
-code=0
-delay=0
-output=
-best=0
-if [ -f "$dir/.answers" ]; then
-    while IFS='	' read -r c d key out; do
-        case "$call" in
-        "$key" | "$key "*)
-            if [ "${#key}" -ge "$best" ]; then
-                best=${#key}
-                code=$c
-                delay=$d
-                output=$out
-            fi
-            ;;
-        esac
-    done <"$dir/.answers"
-fi
-[ "$delay" = 0 ] || sleep "$delay"
-[ -z "$output" ] || printf '%s\n' "$output"
-exit "$code"
-`
+func standIn(t *testing.T) string {
+	t.Helper()
+	return standInFile(t, "standin.sh")
+}
 
 // standInDefaults is the table of a new device's stand-ins: everything
 // succeeds, a unit is active, and no image is in the storage yet.
-const standInDefaults = "0\t0\tsystemctl is-active\tactive\n1\t0\tpodman image exists\t\n"
+func standInDefaults(t *testing.T) string {
+	t.Helper()
+	return standInFile(t, "standin-defaults.tsv")
+}
 
 // device is one test's device: a directory with what the device programs
 // read and write, as testkit's Device is for the Rust tests.
@@ -170,10 +164,10 @@ func newDevice(t *testing.T) *device {
 		t.Fatalf("make the units directory: %v", err)
 	}
 	for _, name := range []string{"podman", "systemctl"} {
-		d.write(t, filepath.Join(d.StandIns, name), standIn, 0o755)
+		d.write(t, filepath.Join(d.StandIns, name), standIn(t), 0o755)
 	}
 	d.write(t, filepath.Join(d.StandIns, ".calls"), "", 0o644)
-	d.write(t, filepath.Join(d.StandIns, ".answers"), standInDefaults, 0o644)
+	d.write(t, filepath.Join(d.StandIns, ".answers"), standInDefaults(t), 0o644)
 	d.write(t, d.path("machine-id"), d.DID+"\n", 0o444)
 	d.write(t, d.path("device-type"), deviceType+"\n", 0o644)
 	d.SetBootc(t, printing(bootcStatus(

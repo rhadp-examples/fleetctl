@@ -77,15 +77,21 @@ func (d *device) FailHealthOf(t *testing.T, image string) {
 	script := fmt.Sprintf(`#!/bin/sh
 if [ "$1 $2" = "healthcheck run" ]; then
     while read -r image; do
-        if grep -q -x -F "Image=$image" "%s/$3.container" 2>/dev/null; then
+        if grep -q -x -F "Image=$image" %s/"$3.container" 2>/dev/null; then
             printf '%%s\n' "podman $*" >>"$(dirname "$0")/.calls"
             echo unhealthy
             exit 1
         fi
-    done <"%s"
+    done <%s
 fi
-`, d.UnitsDir, listed) + strings.TrimPrefix(standIn, "#!/bin/sh\n")
+`, shellQuoted(d.UnitsDir), shellQuoted(listed)) + strings.TrimPrefix(standIn(t), "#!/bin/sh\n")
 	d.script(t, filepath.Join(d.StandIns, "podman"), script)
+}
+
+// shellQuoted is text as one word of a shell script, whatever it holds: in
+// single quotes, with each single quote of its own closed around.
+func shellQuoted(text string) string {
+	return "'" + strings.ReplaceAll(text, "'", `'\''`) + "'"
 }
 
 // shownApp is an app of a device's inventory as the fleet service holds it.
@@ -152,70 +158,65 @@ func text(s *string) string {
 	return *s
 }
 
-func TestTheFleetServiceShowsAnAppsUpdateStateWithin5sOfEachChangeOnTheDevice(t *testing.T) {
-	const app = "ticker-extra"
-	one, two, bad := appImage(app, "a"), appImage(app, "b"), appImage(app, "c")
-	c := startCloud(t)
-	baked := bakedApp("ticker", "reload", "message = \"fleet\"\n")
-	c.CreateReleaseOf(t, "r1", "a", independentApp(app, one, "message = \"one\"\n"), baked)
-	c.CreateReleaseOf(t, "r2", "a", independentApp(app, two, "message = \"two\"\n"), baked)
-	c.CreateReleaseOf(t, "r3", "a", independentApp(app, bad, "message = \"three\"\n"), baked)
-	c.CreateFleet(t, "r1")
-	d, qm, _ := connectedDevice(t, c, "--health-timeout-seconds", "3")
-	// The update the agent logged as number n for the app, in state.
-	ended := func(n int, state string) logged {
-		t.Helper()
-		lines := qm.WaitCount(t, 20*time.Second, n, "app-update", map[string]any{"app": app})
-		if got := lines[n-1].Fields["state"]; got != state {
-			t.Fatalf("update %d of %s ended in %v, want %s; the agent's log:\n%s", n, app, got, state, qm.Log())
-		}
-		return lines[n-1]
-	}
-	// The device as the fleet service holds it once it shows the app in
-	// state for revision, which must be within 5 s of the agent's line.
-	shown := func(line logged, state, revision string) (shownDevice, shownApp) {
-		t.Helper()
-		var stored shownDevice
-		var entry shownApp
-		eventually(t, 5*time.Second, func() string {
-			stored = c.Stored(t, d.DID)
-			entry, _ = stored.App(t, app)
-			if entry.Update == nil || entry.Update.State != state || text(entry.Update.Revision) != revision {
-				return fmt.Sprintf("the fleet service shows %s as %+v, want its update %s for %s", app, stored.Actual["apps"], state, revision)
-			}
-			return ""
-		})
-		if took := time.Since(line.At); took > 5*time.Second {
-			t.Errorf("the fleet service showed %s as %s %s after the agent logged it, want within 5 s", app, state, took)
-		}
-		return stored, entry
-	}
-	first := ended(1, "Updated")
-	revisionOne, _ := first.Fields["revision"].(string)
-	shown(first, "Updated", revisionOne)
+// appWatch follows one app of a device through its updates: what the agent
+// logs of them and what the fleet service shows.
+type appWatch struct {
+	c   *cloud
+	d   *device
+	qm  *process
+	app string
+}
 
-	// A change of the image: the app ends on the new revision, and the fleet
-	// service shows that with what the device read of the image and the unit.
-	digestTwo := "sha256:" + strings.Repeat("2", 64)
-	d.AnswerStandIn(t, inspectCall(two), 0, digestTwo+" 4f2a9c1")
-	c.Fleetctl(t, "fleet", "set", fleetName, "--release", "r2")
-	second := ended(2, "Updated")
-	revisionTwo, _ := second.Fields["revision"].(string)
-	if revisionTwo == "" || revisionTwo == revisionOne {
-		t.Fatalf("the second update is for the revision %q, want another than the first, %q", revisionTwo, revisionOne)
+// ended returns the update the agent logged as number n for the app, which
+// must be in state.
+func (w appWatch) ended(t *testing.T, n int, state string) logged {
+	t.Helper()
+	lines := w.qm.WaitCount(t, 20*time.Second, n, "app-update", map[string]any{"app": w.app})
+	if got := lines[n-1].Fields["state"]; got != state {
+		t.Fatalf("update %d of %s ended in %v, want %s; the agent's log:\n%s", n, w.app, got, state, w.qm.Log())
 	}
-	stored, entry := shown(second, "Updated", revisionTwo)
-	wantKeys := []string{"class", "config_digest", "health", "image_digest", "image_revision", "name", "revision", "unit_state", "update"}
-	if !reflect.DeepEqual(entry.Keys, wantKeys) {
-		t.Errorf("the entry of %s has the keys %v, want %v", app, entry.Keys, wantKeys)
+	return lines[n-1]
+}
+
+// shown returns the device as the fleet service holds it once it shows the
+// app in state for revision, which must be within 5 s of the agent's line.
+func (w appWatch) shown(t *testing.T, line logged, state, revision string) (shownDevice, shownApp) {
+	t.Helper()
+	var stored shownDevice
+	var entry shownApp
+	eventually(t, 5*time.Second, func() string {
+		stored = w.c.Stored(t, w.d.DID)
+		entry, _ = stored.App(t, w.app)
+		if entry.Update == nil || entry.Update.State != state || text(entry.Update.Revision) != revision {
+			return fmt.Sprintf("the fleet service shows %s as %+v, want its update %s for %s", w.app, stored.Actual["apps"], state, revision)
+		}
+		return ""
+	})
+	if took := time.Since(line.At); took > 5*time.Second {
+		t.Errorf("the fleet service showed %s as %s %s after the agent logged it, want within 5 s", w.app, state, took)
 	}
-	if entry.Class != "independent" || text(entry.Revision) != revisionTwo || !strings.HasPrefix(text(entry.ConfigDigest), "sha256:") {
+	return stored, entry
+}
+
+// appKeys are the keys of an app's entry in an inventory, sorted.
+var appKeys = []string{"class", "config_digest", "health", "image_digest", "image_revision", "name", "revision", "unit_state", "update"}
+
+// checkUpdatedEntry checks the entry of the independent app as the fleet
+// service shows it once it is Updated at revision: what the device read of
+// the image, digest and the revision label 4f2a9c1, and of the unit, the app
+// of the OS image beside it, and the change the inventory names.
+func checkUpdatedEntry(t *testing.T, app string, stored shownDevice, entry shownApp, revision, digest string) {
+	t.Helper()
+	if !reflect.DeepEqual(entry.Keys, appKeys) {
+		t.Errorf("the entry of %s has the keys %v, want %v", app, entry.Keys, appKeys)
+	}
+	if entry.Class != "independent" || text(entry.Revision) != revision || !strings.HasPrefix(text(entry.ConfigDigest), "sha256:") {
 		t.Errorf("the entry is of the class %s at the revision %s with the config digest %s, want independent at %s with a digest",
-			entry.Class, text(entry.Revision), text(entry.ConfigDigest), revisionTwo)
+			entry.Class, text(entry.Revision), text(entry.ConfigDigest), revision)
 	}
-	if text(entry.ImageDigest) != digestTwo || text(entry.ImageRevision) != "4f2a9c1" {
+	if text(entry.ImageDigest) != digest || text(entry.ImageRevision) != "4f2a9c1" {
 		t.Errorf("the entry names the image digest %s and the image revision %s, want what podman answers, %s and 4f2a9c1",
-			text(entry.ImageDigest), text(entry.ImageRevision), digestTwo)
+			text(entry.ImageDigest), text(entry.ImageRevision), digest)
 	}
 	if entry.UnitState != "active" || entry.Health != "healthy" {
 		t.Errorf("the entry names the unit state %q and the health %q, want active and healthy", entry.UnitState, entry.Health)
@@ -226,33 +227,70 @@ func TestTheFleetServiceShowsAnAppsUpdateStateWithin5sOfEachChangeOnTheDevice(t 
 	// The app of the OS image is listed beside it, at the revision of its
 	// config.
 	if ticker, listed := stored.App(t, "ticker"); !listed || ticker.Class != "platform-bound" || ticker.state() != "Updated" ||
-		!reflect.DeepEqual(ticker.Keys, wantKeys) || text(ticker.Revision) != text(ticker.Update.Revision) {
+		!reflect.DeepEqual(ticker.Keys, appKeys) || text(ticker.Revision) != text(ticker.Update.Revision) {
 		t.Errorf("the fleet service shows ticker as %+v (listed: %v), want platform-bound and Updated at its desired revision, with the keys %v",
-			ticker, listed, wantKeys)
+			ticker, listed, appKeys)
 	}
 	if stored.Actual["desired_change"] != float64(stored.Desired.Change) {
 		t.Errorf("the inventory that shows the update names the desired change %v, want the desired state's, %d",
 			stored.Actual["desired_change"], stored.Desired.Change)
 	}
+}
+
+// statesUntilRolledBack returns the states the fleet service shows the app
+// in, each change of them once, until it shows RolledBack.
+func (w appWatch) statesUntilRolledBack(t *testing.T) []string {
+	t.Helper()
+	var states []string
+	eventually(t, 20*time.Second, func() string {
+		now, _ := w.c.Stored(t, w.d.DID).App(t, w.app)
+		if state := now.state(); len(states) == 0 || states[len(states)-1] != state {
+			states = append(states, state)
+		}
+		if now.state() != "RolledBack" {
+			return fmt.Sprintf("the fleet service showed %s in the states %v, want RolledBack at the end", w.app, states)
+		}
+		return ""
+	})
+	return states
+}
+
+func TestTheFleetServiceShowsAnAppsUpdateStateWithin5sOfEachChangeOnTheDevice(t *testing.T) {
+	const app = "ticker-extra"
+	one, two, bad := appImage(app, "a"), appImage(app, "b"), appImage(app, "c")
+	c := startCloud(t)
+	baked := bakedApp("ticker", "reload", "message = \"fleet\"\n")
+	c.CreateReleaseOf(t, "r1", "a", independentApp(app, one, "message = \"one\"\n"), baked)
+	c.CreateReleaseOf(t, "r2", "a", independentApp(app, two, "message = \"two\"\n"), baked)
+	c.CreateReleaseOf(t, "r3", "a", independentApp(app, bad, "message = \"three\"\n"), baked)
+	c.CreateFleet(t, "r1")
+	d, qm, _ := connectedDevice(t, c, "--health-timeout-seconds", "3")
+	w := appWatch{c: c, d: d, qm: qm, app: app}
+	first := w.ended(t, 1, "Updated")
+	revisionOne, _ := first.Fields["revision"].(string)
+	w.shown(t, first, "Updated", revisionOne)
+
+	// A change of the image: the app ends on the new revision, and the fleet
+	// service shows that with what the device read of the image and the unit.
+	digestTwo := "sha256:" + strings.Repeat("2", 64)
+	d.AnswerStandIn(t, inspectCall(two), 0, digestTwo+" 4f2a9c1")
+	c.Fleetctl(t, "fleet", "set", fleetName, "--release", "r2")
+	second := w.ended(t, 2, "Updated")
+	revisionTwo, _ := second.Fields["revision"].(string)
+	if revisionTwo == "" || revisionTwo == revisionOne {
+		t.Fatalf("the second update is for the revision %q, want another than the first, %q", revisionTwo, revisionOne)
+	}
+	stored, entry := w.shown(t, second, "Updated", revisionTwo)
+	checkUpdatedEntry(t, app, stored, entry, revisionTwo, digestTwo)
 
 	// An image that is not healthy: the fleet service shows the app on its
 	// way while the device waits for it, and then back on the revision before.
 	d.FailHealthOf(t, bad)
 	c.Fleetctl(t, "fleet", "set", fleetName, "--release", "r3")
-	var states []string
-	eventually(t, 20*time.Second, func() string {
-		now, _ := c.Stored(t, d.DID).App(t, app)
-		if state := now.state(); len(states) == 0 || states[len(states)-1] != state {
-			states = append(states, state)
-		}
-		if now.state() != "RolledBack" {
-			return fmt.Sprintf("the fleet service showed %s in the states %v, want RolledBack at the end", app, states)
-		}
-		return ""
-	})
-	third := ended(3, "RolledBack")
+	states := w.statesUntilRolledBack(t)
+	third := w.ended(t, 3, "RolledBack")
 	revisionThree, _ := third.Fields["revision"].(string)
-	_, entry = shown(third, "RolledBack", revisionThree)
+	_, entry = w.shown(t, third, "RolledBack", revisionThree)
 	if len(states) < 2 || states[len(states)-2] != "Activating" {
 		t.Errorf("the fleet service showed %s in the states %v, want Activating before RolledBack", app, states)
 	}

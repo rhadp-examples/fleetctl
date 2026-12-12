@@ -453,11 +453,29 @@ What the agent keeps and writes:
 
 | Path | Content |
 |---|---|
-| `<state-dir>/apps/<name>/state.json` | the app's `class`, its `running` revision, the `previous` one and a `staged` one (each with `revision`, `image`, `config_digest` and the `paths` of its config files, or null), the `failed` revisions with their `state` and `reason`, and `remove_images`, images still to remove |
+| `<state-dir>/apps/<name>/state.json` | the app's `class`, its `running` revision, the `previous` one and a `staged` one (each with `revision`, `image`, `config_digest` and the `paths` of its config files, or null), the `failed` revisions with their `state` and `reason`, `remove_images`, images still to remove, and `activating`, the revision whose activation began and has not settled, or null |
 | `<state-dir>/apps/<name>/revisions/<revision>/<path>` | the config files of the running revision, the one before and a staged one (`:` of the revision written as `_`) |
 | `<state-dir>/apps/<name>/config/<path>` | the config files in place: what the app's unit shows the container at `<path>`, read-only |
 | `<units-dir>/<name>.container` | the unit of an independent app: `ContainerName=<name>`, `Image=` by digest, `Pull=never`, one `Volume=` per config file |
 | `<units-dir>/<name>.container.d/10-fleet.conf` | the drop-in of a platform-bound app's baked unit, with one `Volume=` per config file; the baked unit and config are never changed |
+
+The agent writes, stops and deletes only units of its own, which begin with
+its header. An independent app whose name is that of a unit the agent did
+not write, and a platform-bound app whose `10-fleet.conf` is not the
+agent's, is `Failed`, reason `unit-not-ours`: nothing is pulled or written,
+and it is looked at again at each reconcile. What the desired state gives is
+checked before it reaches a unit or a command line: an app's name is
+letters, digits, `.`, `_` and `-` and begins with a letter or digit or `_`;
+a config file's path is absolute, without `.` or `..`, and holds no control
+character, white space or `:`; an image is not empty, does not begin with
+`-` and holds no white space or control character. An app that fails this
+is `Failed`, reason `stage-failed`, with nothing written.
+
+Every call of `podman` and `systemctl` has a limit, after which the program
+is killed with what it started and the call counts as failed: 10 s for a
+question (`is-active`, `healthcheck run`, `image inspect`, `image exists`),
+120 s for a change (`daemon-reload`, `restart`, `stop`, `kill`, `rmi`,
+`volume rm`), and 1800 s for each `pull`.
 
 A reconcile first removes what left the desired state, then brings each app
 that stays:
@@ -474,7 +492,8 @@ that stays:
    <image>` says QM's storage lacks it: `podman pull <image>`, 3 attempts
    with waits of `--pull-retry-seconds` and twice that. After the third the
    app is `Failed`, reason `pull-failed`; nothing running was touched, and
-   the revision is not tried again until the desired state names another. A
+   the revision is not tried again until the desired state names another
+   revision for the app, whatever becomes of that one. A
    platform-bound app is never pulled and an image in its desired state is
    ignored. The config files are written beside the running revision's.
 3. **Activate.** The config files are put in place, each replaced in one
@@ -486,7 +505,13 @@ that stays:
    restarts, `reload` runs `systemctl kill --signal=SIGHUP <name>.service`,
    `none` does nothing more. In update mode `safe`, whatever would restart
    the app is staged and held in `AwaitingApproval`; nothing approves it in
-   this version, and it is activated once the mode is `automatic`.
+   this version, and it is activated once the mode is `automatic`. A held
+   revision that the desired state names no more is dropped. A revision that
+   changes neither the unit nor a file in place is `Updated` at once, with
+   nothing told to systemd. An activation that fails half way puts the
+   running revision's files and unit back. One that was interrupted, as by
+   the agent's end, is finished by the next reconcile with `daemon-reload`
+   and `restart`, in either update mode.
 4. **Check.** The app has `--health-timeout-seconds` to be running and
    healthy: `systemctl is-active <name>.service` prints `active`, and
    `podman healthcheck run <name>` exits 0 or says the container has no
@@ -504,16 +529,21 @@ that stays:
    stopped and its unit removed; the state is `Failed`, reason
    `health-check-failed`, and the agent keeps no revision of the app. A
    revision that failed is not tried again while the desired state names
-   it, also after the agent restarted.
+   it, also after the agent restarted; it is tried again once the desired
+   state has named another.
 
 The agent keeps the running revision and the one before, and removes the
 images (`podman rmi`) and config of older ones.
 
-An independent app the agent installed that the desired state names no more
-is stopped (`systemctl stop <name>.service`), and its unit, its config, its
-images (`podman rmi`) and its data, the volume `<name>-data` (`podman volume
-rm`), are deleted, the state directory last; it leaves the inventory. An
-image or volume that cannot be removed is not tried again. A platform-bound
+An independent app the agent brought somewhere (it has a directory under
+`<state-dir>/apps`) that the desired state names no more is removed: when it
+has a unit of the agent's, it is stopped (`systemctl stop <name>.service`)
+and the unit and the volume `<name>-data` (`podman volume rm`) are deleted;
+its config and its images (`podman rmi`) are deleted, the state directory
+last; it leaves the inventory. A unit the agent did not write is neither
+stopped nor deleted. An image or volume that cannot be removed is not tried
+again; a unit that cannot be deleted keeps the state directory, and the
+removal is tried again at the next reconcile. A platform-bound
 app that left loses its drop-in and config, is restarted when it had a
 drop-in, and keeps running from its baked unit. A desired state without apps
 removes every installed app; a device that holds no desired state removes
@@ -537,18 +567,23 @@ with `update` null. An inventory is sent whenever an entry's `update` or
 `revision` changes; `image_digest`, `image_revision`, `unit_state` and
 `health` are read when an inventory is made, so a change of those alone
 shows with the next inventory, after `--inventory-interval-seconds` at the
-latest.
+latest: a wake-up that changed nothing the inventory is made of asks QM
+nothing. When the listing itself fails (`apps-not-listed`, error), the
+entries go out with `image_digest` and `image_revision` null, `unit_state`
+`unknown` and `health` `none`.
 
 | Event | Level | When | Fields |
 |---|---|---|---|
 | `app-update` | info | an app's update ended, in whatever state | `app`, `revision`, `state`, `reason` |
 | `app-removed` | info | an app that left the desired state was removed; warn, with a `reason`, when its state directory could not be deleted, and it is then removed again at the next reconcile | `app`, `class`, `reason` |
 | `app-not-healthy` | warn | an app was not running and healthy within the time | `app`, `seconds` |
-| `app-call-failed` | warn | `podman` or `systemctl` exited non-zero or could not be run (the health polls are not logged) | `program`, `args`, `code`, `reason` |
-| `app-not-staged`, `app-not-activated` | warn | a revision's files or unit could not be written; the app is `Failed`, reason `stage-failed` or `activation-failed`, and the revision is tried again at the next reconcile | `app`, `revision`, `reason` |
+| `app-call-failed` | warn | a call that changes something (`pull`, `rmi`, `daemon-reload`, `restart`, `stop`, `kill`) exited non-zero or could not be run; questions and `volume rm` are not logged | `program`, `args`, `code`, `reason` |
+| `app-call-timed-out` | warn | a call was killed at its limit | `program`, `args`, `seconds` |
+| `app-not-staged`, `app-not-activated` | warn | a revision could not be staged or activated: its name, a path or its image does not fit a unit, its unit is not the agent's, or its files or unit could not be written; the app is `Failed`, reason `stage-failed`, `unit-not-ours` or `activation-failed`, and the revision is tried again at the next reconcile | `app`, `revision`, `reason` |
 | `app-not-restored` | warn | the previous revision's files or unit could not be put back | `app`, `revision`, `reason` |
 | `app-state-unreadable`, `app-state-not-kept` | warn | `state.json` could not be read or written | `app`, `reason` |
-| `apps-not-reconciled` | error | a reconcile ended abnormally | `reason` |
+| `apps-not-reconciled` | error | a reconcile ended abnormally; the next desired state, or the next one taken in again, is reconciled anew | `reason` |
+| `apps-not-listed` | error | the apps could not be listed for an inventory | `reason` |
 
 ## Running the three programs by hand
 

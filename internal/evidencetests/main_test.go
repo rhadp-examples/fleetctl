@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -43,11 +45,19 @@ func TestCargoArgsSelectTheTarget(t *testing.T) {
 	}
 }
 
-func TestHasLibraryReadsTheCratesOfTheWorkspace(t *testing.T) {
-	// The test runs in this package's directory, the command at the root.
-	t.Chdir("../..")
-	for crate, want := range map[string]bool{"qm-agent": true, "testkit": true, "host-agent": false, "ticker": false, "nope": false} {
-		if got := hasLibrary(crate); got != want {
+func TestACrateHasALibraryWhenItsSourcesHoldALibRs(t *testing.T) {
+	root := t.TempDir()
+	for _, file := range []string{"crates/both/src/lib.rs", "crates/both/src/main.rs", "crates/program/src/main.rs"} {
+		path := filepath.Join(root, filepath.FromSlash(file))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("make the crate's directory: %v", err)
+		}
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			t.Fatalf("write %s: %v", file, err)
+		}
+	}
+	for crate, want := range map[string]bool{"both": true, "program": false, "nope": false} {
+		if got := hasLibrary(root, crate); got != want {
 			t.Errorf("hasLibrary(%q) = %t, want %t", crate, got, want)
 		}
 	}

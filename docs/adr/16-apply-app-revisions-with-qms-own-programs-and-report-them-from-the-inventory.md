@@ -62,14 +62,58 @@ that can hide.
 **What was not asked for is named, not hidden.** A revision whose files or
 unit cannot be written is `Failed` with the reason `stage-failed` or
 `activation-failed`, which the package does not list. It is not recorded as
-failed and is tried again at the next reconcile.
+failed and is tried again at the next reconcile. A failed activation puts
+the running revision's files and unit back.
+
+**The agent touches only units of its own.** A unit it wrote begins with its
+header. It never overwrites, stops or deletes another: an app whose unit or
+drop-in is taken by one is `Failed`, reason `unit-not-ours`, and an app that
+left is removed without touching a unit of its name that is not the
+agent's. A release can name an app as a unit of the OS image is named; that
+must not replace or delete the unit.
+
+**What the desired state gives is checked before it reaches a unit.** The
+catalog holds an app's name and a config file's path to nothing but not
+being empty. A line feed in a path would add lines to a quadlet unit, and a
+name that begins with `-` would be read as an option. The agent refuses,
+with `stage-failed`, a name that is not letters, digits, `.`, `_` and `-`
+or begins with `-` or `.`, a path that is not absolute, holds `.` or `..`,
+a control character, white space or `:`, and an image with white space or a
+leading `-`.
+
+**Every call has a limit.** A question is killed after 10 s, a change after
+120 s and a pull after 1800 s, with what it started, and counts as failed
+(`apps::Config`; not options of the command line).
+
+**An activation is marked before it begins.** `state.json` names the
+revision whose activation began (`activating`) until it settled. A
+reconcile that finds the mark finishes the activation with `daemon-reload`
+and `restart`, also in safe mode: the activation had been allowed when it
+began. Without the mark, an agent that ended between writing a unit and
+telling systemd would report `Updated` for a container that never changed.
+
+**A revision that changes nothing is not activated.** When neither the unit
+nor a file in place differs, the app is `Updated` with nothing told to
+systemd and nothing held in safe mode.
+
+**A failure is forgotten when the desired state moves on.** The record of a
+failed revision is dropped as soon as the desired state names another
+revision for the app, and a held revision the desired state names no more is
+dropped with its image and config.
+
+**A reconcile or a listing that fails is not the end.** A reconcile that
+panics is logged and the next desired state is reconciled by a new
+reconciler on the same directories. A listing that fails sends the entries
+with nothing read of QM, never an empty list: a wait would take that for a
+device at rest.
 
 **Removal comes first and is not tried twice.** A reconcile removes the apps
 that left the desired state before it reports anything, so an inventory that
 names a change never lists an app that change removed. The apps to remove
 are the directories of the state directory, so an agent that restarted
 removes too. An image or a volume that cannot be removed stays: the state
-directory that named it is deleted all the same.
+directory that named it is deleted all the same. A unit that cannot be
+deleted keeps the state directory, so the removal is tried again.
 
 **The held check exists once.** The hold of an app that needs a newer OS
 image was built with the first task, whose check needs a blocked app; the
@@ -128,13 +172,18 @@ when the crate has a `src/lib.rs`, so the identifiers recorded for package
   when its activation mode is `reload`.
 - A change of `unit_state` or `health` alone reaches the fleet service with
   the next inventory, up to `--inventory-interval-seconds` later. A `podman`
-  or `systemctl` that hangs holds back the inventory, as it holds back a
-  reconcile.
+  or `systemctl` that hangs holds back the inventory, and a reconcile, for
+  the call's limit.
 - On a device whose units directory holds the agent's own unit, the agent
   lists itself as a platform-bound app.
 - A device that restarts names `desired_change` 0 until its first reconcile
   has reported, and a wait does not count it as resting until then. An
   `Online` device whose agent sends no `desired_change` never rests.
-- A revision recorded as failed is cleared when another revision is
-  brought, not when the desired state goes back to the running one: r1, r2
-  failed, r1, r2 again reports r2 as failed without a second try.
+- Removing an app that left does not consult the update mode: in safe mode
+  an independent app is stopped, and a platform-bound one restarted, without
+  approval. The package does not say which it should be.
+- Characters that systemd or quadlet may read specially in a `Volume=`
+  (`%`, `$`, quotes, a backslash) are let through in a config path.
+- A reconcile that panics on the same desired state every time is tried at
+  each trigger, and the report may meanwhile show an app on its way, so a
+  wait does not rest.

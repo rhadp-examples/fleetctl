@@ -65,7 +65,7 @@ func run(id string, log io.Writer) string {
 			fmt.Fprintln(log, "evidencetests:", err)
 			return statusError
 		}
-		out, runErr := output(log, "cargo", t.args(hasLibrary(t.crate))...)
+		out, runErr := output(log, "cargo", t.args(hasLibrary(".", t.crate))...)
 		return cargoStatus(out, t.test, runErr != nil)
 	}
 	t, err := parseGoID(id)
@@ -104,10 +104,10 @@ func parseCargoID(id string) (cargoTest, error) {
 	return cargoTest{crate: parts[1], target: parts[2], test: parts[3]}, nil
 }
 
-// hasLibrary says whether the workspace crate has a library target, from the
-// repository's root: cargo refuses `--lib` for a crate without one.
-func hasLibrary(crate string) bool {
-	_, err := os.Stat(filepath.Join("crates", crate, "src", "lib.rs"))
+// hasLibrary says whether the crate of the workspace at root has a library
+// target: cargo refuses `--lib` for a crate without one.
+func hasLibrary(root, crate string) bool {
+	_, err := os.Stat(filepath.Join(root, "crates", crate, "src", "lib.rs"))
 	return err == nil
 }
 

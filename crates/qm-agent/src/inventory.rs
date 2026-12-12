@@ -29,7 +29,7 @@ use tokio::sync::watch;
 use tokio::time::{sleep_until, Instant};
 use up_rust::{UMessageBuilder, UPayloadFormat};
 
-use crate::apps::{Listed, Observer, Report};
+use crate::apps::{Entry, Listed, Observer, Report};
 use crate::broker::{self, Unsent, Uplink};
 use crate::host::Reading;
 
@@ -145,9 +145,10 @@ pub async fn run(
     observer: Observer,
 ) {
     let mut connections = uplink.connections();
-    // The content last sent over the connection of now, and when it is sent
-    // again unchanged: neither while nothing was sent over it.
-    let mut sent: Option<Value> = None;
+    // What the inventory last sent over the connection of now was made of,
+    // its content, and when it is sent again unchanged: none of them while
+    // nothing was sent over it.
+    let mut sent: Option<(Inputs, Value)> = None;
     let mut again: Option<Instant> = None;
     loop {
         let why = tokio::select! {
@@ -167,36 +168,32 @@ pub async fn run(
             again = None;
             continue;
         }
-        let report = apps.borrow().clone();
+        let inputs = Inputs {
+            host: host.borrow().clone(),
+            desired: desired.borrow().clone(),
+            report: apps.borrow().clone(),
+        };
+        if !observes(why, sent.as_ref().map(|(inputs, _)| inputs), &inputs) {
+            continue;
+        }
         let listed = {
             let observer = observer.clone();
-            let entries = report.apps;
-            tokio::task::spawn_blocking(move || observer.list(&entries)).await
-        };
-        let listed = match listed {
-            Ok(listed) => listed,
-            Err(err) => {
-                hostlink::log(
-                    "error",
-                    "apps-not-listed",
-                    json!({"did": did, "reason": err.to_string()}),
-                );
-                Vec::new()
-            }
+            let entries = inputs.report.apps.clone();
+            listing(did, entries, move |entries| observer.list(entries)).await
         };
         let now = content(
             did,
-            &desired.borrow().reached(report.change),
-            &host.borrow(),
+            &inputs.desired.reached(inputs.report.change),
+            &inputs.host,
             &listed,
         );
-        if why == "changed" && sent.as_ref() == Some(&now) {
+        if why == "changed" && sent.as_ref().map(|(_, content)| content) == Some(&now) {
             continue;
         }
         match send(did, &now, uplink).await {
             Ok(()) => {
                 hostlink::log("info", "inventory-sent", json!({"did": did, "why": why}));
-                sent = Some(now);
+                sent = Some((inputs, now));
                 again = Some(Instant::now() + interval);
             }
             // Without a connection there is nobody to tell; the next one
@@ -214,6 +211,48 @@ pub async fn run(
                 sent = None;
                 again = Some(Instant::now() + SEND_AGAIN.min(interval));
             }
+        }
+    }
+}
+
+/// What an inventory is made of beside what QM says when it is asked.
+#[derive(Clone, Debug, PartialEq)]
+struct Inputs {
+    host: Reading,
+    desired: Desired,
+    report: Report,
+}
+
+/// Whether QM is asked for an inventory that is due because of `why`, when
+/// the one last sent over the connection was made of `sent` and one made
+/// now would be made of `now`: always when a connection began or the
+/// interval has passed, and for a change only when one of the three differs.
+/// A desired state that was taken in again as it was is no reason to run
+/// `podman` and `systemctl` for every app.
+fn observes(why: &str, sent: Option<&Inputs>, now: &Inputs) -> bool {
+    why != "changed" || sent != Some(now)
+}
+
+/// The apps as an inventory lists them: what `list` makes of `entries`,
+/// which runs off the threads that serve the broker. When it fails, which
+/// is logged, the entries are listed with nothing read of QM
+/// ([`Listed::unobserved`]): an inventory never lacks an app the reconciler
+/// reported.
+async fn listing(
+    did: &str,
+    entries: Vec<Entry>,
+    list: impl FnOnce(&[Entry]) -> Vec<Listed> + Send + 'static,
+) -> Vec<Listed> {
+    let unobserved = entries.clone();
+    match tokio::task::spawn_blocking(move || list(&entries)).await {
+        Ok(listed) => listed,
+        Err(err) => {
+            hostlink::log(
+                "error",
+                "apps-not-listed",
+                json!({"did": did, "reason": err.to_string()}),
+            );
+            unobserved.into_iter().map(Listed::unobserved).collect()
         }
     }
 }
@@ -256,6 +295,7 @@ mod tests {
     use hostlink::{Image, Os, Qm, Signals, Status};
 
     use super::*;
+    use crate::apps::{Update, UpdateState};
 
     const DID: &str = "0123456789abcdef0123456789abcdef";
 
@@ -462,5 +502,98 @@ mod tests {
         let whole = content(DID, &taken, &host, &[]);
         assert_eq!(whole["changes"], json!([]));
         assert_eq!(whole["desired_change"], 8);
+    }
+
+    /// The reconciler's entry of an app that runs its desired revision.
+    fn entry(name: &str) -> Entry {
+        Entry {
+            name: name.into(),
+            class: "independent".into(),
+            revision: Some("sha256:1".into()),
+            config_digest: Some("sha256:2".into()),
+            update: Some(Update {
+                state: UpdateState::Updated,
+                reason: None,
+                revision: Some("sha256:1".into()),
+                failed_revision: None,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_fails_lists_the_entries_with_nothing_read_of_qm() {
+        let entries = vec![entry("ticker-extra"), entry("gateway")];
+
+        let listed = listing(DID, entries, |_| panic!("QM cannot be read")).await;
+
+        let unobserved = |name: &str| {
+            json!({
+                "name": name,
+                "class": "independent",
+                "revision": "sha256:1",
+                "image_digest": null,
+                "image_revision": null,
+                "config_digest": "sha256:2",
+                "unit_state": "unknown",
+                "health": "none",
+                "update": {
+                    "state": "Updated",
+                    "reason": null,
+                    "revision": "sha256:1",
+                    "failed_revision": null,
+                },
+            })
+        };
+        assert_eq!(
+            serde_json::to_value(&listed).expect("JSON"),
+            json!([unobserved("ticker-extra"), unobserved("gateway")])
+        );
+    }
+
+    #[test]
+    fn qm_is_asked_on_connect_at_the_interval_and_when_what_the_inventory_is_made_of_changed() {
+        let sent = Inputs {
+            host: Reading::answered(&status(), None),
+            desired: Desired {
+                change: 7,
+                update_mode: "automatic".into(),
+                invalid: false,
+            },
+            report: Report {
+                change: 7,
+                apps: vec![entry("ticker-extra")],
+            },
+        };
+        // The desired state was taken in again as it was: nothing to ask.
+        assert!(!observes("changed", Some(&sent), &sent.clone()));
+        // Whatever woke it, the first inventory of a connection is made.
+        for why in ["connected", "interval", "changed"] {
+            assert!(observes(why, None, &sent), "{why} with nothing sent");
+        }
+        assert!(observes("connected", Some(&sent), &sent));
+        assert!(observes("interval", Some(&sent), &sent));
+        // Each of the three it is made of counts.
+        let other_host = Inputs {
+            host: Reading::unreachable(),
+            ..sent.clone()
+        };
+        let other_desired = Inputs {
+            desired: sent.desired.reached(6),
+            ..sent.clone()
+        };
+        let other_report = Inputs {
+            report: Report {
+                change: 7,
+                apps: vec![],
+            },
+            ..sent.clone()
+        };
+        for (what, now) in [
+            ("the host's reading", other_host),
+            ("the desired state", other_desired),
+            ("the reconciler's report", other_report),
+        ] {
+            assert!(observes("changed", Some(&sent), &now), "{what}");
+        }
     }
 }

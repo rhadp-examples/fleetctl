@@ -1,0 +1,2 @@
+0	0	systemctl is-active	active
+1	0	podman image exists	

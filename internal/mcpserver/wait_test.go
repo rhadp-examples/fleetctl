@@ -13,6 +13,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
 // waitedDevice is one device of a wait's result: its DID, its state, the
@@ -226,29 +227,6 @@ func startFleetOfTwoWithAReport(t *testing.T, report string) *fleetdtest.Service
 // reaches: a report that names it was made for the desired state of now.
 const laterChange = 1 << 40
 
-// memberReport is an inventory of did(1) that names the desired change and
-// lists apps, each an entry of memberApp.
-func memberReport(desiredChange int64, apps ...string) string {
-	return fmt.Sprintf(`{"did":%q,"desired_change":%d,"update_mode":"automatic","apps":[%s],"changes":[],"features":[]}`,
-		did(1), desiredChange, strings.Join(apps, ","))
-}
-
-// memberApp is an app of an inventory whose update is in state for reason;
-// without a state the app has no update, and without a reason the update
-// has none.
-func memberApp(name, state, reason string) string {
-	update := "null"
-	if state != "" {
-		why := "null"
-		if reason != "" {
-			why = fmt.Sprintf("%q", reason)
-		}
-		update = fmt.Sprintf(`{"state":%q,"reason":%s,"revision":"sha256:1","failed_revision":null}`, state, why)
-	}
-	return fmt.Sprintf(`{"name":%q,"class":"independent","revision":"sha256:1","image_digest":null,"image_revision":null,`+
-		`"config_digest":null,"unit_state":"active","health":"none","update":%s}`, name, update)
-}
-
 // membersByDID returns the devices of a wait's result by their DIDs, and
 // fails the test when one of them has no list of updates.
 func membersByDID(t *testing.T, result []byte) map[string]waitedDevice {
@@ -280,10 +258,10 @@ func TestFleetSetWithWaitSecondsRunsOutWhileAMemberDoesNotRest(t *testing.T) {
 		want   []waitedUpdate
 	}{
 		{"an app that is activating",
-			memberReport(laterChange, memberApp("ticker", "Updated", ""), memberApp("ticker-extra", "Activating", "")),
+			testutil.InventoryReport(did(1), laterChange, testutil.InventoryApp("ticker", "Updated", ""), testutil.InventoryApp("ticker-extra", "Activating", "")),
 			[]waitedUpdate{{Target: "ticker", State: "Updated"}, {Target: "ticker-extra", State: "Activating"}}},
 		{"a report that names an earlier change than the desired state's",
-			memberReport(1, memberApp("ticker", "Updated", "")),
+			testutil.InventoryReport(did(1), 1, testutil.InventoryApp("ticker", "Updated", "")),
 			[]waitedUpdate{{Target: "ticker", State: "Updated"}}},
 	}
 	for _, tt := range tests {
@@ -321,13 +299,13 @@ func TestFleetSetWithWaitSecondsRunsOutWhileAMemberDoesNotRest(t *testing.T) {
 }
 
 func TestFleetSetWithWaitSecondsReturnsEachMembersUpdatesOnceEveryMemberRests(t *testing.T) {
-	svc := startFleetOfTwoWithAReport(t, memberReport(laterChange,
-		memberApp("ticker-extra", "Updated", ""),
-		memberApp("ticker", "", ""),
-		memberApp("gateway", "RolledBack", "health-check-failed"),
-		memberApp("logger", "Failed", "pull-failed"),
-		memberApp("maps", "Blocked", "os-too-old"),
-		memberApp("radio", "AwaitingApproval", "")))
+	svc := startFleetOfTwoWithAReport(t, testutil.InventoryReport(did(1), laterChange,
+		testutil.InventoryApp("ticker-extra", "Updated", ""),
+		testutil.InventoryApp("ticker", "", ""),
+		testutil.InventoryApp("gateway", "RolledBack", "health-check-failed"),
+		testutil.InventoryApp("logger", "Failed", "pull-failed"),
+		testutil.InventoryApp("maps", "Blocked", "os-too-old"),
+		testutil.InventoryApp("radio", "AwaitingApproval", "")))
 	session := connect(t, svc, svc.AdminToken)
 
 	start := time.Now()

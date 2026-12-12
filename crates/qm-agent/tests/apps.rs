@@ -50,8 +50,14 @@ impl Qm {
     /// A QM whose reconciler gives an activated revision `health_timeout`
     /// to be running and healthy.
     fn patient(health_timeout: Duration) -> Qm {
+        Qm::configured(|config| config.health_timeout = health_timeout)
+    }
+
+    /// A QM whose failed pulls cost a test no time, with a reconciler on
+    /// the config that `change` has changed.
+    fn configured(change: impl FnOnce(&mut Config)) -> Qm {
         let mut qm = Qm::quick();
-        qm.config.health_timeout = health_timeout;
+        change(&mut qm.config);
         qm.restart();
         qm
     }
@@ -100,11 +106,7 @@ impl Qm {
         thread::scope(|scope| {
             let run = scope.spawn(move || reconciler.reconcile(desired, Some(BOOTED)));
             loop {
-                let made = stand_ins
-                    .calls()
-                    .iter()
-                    .filter(|made| made.starts_with(call))
-                    .count();
+                let made = calls_of(&stand_ins, call).len();
                 if made >= nth {
                     check(&stand_ins);
                     break;
@@ -164,11 +166,7 @@ impl Qm {
 
     /// The calls of the stand-ins so far that begin with `call`.
     fn calls(&self, call: &str) -> Vec<String> {
-        self.stand_ins
-            .calls()
-            .into_iter()
-            .filter(|made| made.starts_with(call))
-            .collect()
+        calls_of(&self.stand_ins, call)
     }
 
     /// The calls of `systemctl` so far that change something.
@@ -181,18 +179,33 @@ impl Qm {
     }
 }
 
+/// The calls of `stand_ins` so far that begin with `call`.
+fn calls_of(stand_ins: &StandIns, call: &str) -> Vec<String> {
+    stand_ins
+        .calls()
+        .into_iter()
+        .filter(|made| made.starts_with(call))
+        .collect()
+}
+
 fn read(path: &std::path::Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
 }
 
-/// An image by a digest of the one letter `digest`.
-fn image(name: &str, digest: char) -> String {
-    format!("quay.io/ns/{name}@sha256:{}", digest.to_string().repeat(64))
+/// An image by the digest of the one letter `letter`.
+fn image(name: &str, letter: char) -> String {
+    format!("quay.io/ns/{name}@{}", sha256(letter))
 }
 
-/// The revision the fleet service would name with the letter `letter`.
-fn revision(letter: char) -> String {
+/// A SHA-256 of the one letter `letter`, as the fleet service names a
+/// revision and a registry an image.
+fn sha256(letter: char) -> String {
     format!("sha256:{}", letter.to_string().repeat(64))
+}
+
+/// The digest [`app`] gives the config files of the revision `letter`.
+fn config_digest(letter: char) -> String {
+    format!("sha256:{}0", letter.to_string().repeat(63))
 }
 
 /// An app of a desired state: the independent `ticker-extra` with an image
@@ -206,8 +219,8 @@ fn app(name: &str, image: Option<&str>, content: &str, letter: char) -> Value {
         "config_files": [{"path": CONFIG_PATH, "content": content}],
         "activation": "restart",
         "min_os_version": null,
-        "revision": revision(letter),
-        "config_digest": format!("sha256:{}", letter.to_string().repeat(63) + "0"),
+        "revision": sha256(letter),
+        "config_digest": config_digest(letter),
     })
 }
 
@@ -246,7 +259,7 @@ fn updated(letter: char) -> Option<Update> {
     Some(Update {
         state: UpdateState::Updated,
         reason: None,
-        revision: Some(revision(letter)),
+        revision: Some(sha256(letter)),
         failed_revision: None,
     })
 }
@@ -257,9 +270,69 @@ fn unhealthy(state: UpdateState, letter: char) -> Option<Update> {
     Some(Update {
         state,
         reason: Some("health-check-failed".into()),
-        revision: Some(revision(letter)),
-        failed_revision: Some(revision(letter)),
+        revision: Some(sha256(letter)),
+        failed_revision: Some(sha256(letter)),
     })
+}
+
+/// The update of the revision `letter` that failed for `reason` before it
+/// ran.
+fn failed(reason: &str, letter: char) -> Option<Update> {
+    Some(Update {
+        state: UpdateState::Failed,
+        reason: Some(reason.into()),
+        revision: Some(sha256(letter)),
+        failed_revision: None,
+    })
+}
+
+/// The update of the revision `letter` that is staged and held.
+fn awaiting(letter: char) -> Option<Update> {
+    Some(Update {
+        state: UpdateState::AwaitingApproval,
+        reason: None,
+        revision: Some(sha256(letter)),
+        failed_revision: None,
+    })
+}
+
+/// Reconciles `desired`, whose revision failed with `entries`, four more
+/// times, the last after the agent started again: the entries are the same
+/// and nothing is pulled or told to systemd.
+fn assert_not_tried_again(qm: &mut Qm, desired: &DesiredState, entries: &[Entry]) {
+    qm.stand_ins.forget_calls();
+    for time in 1..=4 {
+        if time == 4 {
+            qm.restart();
+        }
+        let again = qm.reconcile(desired);
+        assert_eq!(again, entries, "time {time}");
+        assert_eq!(qm.calls("podman pull"), [""; 0], "time {time}");
+        assert_eq!(qm.changes(), [""; 0], "time {time}");
+    }
+}
+
+/// Makes a directory one that nothing can be written into or deleted from,
+/// or one that can again.
+fn set_writable(dir: &std::path::Path, writable: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if writable { 0o755 } else { 0o555 };
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
+        .unwrap_or_else(|err| panic!("{}: {err}", dir.display()));
+}
+
+/// Copies the directory `from` with everything below it to `to`.
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap_or_else(|err| panic!("{}: {err}", to.display()));
+    for entry in std::fs::read_dir(from).unwrap_or_else(|err| panic!("{}: {err}", from.display())) {
+        let entry = entry.expect("an entry");
+        let (path, copy) = (entry.path(), to.join(entry.file_name()));
+        if path.is_dir() {
+            copy_dir(&path, &copy);
+        } else {
+            std::fs::copy(&path, &copy).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        }
+    }
 }
 
 /// What `podman` is asked for the health of the app `name` with.
@@ -300,7 +373,7 @@ fn stages_an_independent_app_with_one_pull_before_anything_of_systemd_and_does_n
     );
     let extra_entry = entry(&entries, "ticker-extra");
     assert_eq!(extra_entry.class, "independent");
-    assert_eq!(extra_entry.revision, Some(revision('1')));
+    assert_eq!(extra_entry.revision, Some(sha256('1')));
     assert_eq!(extra_entry.update, updated('1'));
 
     // The same desired state again finds the revision running.
@@ -337,11 +410,7 @@ fn gives_up_on_an_image_after_three_pulls_and_leaves_the_running_revision_alone(
             // Asked before the record is read: the look after the reconcile
             // ended sees a pull it made just before.
             let ended = run.is_finished();
-            let pulls = stand_ins
-                .calls()
-                .iter()
-                .filter(|made| made.starts_with("podman pull"))
-                .count();
+            let pulls = calls_of(&stand_ins, "podman pull").len();
             while seen.len() < pulls {
                 seen.push(Instant::now());
             }
@@ -365,29 +434,18 @@ fn gives_up_on_an_image_after_three_pulls_and_leaves_the_running_revision_alone(
         second_wait >= Duration::from_millis(1900) && second_wait <= Duration::from_millis(2700),
         "the third pull came {second_wait:?} after the second"
     );
-    let failed = Some(Update {
-        state: UpdateState::Failed,
-        reason: Some("pull-failed".into()),
-        revision: Some(revision('2')),
-        failed_revision: None,
-    });
     let extra_entry = entry(&entries, "ticker-extra");
-    assert_eq!(extra_entry.update, failed);
+    assert_eq!(extra_entry.update, failed("pull-failed", '2'));
     // What runs is what ran: its unit, its config, and nothing was told to
     // systemd.
-    assert_eq!(extra_entry.revision, Some(revision('1')));
+    assert_eq!(extra_entry.revision, Some(sha256('1')));
     assert_eq!(qm.changes(), [""; 0]);
     assert_eq!(read(&qm.unit("ticker-extra")), unit);
     assert_eq!(read(&qm.config_file("ticker-extra", CONFIG_PATH)), "one\n");
 
-    // The revision that failed is not tried again.
-    qm.stand_ins.forget_calls();
-    let again = qm.reconcile(&second);
-    assert_eq!(qm.calls("podman pull"), [""; 0]);
-    assert_eq!(qm.changes(), [""; 0]);
-    assert_eq!(entry(&again, "ticker-extra").update, failed);
+    assert_not_tried_again(&mut qm, &second, &entries);
 
-    // Another one is.
+    // Another revision is tried.
     let third = automatic(&[app("ticker-extra", Some(&three), "three\n", '3')]);
     let entries = qm.reconcile(&third);
     assert_eq!(qm.calls("podman pull"), [format!("podman pull {three}")]);
@@ -461,7 +519,7 @@ fn decides_each_app_without_regard_to_the_others() {
     assert_eq!(qm.calls(&format!("podman pull {newer}")), [""; 0]);
     let changed = entry(&entries, "ticker");
     assert_eq!(changed.update, updated('2'));
-    assert_eq!(changed.revision, Some(revision('2')));
+    assert_eq!(changed.revision, Some(sha256('2')));
     assert_eq!(read(&qm.config_file("ticker", CONFIG_PATH)), "two\n");
     assert_eq!(qm.changes(), ["systemctl restart ticker.service"]);
 }
@@ -614,13 +672,13 @@ fn safe_mode_activates_what_does_not_disrupt_and_holds_a_restart_until_the_mode_
         Some(Update {
             state: UpdateState::AwaitingApproval,
             reason: None,
-            revision: Some(revision('2')),
+            revision: Some(sha256('2')),
             failed_revision: None,
         })
     );
     // It is staged, and what runs is what ran.
     assert_eq!(qm.calls("podman pull"), [format!("podman pull {two}")]);
-    assert_eq!(held.revision, Some(revision('1')));
+    assert_eq!(held.revision, Some(sha256('1')));
     assert_eq!(qm.changes(), [""; 0]);
     assert!(read(&qm.unit("ticker-extra")).contains(&one));
     assert_eq!(read(&qm.config_file("ticker-extra", CONFIG_PATH)), "one\n");
@@ -639,7 +697,7 @@ fn safe_mode_activates_what_does_not_disrupt_and_holds_a_restart_until_the_mode_
     assert_eq!(qm.calls("podman pull"), [""; 0]);
     let activated = entry(&entries, "ticker-extra");
     assert_eq!(activated.update, updated('2'));
-    assert_eq!(activated.revision, Some(revision('2')));
+    assert_eq!(activated.revision, Some(sha256('2')));
     assert!(read(&qm.unit("ticker-extra")).contains(&two));
     assert_eq!(read(&qm.config_file("ticker-extra", CONFIG_PATH)), "two\n");
 }
@@ -688,7 +746,7 @@ fn an_activated_revision_is_updated_once_the_app_is_active_and_healthy_where_it_
     );
     let extra_entry = entry(&entries, "ticker-extra");
     assert_eq!(extra_entry.update, updated('1'));
-    assert_eq!(extra_entry.revision, Some(revision('1')));
+    assert_eq!(extra_entry.revision, Some(sha256('1')));
     // It was asked at once and 2 s later, and for its health when it was
     // active.
     assert_eq!(qm.calls(asked).len(), 2, "{:?}", qm.stand_ins.calls());
@@ -709,7 +767,7 @@ fn an_activated_revision_is_updated_once_the_app_is_active_and_healthy_where_it_
     let entries = qm.reconcile(&automatic(&[app("ticker-extra", Some(&two), "two\n", '2')]));
     let extra_entry = entry(&entries, "ticker-extra");
     assert_eq!(extra_entry.update, updated('2'));
-    assert_eq!(extra_entry.revision, Some(revision('2')));
+    assert_eq!(extra_entry.revision, Some(sha256('2')));
     assert_eq!(
         qm.calls("podman healthcheck"),
         [health_check("ticker-extra")]
@@ -753,7 +811,7 @@ fn returns_to_the_previous_revision_when_the_new_one_is_not_healthy_in_time() {
     );
     let extra_entry = entry(&entries, "ticker-extra");
     assert_eq!(extra_entry.update, unhealthy(UpdateState::RolledBack, '2'));
-    assert_eq!(extra_entry.revision, Some(revision('1')));
+    assert_eq!(extra_entry.revision, Some(sha256('1')));
 }
 
 #[test]
@@ -790,7 +848,7 @@ fn returns_to_the_previous_revision_without_approval_in_safe_mode_after_a_reload
     );
     let extra_entry = entry(&entries, "ticker-extra");
     assert_eq!(extra_entry.update, unhealthy(UpdateState::RolledBack, '2'));
-    assert_eq!(extra_entry.revision, Some(revision('1')));
+    assert_eq!(extra_entry.revision, Some(sha256('1')));
 }
 
 #[test]
@@ -815,16 +873,10 @@ fn returns_to_what_the_os_image_holds_when_the_previous_revision_is_not_healthy_
         qm.changes(),
         [restart, restart, "systemctl daemon-reload", restart]
     );
-    let failed = unhealthy(UpdateState::Failed, '2');
     let ticker = entry(&entries, "ticker");
-    assert_eq!(ticker.update, failed);
+    assert_eq!(ticker.update, unhealthy(UpdateState::Failed, '2'));
     assert_eq!(ticker.revision.as_deref(), Some("baked"));
-
-    // The revision that failed is not tried again.
-    qm.stand_ins.forget_calls();
-    let again = qm.reconcile(&second);
-    assert_eq!(qm.changes(), [""; 0]);
-    assert_eq!(entry(&again, "ticker").update, failed);
+    assert_not_tried_again(&mut qm, &second, &entries);
 }
 
 #[test]
@@ -871,16 +923,7 @@ fn does_not_try_a_revision_that_failed_again_while_the_desired_state_names_it() 
 
     // The same desired state, three more times and once after the agent
     // started again: nothing is pulled or told to systemd.
-    qm.stand_ins.forget_calls();
-    for time in 1..=4 {
-        if time == 4 {
-            qm.restart();
-        }
-        let again = qm.reconcile(&second);
-        assert_eq!(again, entries, "time {time}");
-        assert_eq!(qm.calls("podman pull"), [""; 0], "time {time}");
-        assert_eq!(qm.changes(), [""; 0], "time {time}");
-    }
+    assert_not_tried_again(&mut qm, &second, &entries);
     assert!(read(&qm.unit("ticker-extra")).contains(&one));
 
     // Another revision is staged and activated.
@@ -890,7 +933,7 @@ fn does_not_try_a_revision_that_failed_again_while_the_desired_state_names_it() 
     assert_eq!(qm.changes(), ["systemctl daemon-reload", restart]);
     let extra_entry = entry(&entries, "ticker-extra");
     assert_eq!(extra_entry.update, updated('3'));
-    assert_eq!(extra_entry.revision, Some(revision('3')));
+    assert_eq!(extra_entry.revision, Some(sha256('3')));
     assert!(read(&qm.unit("ticker-extra")).contains(&three));
     assert_eq!(
         read(&qm.config_file("ticker-extra", CONFIG_PATH)),
@@ -903,7 +946,7 @@ fn blocked(reason: &str, letter: char) -> Option<Update> {
     Some(Update {
         state: UpdateState::Blocked,
         reason: Some(reason.into()),
-        revision: Some(revision(letter)),
+        revision: Some(sha256(letter)),
         failed_revision: None,
     })
 }
@@ -1065,7 +1108,7 @@ fn holds_an_app_that_needs_a_newer_os_image_until_the_device_has_booted_one() {
     assert_eq!(qm.calls("podman pull"), [format!("podman pull {extra}")]);
     let applied = entry(&entries, "ticker-extra");
     assert_eq!(applied.update, updated('1'));
-    assert_eq!(applied.revision, Some(revision('1')));
+    assert_eq!(applied.revision, Some(sha256('1')));
     assert!(read(&qm.unit("ticker-extra")).contains(&extra));
     assert_eq!(read(&qm.config_file("ticker-extra", CONFIG_PATH)), "one\n");
 }
@@ -1097,7 +1140,7 @@ fn holds_an_app_with_a_minimum_on_an_os_image_whose_version_it_cannot_read_and_a
         assert!(!qm.unit("ticker-extra").exists(), "{case}");
         let applied = entry(&entries, "ticker");
         assert_eq!(applied.update, updated('2'), "{case}");
-        assert_eq!(applied.revision, Some(revision('2')), "{case}");
+        assert_eq!(applied.revision, Some(sha256('2')), "{case}");
         assert_eq!(
             read(&qm.config_file("ticker", CONFIG_PATH)),
             "two\n",
@@ -1113,16 +1156,6 @@ fn inspect(image: &str) -> String {
         "podman image inspect --format {{{{.Digest}}}} \
          {{{{index .Labels \"org.opencontainers.image.revision\"}}}} {image}"
     )
-}
-
-/// The digest of an image, of the one letter `letter`.
-fn digest(letter: char) -> String {
-    format!("sha256:{}", letter.to_string().repeat(64))
-}
-
-/// The digest [`app`] gives the config files of the revision `letter`.
-fn config_digest(letter: char) -> String {
-    format!("sha256:{}0", letter.to_string().repeat(63))
 }
 
 /// The apps as the inventory lists them after the reconciler's last report.
@@ -1151,11 +1184,11 @@ fn the_inventory_lists_each_app_with_its_image_its_unit_its_health_and_its_updat
     let baked = format!("[Container]\nContainerName=ticker\nImage={baked_image}\n");
     std::fs::write(qm.unit("ticker"), &baked).expect("the baked unit");
     qm.stand_ins
-        .answer(&inspect(&extra), 0, &format!("{} 4f2a9c1", digest('d')));
+        .answer(&inspect(&extra), 0, &format!("{} 4f2a9c1", sha256('d')));
     qm.stand_ins.answer(
         &inspect(baked_image),
         0,
-        &format!("{} <no value>", digest('e')),
+        &format!("{} <no value>", sha256('e')),
     );
     qm.stand_ins.answer(
         &health_check("ticker"),
@@ -1172,8 +1205,8 @@ fn the_inventory_lists_each_app_with_its_image_its_unit_its_health_and_its_updat
     let extra_entry = json!({
         "name": "ticker-extra",
         "class": "independent",
-        "revision": revision('1'),
-        "image_digest": digest('d'),
+        "revision": sha256('1'),
+        "image_digest": sha256('d'),
         "image_revision": "4f2a9c1",
         "config_digest": config_digest('1'),
         "unit_state": "active",
@@ -1181,7 +1214,7 @@ fn the_inventory_lists_each_app_with_its_image_its_unit_its_health_and_its_updat
         "update": {
             "state": "Updated",
             "reason": null,
-            "revision": revision('1'),
+            "revision": sha256('1'),
             "failed_revision": null,
         },
     });
@@ -1189,7 +1222,7 @@ fn the_inventory_lists_each_app_with_its_image_its_unit_its_health_and_its_updat
         "name": "ticker",
         "class": "platform-bound",
         "revision": "baked",
-        "image_digest": digest('e'),
+        "image_digest": sha256('e'),
         "image_revision": null,
         "config_digest": null,
         "unit_state": "active",
@@ -1201,17 +1234,30 @@ fn the_inventory_lists_each_app_with_its_image_its_unit_its_health_and_its_updat
         json!([extra_entry.clone(), baked_entry.clone()])
     );
 
+    assert_lists_what_qm_says_when_asked(&qm, &observer, &extra, baked_image);
+    assert_lists_nothing_of_qm_without_its_programs(&qm);
+}
+
+/// Lists the apps of `qm`, which runs `ticker-extra` from the image `extra`
+/// and `ticker` from `baked_image`, after the stand-ins were told other
+/// answers, and expects those in the listing.
+fn assert_lists_what_qm_says_when_asked(
+    qm: &Qm,
+    observer: &Observer,
+    extra: &str,
+    baked_image: &str,
+) {
     // What the stand-ins answer at the time of the listing is what is listed:
     // a unit's state as systemd prints it, and no health of an app that does
     // not run, which podman is not asked for.
     qm.stand_ins
         .answer("systemctl is-active ticker.service", 3, "failed");
     qm.stand_ins.answer(&health_check("ticker-extra"), 1, "");
-    qm.stand_ins.answer(&inspect(&extra), 125, "");
+    qm.stand_ins.answer(&inspect(extra), 125, "");
     qm.stand_ins
-        .answer(&inspect(baked_image), 0, &format!("{} ", digest('e')));
+        .answer(&inspect(baked_image), 0, &format!("{} ", sha256('e')));
     qm.stand_ins.forget_calls();
-    let now = listed(&qm, &observer);
+    let now = listed(qm, observer);
     let ticker = listed_app(&now, "ticker");
     assert_eq!(
         (&ticker["unit_state"], &ticker["health"]),
@@ -1219,7 +1265,7 @@ fn the_inventory_lists_each_app_with_its_image_its_unit_its_health_and_its_updat
     );
     assert_eq!(
         (&ticker["image_digest"], &ticker["image_revision"]),
-        (&json!(digest('e')), &Value::Null)
+        (&json!(sha256('e')), &Value::Null)
     );
     let asked = qm.stand_ins.calls();
     assert!(!asked.contains(&health_check("ticker")), "{asked:?}");
@@ -1245,7 +1291,11 @@ fn the_inventory_lists_each_app_with_its_image_its_unit_its_health_and_its_updat
         "{:?}",
         qm.stand_ins.calls()
     );
+}
 
+/// Lists the apps of `qm`, `ticker-extra` and `ticker`, with an observer
+/// that finds neither `podman` nor `systemctl`.
+fn assert_lists_nothing_of_qm_without_its_programs(qm: &Qm) {
     // Without the programs nothing is known of the unit or the image.
     let mut blind = qm.config.clone();
     blind.programs.podman = qm.dir.path().join("no-podman");
@@ -1273,13 +1323,13 @@ fn an_app_of_the_os_image_is_listed_as_baked_until_and_after_a_desired_state_nam
     )
     .expect("the baked unit");
     qm.stand_ins
-        .answer(&inspect(baked_image), 0, &format!("{} 1.0.3", digest('e')));
+        .answer(&inspect(baked_image), 0, &format!("{} 1.0.3", sha256('e')));
     let observer = Observer::new(qm.config.clone());
     let baked_entry = json!({
         "name": "ticker",
         "class": "platform-bound",
         "revision": "baked",
-        "image_digest": digest('e'),
+        "image_digest": sha256('e'),
         "image_revision": "1.0.3",
         "config_digest": null,
         "unit_state": "active",
@@ -1304,8 +1354,8 @@ fn an_app_of_the_os_image_is_listed_as_baked_until_and_after_a_desired_state_nam
         &json!({
             "name": "ticker",
             "class": "platform-bound",
-            "revision": revision('2'),
-            "image_digest": digest('e'),
+            "revision": sha256('2'),
+            "image_digest": sha256('e'),
             "image_revision": "1.0.3",
             "config_digest": config_digest('2'),
             "unit_state": "active",
@@ -1313,12 +1363,12 @@ fn an_app_of_the_os_image_is_listed_as_baked_until_and_after_a_desired_state_nam
             "update": {
                 "state": "Updated",
                 "reason": null,
-                "revision": revision('2'),
+                "revision": sha256('2'),
                 "failed_revision": null,
             },
         })
     );
-    assert_eq!(listed_app(&both, "ticker-extra")["revision"], revision('1'));
+    assert_eq!(listed_app(&both, "ticker-extra")["revision"], sha256('1'));
 
     // It left the desired state: it runs on as the OS image holds it.
     qm.reconcile(&automatic(std::slice::from_ref(&independent)));
@@ -1338,6 +1388,497 @@ fn an_app_of_the_os_image_is_listed_as_baked_until_and_after_a_desired_state_nam
     qm.reconciler.forget();
     assert_eq!(qm.reconciler.reports().borrow().change, 0);
     assert_eq!(listed(&qm, &observer), json!([baked_entry]));
+}
+
+/// A unit as the OS image holds one, which the agent did not write.
+const BAKED_UNIT: &str = "[Container]\nContainerName=ticker\nImage=localhost/fleet-ticker:latest\n";
+
+#[test]
+fn an_independent_app_named_as_a_unit_the_agent_did_not_write_fails_and_the_unit_is_left_alone() {
+    let mut qm = Qm::quick();
+    std::fs::write(qm.unit("ticker"), BAKED_UNIT).expect("the baked unit");
+    let taken = app("ticker", Some(&image("ticker", 'a')), "one\n", '1');
+
+    let entries = qm.reconcile(&automatic(&[taken]));
+
+    let refused = entry(&entries, "ticker");
+    assert_eq!(refused.update, failed("unit-not-ours", '1'));
+    assert_eq!(refused.revision, None);
+    // Nothing was pulled, written or told to systemd.
+    assert_eq!(read(&qm.unit("ticker")), BAKED_UNIT);
+    assert_eq!(qm.stand_ins.calls(), [""; 0]);
+    assert!(!qm.app_dir("ticker").exists());
+
+    // When the app leaves the desired state, the unit is still not the
+    // agent's to stop or delete.
+    assert_eq!(qm.reconcile(&automatic(&[])), []);
+    assert_eq!(read(&qm.unit("ticker")), BAKED_UNIT);
+    assert_eq!(qm.stand_ins.calls(), [""; 0]);
+}
+
+#[test]
+fn an_app_that_never_got_a_unit_is_removed_without_touching_a_unit_of_its_name() {
+    for theirs in [Some("[Container]\nImage=localhost/other\n"), None] {
+        let case = format!("with the unit {theirs:?} of somebody else's");
+        let mut qm = Qm::quick();
+        qm.stand_ins.answer("podman pull", 125, "manifest unknown");
+        let unreachable = app("other", Some(&image("other", 'a')), "one\n", '1');
+        let entries = qm.reconcile(&automatic(&[unreachable]));
+        assert_eq!(
+            entry(&entries, "other").update,
+            failed("pull-failed", '1'),
+            "{case}"
+        );
+        assert!(qm.app_dir("other").exists(), "{case}");
+        if let Some(theirs) = theirs {
+            std::fs::write(qm.unit("other"), theirs).expect("a unit");
+        }
+        qm.stand_ins.forget_calls();
+
+        assert_eq!(qm.reconcile(&automatic(&[])), [], "{case}");
+
+        assert_eq!(qm.calls("systemctl"), [""; 0], "{case}");
+        assert!(!qm.app_dir("other").exists(), "{case}");
+        if let Some(theirs) = theirs {
+            assert_eq!(read(&qm.unit("other")), theirs, "{case}");
+            // Nor is a volume of that name the agent's.
+            assert_eq!(qm.stand_ins.calls(), [""; 0], "{case}");
+        }
+    }
+}
+
+#[test]
+fn an_app_whose_name_config_path_or_image_does_not_fit_a_unit_fails_with_nothing_written() {
+    let good = image("ticker-extra", 'a');
+    let at = |name: &str, image: Option<&str>, path: &str| {
+        with(
+            app(name, image, "one\n", '1'),
+            "config_files",
+            json!([{"path": path, "content": "one\n"}]),
+        )
+    };
+    let mut cases: Vec<(String, Value)> = Vec::new();
+    for name in ["-rf", "--now", ".hidden", "a b", "a\nb", "a/b", "a:b", ""] {
+        let named = app(name, Some(&good), "one\n", '1');
+        cases.push((format!("the name {name:?}"), named));
+    }
+    for path in [
+        "/etc/c:ro\nPodmanArgs=--privileged\nVolume=/:/host",
+        "etc/ticker/config.toml",
+        "/etc/../etc/passwd",
+        "/etc/./config.toml",
+        "/etc/a b",
+        "/etc/a\tb",
+        "/etc/a:b",
+        "/etc/a\u{7f}",
+        "/",
+        "",
+    ] {
+        let independent = at("ticker-extra", Some(&good), path);
+        cases.push((format!("the path {path:?}"), independent));
+        let baked = at("ticker", None, path);
+        cases.push((format!("the path {path:?} of a baked app"), baked));
+    }
+    for image in [
+        format!("{good}\nPodmanArgs=--privileged"),
+        format!("{good} --privileged"),
+        format!("--root=/tmp/{good}"),
+    ] {
+        let pulled = app("ticker-extra", Some(&image), "one\n", '1');
+        cases.push((format!("the image {image:?}"), pulled));
+    }
+
+    for (case, app) in cases {
+        let mut qm = Qm::quick();
+        let name = app["name"].as_str().expect("a name").to_string();
+
+        let entries = qm.reconcile(&automatic(&[app]));
+
+        let refused = entry(&entries, &name).update.clone();
+        assert_eq!(refused, failed("stage-failed", '1'), "{case}");
+        assert_eq!(qm.stand_ins.calls(), [""; 0], "{case}");
+        let units = std::fs::read_dir(&qm.config.units_dir).expect("the units directory");
+        assert_eq!(units.count(), 0, "{case}");
+        assert!(!qm.config.state_dir.join("apps").exists(), "{case}");
+    }
+}
+
+#[test]
+fn a_revision_whose_pull_failed_is_pulled_again_once_the_desired_state_named_another() {
+    for between in ["the running revision", "a revision that is blocked"] {
+        let mut qm = Qm::quick();
+        let (one, two, three) = (
+            image("ticker-extra", 'a'),
+            image("ticker-extra", 'b'),
+            image("ticker-extra", 'c'),
+        );
+        let first = automatic(&[app("ticker-extra", Some(&one), "one\n", '1')]);
+        let second = automatic(&[app("ticker-extra", Some(&two), "two\n", '2')]);
+        let other = if between == "the running revision" {
+            first.clone()
+        } else {
+            automatic(&[with(
+                app("ticker-extra", Some(&three), "three\n", '3'),
+                "min_os_version",
+                "9.0".into(),
+            )])
+        };
+        qm.reconcile(&first);
+        let pull = format!("podman pull {two}");
+        qm.stand_ins.answer(&pull, 125, "manifest unknown");
+        let entries = qm.reconcile(&second);
+        assert_eq!(
+            entry(&entries, "ticker-extra").update,
+            failed("pull-failed", '2'),
+            "{between}"
+        );
+
+        let entries = qm.reconcile(&other);
+        let state = entry(&entries, "ticker-extra").update.clone();
+        if between == "the running revision" {
+            assert_eq!(state, updated('1'), "{between}");
+        } else {
+            assert_eq!(state, blocked("os-too-old", '3'), "{between}");
+        }
+
+        // The desired state names the failed revision again: it is tried
+        // as one that never failed.
+        qm.stand_ins.answer(&pull, 0, "");
+        qm.stand_ins.forget_calls();
+        let entries = qm.reconcile(&second);
+        assert_eq!(qm.calls("podman pull"), [pull], "{between}");
+        let retried = entry(&entries, "ticker-extra");
+        assert_eq!(retried.update, updated('2'), "{between}");
+        assert_eq!(retried.revision, Some(sha256('2')), "{between}");
+    }
+}
+
+#[test]
+fn a_revision_that_was_not_healthy_is_tried_again_once_the_desired_state_named_another() {
+    let mut qm = Qm::patient(Duration::from_millis(300));
+    let (one, two) = (image("ticker-extra", 'a'), image("ticker-extra", 'b'));
+    let restart = "systemctl restart ticker-extra.service";
+    let first = automatic(&[app("ticker-extra", Some(&one), "one\n", '1')]);
+    let second = automatic(&[app("ticker-extra", Some(&two), "two\n", '2')]);
+    qm.reconcile(&first);
+    qm.stand_ins.forget_calls();
+    qm.stand_ins
+        .answer("podman healthcheck run", 1, "unhealthy");
+    let entries = qm.reconcile_and_check_during_the(2, &second, restart, |stand_ins| {
+        stand_ins.answer("podman healthcheck run", 0, "");
+    });
+    assert_eq!(
+        entry(&entries, "ticker-extra").update,
+        unhealthy(UpdateState::RolledBack, '2')
+    );
+    qm.stand_ins.answer(restart, 0, "");
+
+    let entries = qm.reconcile(&first);
+    assert_eq!(entry(&entries, "ticker-extra").update, updated('1'));
+
+    qm.stand_ins.forget_calls();
+    let entries = qm.reconcile(&second);
+    assert_eq!(qm.changes(), ["systemctl daemon-reload", restart]);
+    let retried = entry(&entries, "ticker-extra");
+    assert_eq!(retried.update, updated('2'));
+    assert_eq!(retried.revision, Some(sha256('2')));
+}
+
+#[test]
+fn an_activation_that_fails_leaves_the_running_revision_in_place() {
+    let mut qm = Qm::quick();
+    let (one, two) = (image("ticker-extra", 'a'), image("ticker-extra", 'b'));
+    qm.reconcile(&automatic(&[app("ticker-extra", Some(&one), "one\n", '1')]));
+    let unit = read(&qm.unit("ticker-extra"));
+    let second = automatic(&[app("ticker-extra", Some(&two), "two\n", '2')]);
+    qm.stand_ins.forget_calls();
+
+    // The unit of the new revision cannot be written.
+    set_writable(&qm.config.units_dir, false);
+    let entries = qm.reconcile(&second);
+    set_writable(&qm.config.units_dir, true);
+
+    let extra_entry = entry(&entries, "ticker-extra");
+    assert_eq!(extra_entry.update, failed("activation-failed", '2'));
+    assert_eq!(extra_entry.revision, Some(sha256('1')));
+    assert_eq!(read(&qm.config_file("ticker-extra", CONFIG_PATH)), "one\n");
+    assert_eq!(read(&qm.unit("ticker-extra")), unit);
+    assert_eq!(qm.changes(), [""; 0]);
+
+    // It is tried again, and activated once the unit can be written.
+    let entries = qm.reconcile(&second);
+    assert_eq!(entry(&entries, "ticker-extra").update, updated('2'));
+    assert_eq!(read(&qm.config_file("ticker-extra", CONFIG_PATH)), "two\n");
+    assert!(read(&qm.unit("ticker-extra")).contains(&two));
+}
+
+#[test]
+fn an_activation_that_was_interrupted_before_systemd_was_told_is_finished_by_the_next_reconcile() {
+    let mut qm = Qm::quick();
+    let (one, two) = (image("ticker-extra", 'a'), image("ticker-extra", 'b'));
+    qm.reconcile(&automatic(&[app("ticker-extra", Some(&one), "one\n", '1')]));
+    let second = automatic(&[app("ticker-extra", Some(&two), "two\n", '2')]);
+
+    // What the directories hold when the unit is written and systemd is
+    // about to be told: an agent that ended then left them so.
+    let (state, units) = (qm.config.state_dir.clone(), qm.config.units_dir.clone());
+    let interrupted = qm.dir.path().join("interrupted");
+    qm.stand_ins.forget_calls();
+    qm.reconcile_and_check_during(&second, "systemctl daemon-reload", |_| {
+        copy_dir(&state, &interrupted.join("state"));
+        copy_dir(&units, &interrupted.join("units"));
+    });
+    for (dir, name) in [(&state, "state"), (&units, "units")] {
+        std::fs::remove_dir_all(dir).expect("the directory removed");
+        std::fs::rename(interrupted.join(name), dir).expect("the directory as it was");
+    }
+    assert!(read(&qm.unit("ticker-extra")).contains(&two));
+    qm.stand_ins.answer("systemctl daemon-reload", 0, "");
+    qm.stand_ins.forget_calls();
+
+    qm.restart();
+    let entries = qm.reconcile(&second);
+
+    assert_eq!(
+        qm.changes(),
+        [
+            "systemctl daemon-reload",
+            "systemctl restart ticker-extra.service"
+        ]
+    );
+    let finished = entry(&entries, "ticker-extra");
+    assert_eq!(finished.update, updated('2'));
+    assert_eq!(finished.revision, Some(sha256('2')));
+    assert_eq!(read(&qm.config_file("ticker-extra", CONFIG_PATH)), "two\n");
+
+    // Once it is finished there is nothing left to do.
+    qm.stand_ins.forget_calls();
+    qm.restart();
+    assert_eq!(qm.reconcile(&second), entries);
+    assert_eq!(qm.changes(), [""; 0]);
+}
+
+#[test]
+fn a_revision_that_changes_neither_the_unit_nor_a_file_is_updated_without_telling_systemd() {
+    for mode in ["automatic", "safe"] {
+        let mut qm = Qm::quick();
+        let extra = image("ticker-extra", 'a');
+        qm.reconcile(&automatic(&[app(
+            "ticker-extra",
+            Some(&extra),
+            "one\n",
+            '2',
+        )]));
+        qm.stand_ins.forget_calls();
+
+        // An app of the OS image that is named without a config file, and
+        // another revision of an app with the image and the files it has.
+        let bare = with(app("ticker", None, "", '1'), "config_files", json!([]));
+        let same = app("ticker-extra", Some(&extra), "one\n", '3');
+        let entries = qm.reconcile(&desired(mode, &[bare, same]));
+
+        let ticker = entry(&entries, "ticker");
+        assert_eq!(ticker.update, updated('1'), "{mode}");
+        assert_eq!(ticker.revision, Some(sha256('1')), "{mode}");
+        let extra_entry = entry(&entries, "ticker-extra");
+        assert_eq!(extra_entry.update, updated('3'), "{mode}");
+        assert_eq!(extra_entry.revision, Some(sha256('3')), "{mode}");
+        // Nothing was activated, so nothing is told to systemd or asked.
+        assert_eq!(qm.changes(), [""; 0], "{mode}");
+        assert_eq!(qm.calls("podman healthcheck"), [""; 0], "{mode}");
+        assert!(!qm.drop_in("ticker").exists(), "{mode}");
+    }
+}
+
+#[test]
+fn the_first_config_file_of_an_app_of_the_os_image_is_a_restart_in_any_activation_mode_and_held_in_safe_mode(
+) {
+    for activation in ["restart", "reload", "none"] {
+        let mut qm = Qm::quick();
+        std::fs::write(qm.unit("ticker"), BAKED_UNIT).expect("the baked unit");
+        let first = with(
+            app("ticker", None, "fleet\n", '1'),
+            "activation",
+            activation.into(),
+        );
+
+        let entries = qm.reconcile(&desired("safe", std::slice::from_ref(&first)));
+
+        let held = entry(&entries, "ticker");
+        assert_eq!(held.update, awaiting('1'), "{activation}");
+        assert_eq!(held.revision.as_deref(), Some("baked"), "{activation}");
+        assert!(!qm.drop_in("ticker").exists(), "{activation}");
+        assert!(
+            !qm.config_file("ticker", CONFIG_PATH).exists(),
+            "{activation}"
+        );
+        assert_eq!(qm.changes(), [""; 0], "{activation}");
+
+        let entries = qm.reconcile(&automatic(&[first]));
+
+        assert_eq!(
+            qm.changes(),
+            [
+                "systemctl daemon-reload",
+                "systemctl restart ticker.service"
+            ],
+            "{activation}"
+        );
+        let activated = entry(&entries, "ticker");
+        assert_eq!(activated.update, updated('1'), "{activation}");
+        assert_eq!(activated.revision, Some(sha256('1')), "{activation}");
+        assert!(qm.drop_in("ticker").exists(), "{activation}");
+        assert_eq!(
+            read(&qm.config_file("ticker", CONFIG_PATH)),
+            "fleet\n",
+            "{activation}"
+        );
+        assert_eq!(read(&qm.unit("ticker")), BAKED_UNIT, "{activation}");
+    }
+}
+
+#[test]
+fn an_image_that_the_storage_holds_is_not_pulled() {
+    let mut qm = Qm::quick();
+    let extra = image("ticker-extra", 'a');
+    let exists = format!("podman image exists {extra}");
+    qm.stand_ins.answer(&exists, 0, "");
+
+    let entries = qm.reconcile(&automatic(&[app(
+        "ticker-extra",
+        Some(&extra),
+        "one\n",
+        '1',
+    )]));
+
+    assert_eq!(qm.calls("podman image exists"), [exists]);
+    assert_eq!(qm.calls("podman pull"), [""; 0]);
+    assert_eq!(entry(&entries, "ticker-extra").update, updated('1'));
+    assert!(read(&qm.unit("ticker-extra")).contains(&format!("Image={extra}\n")));
+}
+
+#[test]
+fn a_question_that_is_not_answered_in_its_time_is_ended_and_counts_as_not_answered() {
+    let mut qm = Qm::configured(|config| config.question_limit = Duration::from_secs(1));
+    let extra = image("ticker-extra", 'a');
+    qm.reconcile(&automatic(&[app(
+        "ticker-extra",
+        Some(&extra),
+        "one\n",
+        '1',
+    )]));
+    let observer = Observer::new(qm.config.clone());
+    qm.stand_ins
+        .answer_after("systemctl is-active", Duration::from_secs(3), 0, "active");
+
+    let began = Instant::now();
+    let now = listed(&qm, &observer);
+    let took = began.elapsed();
+
+    let unanswered = listed_app(&now, "ticker-extra");
+    assert_eq!(
+        (&unanswered["unit_state"], &unanswered["health"]),
+        (&json!("unknown"), &json!("none"))
+    );
+    assert!(
+        took >= Duration::from_secs(1) && took < Duration::from_millis(2500),
+        "the listing took {took:?}"
+    );
+}
+
+#[test]
+fn a_change_that_does_not_end_in_its_time_is_ended_and_the_reconcile_goes_on() {
+    let mut qm = Qm::configured(|config| config.change_limit = Duration::from_secs(1));
+    let extra = image("ticker-extra", 'a');
+    let restart = "systemctl restart ticker-extra.service";
+    qm.stand_ins
+        .answer_after(restart, Duration::from_secs(3), 0, "");
+
+    let began = Instant::now();
+    let entries = qm.reconcile(&automatic(&[app(
+        "ticker-extra",
+        Some(&extra),
+        "one\n",
+        '1',
+    )]));
+    let took = began.elapsed();
+
+    assert!(
+        took >= Duration::from_secs(1) && took < Duration::from_millis(2500),
+        "the reconcile took {took:?}"
+    );
+    // Whether the app runs is asked all the same, and it does.
+    let calls = qm.stand_ins.calls();
+    let restarted = first(&calls, restart).expect("a restart");
+    let asked = first(&calls, "systemctl is-active").expect("a look at the unit");
+    assert!(restarted < asked, "{calls:?}");
+    assert_eq!(entry(&entries, "ticker-extra").update, updated('1'));
+}
+
+#[test]
+fn an_app_whose_unit_cannot_be_deleted_is_removed_by_a_later_reconcile() {
+    let mut qm = Qm::quick();
+    let extra = image("ticker-extra", 'a');
+    qm.reconcile(&automatic(&[app(
+        "ticker-extra",
+        Some(&extra),
+        "one\n",
+        '1',
+    )]));
+
+    set_writable(&qm.config.units_dir, false);
+    let entries = qm.reconcile(&automatic(&[]));
+    set_writable(&qm.config.units_dir, true);
+
+    // The unit is still there, and so is what makes the agent remove it.
+    assert_eq!(entries, []);
+    assert!(qm.unit("ticker-extra").exists());
+    assert!(qm.app_dir("ticker-extra").exists());
+
+    qm.stand_ins.forget_calls();
+    qm.restart();
+    assert_eq!(qm.reconcile(&automatic(&[])), []);
+    assert_eq!(
+        qm.calls("systemctl stop"),
+        ["systemctl stop ticker-extra.service"]
+    );
+    assert!(!qm.unit("ticker-extra").exists());
+    assert!(!qm.app_dir("ticker-extra").exists());
+}
+
+#[test]
+fn a_held_revision_is_dropped_when_the_desired_state_returns_to_the_running_one() {
+    let mut qm = Qm::quick();
+    let (one, two) = (image("ticker-extra", 'a'), image("ticker-extra", 'b'));
+    let first = automatic(&[app("ticker-extra", Some(&one), "one\n", '1')]);
+    qm.reconcile(&first);
+    let state = qm.app_dir("ticker-extra").join("state.json");
+    let kept = || -> Value { serde_json::from_str(&read(&state)).expect("JSON") };
+    // A held revision of another image, and then one of the running image.
+    for (image, content, letter) in [(&two, "two\n", '2'), (&one, "three\n", '3')] {
+        let held = [app("ticker-extra", Some(image), content, letter)];
+        let entries = qm.reconcile(&desired("safe", &held));
+        assert_eq!(entry(&entries, "ticker-extra").update, awaiting(letter));
+        assert_eq!(kept()["staged"]["revision"], sha256(letter));
+        assert_eq!(
+            qm.kept_configs("ticker-extra", CONFIG_PATH),
+            ["one\n", content]
+        );
+        qm.stand_ins.forget_calls();
+
+        let entries = qm.reconcile(&first);
+
+        assert_eq!(entry(&entries, "ticker-extra").update, updated('1'));
+        assert_eq!(kept()["staged"], Value::Null, "after {letter}");
+        assert_eq!(qm.kept_configs("ticker-extra", CONFIG_PATH), ["one\n"]);
+        let removed: Vec<String> = if letter == '2' {
+            vec![format!("podman rmi {two}")]
+        } else {
+            vec![]
+        };
+        assert_eq!(qm.calls("podman rmi"), removed, "after {letter}");
+        assert_eq!(qm.changes(), [""; 0], "after {letter}");
+    }
 }
 
 #[test]
@@ -1362,7 +1903,7 @@ fn the_agent_brings_the_apps_to_the_desired_state_it_kept_when_it_starts() {
         .unwrap_or_else(|| panic!("no app-update in {:?}", qm.stderr()));
     assert_eq!(update["app"], "ticker-extra");
     assert_eq!(update["state"], "Updated");
-    assert_eq!(update["revision"], revision('1'));
+    assert_eq!(update["revision"], sha256('1'));
     assert_eq!(
         device.stand_ins().calls(),
         [
@@ -1376,4 +1917,12 @@ fn the_agent_brings_the_apps_to_the_desired_state_it_kept_when_it_starts() {
     );
     let unit = read(&device.units_dir().join("ticker-extra.container"));
     assert!(unit.contains(&format!("Image={extra}\n")), "{unit}");
+    // An image that is not in the storage yet is no call that failed.
+    let warned: Vec<String> = qm
+        .stderr()
+        .into_iter()
+        .map(|line| line.text)
+        .filter(|line| line.contains("app-call-failed"))
+        .collect();
+    assert_eq!(warned, [""; 0]);
 }

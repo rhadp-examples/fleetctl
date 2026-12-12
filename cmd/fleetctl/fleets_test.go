@@ -360,29 +360,6 @@ func reportingDevice(did string, change int, release, state, actual string) stri
 	return strings.TrimSuffix(device, "}") + `,"actual":` + actual + `,"last_seen":null}`
 }
 
-// report is a device's inventory that names the desired change and lists
-// apps, each an entry of appEntry.
-func report(desiredChange int, apps ...string) string {
-	return fmt.Sprintf(`{"did":"d","desired_change":%d,"update_mode":"automatic","apps":[%s],"changes":[],"features":[]}`,
-		desiredChange, strings.Join(apps, ","))
-}
-
-// appEntry is an app of a device's inventory whose update is in state for
-// reason; without a state the app has no update, and without a reason the
-// update has none.
-func appEntry(name, state, reason string) string {
-	update := "null"
-	if state != "" {
-		why := "null"
-		if reason != "" {
-			why = fmt.Sprintf("%q", reason)
-		}
-		update = fmt.Sprintf(`{"state":%q,"reason":%s,"revision":"sha256:1","failed_revision":null}`, state, why)
-	}
-	return fmt.Sprintf(`{"name":%q,"class":"independent","revision":"sha256:1","image_digest":null,"image_revision":null,`+
-		`"config_digest":null,"unit_state":"active","health":"none","update":%s}`, name, update)
-}
-
 // printedDevices decodes the devices of fleet set --wait's output, and fails
 // the test when one of them lacks a key or has no list of updates.
 func printedDevices(t *testing.T, stdout string) []waitDevice {
@@ -559,22 +536,22 @@ func TestFleetSetWaitGoesOnWhileADevicesReportLagsTheChangeOrAnAppIsOnItsWay(t *
 		want   waitDevice
 	}{
 		{"a report that names an earlier change than the desired state's",
-			reportingDevice(did1, 9, "r2", "Online", report(8, appEntry("ticker", "Updated", ""))),
+			reportingDevice(did1, 9, "r2", "Online", testutil.InventoryReport("d", 8, testutil.InventoryApp("ticker", "Updated", ""))),
 			waitDevice{DID: did1, State: "Online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{updated}}},
 		{"a report that names no change",
 			reportingDevice(did1, 9, "r2", "Online", `{"did":"d","qm":"Running"}`),
 			waitDevice{DID: did1, State: "Online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{}}},
 		{"an app that is activating",
-			reportingDevice(did1, 9, "r2", "Online", report(9, appEntry("ticker", "Updated", ""), appEntry("ticker-extra", "Activating", ""))),
+			reportingDevice(did1, 9, "r2", "Online", testutil.InventoryReport("d", 9, testutil.InventoryApp("ticker", "Updated", ""), testutil.InventoryApp("ticker-extra", "Activating", ""))),
 			waitDevice{DID: did1, State: "Online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{updated, {Target: "ticker-extra", State: "Activating"}}}},
 		{"an app that is staging",
-			reportingDevice(did1, 10, "r2", "Online", report(10, appEntry("ticker-extra", "Staging", ""))),
+			reportingDevice(did1, 10, "r2", "Online", testutil.InventoryReport("d", 10, testutil.InventoryApp("ticker-extra", "Staging", ""))),
 			waitDevice{DID: did1, State: "Online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "ticker-extra", State: "Staging"}}}},
 		{"an app in a state the wait does not know",
-			reportingDevice(did1, 9, "r2", "Online", report(9, appEntry("ticker-extra", "Verifying", ""))),
+			reportingDevice(did1, 9, "r2", "Online", testutil.InventoryReport("d", 9, testutil.InventoryApp("ticker-extra", "Verifying", ""))),
 			waitDevice{DID: did1, State: "Online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "ticker-extra", State: "Verifying"}}}},
 		{"an offline device whose desired state is not worked out under the change yet",
-			reportingDevice(did1, 8, "r1", "Offline", report(8, appEntry("ticker", "Updated", ""))),
+			reportingDevice(did1, 8, "r1", "Offline", testutil.InventoryReport("d", 8, testutil.InventoryApp("ticker", "Updated", ""))),
 			waitDevice{DID: did1, State: "Offline", DesiredRelease: ptr("r1"), Updates: []waitUpdate{updated}}},
 	}
 	for _, tt := range tests {
@@ -582,7 +559,7 @@ func TestFleetSetWaitGoesOnWhileADevicesReportLagsTheChangeOrAnAppIsOnItsWay(t *
 			t.Parallel()
 			// A second device that rests, so that the first alone holds the
 			// wait.
-			resting := reportingDevice(did2, 9, "r2", "Online", report(9, appEntry("ticker", "Updated", "")))
+			resting := reportingDevice(did2, 9, "r2", "Online", testutil.InventoryReport("d", 9, testutil.InventoryApp("ticker", "Updated", "")))
 			s := &waitServer{change: 9, devices: func(int, string) string { return devicePage("", tt.device, resting) }}
 			flags := startWaitServer(t, s)
 			start := time.Now()
@@ -608,20 +585,20 @@ func TestFleetSetWaitEndsOnceEveryDeviceRestsAndPrintsEachAppsUpdate(t *testing.
 	// The first pass shows one device with an app on its way; from the
 	// second on every device rests, each in its own way.
 	s := &waitServer{change: 7, devices: func(pass int, _ string) string {
-		first := reportingDevice(did1, 7, "r2", "Online", report(7,
-			appEntry("gateway", "Activating", ""), appEntry("ticker", "", "")))
+		first := reportingDevice(did1, 7, "r2", "Online", testutil.InventoryReport("d", 7,
+			testutil.InventoryApp("gateway", "Activating", ""), testutil.InventoryApp("ticker", "", "")))
 		if pass >= 2 {
-			first = reportingDevice(did1, 7, "r2", "Online", report(8,
-				appEntry("gateway", "Updated", ""),
-				appEntry("ticker", "", ""),
-				appEntry("ticker-extra", "RolledBack", "health-check-failed"),
-				appEntry("logger", "Failed", "pull-failed"),
-				appEntry("maps", "Blocked", "os-too-old"),
-				appEntry("radio", "AwaitingApproval", "")))
+			first = reportingDevice(did1, 7, "r2", "Online", testutil.InventoryReport("d", 8,
+				testutil.InventoryApp("gateway", "Updated", ""),
+				testutil.InventoryApp("ticker", "", ""),
+				testutil.InventoryApp("ticker-extra", "RolledBack", "health-check-failed"),
+				testutil.InventoryApp("logger", "Failed", "pull-failed"),
+				testutil.InventoryApp("maps", "Blocked", "os-too-old"),
+				testutil.InventoryApp("radio", "AwaitingApproval", "")))
 		}
 		return devicePage("", first,
 			// Away: its last report, of an earlier change, is all there is.
-			reportingDevice(did2, 7, "r2", "Offline", report(5, appEntry("gateway", "Activating", ""))),
+			reportingDevice(did2, 7, "r2", "Offline", testutil.InventoryReport("d", 5, testutil.InventoryApp("gateway", "Activating", ""))),
 			// Never reported.
 			reportingDevice(did3, 7, "r2", "Enrolled", "null"))
 	}}

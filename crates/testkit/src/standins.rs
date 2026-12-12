@@ -14,44 +14,18 @@ const CALLS: &str = ".calls";
 /// The file of the directory that holds the table of answers.
 const ANSWERS: &str = ".answers";
 
-/// What every stand-in is: it appends its name and its arguments to the
-/// record, and answers with the row of the table whose call is the longest
-/// that begins this one, argument by argument. A row is an exit code, a
-/// delay in seconds, the call and a line of output, separated by tabs. A
-/// call without a row exits 0 and prints nothing.
-const SCRIPT: &str = r#"#!/bin/sh
-dir=$(dirname "$0")
-call="$(basename "$0") $*"
-printf '%s\n' "$call" >>"$dir/.calls"
-code=0
-delay=0
-output=
-best=0
-if [ -f "$dir/.answers" ]; then
-    while IFS='	' read -r c d key out; do
-        case "$call" in
-        "$key" | "$key "*)
-            if [ "${#key}" -ge "$best" ]; then
-                best=${#key}
-                code=$c
-                delay=$d
-                output=$out
-            fi
-            ;;
-        esac
-    done <"$dir/.answers"
-fi
-[ "$delay" = 0 ] || sleep "$delay"
-[ -z "$output" ] || printf '%s\n' "$output"
-exit "$code"
-"#;
+/// What every stand-in is, a file the Go tests of the devices read too: it
+/// appends its name and its arguments to the record, and answers with the
+/// row of the table whose call is the longest that begins this one, argument
+/// by argument. A row is an exit code, a delay in seconds, the call and a
+/// line of output, separated by tabs. A call without a row exits 0 and
+/// prints nothing.
+const SCRIPT: &str = include_str!("standin.sh");
 
-/// The answers a new directory of stand-ins gives: everything succeeds, a
-/// unit is active, and no image is in the storage yet.
-const DEFAULTS: [(&str, i32, &str); 2] = [
-    ("systemctl is-active", 0, "active"),
-    ("podman image exists", 1, ""),
-];
+/// The table of a new directory of stand-ins, in rows as the stand-in reads
+/// them: everything succeeds, a unit is active, and no image is in the
+/// storage yet. The file is read by the Go tests of the devices too.
+const DEFAULTS: &str = include_str!("standin-defaults.tsv");
 
 /// A directory of stand-ins for `podman` and `systemctl`.
 #[derive(Clone, Debug)]
@@ -79,18 +53,8 @@ impl StandIns {
                 .expect("a stand-in that can be run");
         }
         std::fs::write(dir.join(CALLS), "").expect("the record");
-        let stand_ins = StandIns { dir: dir.into() };
-        stand_ins.write_table(&[]);
-        for (call, code, output) in DEFAULTS {
-            stand_ins.answer(call, code, output);
-        }
-        stand_ins
-    }
-
-    /// The directory, which goes first on a program's `PATH`.
-    #[must_use]
-    pub fn dir(&self) -> &Path {
-        &self.dir
+        std::fs::write(dir.join(ANSWERS), DEFAULTS).expect("the table");
+        StandIns { dir: dir.into() }
     }
 
     /// The path of the stand-in for the program `name`.

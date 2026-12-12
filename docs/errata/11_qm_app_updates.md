@@ -13,7 +13,8 @@ changes; the fleet service keeps and shows it. `fleetctl` and the MCP tool
 **Nothing was run against a QM.** Every `podman` and `systemctl` call is the
 package's own assumption, tested with stand-ins. The device image shows the
 agent's container neither program nor the units directory, so on a booted
-device the agent applies nothing yet.
+device no app is updated yet: a pull fails, and a config change is written
+where QM does not read it and ends `Failed`, reason `health-check-failed`.
 
 **A first config restarts.** The package has a config change with the
 activation mode `reload` or `none` reach the app without a restart. That
@@ -33,12 +34,21 @@ its health check; the agent does not ask. An app returned to what the OS
 image holds, or stopped, is `Failed` at once, and the agent then keeps no
 revision of it.
 
-**Reasons the package does not name.** `stage-failed` and
-`activation-failed`, for a revision whose files or unit could not be
-written. Such a revision is tried again at the next reconcile.
+**Reasons the package does not name.** `stage-failed`, for a revision whose
+name, config path or image does not fit a unit or whose files could not be
+written; `activation-failed`, for one whose unit could not be written; and
+`unit-not-ours`, for an app whose unit is one the agent did not write. Such
+a revision is tried again at the next reconcile.
+
+**A revision that changes nothing.** It is `Updated` without the health
+check: nothing was activated.
+
+**Limits.** Every call of `podman` and `systemctl` is ended after 10 s (a
+question), 120 s (a change) or 1800 s (a pull); the package names none.
 
 **Removal.** An image or a volume that cannot be removed when an app leaves
-is not tried again. A platform-bound app that left is listed from its baked
+is not tried again. A unit of the app's name that the agent did not write
+is left alone. Removal does not wait for approval in safe mode. A platform-bound app that left is listed from its baked
 unit, at revision `baked`.
 
 **The inventory's entry.** `image_digest` is the digest Podman gives for the
