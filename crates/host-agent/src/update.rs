@@ -25,7 +25,10 @@
 //! `ReadyToActivate` again when it is still the one bootc boots next, and
 //! nothing is pending. If it is another one in another boot, or in one
 //! whose id is not known, the image did not boot and the update is
-//! `RolledBack` with the reason `boot-failed`. If it is that one, the host agent checks every [`POLL`], for the time it was
+//! `RolledBack` with the reason `boot-failed`; unless the booted image is
+//! not the one from before either, which means another image took the
+//! pending one's place before the reboot: then nothing is pending and
+//! nothing was left. If it is that one, the host agent checks every [`POLL`], for the time it was
 //! given from its start, that QM runs, that the QM agent has asked it
 //! something since the start, and that the last read status of the QM agent
 //! named no platform-bound app that is not healthy. Once all three hold the
@@ -583,7 +586,11 @@ impl Inner {
     /// was never booted when the host's boot is still the one the record
     /// names, and else it did not boot. A boot whose id cannot be read, now
     /// or then, counts as another one: bootc lists an image that failed to
-    /// boot as staged too, so that nothing else tells the two apart.
+    /// boot as staged too, so that nothing else tells the two apart. In
+    /// another boot, a booted image that is neither the pending one nor the
+    /// one booted then is a third one that took the pending one's place
+    /// before the reboot: an image that fails to boot leaves the host on
+    /// the one from before, so the pending one was never booted.
     fn booted_with(self: &Arc<Self>, pending: &Pending, seen: &Seen, started: Instant) {
         let booted = seen.booted.as_deref();
         let same_boot =
@@ -600,6 +607,11 @@ impl Inner {
             tokio::spawn(Arc::clone(self).check(pending.digest.clone(), started));
         } else if same_boot {
             self.not_rebooted(&pending.digest, seen.next.as_deref());
+        } else if booted.is_some()
+            && pending.booted_digest.is_some()
+            && booted != pending.booted_digest.as_deref()
+        {
+            self.never_booted(&pending.digest, booted);
         } else {
             self.left(&pending.digest, BOOT_FAILED, Vec::new(), booted);
         }
@@ -630,6 +642,27 @@ impl Inner {
         // A file that could not be written is logged there. It still names
         // the image as pending, and the next start reads it as this one
         // did.
+        self.keep(&mut state, kept);
+    }
+
+    /// Records that the host booted another image than the one of `digest`,
+    /// which the state file names as pending, and than the one it ran then:
+    /// nothing is pending any more, and the image was not left, so that it
+    /// can be asked for again.
+    fn never_booted(&self, digest: &str, booted: Option<&str>) {
+        hostlink::log(
+            "warn",
+            "never-booted",
+            json!({"digest": digest, "booted_digest": booted}),
+        );
+        let mut state = self.lock();
+        let kept = Kept {
+            pending: None,
+            rolled_back: state.kept.rolled_back.clone(),
+        };
+        state.update = told_of(kept.rolled_back.as_ref());
+        // A file that could not be written is logged there, and the next
+        // start reads it as this one did.
         self.keep(&mut state, kept);
     }
 

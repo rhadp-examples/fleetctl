@@ -181,7 +181,8 @@ change, and waits once it is accepted. It lists the
 fleet's members (`GET /api/v1/devices?fleet=<name>`, every page) at most once a
 second, until each one's desired state shows the change's number or a later
 one and the member rests, by the rule of `fleetctl fleet set --wait`
-([cli.md](cli.md#fleets-and-devices)): it is `Offline` or `Enrolled`, or its
+([cli.md](cli.md#fleets-and-devices)): it is `Enrolled`, or `Offline` with a
+last report whose `os_update` is not `Activating`, or its
 last report names the change of its desired state, every app's `update`
 in it is null, `Updated`, `RolledBack`, `Failed`, `Blocked` or
 `AwaitingApproval`, and its `os_update` is null, `Updated`, `RolledBack`,

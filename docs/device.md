@@ -292,6 +292,12 @@ boot looks at what is booted:
   to the one before. The update is `RolledBack`, reason `boot-failed`, and
   no program is run. bootc still lists such an image as staged, which is
   why the boot id decides.
+- A third image is booted, neither the pending one nor the one booted when
+  the file was written, in another boot: another image was staged in the
+  pending one's place and the host rebooted into it. Nothing is pending any
+  more, there is no update, and the pending image was not left: it can be
+  staged again. No program is run. With either digest not known, the case
+  above holds.
 - The image is booted: for `--post-boot-timeout-seconds` (default 300) from
   its start, at once and then every 2 s, the host agent checks that
   `systemctl is-active qm.service` prints `active`, that the QM agent has
@@ -356,6 +362,7 @@ that passed its check tells no update.
 | `staging`, `staged` | info | an image's staging began, and `bootc switch` succeeded |
 | `stage-retry`, `stage-failed` | warn | an attempt failed, and the last one |
 | `activating`, `rebooting` | info | the state file is written, and the reboot is asked for |
+| `never-booted` | warn | a host agent started with a pending digest in another boot, on an image that is neither that one nor the one booted then; with `booted_digest` |
 | `not-rebooted` | info | a host agent started with a pending digest in the boot the file names; with `queued`, whether bootc still boots the digest next |
 | `post-boot-check`, `updated` | info | the check after a reboot began, and passed |
 | `post-boot-check-failed`, `rolled-back` | warn | the check's time ended, and an image was left |

@@ -203,8 +203,8 @@ default release set or cleared. A refused change takes none.
 
 `fleetctl fleet set <name> --release <r> --wait <seconds>` waits on this: it
 reads `change` from the answer and lists the fleet's devices until each shows
-`desired.change` at or above it and rests: it is `Offline` or never
-reported, or its report names that desired state's change
+`desired.change` at or above it and rests: it never reported, or it is `Offline` and was not
+activating an OS image when it last reported, or its report names that desired state's change
 (`actual.desired_change`) and neither its OS image nor any of its apps is
 still on its way
 ([cli.md](cli.md#fleets-and-devices)).

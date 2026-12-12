@@ -72,6 +72,11 @@ var restingOSStates = map[string]bool{
 	"Updated": true, "RolledBack": true, "Failed": true, "AwaitingApproval": true,
 }
 
+// activatingState is the state of an OS update whose device reboots into the
+// image, or checks it after the reboot: a device that is Offline with it is
+// away for the update and comes back with its end, so it does not rest.
+const activatingState = "Activating"
+
 // targetOS is the target of the OS update among a device's updates; no app
 // has that name on a device that names its OS update.
 const targetOS = "os"
@@ -91,9 +96,10 @@ type listedDevice struct {
 
 // waited returns the device as a wait for change prints it. The device is
 // done when its desired state was worked out under change or a later change
-// and the device rests: it is Offline or Enrolled, or its report names the
-// change of its desired state, or a later one, its OS update is null or in
-// one of restingOSStates, and every app's update in it is null or in one of
+// and the device rests: it is Enrolled, or Offline with a last report whose
+// OS update is not activatingState, or its report names the change of its
+// desired state, or a later one, its OS update is null or in one of
+// restingOSStates, and every app's update in it is null or in one of
 // restingStates. The OS update is the first of the updates. A report that is
 // not of the shape of an inventory, as the fleet service keeps whatever a
 // device sends, lists no updates and does not rest.
@@ -116,10 +122,12 @@ func (d listedDevice) waited(change int64) waitDevice {
 	reported := len(d.Actual) != 0 && string(d.Actual) != "null"
 	readable := reported && json.Unmarshal(d.Actual, &report) == nil
 	rests := readable && report.DesiredChange >= d.Desired.Change
+	rebooting := false
 	if readable {
 		if os := report.OSUpdate; os != nil {
 			out.Updates = append(out.Updates, waitUpdate{Target: targetOS, State: os.State, Reason: os.Reason})
 			rests = rests && restingOSStates[os.State]
+			rebooting = os.State == activatingState
 		}
 		for _, app := range report.Apps {
 			if app.Update == nil {
@@ -129,7 +137,8 @@ func (d listedDevice) waited(change int64) waitDevice {
 			rests = rests && restingStates[app.Update.State]
 		}
 	}
-	out.Done = d.Desired.Change >= change && (d.State == stateOffline || d.State == stateEnrolled || rests)
+	away := d.State == stateEnrolled || (d.State == stateOffline && !rebooting)
+	out.Done = d.Desired.Change >= change && (away || rests)
 	return out
 }
 

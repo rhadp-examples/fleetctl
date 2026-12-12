@@ -85,6 +85,16 @@ update when it does not; in another boot, or with a boot id that is not
 known then or now, the image is `RolledBack`, `boot-failed`, as before. The
 test helpers pass a boot-id file of their own, and their reboot changes it.
 
+**A pending image is not left when the host booted a third one.** After a
+reboot that could not be confirmed, another image can be staged in the
+pending one's place, and a reboot nobody asked the host agent for boots
+that one. An image that fails to boot leaves the host on the image from
+before, so a host agent that starts in another boot on an image that is
+neither the pending one nor the one booted then clears `pending` and tells
+no update: the pending image was never booted, is not `RolledBack`, and can
+be asked for again. With either digest unknown, the image is `boot-failed`
+as before.
+
 **A refused activate is asked again; a refused stage or roll back is not.**
 The QM agent reports a refused activate as `Failed` with the refusal's
 message for that round, and keeps nothing of it: while the host agent still
@@ -146,6 +156,19 @@ broker did not take is owed, a change waits for the resend after 5 s.
 `Blocked` is no resting state of the OS update: only an app waits for a
 newer OS image.
 
+**A device that is `Offline` with its OS update `Activating` does not
+rest.** `fleetctl fleet set --wait` and the MCP `wait_seconds` took every
+`Offline` device as resting. A device is `Offline` 180 s after its last
+report, and a reboot into an image that does not boot, or whose check runs
+its 300 s, keeps a device away longer than that: the wait ended as done
+with the OS update about to end `RolledBack`. Such a device now keeps the
+wait going, whatever change its last report names, until it reports again
+or the wait's seconds run out. No time is given to the reboot: the fleet
+service does not know a device's check time, and a device that never comes
+back is shown, wait after wait, as not done with its OS update
+`Activating`, until it reports or is removed. An `Offline` device in any
+other state still rests.
+
 **The shared test helpers give every host agent stand-ins and a state
 directory.** `testkit::Device` and `test/device` pass `--skopeo` and
 `--state-dir` inside the test's directory, and keep a second directory of
@@ -165,6 +188,10 @@ asks for nothing but its apps.
 - Not covered by a test: the `bootc-unavailable` and `state-not-written`
   refusals of the host agent itself, a state file that cannot be written,
   and a `bootc rollback` that fails.
+- A staged image the desired state no longer names stays staged, and a
+  reboot nobody asked the host agent for boots it with no record and no
+  check after it: the host link has no operation that drops a staged image,
+  and none was run on a device.
 - Not run on a booted device: the boot id across a reboot, and
   `rollbackQueued` after a `bootc rollback`.
 - The host agent's unit passes none of the new options; a device runs with

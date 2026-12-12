@@ -1298,6 +1298,47 @@ async fn keeps_the_record_of_the_image_when_the_reboot_fails_and_reboots_when_as
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn forgets_an_image_it_was_about_to_boot_when_the_host_booted_a_third_one() {
+    // The file names the image the host agent was about to boot when the
+    // reboot could not be asked for. Another image was staged in its place
+    // since, and the host has rebooted into that one: the first was never
+    // booted, so it is not an image the host left.
+    let host = demo_a_device();
+    keep(&host, &about_to_boot(&host, &digest('b')));
+    host.reboot();
+    boots(&host, &asked_slot('c'), &first_slot());
+    let agent = agent_that_checks_for(&host, 2);
+    let link = link(&host).await;
+
+    let first = read(&link, None).await;
+    assert_eq!(first["os_update"], Value::Null);
+    assert_eq!(first["rolled_back_digest"], Value::Null);
+    assert_eq!(first["os"]["booted"]["digest"], digest('c'));
+    assert_eq!(kept(&host), json!({"pending": null, "rolled_back": null}));
+    assert!(
+        agent
+            .stderr()
+            .iter()
+            .any(|line| line.text.contains("\"never-booted\"")),
+        "{:?}",
+        agent.stderr()
+    );
+
+    // Nothing is run for it, and the image can be asked for again.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    for call in host.host_stand_ins().calls() {
+        assert!(
+            call == "bootc status --json" || call == "systemctl is-active qm.service",
+            "the agent ran {call:?}"
+        );
+    }
+    assert_eq!(
+        link.stage(&pinned('b')).await.expect("an answer"),
+        OsUpdate::new(OsUpdateState::Staging, &digest('b'))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reports_an_image_it_was_about_to_boot_as_ready_when_the_host_never_rebooted() {
     // The file names the image the host agent was about to boot, in this
     // very boot: the booted image is the one from before, and the image is
