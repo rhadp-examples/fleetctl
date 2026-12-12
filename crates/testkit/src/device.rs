@@ -1,7 +1,8 @@
 //! A device in a directory of one test: the socket shared with QM, the
 //! device-state service's socket, the machine-id file, the device-type file,
 //! the stand-ins for `bootc` and `systemctl`, the seed and the QM agent's
-//! state, with the programs started on them.
+//! state, QM's units directory and the stand-ins for QM's `podman` and
+//! `systemctl`, with the programs started on them.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -11,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::{program, run, Line, Program};
+use crate::{program, run, Line, Program, StandIns};
 
 /// The DID of every test device.
 pub const DID: &str = "0123456789abcdef0123456789abcdef";
@@ -87,6 +88,7 @@ pub fn printing(text: &str) -> String {
 /// paths stay within a Unix socket's limit, and is removed with it.
 pub struct Device {
     dir: tempfile::TempDir,
+    stand_ins: StandIns,
 }
 
 impl Default for Device {
@@ -99,7 +101,9 @@ impl Device {
     /// A new directory with a machine-id file that holds [`DID`], a stand-in
     /// for `bootc` whose status names [`BOOTED_IMAGE`] as booted,
     /// [`ROLLBACK_IMAGE`] as the rollback and no staged image, and a
-    /// stand-in for `systemctl` that calls QM active.
+    /// stand-in for `systemctl` that calls QM active. For the QM agent it
+    /// has an empty units directory and stand-ins for QM's `podman` and
+    /// `systemctl` that succeed at everything.
     ///
     /// # Panics
     ///
@@ -111,7 +115,9 @@ impl Device {
             .tempdir_in("/tmp")
             .expect("a temporary directory");
         std::fs::write(dir.path().join("machine-id"), format!("{DID}\n")).expect("the machine id");
-        let device = Device { dir };
+        let stand_ins = StandIns::new(&dir.path().join("qm"));
+        std::fs::create_dir(dir.path().join("units")).expect("the units directory");
+        let device = Device { dir, stand_ins };
         let booted = bootc_slot(BOOTED_IMAGE, BOOTED_DIGEST, BOOTED_VERSION);
         let rollback = bootc_slot(ROLLBACK_IMAGE, ROLLBACK_DIGEST, ROLLBACK_VERSION);
         device.set_bootc(&printing(
@@ -325,9 +331,29 @@ impl Device {
         agent
     }
 
-    /// The QM agent's arguments for this device: the shared socket, the seed
-    /// and its state, so that no test reads or writes outside the device's
-    /// directory.
+    /// QM's units directory, which is empty on a new device.
+    #[must_use]
+    pub fn units_dir(&self) -> PathBuf {
+        self.path("units")
+    }
+
+    /// The stand-ins for the `podman` and `systemctl` the QM agent runs.
+    #[must_use]
+    pub fn stand_ins(&self) -> &StandIns {
+        &self.stand_ins
+    }
+
+    /// The `PATH` of a QM agent on this device: the stand-ins for `podman`
+    /// and `systemctl` before everything else, so that no test runs the
+    /// machine's own.
+    #[must_use]
+    pub fn qm_agent_path(&self) -> String {
+        self.stand_ins.path_variable()
+    }
+
+    /// The QM agent's arguments for this device: the shared socket, the
+    /// seed, its state and QM's units directory, so that no test reads or
+    /// writes outside the device's directory.
     #[must_use]
     pub fn qm_agent_args(&self) -> Vec<OsString> {
         vec![
@@ -337,13 +363,20 @@ impl Device {
             self.seed_dir().into(),
             "--state-dir".into(),
             self.state_dir().into(),
+            "--units-dir".into(),
+            self.units_dir().into(),
         ]
     }
 
-    /// Starts the QM agent on this device's paths.
+    /// Starts the QM agent on this device's paths, with the device's
+    /// stand-ins first on its `PATH`.
     #[must_use]
     pub fn qm_agent(&self) -> Program {
-        Program::start(program("qm-agent", "qm-agent"), self.qm_agent_args(), &[])
+        Program::start(
+            program("qm-agent", "qm-agent"),
+            self.qm_agent_args(),
+            &[("PATH", &self.qm_agent_path())],
+        )
     }
 }
 

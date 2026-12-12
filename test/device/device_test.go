@@ -9,11 +9,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
 const (
@@ -81,6 +84,35 @@ func printing(text string) string {
 	return "#!/bin/sh\ncat <<'END_OF_ANSWER'\n" + text + "\nEND_OF_ANSWER\n"
 }
 
+// standInFile reads a file of the stand-ins for QM's podman and systemctl
+// from testkit, which holds them once for the Rust tests and these.
+func standInFile(t *testing.T, name string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(testutil.RepoRoot(t), "crates", "testkit", "src", name))
+	if err != nil {
+		t.Fatalf("read the stand-ins' %s: %v", name, err)
+	}
+	return string(raw)
+}
+
+// standIn is what the device's stand-ins for QM's podman and systemctl are,
+// the same as testkit's for the Rust tests: it appends its name and its
+// arguments to the record beside it, and answers with the row of the table
+// whose call is the longest that begins this one, argument by argument. A
+// row is an exit code, a delay in seconds, the call and a line of output,
+// separated by tabs. A call without a row exits 0 and prints nothing.
+func standIn(t *testing.T) string {
+	t.Helper()
+	return standInFile(t, "standin.sh")
+}
+
+// standInDefaults is the table of a new device's stand-ins: everything
+// succeeds, a unit is active, and no image is in the storage yet.
+func standInDefaults(t *testing.T) string {
+	t.Helper()
+	return standInFile(t, "standin-defaults.tsv")
+}
+
 // device is one test's device: a directory with what the device programs
 // read and write, as testkit's Device is for the Rust tests.
 type device struct {
@@ -93,6 +125,11 @@ type device struct {
 	// keeps its key and certificate.
 	SeedDir  string
 	StateDir string
+	// UnitsDir is QM's units directory, empty on a new device, and StandIns
+	// the directory of the stand-ins for QM's podman and systemctl, which is
+	// first on the QM agent's PATH.
+	UnitsDir string
+	StandIns string
 	// DeviceState and HostAgent are the device's host side as it was last
 	// started, nil before.
 	DeviceState *process
@@ -102,8 +139,10 @@ type device struct {
 // newDevice makes a device with a DID of its own, the device-type file of
 // an image of deviceType, a stand-in for bootc whose status names
 // bootedImage as booted, rollbackImage as the rollback and no staged image,
-// and a stand-in for systemctl that calls QM active. It has no seed and runs
-// no program yet; its directory is removed when the test ends.
+// and a stand-in for systemctl that calls QM active. For the QM agent it has
+// an empty units directory and stand-ins for QM's podman and systemctl that
+// succeed at everything and record their calls. It has no seed and runs no
+// program yet; its directory is removed when the test ends.
 func newDevice(t *testing.T) *device {
 	t.Helper()
 	build(t)
@@ -119,7 +158,16 @@ func newDevice(t *testing.T) *device {
 	d := &device{
 		DID: hex.EncodeToString(id), Dir: dir,
 		SeedDir: filepath.Join(dir, "seed"), StateDir: filepath.Join(dir, "state"),
+		UnitsDir: filepath.Join(dir, "units"), StandIns: filepath.Join(dir, "qm"),
 	}
+	if err := os.Mkdir(d.UnitsDir, 0o755); err != nil {
+		t.Fatalf("make the units directory: %v", err)
+	}
+	for _, name := range []string{"podman", "systemctl"} {
+		d.write(t, filepath.Join(d.StandIns, name), standIn(t), 0o755)
+	}
+	d.write(t, filepath.Join(d.StandIns, ".calls"), "", 0o644)
+	d.write(t, filepath.Join(d.StandIns, ".answers"), standInDefaults(t), 0o644)
 	d.write(t, d.path("machine-id"), d.DID+"\n", 0o444)
 	d.write(t, d.path("device-type"), deviceType+"\n", 0o644)
 	d.SetBootc(t, printing(bootcStatus(
@@ -151,6 +199,48 @@ func (d *device) script(t *testing.T, path, script string) {
 	d.write(t, d.path(".script"), script, 0o755)
 	if err := os.Rename(d.path(".script"), path); err != nil {
 		t.Fatalf("put the script at %s: %v", path, err)
+	}
+}
+
+// StandInCalls returns every call of the stand-ins for QM's podman and
+// systemctl so far, in order: the program's name and its arguments,
+// separated by one space each.
+func (d *device) StandInCalls(t *testing.T) []string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(d.StandIns, ".calls"))
+	if err != nil {
+		t.Fatalf("read the stand-ins' record: %v", err)
+	}
+	record := strings.TrimSuffix(string(raw), "\n")
+	if record == "" {
+		return nil
+	}
+	return strings.Split(record, "\n")
+}
+
+// AnswerStandIn makes every call of a stand-in that begins with call, the
+// program's name and its leading arguments (`podman pull`), exit with code
+// after printing output as one line, or nothing when it is empty. Of two
+// rows that begin a call the longer one answers it.
+func (d *device) AnswerStandIn(t *testing.T, call string, code int, output string) {
+	t.Helper()
+	table := filepath.Join(d.StandIns, ".answers")
+	raw, err := os.ReadFile(table)
+	if err != nil {
+		t.Fatalf("read the stand-ins' table: %v", err)
+	}
+	var rows []string
+	for _, row := range strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n") {
+		if fields := strings.Split(row, "\t"); len(fields) >= 3 && fields[2] != call {
+			rows = append(rows, row)
+		}
+	}
+	rows = append(rows, strings.Join([]string{strconv.Itoa(code), "0", call, output}, "\t"))
+	// In one step: a stand-in that reads the table meanwhile reads the old
+	// one or the new one.
+	d.write(t, table+".new", strings.Join(rows, "\n")+"\n", 0o644)
+	if err := os.Rename(table+".new", table); err != nil {
+		t.Fatalf("put the stand-ins' table in its place: %v", err)
 	}
 }
 
@@ -248,13 +338,17 @@ func (d *device) StartHostAgent(t *testing.T) *process {
 	return d.HostAgent
 }
 
-// StartQM starts the QM agent on the device's socket, seed and state
-// directory, with args after them: the waits a test shortens. It is stopped
-// when the test ends, unless the test stopped it before.
+// StartQM starts the QM agent on the device's socket, seed, state directory
+// and units directory, with args after them: the waits a test shortens. The
+// device's stand-ins for podman and systemctl are first on its PATH, so that
+// no test runs the machine's own. It is stopped when the test ends, unless
+// the test stopped it before.
 func (d *device) StartQM(t *testing.T, args ...string) *process {
 	t.Helper()
-	return start(t, "qm-agent", append([]string{
+	env := append(os.Environ(), "PATH="+d.StandIns+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return startWith(t, env, "qm-agent", append([]string{
 		"--socket", d.path("l.sock"), "--seed-dir", d.SeedDir, "--state-dir", d.StateDir,
+		"--units-dir", d.UnitsDir,
 	}, args...)...)
 }
 
@@ -288,8 +382,16 @@ type process struct {
 // program is killed when the test ends, if it still runs then.
 func start(t *testing.T, name string, args ...string) *process {
 	t.Helper()
+	return startWith(t, nil, name, args...)
+}
+
+// startWith is start with the program's environment, the test's own when
+// env is nil.
+func startWith(t *testing.T, env []string, name string, args ...string) *process {
+	t.Helper()
 	build(t)
 	p := &process{name: name, cmd: exec.Command(program(name), args...), read: make(chan struct{}), done: make(chan struct{})}
+	p.cmd.Env = env
 	stderr, err := p.cmd.StderrPipe()
 	if err != nil {
 		t.Fatalf("%s: %v", name, err)

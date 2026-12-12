@@ -2,8 +2,10 @@ package mcpserver_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -11,15 +13,24 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
 // waitedDevice is one device of a wait's result: its DID, its state, the
 // release of its desired state and whether that has taken the change in.
 type waitedDevice struct {
-	DID            string  `json:"did"`
-	State          string  `json:"state"`
-	DesiredRelease *string `json:"desired_release"`
-	Done           bool    `json:"done"`
+	DID            string         `json:"did"`
+	State          string         `json:"state"`
+	DesiredRelease *string        `json:"desired_release"`
+	Done           bool           `json:"done"`
+	Updates        []waitedUpdate `json:"updates"`
+}
+
+// waitedUpdate is one app's update in a device of a wait's result.
+type waitedUpdate struct {
+	Target string  `json:"target"`
+	State  string  `json:"state"`
+	Reason *string `json:"reason"`
 }
 
 // startFleetOfTwo starts the fleet service with the device type demo-a, its
@@ -27,7 +38,13 @@ type waitedDevice struct {
 // r1, and two enrolled devices, did(1) and did(2), its members.
 func startFleetOfTwo(t *testing.T) *fleetdtest.Service {
 	t.Helper()
-	svc := fleetdtest.Start(t)
+	return fleetOfTwo(t, fleetdtest.Start(t))
+}
+
+// fleetOfTwo gives the fleet service svc what startFleetOfTwo starts one
+// with.
+func fleetOfTwo(t *testing.T, svc *fleetdtest.Service) *fleetdtest.Service {
+	t.Helper()
 	createDeviceType(t, svc, "demo-a")
 	createRelease(t, svc, "r1", "demo-a")
 	createRelease(t, svc, "r2", "demo-a")
@@ -177,6 +194,150 @@ func TestFleetSetWhoseWaitRunsOutReturnsTheTimeoutWithTheDevicesReachedSoFar(t *
 			t.Errorf("device %s: desired release %s at change %d, want r2 at %d or later once worked in",
 				d.DID, nameOf(d.Desired.Release), d.Desired.Change, fleet.Change)
 		}
+	}
+}
+
+// startFleetOfTwoWithAReport is startFleetOfTwo beside a broker, with the
+// member did(1) connected and its report, the inventory report, held by the
+// fleet service; did(2) never reports.
+func startFleetOfTwoWithAReport(t *testing.T, report string) *fleetdtest.Service {
+	t.Helper()
+	b := fleetdtest.StartBroker(t)
+	svc := fleetOfTwo(t, fleetdtest.StartWith(t, fleetdtest.Config{Broker: b}))
+	b.Connect(t, did(1)).Publish(t, fleetdtest.InventoryPublication(did(1), []byte(report)))
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var stored struct {
+			State  string          `json:"state"`
+			Actual json.RawMessage `json:"actual"`
+		}
+		fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/devices/"+did(1), nil, http.StatusOK), &stored)
+		if stored.State == "Online" && jsonEqual(t, stored.Actual, []byte(report)) {
+			return svc
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the fleet service holds the report %s of the %s device 10 s after it was sent, want %s of an Online one",
+				stored.Actual, stored.State, report)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// laterChange is a change number no change of a test's fleet service
+// reaches: a report that names it was made for the desired state of now.
+const laterChange = 1 << 40
+
+// membersByDID returns the devices of a wait's result by their DIDs, and
+// fails the test when one of them has no list of updates.
+func membersByDID(t *testing.T, result []byte) map[string]waitedDevice {
+	t.Helper()
+	var raw struct {
+		Devices []map[string]json.RawMessage `json:"devices"`
+	}
+	fleetdtest.Decode(t, result, &raw)
+	for _, d := range raw.Devices {
+		if updates := string(d["updates"]); !strings.HasPrefix(updates, "[") {
+			t.Errorf("the device %s has the updates %s, want a list", d["did"], updates)
+		}
+	}
+	var waited struct {
+		Devices []waitedDevice `json:"devices"`
+	}
+	fleetdtest.Decode(t, result, &waited)
+	byDID := map[string]waitedDevice{}
+	for _, d := range waited.Devices {
+		byDID[d.DID] = d
+	}
+	return byDID
+}
+
+func TestFleetSetWithWaitSecondsRunsOutWhileAMemberDoesNotRest(t *testing.T) {
+	tests := []struct {
+		name   string
+		report string
+		want   []waitedUpdate
+	}{
+		{"an app that is activating",
+			testutil.InventoryReport(did(1), laterChange, testutil.InventoryApp("ticker", "Updated", ""), testutil.InventoryApp("ticker-extra", "Activating", "")),
+			[]waitedUpdate{{Target: "ticker", State: "Updated"}, {Target: "ticker-extra", State: "Activating"}}},
+		{"a report that names an earlier change than the desired state's",
+			testutil.InventoryReport(did(1), 1, testutil.InventoryApp("ticker", "Updated", "")),
+			[]waitedUpdate{{Target: "ticker", State: "Updated"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := startFleetOfTwoWithAReport(t, tt.report)
+			session := connect(t, svc, svc.AdminToken)
+
+			start := time.Now()
+			res := callTool(t, session, "fleet_set", map[string]any{"name": "prod", "release": "r2", "wait_seconds": 2})
+			if elapsed := time.Since(start); elapsed < 2*time.Second || elapsed > 4*time.Second {
+				t.Errorf("fleet_set with wait_seconds 2 returned after %s, want 2 to 4 s", elapsed)
+			}
+			if !res.IsError {
+				t.Fatalf("fleet_set returned %s, want the timeout: a member does not rest", resultText(t, res))
+			}
+			envelope := toolError(t, res)
+			if envelope.Error.ErrorType != "timeout" || envelope.Error.Code != http.StatusGatewayTimeout || envelope.Error.Message == "" {
+				t.Errorf("error = %+v, want the code 504, a message and error_type timeout", envelope.Error)
+			}
+			reached := membersByDID(t, []byte(resultText(t, res)))
+			if len(reached) != 2 {
+				t.Fatalf("devices %+v, want the two members", reached)
+			}
+			// The desired state of both was worked out for the change: the
+			// one that reports is what the wait still waits for.
+			want := waitedDevice{DID: did(1), State: "Online", DesiredRelease: reached[did(1)].DesiredRelease, Updates: tt.want}
+			if got := reached[did(1)]; !reflect.DeepEqual(got, want) || nameOf(got.DesiredRelease) != "r2" {
+				t.Errorf("the member that reports is %+v with the release %s, want %+v with r2", got, nameOf(got.DesiredRelease), want)
+			}
+			if got := reached[did(2)]; !got.Done || got.State != "Enrolled" || nameOf(got.DesiredRelease) != "r2" || len(got.Updates) != 0 {
+				t.Errorf("the member that never reported is %+v, want done, Enrolled, with r2 and no updates", got)
+			}
+		})
+	}
+}
+
+func TestFleetSetWithWaitSecondsReturnsEachMembersUpdatesOnceEveryMemberRests(t *testing.T) {
+	svc := startFleetOfTwoWithAReport(t, testutil.InventoryReport(did(1), laterChange,
+		testutil.InventoryApp("ticker-extra", "Updated", ""),
+		testutil.InventoryApp("ticker", "", ""),
+		testutil.InventoryApp("gateway", "RolledBack", "health-check-failed"),
+		testutil.InventoryApp("logger", "Failed", "pull-failed"),
+		testutil.InventoryApp("maps", "Blocked", "os-too-old"),
+		testutil.InventoryApp("radio", "AwaitingApproval", "")))
+	session := connect(t, svc, svc.AdminToken)
+
+	start := time.Now()
+	res := callTool(t, session, "fleet_set", map[string]any{"name": "prod", "release": "r2", "wait_seconds": 30})
+	if elapsed := time.Since(start); elapsed >= 10*time.Second {
+		t.Errorf("fleet_set returned after %s, want at once: every member rests", elapsed)
+	}
+	result := resultJSON(t, res)
+	var waited struct {
+		Fleet map[string]any `json:"fleet"`
+	}
+	fleetdtest.Decode(t, result, &waited)
+	if waited.Fleet["name"] != "prod" || waited.Fleet["release"] != "r2" {
+		t.Errorf("fleet = %v, want prod with release r2", waited.Fleet)
+	}
+	members := membersByDID(t, result)
+	if len(members) != 2 {
+		t.Fatalf("devices %+v, want the two members", members)
+	}
+	why := func(reason string) *string { return &reason }
+	want := waitedDevice{DID: did(1), State: "Online", DesiredRelease: members[did(1)].DesiredRelease, Done: true, Updates: []waitedUpdate{
+		{Target: "ticker-extra", State: "Updated"},
+		{Target: "gateway", State: "RolledBack", Reason: why("health-check-failed")},
+		{Target: "logger", State: "Failed", Reason: why("pull-failed")},
+		{Target: "maps", State: "Blocked", Reason: why("os-too-old")},
+		{Target: "radio", State: "AwaitingApproval"},
+	}}
+	if got := members[did(1)]; !reflect.DeepEqual(got, want) || nameOf(got.DesiredRelease) != "r2" {
+		t.Errorf("the member that reports is %+v with the release %s, want %+v with r2", got, nameOf(got.DesiredRelease), want)
+	}
+	if got := members[did(2)]; !got.Done || got.State != "Enrolled" || len(got.Updates) != 0 {
+		t.Errorf("the member that never reported is %+v, want done, Enrolled and no updates", got)
 	}
 }
 

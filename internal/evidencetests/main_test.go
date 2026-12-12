@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -23,17 +25,40 @@ func TestParseCargoID(t *testing.T) {
 
 func TestCargoArgsSelectTheTarget(t *testing.T) {
 	cases := []struct {
-		target string
-		want   []string
+		target  string
+		library bool
+		want    []string
 	}{
-		{"lib", []string{"test", "-p", "c", "--lib", "--", "--exact", "a::b"}},
-		{"bin", []string{"test", "-p", "c", "--bins", "--", "--exact", "a::b"}},
-		{"run", []string{"test", "-p", "c", "--test", "run", "--", "--exact", "a::b"}},
+		{"lib", true, []string{"test", "-p", "c", "--lib", "--", "--exact", "a::b"}},
+		{"bin", false, []string{"test", "-p", "c", "--bins", "--", "--exact", "a::b"}},
+		// A program's unit test is in the crate's library once its modules
+		// are there.
+		{"bin", true, []string{"test", "-p", "c", "--lib", "--bins", "--", "--exact", "a::b"}},
+		{"run", false, []string{"test", "-p", "c", "--test", "run", "--", "--exact", "a::b"}},
+		{"run", true, []string{"test", "-p", "c", "--test", "run", "--", "--exact", "a::b"}},
 	}
 	for _, c := range cases {
-		got := cargoTest{crate: "c", target: c.target, test: "a::b"}.args()
+		got := cargoTest{crate: "c", target: c.target, test: "a::b"}.args(c.library)
 		if !slices.Equal(got, c.want) {
-			t.Errorf("target %s: args = %v, want %v", c.target, got, c.want)
+			t.Errorf("target %s, library %t: args = %v, want %v", c.target, c.library, got, c.want)
+		}
+	}
+}
+
+func TestACrateHasALibraryWhenItsSourcesHoldALibRs(t *testing.T) {
+	root := t.TempDir()
+	for _, file := range []string{"crates/both/src/lib.rs", "crates/both/src/main.rs", "crates/program/src/main.rs"} {
+		path := filepath.Join(root, filepath.FromSlash(file))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("make the crate's directory: %v", err)
+		}
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			t.Fatalf("write %s: %v", file, err)
+		}
+	}
+	for crate, want := range map[string]bool{"both": true, "program": false, "nope": false} {
+		if got := hasLibrary(root, crate); got != want {
+			t.Errorf("hasLibrary(%q) = %t, want %t", crate, got, want)
 		}
 	}
 }

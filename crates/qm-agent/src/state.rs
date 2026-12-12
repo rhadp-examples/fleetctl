@@ -90,27 +90,8 @@ impl State {
     ///
     /// The file's path and why it could not be written.
     pub fn write(&self, name: &str, content: &str) -> Result<(), String> {
-        let path = self.dir.join(name);
-        let failed = |err: std::io::Error| format!("{}: {err}", path.display());
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)
-            .map_err(failed)?;
-        let unfinished = self.dir.join(format!(".{name}.new"));
-        // One that an earlier, interrupted write left.
-        let _ = std::fs::remove_file(&unfinished);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&unfinished)
-            .map_err(failed)?;
-        file.write_all(content.trim_end().as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .and_then(|()| file.sync_all())
-            .and_then(|()| std::fs::rename(&unfinished, &path))
-            .map_err(failed)
+        let content = format!("{}\n", content.trim_end());
+        write_whole(&self.dir.join(name), content.as_bytes(), 0o600, 0o700)
     }
 
     /// Removes a file, if it is there.
@@ -125,6 +106,39 @@ impl State {
             self.remove(name);
         }
     }
+}
+
+/// Writes a file with the mode `mode` that appears at `path` only when it is
+/// whole, and replaces the one there in one step: a reader has the old
+/// content or the new. The directories above it that are missing are made
+/// with the mode `dir_mode`.
+///
+/// # Errors
+///
+/// The file's path and why it could not be written.
+pub fn write_whole(path: &Path, content: &[u8], mode: u32, dir_mode: u32) -> Result<(), String> {
+    let failed = |err: std::io::Error| format!("{}: {err}", path.display());
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(format!("{}: not the path of a file", path.display()));
+    };
+    DirBuilder::new()
+        .recursive(true)
+        .mode(dir_mode)
+        .create(dir)
+        .map_err(failed)?;
+    let unfinished = dir.join(format!(".{}.new", name.to_string_lossy()));
+    // One that an earlier, interrupted write left.
+    let _ = std::fs::remove_file(&unfinished);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&unfinished)
+        .map_err(failed)?;
+    file.write_all(content)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&unfinished, path))
+        .map_err(failed)
 }
 
 /// The device's key pair.

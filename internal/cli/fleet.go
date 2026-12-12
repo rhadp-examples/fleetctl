@@ -42,15 +42,19 @@ func newFleetCmd() *cobra.Command {
 // newFleetSetCmd returns `fleet set <name>`: PATCH /fleets/:name with the
 // parts of the fleet its flags name, and nothing else. With --wait and a
 // changed release it then waits until every member of the fleet shows a
-// desired state worked out under the change's number.
+// desired state worked out under the change's number and rests there
+// (listedDevice.waited).
 func newFleetSetCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "set <name>",
 		Short: "Change the release, update mode, selector or config values of a fleet",
 		Long: "Change the parts of a fleet the flags name; each replaces that part alone.\n\n" +
 			"--selector and --value are repeatable, and the pairs given are the whole new selector or\n" +
-			"the whole new config values. With --wait <seconds> and --release, wait until every member\n" +
-			"of the fleet shows a desired state that has taken the change in, at most that long.",
+			"the whole new config values. With --wait <seconds> and --release, wait at most that long\n" +
+			"until every member of the fleet has taken the change in and rests: it is Offline or never\n" +
+			"reported, or its report names the change of its desired state and every app's update in it\n" +
+			"is Updated, RolledBack, Failed, Blocked or AwaitingApproval. Each member is printed with\n" +
+			"did, state, desired_release, done and updates, its apps' updates as {target, state, reason}.",
 		Args: cobra.ExactArgs(1),
 		Annotations: map[string]string{
 			"auth":   "api_key",
@@ -65,7 +69,7 @@ func newFleetSetCmd() *cobra.Command {
 	cmd.Flags().Bool("no-selector", false, "Clear the selector, so that every device of the fleet's type is a member")
 	cmd.Flags().StringArray("value", nil, "A config value k=v (repeatable; the pairs given are all the config values)")
 	cmd.Flags().Bool("no-values", false, "Clear the config values")
-	cmd.Flags().Int("wait", 0, "With --release, wait up to this many seconds (1-3600) until every member has taken the change in")
+	cmd.Flags().Int("wait", 0, "With --release, wait up to this many seconds (1-3600) until every member has taken the change in and rests")
 	return cmd
 }
 
@@ -112,7 +116,7 @@ func runFleetSet(cmd *cobra.Command, args []string) error {
 	}
 	if !done {
 		return printWaitTimeout(cmd, fmt.Sprintf(
-			"%d of %d members of fleet %q, as last listed, had taken change %d in when %d s ran out; the change stays accepted",
+			"%d of %d members of fleet %q, as last listed, had taken change %d in and come to rest when %d s ran out; the change stays accepted",
 			countDone(devices), len(devices), name, change, waitSeconds), devices)
 	}
 	return apikit.CLIPrintResult(cmd, map[string]any{"fleet": answer, "devices": devices})

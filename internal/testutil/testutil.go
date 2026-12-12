@@ -243,3 +243,26 @@ func ListenWhenFree(listen func() error) error {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// InventoryReport is the inventory of the device did, as JSON, that names the
+// desired change and lists apps, each an entry of InventoryApp.
+func InventoryReport(did string, desiredChange int64, apps ...string) string {
+	return fmt.Sprintf(`{"did":%q,"desired_change":%d,"update_mode":"automatic","apps":[%s],"changes":[],"features":[]}`,
+		did, desiredChange, strings.Join(apps, ","))
+}
+
+// InventoryApp is an app of a device's inventory, as JSON, whose update is in
+// state for reason; without a state the app has no update, and without a
+// reason the update has none.
+func InventoryApp(name, state, reason string) string {
+	update := "null"
+	if state != "" {
+		why := "null"
+		if reason != "" {
+			why = fmt.Sprintf("%q", reason)
+		}
+		update = fmt.Sprintf(`{"state":%q,"reason":%s,"revision":"sha256:1","failed_revision":null}`, state, why)
+	}
+	return fmt.Sprintf(`{"name":%q,"class":"independent","revision":"sha256:1","image_digest":null,"image_revision":null,`+
+		`"config_digest":null,"unit_state":"active","health":"none","update":%s}`, name, update)
+}

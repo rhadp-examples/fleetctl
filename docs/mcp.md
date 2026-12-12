@@ -180,11 +180,16 @@ result, as the REST API gives it, and nothing changes. Then it sends the
 change, and waits once it is accepted. It lists the
 fleet's members (`GET /api/v1/devices?fleet=<name>`, every page) at most once a
 second, until each one's desired state shows the change's number or a later
-one. It then returns:
+one and the member rests, by the rule of `fleetctl fleet set --wait`
+([cli.md](cli.md#fleets-and-devices)): it is `Offline` or `Enrolled`, or its
+last report names the change of its desired state and every app's `update`
+in it is null, `Updated`, `RolledBack`, `Failed`, `Blocked` or
+`AwaitingApproval`. It then returns:
 
 ```json
 {"fleet": {…the fleet, as PATCH answers it…},
- "devices": [{"did": "…", "state": "Enrolled", "desired_release": "r2", "done": true}]}
+ "devices": [{"did": "…", "state": "Online", "desired_release": "r2", "done": true,
+   "updates": [{"target": "ticker-extra", "state": "Updated", "reason": null}]}]}
 ```
 
 When the seconds run out first, or the caller goes away, the tool returns a
@@ -192,8 +197,9 @@ tool error with the members as last listed beside the error. The change stays
 accepted:
 
 ```json
-{"error": {"code": 504, "message": "1 of 2 members of fleet \"prod\", as last listed, had taken change 7 in when 30 s ran out; the change stays accepted", "error_type": "timeout"},
- "devices": [{"did": "…", "state": "Enrolled", "desired_release": "r1", "done": false}]}
+{"error": {"code": 504, "message": "1 of 2 members of fleet \"prod\", as last listed, had taken change 7 in and come to rest when 30 s ran out; the change stays accepted", "error_type": "timeout"},
+ "devices": [{"did": "…", "state": "Online", "desired_release": "r2", "done": false,
+   "updates": [{"target": "ticker-extra", "state": "Activating", "reason": null}]}]}
 ```
 
 When the listing is refused during the wait (the token was revoked, say), the

@@ -3,27 +3,454 @@
   "spec_id": "11",
   "spec_name": "qm_app_updates",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-12T05:23:25Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:stages_an_independent_app_with_one_pull_before_anything_of_systemd_and_does_nothing_twice",
+              "failed": {
+                "at": "2026-12-12T04:35:46Z",
+                "tree": "59e3d389354709f8faeab3ed9f439ba9c90beaeb"
+              },
+              "passed": {
+                "at": "2026-12-12T04:46:08Z",
+                "tree": "724f1b0ca9db7f98ad38b71748cb8f85c7735f24"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:gives_up_on_an_image_after_three_pulls_and_leaves_the_running_revision_alone",
+              "failed": {
+                "at": "2026-12-12T04:35:46Z",
+                "tree": "59e3d389354709f8faeab3ed9f439ba9c90beaeb"
+              },
+              "passed": {
+                "at": "2026-12-12T04:46:08Z",
+                "tree": "724f1b0ca9db7f98ad38b71748cb8f85c7735f24"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:keeps_the_running_revision_and_the_one_before_and_removes_what_is_older",
+              "failed": {
+                "at": "2026-12-12T04:35:46Z",
+                "tree": "59e3d389354709f8faeab3ed9f439ba9c90beaeb"
+              },
+              "passed": {
+                "at": "2026-12-12T04:46:08Z",
+                "tree": "724f1b0ca9db7f98ad38b71748cb8f85c7735f24"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.4",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:decides_each_app_without_regard_to_the_others",
+              "failed": {
+                "at": "2026-12-12T04:35:46Z",
+                "tree": "59e3d389354709f8faeab3ed9f439ba9c90beaeb"
+              },
+              "passed": {
+                "at": "2026-12-12T04:46:08Z",
+                "tree": "724f1b0ca9db7f98ad38b71748cb8f85c7735f24"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:an_image_change_writes_the_unit_then_reloads_systemd_then_restarts_the_app",
+              "failed": {
+                "at": "2026-12-12T04:35:46Z",
+                "tree": "59e3d389354709f8faeab3ed9f439ba9c90beaeb"
+              },
+              "passed": {
+                "at": "2026-12-12T04:46:08Z",
+                "tree": "724f1b0ca9db7f98ad38b71748cb8f85c7735f24"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:a_change_of_config_files_alone_is_activated_as_the_activation_mode_says",
+              "failed": {
+                "at": "2026-12-12T04:35:46Z",
+                "tree": "59e3d389354709f8faeab3ed9f439ba9c90beaeb"
+              },
+              "passed": {
+                "at": "2026-12-12T04:46:08Z",
+                "tree": "724f1b0ca9db7f98ad38b71748cb8f85c7735f24"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:safe_mode_activates_what_does_not_disrupt_and_holds_a_restart_until_the_mode_is_automatic",
+              "failed": {
+                "at": "2026-12-12T04:35:46Z",
+                "tree": "59e3d389354709f8faeab3ed9f439ba9c90beaeb"
+              },
+              "passed": {
+                "at": "2026-12-12T04:46:08Z",
+                "tree": "724f1b0ca9db7f98ad38b71748cb8f85c7735f24"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "tests": [
+            {
+              "test": "cargo:ticker:run:reads_its_config_again_on_sighup_and_goes_on_as_the_same_process",
+              "failed": {
+                "at": "2026-12-12T04:35:46Z",
+                "tree": "59e3d389354709f8faeab3ed9f439ba9c90beaeb"
+              },
+              "passed": {
+                "at": "2026-12-12T04:46:08Z",
+                "tree": "724f1b0ca9db7f98ad38b71748cb8f85c7735f24"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.5",
+          "tests": [
+            {
+              "test": "cargo:ticker:run:keeps_the_config_it_has_when_the_one_it_is_told_to_read_cannot_be_used",
+              "failed": {
+                "at": "2026-12-12T04:35:46Z",
+                "tree": "59e3d389354709f8faeab3ed9f439ba9c90beaeb"
+              },
+              "passed": {
+                "at": "2026-12-12T04:46:08Z",
+                "tree": "724f1b0ca9db7f98ad38b71748cb8f85c7735f24"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:an_activated_revision_is_updated_once_the_app_is_active_and_healthy_where_it_has_a_health_check",
+              "failed": {
+                "at": "2026-12-12T04:49:23Z",
+                "tree": "66719d45ccb5c4b58fd1efc9aa153bff7c70d19c"
+              },
+              "passed": {
+                "at": "2026-12-12T04:53:52Z",
+                "tree": "8a01669c404cc60d3f096c24ff463e89b15032ff"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:returns_to_the_previous_revision_when_the_new_one_is_not_healthy_in_time",
+              "failed": {
+                "at": "2026-12-12T04:49:23Z",
+                "tree": "66719d45ccb5c4b58fd1efc9aa153bff7c70d19c"
+              },
+              "passed": {
+                "at": "2026-12-12T04:53:52Z",
+                "tree": "8a01669c404cc60d3f096c24ff463e89b15032ff"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:apps:returns_to_the_previous_revision_without_approval_in_safe_mode_after_a_reload",
+              "failed": {
+                "at": "2026-12-12T04:49:23Z",
+                "tree": "66719d45ccb5c4b58fd1efc9aa153bff7c70d19c"
+              },
+              "passed": {
+                "at": "2026-12-12T04:53:52Z",
+                "tree": "8a01669c404cc60d3f096c24ff463e89b15032ff"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:returns_to_what_the_os_image_holds_when_the_previous_revision_is_not_healthy_either",
+              "failed": {
+                "at": "2026-12-12T04:49:23Z",
+                "tree": "66719d45ccb5c4b58fd1efc9aa153bff7c70d19c"
+              },
+              "passed": {
+                "at": "2026-12-12T04:53:52Z",
+                "tree": "8a01669c404cc60d3f096c24ff463e89b15032ff"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:apps:stops_an_app_that_has_no_revision_to_return_to",
+              "failed": {
+                "at": "2026-12-12T04:49:23Z",
+                "tree": "66719d45ccb5c4b58fd1efc9aa153bff7c70d19c"
+              },
+              "passed": {
+                "at": "2026-12-12T04:53:52Z",
+                "tree": "8a01669c404cc60d3f096c24ff463e89b15032ff"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.4",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:does_not_try_a_revision_that_failed_again_while_the_desired_state_names_it",
+              "failed": {
+                "at": "2026-12-12T04:49:23Z",
+                "tree": "66719d45ccb5c4b58fd1efc9aa153bff7c70d19c"
+              },
+              "passed": {
+                "at": "2026-12-12T04:53:52Z",
+                "tree": "8a01669c404cc60d3f096c24ff463e89b15032ff"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:removes_every_trace_of_an_independent_app_that_left_the_desired_state",
+              "failed": {
+                "at": "2026-12-12T04:57:05Z",
+                "tree": "3593bcf44c9d08eafc987e9127d765221be10b58"
+              },
+              "passed": {
+                "at": "2026-12-12T05:01:29Z",
+                "tree": "91bc4ac32e8fdeb9fceaa69599391f0c601c920d"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:apps:an_app_of_the_os_image_that_left_the_desired_state_runs_on_with_its_baked_config",
+              "failed": {
+                "at": "2026-12-12T04:57:05Z",
+                "tree": "3593bcf44c9d08eafc987e9127d765221be10b58"
+              },
+              "passed": {
+                "at": "2026-12-12T05:01:29Z",
+                "tree": "91bc4ac32e8fdeb9fceaa69599391f0c601c920d"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "no_red": "Task 1 (commit e2399be) already built Blocked with os-too-old and the version comparison apps::older, because its check of REQ-1.4 needed a blocked app, and a reconcile with a higher booted version already applies the app; the unit table compares_versions_field_by_field_as_whole_numbers exists since that commit. The integration test is new and passes without a change to the implementation.",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:holds_an_app_that_needs_a_newer_os_image_until_the_device_has_booted_one",
+              "passed": {
+                "at": "2026-12-12T05:01:29Z",
+                "tree": "91bc4ac32e8fdeb9fceaa69599391f0c601c920d"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:lib:apps::tests::compares_versions_field_by_field_as_whole_numbers",
+              "passed": {
+                "at": "2026-12-12T05:01:29Z",
+                "tree": "91bc4ac32e8fdeb9fceaa69599391f0c601c920d"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.3",
+          "no_red": "Only for the table test holds_an_app_with_a_minimum_on_an_os_image_whose_version_it_cannot_read_and_applies_the_others: task 1 (commit e2399be) already reports Blocked with os-version-unknown when the booted version is unknown or does not parse, and applies apps without a minimum. The unit test of this entry fails first: a field with a sign (+1.2) was taken as a whole number.",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:holds_an_app_with_a_minimum_on_an_os_image_whose_version_it_cannot_read_and_applies_the_others",
+              "passed": {
+                "at": "2026-12-12T05:01:29Z",
+                "tree": "91bc4ac32e8fdeb9fceaa69599391f0c601c920d"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:lib:apps::tests::a_version_with_anything_but_digits_in_a_field_is_no_version",
+              "passed": {
+                "at": "2026-12-12T05:01:29Z",
+                "tree": "91bc4ac32e8fdeb9fceaa69599391f0c601c920d"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-5.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:the_inventory_lists_each_app_with_its_image_its_unit_its_health_and_its_update",
+              "failed": {
+                "at": "2026-12-12T05:10:43Z",
+                "tree": "ed577dc322a4b8b5aa841c77110229941ce31cad"
+              },
+              "passed": {
+                "at": "2026-12-12T05:19:09Z",
+                "tree": "4aeaa859c3d8eb264d6109225847b772f23abd89"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:apps:an_app_of_the_os_image_is_listed_as_baked_until_and_after_a_desired_state_names_it",
+              "failed": {
+                "at": "2026-12-12T05:10:43Z",
+                "tree": "ed577dc322a4b8b5aa841c77110229941ce31cad"
+              },
+              "passed": {
+                "at": "2026-12-12T05:19:09Z",
+                "tree": "4aeaa859c3d8eb264d6109225847b772f23abd89"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:lib:inventory::tests::an_inventory_names_no_later_change_than_the_one_its_apps_were_worked_out_for",
+              "failed": {
+                "at": "2026-12-12T05:10:43Z",
+                "tree": "ed577dc322a4b8b5aa841c77110229941ce31cad"
+              },
+              "passed": {
+                "at": "2026-12-12T05:19:09Z",
+                "tree": "4aeaa859c3d8eb264d6109225847b772f23abd89"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.2",
+          "tests": [
+            {
+              "test": "./test/device:TestTheFleetServiceShowsAnAppsUpdateStateWithin5sOfEachChangeOnTheDevice",
+              "failed": {
+                "at": "2026-12-12T05:10:43Z",
+                "tree": "ed577dc322a4b8b5aa841c77110229941ce31cad"
+              },
+              "passed": {
+                "at": "2026-12-12T05:19:09Z",
+                "tree": "4aeaa859c3d8eb264d6109225847b772f23abd89"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.3",
+          "tests": [
+            {
+              "test": "./cmd/fleetctl:TestFleetSetWaitGoesOnWhileADevicesReportLagsTheChangeOrAnAppIsOnItsWay",
+              "failed": {
+                "at": "2026-12-12T05:10:43Z",
+                "tree": "ed577dc322a4b8b5aa841c77110229941ce31cad"
+              },
+              "passed": {
+                "at": "2026-12-12T05:19:09Z",
+                "tree": "4aeaa859c3d8eb264d6109225847b772f23abd89"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetSetWaitEndsOnceEveryDeviceRestsAndPrintsEachAppsUpdate",
+              "failed": {
+                "at": "2026-12-12T05:10:43Z",
+                "tree": "ed577dc322a4b8b5aa841c77110229941ce31cad"
+              },
+              "passed": {
+                "at": "2026-12-12T05:19:09Z",
+                "tree": "4aeaa859c3d8eb264d6109225847b772f23abd89"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.4",
+          "tests": [
+            {
+              "test": "./internal/mcpserver:TestFleetSetWithWaitSecondsRunsOutWhileAMemberDoesNotRest",
+              "failed": {
+                "at": "2026-12-12T05:10:43Z",
+                "tree": "ed577dc322a4b8b5aa841c77110229941ce31cad"
+              },
+              "passed": {
+                "at": "2026-12-12T05:19:09Z",
+                "tree": "4aeaa859c3d8eb264d6109225847b772f23abd89"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestFleetSetWithWaitSecondsReturnsEachMembersUpdatesOnceEveryMemberRests",
+              "failed": {
+                "at": "2026-12-12T05:10:43Z",
+                "tree": "ed577dc322a4b8b5aa841c77110229941ce31cad"
+              },
+              "passed": {
+                "at": "2026-12-12T05:19:09Z",
+                "tree": "4aeaa859c3d8eb264d6109225847b772f23abd89"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "tests": [
+            {
+              "test": "./test/device:TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigAndSeesItUpdatedThenAnUnhealthyOneRolledBack",
+              "passed": {
+                "at": "2026-12-12T05:23:16Z",
+                "tree": "37269e641ac5e15883005fb108a972c22a1eb283"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

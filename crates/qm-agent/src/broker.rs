@@ -155,6 +155,14 @@ impl Uplink {
         self.connections.subscribe()
     }
 
+    /// Whether there is a connection to the broker at this moment.
+    pub fn connected(&self) -> bool {
+        self.live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
     /// Sends a message over the connection of the moment and returns when
     /// the broker has taken it.
     ///
@@ -624,6 +632,9 @@ mod tests {
             retry_cap: Duration::from_secs(300),
             inventory_interval: Duration::from_secs(60),
             reconcile_interval: Duration::from_secs(900),
+            units_dir: dir.path().join("units"),
+            health_timeout: Duration::from_secs(120),
+            pull_retry: Duration::from_secs(5),
         };
         std::fs::create_dir(&options.seed_dir).expect("the seed's directory");
         for (name, content) in [

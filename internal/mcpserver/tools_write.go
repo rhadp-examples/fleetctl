@@ -164,7 +164,7 @@ func fleetWriteActions() []Action {
 		},
 		{
 			Name:        "fleet_set",
-			Description: "Change the release, update mode, selector or config values of a fleet; each argument given replaces that part alone, and at least one is needed. Every member's desired state is worked out before the answer, whose change is the change's number. With wait_seconds and a release other than the fleet's, the tool waits until every member's desired state has taken the change in and returns {fleet, devices}, or the timeout error with the devices reached so far; otherwise it returns the fleet. Needs fleets:write, and fleets:read and devices:read to wait.",
+			Description: "Change the release, update mode, selector or config values of a fleet; each argument given replaces that part alone, and at least one is needed. Every member's desired state is worked out before the answer, whose change is the change's number. With wait_seconds and a release other than the fleet's, the tool waits until every member's desired state has taken the change in and the member rests (see wait_seconds), and returns {fleet, devices}, or the timeout error with the devices reached so far; otherwise it returns the fleet. Needs fleets:write, and fleets:read and devices:read to wait.",
 			Method:      http.MethodPatch,
 			Path:        "/fleets/:name",
 			Args: []Arg{

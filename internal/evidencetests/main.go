@@ -7,7 +7,10 @@
 // An identifier that starts with `cargo:` is `cargo:<crate>:<target>:<test>`:
 // the test named <test>, matched exactly, in the crate's library (`lib`), its
 // binaries (`bin`) or the file <target>.rs under its `tests/`, run with
-// `cargo test`. Any other identifier is a Go test,
+// `cargo test`. A unit test recorded under `bin` is also looked for in the
+// crate's library, if it has one: that is where the test of a module is once
+// a program's modules have moved into a library. Any other identifier is a
+// Go test,
 // `<package>:<Test>[/<subtest>]`, run with `go test -count=1`.
 //
 // The statuses are pass, fail, skipped, missing (no such test) and error (the
@@ -23,6 +26,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -61,7 +65,7 @@ func run(id string, log io.Writer) string {
 			fmt.Fprintln(log, "evidencetests:", err)
 			return statusError
 		}
-		out, runErr := output(log, "cargo", t.args()...)
+		out, runErr := output(log, "cargo", t.args(hasLibrary(".", t.crate))...)
 		return cargoStatus(out, t.test, runErr != nil)
 	}
 	t, err := parseGoID(id)
@@ -100,13 +104,24 @@ func parseCargoID(id string) (cargoTest, error) {
 	return cargoTest{crate: parts[1], target: parts[2], test: parts[3]}, nil
 }
 
-// args are the arguments of the cargo call that runs the test alone.
-func (t cargoTest) args() []string {
+// hasLibrary says whether the crate of the workspace at root has a library
+// target: cargo refuses `--lib` for a crate without one.
+func hasLibrary(root, crate string) bool {
+	_, err := os.Stat(filepath.Join(root, "crates", crate, "src", "lib.rs"))
+	return err == nil
+}
+
+// args are the arguments of the cargo call that runs the test alone; library
+// says whether the crate has a library target.
+func (t cargoTest) args(library bool) []string {
 	args := []string{"test", "-p", t.crate}
 	switch t.target {
 	case "lib":
 		args = append(args, "--lib")
 	case "bin":
+		if library {
+			args = append(args, "--lib")
+		}
 		args = append(args, "--bins")
 	default:
 		args = append(args, "--test", t.target)

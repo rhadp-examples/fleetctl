@@ -11,6 +11,8 @@ publish.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 hostlink = { path = "../hostlink" }
+# The group of a program that does not end in its time is killed.
+libc.workspace = true
 rcgen.workspace = true
 ring.workspace = true
 rustls.workspace = true

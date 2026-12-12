@@ -8,7 +8,8 @@
 //! [`ANSWER_LIMIT`] for the answer, and takes it in. A desired state that
 //! was taken in is kept in memory and, as it was answered, in the file
 //! [`DESIRED`] of the state directory; from then on the inventory names its
-//! change number and its update mode. Nothing of it is applied here.
+//! change number and its update mode, and the agent brings the apps to the
+//! revisions it names: see [`crate::apps`].
 //!
 //! An answer that is no desired state of the whole shape is taken in in no
 //! part: the device keeps the one it had, and its inventory says so until a
@@ -79,12 +80,15 @@ impl UpdateMode {
     }
 }
 
-/// What the agent holds of a desired state it took in.
+/// A desired state the agent took in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesiredState {
     /// The number of the change that made it.
     pub change: u64,
     pub update_mode: UpdateMode,
+    /// The apps the device should run, in the order the fleet service names
+    /// them.
+    pub apps: Vec<App>,
 }
 
 impl DesiredState {
@@ -116,29 +120,34 @@ struct Answer {
 }
 
 /// An app of the desired state.
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)]
-struct App {
-    name: String,
-    class: String,
+pub struct App {
+    pub name: String,
+    /// `platform-bound`, `independent` or `feature-on-demand`.
+    pub class: String,
+    /// The image by digest; none for an app whose image the OS image holds.
     #[serde(deserialize_with = "nullable")]
-    image: Option<String>,
-    config_files: Vec<ConfigFile>,
-    activation: String,
+    pub image: Option<String>,
+    pub config_files: Vec<ConfigFile>,
+    /// How a change of the config files alone reaches the app: `restart`,
+    /// `reload` or `none`.
+    pub activation: String,
+    /// The lowest version of the OS image the revision runs on, if any.
     #[serde(deserialize_with = "nullable")]
-    min_os_version: Option<String>,
-    revision: String,
-    config_digest: String,
+    pub min_os_version: Option<String>,
+    /// The name of the image together with the config files.
+    pub revision: String,
+    pub config_digest: String,
 }
 
 /// A config file of an app.
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)]
-struct ConfigFile {
-    path: String,
-    content: String,
+pub struct ConfigFile {
+    /// Where the app reads the file.
+    pub path: String,
+    pub content: String,
 }
 
 /// Reads a value that may be null, and must be there: left to itself, a
@@ -161,16 +170,22 @@ pub fn parse(payload: &[u8]) -> Result<DesiredState, String> {
     Ok(DesiredState {
         change: answer.change,
         update_mode: answer.update_mode,
+        apps: answer.apps,
     })
+}
+
+/// The desired state a device holds when the agent starts: the one it kept
+/// in `state_dir`, or none.
+pub fn kept(state_dir: &Path) -> Option<DesiredState> {
+    State::new(state_dir)
+        .read(DESIRED)
+        .and_then(|kept| parse(kept.as_bytes()).ok())
 }
 
 /// What the inventory says of the desired state a device holds when the
 /// agent starts: the one it kept in `state_dir`, or none.
 pub fn held(state_dir: &Path) -> inventory::Desired {
-    State::new(state_dir)
-        .read(DESIRED)
-        .and_then(|kept| parse(kept.as_bytes()).ok())
-        .map_or_else(inventory::Desired::default, |state| state.named())
+    kept(state_dir).map_or_else(inventory::Desired::default, |state| state.named())
 }
 
 /// Hands what the fleet service sends the device to [`run`]. It is called
@@ -209,6 +224,8 @@ struct Reconciler<'a> {
     state: State,
     /// Where the inventory reads what the device took in.
     taken_in: &'a watch::Sender<inventory::Desired>,
+    /// Where the apps' reconciler reads what the device should run.
+    wanted: &'a watch::Sender<Option<DesiredState>>,
     /// What the fleet service sent the device and nothing has looked at.
     received: mpsc::UnboundedReceiver<UMessage>,
 }
@@ -218,13 +235,14 @@ struct Reconciler<'a> {
 /// sends, answers its nudges, and asks for the desired state when a
 /// connection begins, on a nudge, and when `interval` has passed since it
 /// last asked. What it takes in it keeps in `state_dir` and tells
-/// `taken_in`.
+/// `taken_in` and, whole, `wanted`.
 pub async fn run(
     did: &str,
     interval: Duration,
     state_dir: &Path,
     uplink: &Uplink,
     taken_in: &watch::Sender<inventory::Desired>,
+    wanted: &watch::Sender<Option<DesiredState>>,
 ) {
     let (inbox, received) = mpsc::unbounded_channel();
     // One listener for every connection: a transport that is told of it
@@ -235,6 +253,7 @@ pub async fn run(
         uplink,
         state: State::new(state_dir),
         taken_in,
+        wanted,
         received,
     };
     let mut connections = uplink.connections();
@@ -413,7 +432,7 @@ impl Reconciler<'_> {
     }
 
     /// Takes the answered desired state in: keeps it, and tells the
-    /// inventory. A payload that is none changes nothing but what the
+    /// inventory and the apps' reconciler. A payload that is none changes nothing but what the
     /// inventory says of it.
     fn take_in(&self, why: &str, payload: &[u8]) {
         let state = match parse(payload) {
@@ -450,6 +469,7 @@ impl Reconciler<'_> {
             }),
         );
         self.taken_in.send_replace(state.named());
+        self.wanted.send_replace(Some(state));
     }
 }
 
@@ -533,6 +553,19 @@ mod tests {
             Ok(DesiredState {
                 change: 12,
                 update_mode: UpdateMode::Safe,
+                apps: vec![App {
+                    name: "gateway".into(),
+                    class: "independent".into(),
+                    image: Some(format!("quay.io/ns/gateway@sha256:{}", "b".repeat(64))),
+                    config_files: vec![ConfigFile {
+                        path: "/etc/gateway.conf".into(),
+                        content: "level=1\n".into(),
+                    }],
+                    activation: "restart".into(),
+                    min_os_version: None,
+                    revision: format!("sha256:{}", "c".repeat(64)),
+                    config_digest: format!("sha256:{}", "d".repeat(64)),
+                }],
             })
         );
         // A device without a release has no OS image and no apps, and an

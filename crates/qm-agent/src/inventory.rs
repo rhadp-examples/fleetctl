@@ -6,7 +6,17 @@
 //! last took in), `os`, `qm` and `signals` (what the host agent last
 //! answered, see [`Reading`]), `changes`, which holds one entry while the
 //! fleet service's last answer was no desired state the device could take
-//! in, and `apps` and `features`, which are empty lists. It is a uProtocol notification from the device's
+//! in, `apps`, which holds an entry for each app the agent brings to a
+//! revision and for each app of the OS image (see [`Listed`]), and
+//! `features`, which is an empty list.
+//!
+//! `desired_change` never runs ahead of `apps`: it is the change of the
+//! desired state the device took in only once the apps listed are those the
+//! reconciler worked out for that desired state, and the change they were
+//! worked out for until then (see [`Desired::reached`]). Whoever reads an
+//! inventory that names a change reads where the apps of that change stand.
+//!
+//! It is a uProtocol notification from the device's
 //! resource [`INVENTORY`] to the fleet service's resource [`REPORTS`], sent
 //! over whatever connection to the broker the agent holds: see [`run`].
 
@@ -19,6 +29,7 @@ use tokio::sync::watch;
 use tokio::time::{sleep_until, Instant};
 use up_rust::{UMessageBuilder, UPayloadFormat};
 
+use crate::apps::{Entry, Listed, Observer, Report};
 use crate::broker::{self, Unsent, Uplink};
 use crate::host::Reading;
 
@@ -46,6 +57,22 @@ pub struct Desired {
     pub invalid: bool,
 }
 
+impl Desired {
+    /// What an inventory says of this desired state when the apps it lists
+    /// were worked out for the desired state of `change`: the earlier of the
+    /// two changes, so that it names the one taken in only once its apps
+    /// are the ones listed, and none for a device that discarded its
+    /// desired state. The update mode and whether the last answer could be
+    /// taken in are said as they are.
+    #[must_use]
+    pub fn reached(&self, change: u64) -> Desired {
+        Desired {
+            change: self.change.min(change),
+            ..self.clone()
+        }
+    }
+}
+
 impl Default for Desired {
     fn default() -> Desired {
         Desired {
@@ -57,14 +84,14 @@ impl Default for Desired {
 }
 
 /// The inventory of the device `did` apart from the time it is sent at: the
-/// desired state it took in, what the host agent last answered, whether the
-/// last desired state could be taken in, and the lists that nothing fills
-/// yet.
+/// desired state it took in, what the host agent last answered, where each
+/// app stands, whether the last desired state could be taken in, and the
+/// list that nothing fills yet.
 ///
 /// Whatever the device holds is named as it holds it: a signal is a name and
 /// a value under `signals.values`, and nothing here knows one signal from
 /// another.
-pub fn content(did: &str, desired: &Desired, host: &Reading) -> Value {
+pub fn content(did: &str, desired: &Desired, host: &Reading, apps: &[Listed]) -> Value {
     json!({
         "did": did,
         "desired_change": desired.change,
@@ -72,7 +99,7 @@ pub fn content(did: &str, desired: &Desired, host: &Reading) -> Value {
         "os": host.os,
         "qm": host.qm,
         "signals": host.signals,
-        "apps": [],
+        "apps": apps,
         "changes": changes(desired),
         "features": [],
     })
@@ -99,18 +126,29 @@ pub fn stamped(content: &Value, sent_at: &str) -> Value {
 /// agent runs: when a connection to the broker begins, whenever its content
 /// differs from the one last sent over the connection, and whenever
 /// `interval` has passed since the last one. `host` holds what the host
-/// agent last answered and `desired` the desired state last taken in.
+/// agent last answered, `desired` the desired state last taken in and `apps`
+/// where the reconciler says each app stands.
+///
+/// What QM alone knows of an app is read with `observer` each time an
+/// inventory is made, which is when one of the above happens and there is a
+/// connection to send it over, and at no other time: a unit that fails
+/// between two of them shows in the next one, at the interval at the
+/// latest. The inventory names the desired state's change only once `apps`
+/// holds the apps of that change ([`Desired::reached`]).
 pub async fn run(
     did: &str,
     interval: Duration,
     uplink: &Uplink,
     mut host: watch::Receiver<Reading>,
     mut desired: watch::Receiver<Desired>,
+    mut apps: watch::Receiver<Report>,
+    observer: Observer,
 ) {
     let mut connections = uplink.connections();
-    // The content last sent over the connection of now, and when it is sent
-    // again unchanged: neither while nothing was sent over it.
-    let mut sent: Option<Value> = None;
+    // What the inventory last sent over the connection of now was made of,
+    // its content, and when it is sent again unchanged: none of them while
+    // nothing was sent over it.
+    let mut sent: Option<(Inputs, Value)> = None;
     let mut again: Option<Instant> = None;
     loop {
         let why = tokio::select! {
@@ -120,16 +158,42 @@ pub async fn run(
             }
             () = changed(&mut host) => "changed",
             () = changed(&mut desired) => "changed",
+            () = changed(&mut apps) => "changed",
             () = at(again) => "interval",
         };
-        let now = content(did, &desired.borrow(), &host.borrow());
-        if why == "changed" && sent.as_ref() == Some(&now) {
+        // Without a connection there is nobody to tell, and so nothing to
+        // ask QM for; the next one begins with an inventory.
+        if !uplink.connected() {
+            sent = None;
+            again = None;
+            continue;
+        }
+        let inputs = Inputs {
+            host: host.borrow().clone(),
+            desired: desired.borrow().clone(),
+            report: apps.borrow().clone(),
+        };
+        if !observes(why, sent.as_ref().map(|(inputs, _)| inputs), &inputs) {
+            continue;
+        }
+        let listed = {
+            let observer = observer.clone();
+            let entries = inputs.report.apps.clone();
+            listing(did, entries, move |entries| observer.list(entries)).await
+        };
+        let now = content(
+            did,
+            &inputs.desired.reached(inputs.report.change),
+            &inputs.host,
+            &listed,
+        );
+        if why == "changed" && sent.as_ref().map(|(_, content)| content) == Some(&now) {
             continue;
         }
         match send(did, &now, uplink).await {
             Ok(()) => {
                 hostlink::log("info", "inventory-sent", json!({"did": did, "why": why}));
-                sent = Some(now);
+                sent = Some((inputs, now));
                 again = Some(Instant::now() + interval);
             }
             // Without a connection there is nobody to tell; the next one
@@ -147,6 +211,48 @@ pub async fn run(
                 sent = None;
                 again = Some(Instant::now() + SEND_AGAIN.min(interval));
             }
+        }
+    }
+}
+
+/// What an inventory is made of beside what QM says when it is asked.
+#[derive(Clone, Debug, PartialEq)]
+struct Inputs {
+    host: Reading,
+    desired: Desired,
+    report: Report,
+}
+
+/// Whether QM is asked for an inventory that is due because of `why`, when
+/// the one last sent over the connection was made of `sent` and one made
+/// now would be made of `now`: always when a connection began or the
+/// interval has passed, and for a change only when one of the three differs.
+/// A desired state that was taken in again as it was is no reason to run
+/// `podman` and `systemctl` for every app.
+fn observes(why: &str, sent: Option<&Inputs>, now: &Inputs) -> bool {
+    why != "changed" || sent != Some(now)
+}
+
+/// The apps as an inventory lists them: what `list` makes of `entries`,
+/// which runs off the threads that serve the broker. When it fails, which
+/// is logged, the entries are listed with nothing read of QM
+/// ([`Listed::unobserved`]): an inventory never lacks an app the reconciler
+/// reported.
+async fn listing(
+    did: &str,
+    entries: Vec<Entry>,
+    list: impl FnOnce(&[Entry]) -> Vec<Listed> + Send + 'static,
+) -> Vec<Listed> {
+    let unobserved = entries.clone();
+    match tokio::task::spawn_blocking(move || list(&entries)).await {
+        Ok(listed) => listed,
+        Err(err) => {
+            hostlink::log(
+                "error",
+                "apps-not-listed",
+                json!({"did": did, "reason": err.to_string()}),
+            );
+            unobserved.into_iter().map(Listed::unobserved).collect()
         }
     }
 }
@@ -189,6 +295,7 @@ mod tests {
     use hostlink::{Image, Os, Qm, Signals, Status};
 
     use super::*;
+    use crate::apps::{Update, UpdateState};
 
     const DID: &str = "0123456789abcdef0123456789abcdef";
 
@@ -236,7 +343,7 @@ mod tests {
         let told = signals(&[("a", "1"), ("safe-to-update", "true"), ("x-y", "z")]);
         let host = Reading::answered(&status(), Some(&told));
         let inventory = stamped(
-            &content(DID, &Desired::default(), &host),
+            &content(DID, &Desired::default(), &host, &[]),
             "2026-12-12T10:00:00.5Z",
         );
 
@@ -294,7 +401,7 @@ mod tests {
             signals(&[("did", "x"), ("os", "y"), ("apps", "z")]),
         ] {
             let host = Reading::answered(&status(), Some(&told));
-            let other = stamped(&content(DID, &Desired::default(), &host), "t");
+            let other = stamped(&content(DID, &Desired::default(), &host, &[]), "t");
             let mut other_keys = keys(&other.to_string());
             other_keys.sort();
             assert_eq!(other_keys, named);
@@ -314,14 +421,42 @@ mod tests {
             update_mode: "manual".into(),
             invalid: false,
         };
-        let taken = stamped(&content(DID, &desired, &host), "t");
+        let taken = stamped(&content(DID, &desired, &host, &[]), "t");
         assert_eq!(taken["desired_change"], 7);
         assert_eq!(taken["update_mode"], "manual");
     }
 
     #[test]
+    fn an_inventory_names_no_later_change_than_the_one_its_apps_were_worked_out_for() {
+        let taken = Desired {
+            change: 8,
+            update_mode: "safe".into(),
+            invalid: true,
+        };
+        // The apps still stand as the change before left them: the device
+        // has not got to the one it took in.
+        let behind = taken.reached(7);
+        assert_eq!(behind.change, 7);
+        assert_eq!(
+            content(DID, &behind, &Reading::unreachable(), &[])["desired_change"],
+            7
+        );
+        // What else is said of the desired state is said of the one taken in.
+        assert_eq!(
+            (behind.update_mode.as_str(), behind.invalid),
+            ("safe", true)
+        );
+        // Once the apps are worked out for it, it is named.
+        assert_eq!(taken.reached(8), taken);
+        // A device that discarded its desired state names none, whatever the
+        // apps were last worked out for.
+        assert_eq!(taken.reached(9), taken);
+        assert_eq!(Desired::default().reached(9), Desired::default());
+    }
+
+    #[test]
     fn an_inventory_marks_what_the_host_agent_did_not_tell_as_unknown_with_the_reason() {
-        let silent = content(DID, &Desired::default(), &Reading::unreachable());
+        let silent = content(DID, &Desired::default(), &Reading::unreachable(), &[]);
         let unknown = json!({"state": "Unknown", "reason": "host-agent-unreachable"});
         assert_eq!(silent["os"], unknown);
         assert_eq!(silent["signals"], unknown);
@@ -332,6 +467,7 @@ mod tests {
             DID,
             &Desired::default(),
             &Reading::answered(&status(), None),
+            &[],
         );
         assert_eq!(
             without_signals["signals"],
@@ -349,7 +485,7 @@ mod tests {
             update_mode: "safe".into(),
             invalid: true,
         };
-        let failed = content(DID, &held, &host);
+        let failed = content(DID, &held, &host, &[]);
         assert_eq!(
             failed["changes"],
             json!([{"kind": "desired-state", "state": "Failed", "reason": "invalid-desired-state"}])
@@ -363,8 +499,101 @@ mod tests {
             invalid: false,
             ..held
         };
-        let whole = content(DID, &taken, &host);
+        let whole = content(DID, &taken, &host, &[]);
         assert_eq!(whole["changes"], json!([]));
         assert_eq!(whole["desired_change"], 8);
+    }
+
+    /// The reconciler's entry of an app that runs its desired revision.
+    fn entry(name: &str) -> Entry {
+        Entry {
+            name: name.into(),
+            class: "independent".into(),
+            revision: Some("sha256:1".into()),
+            config_digest: Some("sha256:2".into()),
+            update: Some(Update {
+                state: UpdateState::Updated,
+                reason: None,
+                revision: Some("sha256:1".into()),
+                failed_revision: None,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_fails_lists_the_entries_with_nothing_read_of_qm() {
+        let entries = vec![entry("ticker-extra"), entry("gateway")];
+
+        let listed = listing(DID, entries, |_| panic!("QM cannot be read")).await;
+
+        let unobserved = |name: &str| {
+            json!({
+                "name": name,
+                "class": "independent",
+                "revision": "sha256:1",
+                "image_digest": null,
+                "image_revision": null,
+                "config_digest": "sha256:2",
+                "unit_state": "unknown",
+                "health": "none",
+                "update": {
+                    "state": "Updated",
+                    "reason": null,
+                    "revision": "sha256:1",
+                    "failed_revision": null,
+                },
+            })
+        };
+        assert_eq!(
+            serde_json::to_value(&listed).expect("JSON"),
+            json!([unobserved("ticker-extra"), unobserved("gateway")])
+        );
+    }
+
+    #[test]
+    fn qm_is_asked_on_connect_at_the_interval_and_when_what_the_inventory_is_made_of_changed() {
+        let sent = Inputs {
+            host: Reading::answered(&status(), None),
+            desired: Desired {
+                change: 7,
+                update_mode: "automatic".into(),
+                invalid: false,
+            },
+            report: Report {
+                change: 7,
+                apps: vec![entry("ticker-extra")],
+            },
+        };
+        // The desired state was taken in again as it was: nothing to ask.
+        assert!(!observes("changed", Some(&sent), &sent.clone()));
+        // Whatever woke it, the first inventory of a connection is made.
+        for why in ["connected", "interval", "changed"] {
+            assert!(observes(why, None, &sent), "{why} with nothing sent");
+        }
+        assert!(observes("connected", Some(&sent), &sent));
+        assert!(observes("interval", Some(&sent), &sent));
+        // Each of the three it is made of counts.
+        let other_host = Inputs {
+            host: Reading::unreachable(),
+            ..sent.clone()
+        };
+        let other_desired = Inputs {
+            desired: sent.desired.reached(6),
+            ..sent.clone()
+        };
+        let other_report = Inputs {
+            report: Report {
+                change: 7,
+                apps: vec![],
+            },
+            ..sent.clone()
+        };
+        for (what, now) in [
+            ("the host's reading", other_host),
+            ("the desired state", other_desired),
+            ("the reconciler's report", other_report),
+        ] {
+            assert!(observes("changed", Some(&sent), &now), "{what}");
+        }
     }
 }
