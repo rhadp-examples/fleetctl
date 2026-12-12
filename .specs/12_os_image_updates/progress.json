@@ -3,7 +3,7 @@
   "spec_id": "12",
   "spec_name": "os_image_updates",
   "schema_version": 3,
-  "updated_at": "2026-12-12T08:51:47Z",
+  "updated_at": "2026-12-12T08:56:19Z",
   "tasks": [
     {
       "id": 1,
@@ -433,7 +433,22 @@
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "no_red": "the path's smoke test, written after the tasks that make the path live; an integration task's smoke test need not fail first",
+          "tests": [
+            {
+              "test": "./test/device:TestAnOperatorAssignsAReleaseWithANewOSImageAndTheDeviceRebootsIntoItAndRefusesOneOfAnotherDeviceType",
+              "passed": {
+                "at": "2026-12-12T08:56:06Z",
+                "tree": "e823b751b122c6e77d6fa3065e75e26a970417af"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

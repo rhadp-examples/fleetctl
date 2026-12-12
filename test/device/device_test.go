@@ -366,10 +366,12 @@ func (d *device) StartDeviceState(t *testing.T) *process {
 
 // StartHostAgent starts the host agent on the device's paths, with the
 // device's stand-ins for bootc, systemctl and skopeo and a state directory
-// of the device's own, and waits until it has logged its start. It stops when the test ends, unless the test stopped it before.
-func (d *device) StartHostAgent(t *testing.T) *process {
+// of the device's own, with args after them: the waits a test shortens. It
+// waits until the agent has logged its start. It stops when the test ends,
+// unless the test stopped it before.
+func (d *device) StartHostAgent(t *testing.T, args ...string) *process {
 	t.Helper()
-	d.HostAgent = start(t, "host-agent",
+	d.HostAgent = start(t, "host-agent", append([]string{
 		"--socket", d.path("l.sock"),
 		"--device-state-socket", d.path("d.sock"),
 		"--machine-id-file", d.path("machine-id"),
@@ -377,7 +379,8 @@ func (d *device) StartHostAgent(t *testing.T) *process {
 		"--bootc", filepath.Join(d.HostStandIns, "bootc"),
 		"--systemctl", filepath.Join(d.HostStandIns, "systemctl"),
 		"--skopeo", filepath.Join(d.HostStandIns, "skopeo"),
-		"--state-dir", d.HostStateDir)
+		"--state-dir", d.HostStateDir,
+	}, args...)...)
 	d.HostAgent.Wait(t, startLimit, "started", nil)
 	return d.HostAgent
 }
