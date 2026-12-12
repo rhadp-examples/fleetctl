@@ -3,7 +3,7 @@
   "spec_id": "13",
   "spec_name": "safe_mode_approval",
   "schema_version": 3,
-  "updated_at": "2026-12-12T21:42:14Z",
+  "updated_at": "2026-12-12T21:47:00Z",
   "tasks": [
     {
       "id": 1,
@@ -534,7 +534,21 @@
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "tests": [
+            {
+              "test": "./test/device:TestADeviceInSafeModeRestartsAnAppOnlyOnceTheOperatorAndTheDeviceHaveBothApproved",
+              "passed": {
+                "at": "2026-12-12T21:46:47Z",
+                "tree": "9e9785db8bf7fac99932f3f3652296ddcae5124d"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
