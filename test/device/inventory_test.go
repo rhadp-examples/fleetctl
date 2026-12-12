@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/txsvc/fleetctl/internal/uplink"
 )
 
 // inventoryLimit is how long a device has, from its connection or from a
@@ -233,5 +235,47 @@ func TestADeviceReportsAsUnknownWhatItsHostAgentOrItsDeviceStateServiceDoesNotAn
 	})
 	if shown.State != "Online" {
 		t.Errorf("the device whose device-state service is away is %s, want Online", shown.State)
+	}
+}
+
+// An inventory the broker did not take is owed: the device must not wait for
+// its next interval to send it.
+func TestADeviceSendsAnInventoryTheBrokerDidNotTakeAgainAfter5s(t *testing.T) {
+	c := startCloud(t)
+	c.CreateRelease(t, "r1", "a")
+	c.CreateFleet(t, "r1")
+	withTheSignal := func(p devicePacket) bool {
+		var inventory struct {
+			Signals struct {
+				Values map[string]string `json:"values"`
+			} `json:"signals"`
+		}
+		return !p.Subscribe && p.Message.Type == uplink.Notification &&
+			json.Unmarshal(p.Message.Payload, &inventory) == nil && inventory.Signals.Values["accessory"] == "connected"
+	}
+	// The inventory interval is its default, 60 s.
+	d, qm, between := deviceBehind(t, c, func(b *brokerBetween) { b.Refuse(withTheSignal) })
+
+	d.Set(t, "accessory=connected")
+	notSent := qm.Wait(t, inventoryLimit, "inventory-not-sent", map[string]any{"did": d.DID})
+	if notSent.Fields["level"] != "warn" || notSent.Fields["reason"] == nil {
+		t.Errorf("the line %s, want the level warn and a reason", notSent.Text)
+	}
+	if stored := c.Stored(t, d.DID); differs(stored.Actual, standInOS(), "Running", knownSignals(map[string]any{"accessory": "connected"})) == "" {
+		t.Fatalf("the fleet service holds the inventory the broker in between refused")
+	}
+
+	eventually(t, 10*time.Second, func() string {
+		return differs(c.Stored(t, d.DID).Actual, standInOS(), "Running", knownSignals(map[string]any{"accessory": "connected"}))
+	})
+	sent := between.Sent(withTheSignal)
+	if len(sent) != 2 {
+		t.Fatalf("the device sent the inventory with the changed signal %d times, want twice: the one that was refused and the one after it; its log:\n%s", len(sent), qm.Log())
+	}
+	if waited := sent[1].At.Sub(notSent.At); waited < 4*time.Second || waited > 8*time.Second {
+		t.Errorf("the device sent the inventory again %s after the broker did not take it, want after 5 s", waited)
+	}
+	if n := len(qm.Events("connected", nil)); n != 1 {
+		t.Errorf("the device logged connected %d times, want once: an inventory that was not taken does not end the connection", n)
 	}
 }
