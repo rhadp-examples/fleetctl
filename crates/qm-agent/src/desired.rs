@@ -133,6 +133,13 @@ struct Answer {
     /// does a desired state the device kept from one.
     #[serde(default)]
     approvals: Vec<Approval>,
+    /// The features the device should have and those it could ask for. The
+    /// agent holds them to being lists and does not act on them yet; a
+    /// fleet service from before there were features names neither.
+    #[serde(default)]
+    features: Vec<serde_json::Value>,
+    #[serde(default)]
+    available_features: Vec<serde_json::Value>,
     /// The fleet service names the key only while it is true, for the
     /// change number an operator forced.
     #[serde(default)]
@@ -631,6 +638,12 @@ mod tests {
             read(&with(&["force"], Some(json!(false)))),
             read(&answered())
         );
+        // The features of a desired state and those the device could ask
+        // for are taken with it, and change nothing of what the agent reads.
+        let mut with_features = answered();
+        with_features["features"] = json!([{"name": "radio", "signal": "band=fm"}]);
+        with_features["available_features"] = json!([{"name": "parking", "signal": null}]);
+        assert_eq!(read(&with_features), read(&answered()));
         // A device without a release has no OS image and no apps, and an
         // app that comes with the OS image has no image of its own.
         for whole in [
@@ -675,6 +688,14 @@ mod tests {
             ("no apps", with(&["apps"], None)),
             ("apps that are null", with(&["apps"], Some(Value::Null))),
             ("a key nobody knows", with(&["forced"], Some(json!(true)))),
+            (
+                "features that are no list",
+                with(&["features"], Some(json!({}))),
+            ),
+            (
+                "available features that are null",
+                with(&["available_features"], Some(Value::Null)),
+            ),
             (
                 "a force that is a text",
                 with(&["force"], Some("true".into())),

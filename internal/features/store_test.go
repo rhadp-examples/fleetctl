@@ -1,0 +1,210 @@
+package features_test
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/txsvc/fleetctl/internal/catalog"
+	"github.com/txsvc/fleetctl/internal/features"
+	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/fleets"
+)
+
+// did is the DID of the tests' device.
+const did = "0123456789abcdef0123456789abcdef"
+
+// start starts a fleet service at the time now returns with the device type
+// demo-a, its default release r1, which lists the features radio and
+// parking, the fleet all of every device of the type, and the device did.
+func start(t *testing.T, now func() time.Time) *fleetdtest.Service {
+	t.Helper()
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Now: now})
+	ctx := context.Background()
+	if _, err := svc.Server.Catalog().CreateDeviceType(ctx, catalog.DeviceType{Name: "demo-a", OSImageRepository: "quay.io/ns/os", Architecture: "aarch64"}); err != nil {
+		t.Fatalf("create the device type: %v", err)
+	}
+	image := "quay.io/ns/feature@sha256:" + strings.Repeat("a", 64)
+	feature := func(name string) catalog.App {
+		return catalog.App{Name: name, Class: catalog.ClassFeatureOnDemand, Image: &image, Activation: catalog.ActivationRestart}
+	}
+	if _, err := svc.Server.Catalog().CreateRelease(ctx, catalog.Release{
+		Name: "r1", DeviceType: "demo-a", OSImageDigest: "sha256:" + strings.Repeat("b", 64),
+		Apps: []catalog.App{feature("radio"), feature("parking")},
+	}); err != nil {
+		t.Fatalf("create the release: %v", err)
+	}
+	release := "r1"
+	if _, err := svc.Server.Catalog().SetDefaultRelease(ctx, "demo-a", &release); err != nil {
+		t.Fatalf("set the default release: %v", err)
+	}
+	if _, err := svc.Server.Fleets().CreateFleet(ctx, fleets.Fleet{Name: "all", DeviceType: "demo-a"}); err != nil {
+		t.Fatalf("create the fleet: %v", err)
+	}
+	if _, err := svc.Server.Fleets().AddDevice(ctx, fleets.Device{DID: did, DeviceType: "demo-a"}); err != nil {
+		t.Fatalf("add the device: %v", err)
+	}
+	return svc
+}
+
+// featuresOf returns the names of the features of the device's desired
+// state, each followed by + when it is to be pre-staged and by * when the
+// device is entitled to it.
+func featuresOf(t *testing.T, svc *fleetdtest.Service) string {
+	t.Helper()
+	d, err := svc.Server.Fleets().Device(context.Background(), did)
+	if err != nil {
+		t.Fatalf("read the device: %v", err)
+	}
+	names := []string{}
+	for _, f := range d.Desired.Features {
+		name := f.Name
+		if f.Prestage {
+			name += "+"
+		}
+		if f.Entitled {
+			name += "*"
+		}
+		names = append(names, name)
+	}
+	return strings.Join(names, " ")
+}
+
+func TestAnAddOrAGrantForWhatDoesNotExistIsRefusedAndKeepsNothing(t *testing.T) {
+	t.Parallel()
+	svc := start(t, nil)
+	ctx := context.Background()
+	feats := svc.Server.Features()
+	const stranger = "ffffffffffffffffffffffffffffffff"
+
+	if err := feats.AddToFleet(ctx, "nope", "radio", false); !errors.Is(err, fleets.ErrUnknownFleet) {
+		t.Errorf("an add to a fleet that does not exist: %v, want ErrUnknownFleet", err)
+	}
+	if _, err := feats.RemoveFromFleet(ctx, "nope", "radio"); !errors.Is(err, fleets.ErrUnknownFleet) {
+		t.Errorf("a removal from a fleet that does not exist: %v, want ErrUnknownFleet", err)
+	}
+	if err := feats.AddToDevice(ctx, stranger, "radio", false); !errors.Is(err, fleets.ErrUnknownDevice) {
+		t.Errorf("an add to a device that does not exist: %v, want ErrUnknownDevice", err)
+	}
+	if _, err := feats.RemoveFromDevice(ctx, stranger, "radio"); !errors.Is(err, fleets.ErrUnknownDevice) {
+		t.Errorf("a removal from a device that does not exist: %v, want ErrUnknownDevice", err)
+	}
+	if _, err := feats.Grant(ctx, stranger, "radio", nil, "tester"); !errors.Is(err, fleets.ErrUnknownDevice) {
+		t.Errorf("a grant to a device that does not exist: %v, want ErrUnknownDevice", err)
+	}
+	if err := feats.Revoke(ctx, did, "radio"); !errors.Is(err, features.ErrUnknownEntitlement) {
+		t.Errorf("revoking what was not granted: %v, want ErrUnknownEntitlement", err)
+	}
+	var adds, entitlements int
+	if err := svc.Server.DB().SqlDB.QueryRow(`SELECT (SELECT COUNT(*) FROM feature_adds), (SELECT COUNT(*) FROM entitlements)`).Scan(&adds, &entitlements); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if adds != 0 || entitlements != 0 {
+		t.Errorf("%d adds and %d entitlements are kept after the refusals, want none", adds, entitlements)
+	}
+}
+
+func TestAnAddIsReplacedByTheNextAndAGrantIsAnsweredAsStored(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2030, 1, 31, 12, 0, 0, 0, time.UTC)
+	svc := start(t, func() time.Time { return at })
+	ctx := context.Background()
+	feats := svc.Server.Features()
+
+	if err := feats.AddToDevice(ctx, did, "radio", true); err != nil {
+		t.Fatalf("add radio: %v", err)
+	}
+	if got := featuresOf(t, svc); got != "radio+" {
+		t.Errorf("after an add that asks for pre-staging the features are %q, want radio+", got)
+	}
+	if err := feats.AddToDevice(ctx, did, "radio", false); err != nil {
+		t.Fatalf("add radio again: %v", err)
+	}
+	if got := featuresOf(t, svc); got != "radio" {
+		t.Errorf("after the add was made again without pre-staging the features are %q, want radio", got)
+	}
+	// The fleet's add asks for what the device's does not.
+	if err := feats.AddToFleet(ctx, "all", "radio", true); err != nil {
+		t.Fatalf("add radio to the fleet: %v", err)
+	}
+	if got := featuresOf(t, svc); got != "radio+" {
+		t.Errorf("with the fleet's add the features are %q, want radio+", got)
+	}
+
+	end := at.Add(time.Minute).In(time.FixedZone("east", 3600))
+	e, err := feats.Grant(ctx, did, "parking", &end, "ops@example.invalid")
+	want := features.Entitlement{DID: did, Feature: "parking", Until: &end, GrantedBy: "ops@example.invalid", GrantedAt: at}
+	if err != nil || e.Until == nil || !e.Until.Equal(end) || e.Until.Location() != time.UTC ||
+		e.DID != want.DID || e.Feature != want.Feature || e.GrantedBy != want.GrantedBy || !e.GrantedAt.Equal(at) {
+		t.Errorf("the grant is answered %+v (%v), want %+v with the end in UTC", e, err, want)
+	}
+	if got := featuresOf(t, svc); got != "parking* radio+" {
+		t.Errorf("after the grant the features are %q, want parking* radio+", got)
+	}
+	// An entitlement whose end has passed is none: it cannot be revoked,
+	// and a pass removes it.
+	past := at.Add(-time.Second)
+	if _, err := feats.Grant(ctx, did, "parking", &past, "ops@example.invalid"); err != nil {
+		t.Fatalf("grant parking until a time that has passed: %v", err)
+	}
+	if got := featuresOf(t, svc); got != "radio+" {
+		t.Errorf("with an entitlement that has ended the features are %q, want radio+", got)
+	}
+	if err := feats.Revoke(ctx, did, "parking"); !errors.Is(err, features.ErrUnknownEntitlement) {
+		t.Errorf("revoking an entitlement that has ended: %v, want ErrUnknownEntitlement", err)
+	}
+	if ended, err := feats.EndEntitlements(ctx); err != nil || ended != 1 {
+		t.Errorf("the pass ended %d entitlements (%v), want 1", ended, err)
+	}
+	if ended, err := feats.EndEntitlements(ctx); err != nil || ended != 0 {
+		t.Errorf("the next pass ended %d entitlements (%v), want none", ended, err)
+	}
+}
+
+func TestWhatIsKeptForAFleetOrADeviceGoesWithIt(t *testing.T) {
+	t.Parallel()
+	svc := start(t, nil)
+	ctx := context.Background()
+	feats := svc.Server.Features()
+	if err := feats.AddToFleet(ctx, "all", "radio", false); err != nil {
+		t.Fatalf("add radio to the fleet: %v", err)
+	}
+	if err := feats.AddToDevice(ctx, did, "parking", false); err != nil {
+		t.Fatalf("add parking to the device: %v", err)
+	}
+	if _, err := feats.Grant(ctx, did, "parking", nil, "tester"); err != nil {
+		t.Fatalf("grant parking: %v", err)
+	}
+	if got := featuresOf(t, svc); got != "parking* radio" {
+		t.Fatalf("the features are %q, want parking* radio", got)
+	}
+
+	// A fleet of the same name made later does not inherit the features of
+	// the one that was deleted.
+	if status, raw := svc.Do(t, http.MethodDelete, "/api/v1/fleets/all", svc.AdminToken, nil); status != http.StatusNoContent {
+		t.Fatalf("delete the fleet: status %d: %s", status, raw)
+	}
+	if got := featuresOf(t, svc); got != "parking*" {
+		t.Errorf("after its fleet was deleted the device's features are %q, want parking*", got)
+	}
+	if _, err := svc.Server.Fleets().CreateFleet(ctx, fleets.Fleet{Name: "all", DeviceType: "demo-a"}); err != nil {
+		t.Fatalf("create the fleet again: %v", err)
+	}
+	if got := featuresOf(t, svc); got != "parking*" {
+		t.Errorf("in a new fleet of the old name the device's features are %q, want parking*", got)
+	}
+
+	// Likewise a device.
+	if err := svc.Server.Fleets().DeleteDevice(ctx, did); err != nil {
+		t.Fatalf("delete the device: %v", err)
+	}
+	if _, err := svc.Server.Fleets().AddDevice(ctx, fleets.Device{DID: did, DeviceType: "demo-a"}); err != nil {
+		t.Fatalf("add the device again: %v", err)
+	}
+	if got := featuresOf(t, svc); got != "" {
+		t.Errorf("a device added again has the features %q, want none", got)
+	}
+}

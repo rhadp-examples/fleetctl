@@ -2,6 +2,8 @@ package catalog_test
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
@@ -133,6 +135,7 @@ func TestCreatedReleaseIsAnsweredAndShownTheSame(t *testing.T) {
 				},
 				"activation":     "reload",
 				"min_os_version": "9.6",
+				"signal":         nil,
 			},
 		},
 	}
@@ -176,6 +179,159 @@ func TestReleaseWithoutAppsIsCreated(t *testing.T) {
 	fleetdtest.Decode(t, showRelease(t, svc, "r1"), &shown)
 	if !reflect.DeepEqual(shown, created) {
 		t.Errorf("show answered %v, want the created %v", shown, created)
+	}
+}
+
+// feature is the body of a feature-on-demand app name; a signal that is not
+// nil is its signal.
+func feature(name string, signal any) map[string]any {
+	f := map[string]any{
+		"name":       name,
+		"class":      "feature-on-demand",
+		"image":      "quay.io/ns/" + name + "@" + digest("e"),
+		"activation": "restart",
+	}
+	if signal != nil {
+		f["signal"] = signal
+	}
+	return f
+}
+
+// signalsOf returns, for each app of the release answered as raw that has
+// the key signal, its value, nil for null.
+func signalsOf(t *testing.T, raw []byte) map[string]any {
+	t.Helper()
+	var r struct {
+		Apps []map[string]any `json:"apps"`
+	}
+	fleetdtest.Decode(t, raw, &r)
+	signals := map[string]any{}
+	for _, a := range r.Apps {
+		if signal, ok := a["signal"]; ok {
+			signals[a["name"].(string)] = signal
+		}
+	}
+	return signals
+}
+
+func TestFeatureSignalIsAcceptedAndShownWhereverTheReleaseIs(t *testing.T) {
+	t.Parallel()
+	svc := fleetdtest.Start(t)
+	mustCreateDeviceType(t, svc, demoA())
+
+	body := releaseOf("r1", "demo-a")
+	longName, longValue := "a"+strings.Repeat("-", 63), strings.Repeat("ü", 256)
+	body["apps"] = append(body["apps"].([]any),
+		feature("ticker-ondemand", "accessory=connected"),
+		feature("silent", nil),
+		feature("widest", longName+"="+longValue),
+		feature("equation", "mode=a=b ="),
+	)
+	// The apps of the other classes have no signal, and radio, a feature,
+	// names none.
+	want := map[string]any{
+		"radio":           nil,
+		"ticker-ondemand": "accessory=connected",
+		"silent":          nil,
+		"widest":          longName + "=" + longValue,
+		"equation":        "mode=a=b =",
+	}
+
+	if got := signalsOf(t, mustCreateRelease(t, svc, body)); !reflect.DeepEqual(got, want) {
+		t.Errorf("create answered the signals %v, want %v", got, want)
+	}
+	if got := signalsOf(t, showRelease(t, svc, "r1")); !reflect.DeepEqual(got, want) {
+		t.Errorf("show answered the signals %v, want %v", got, want)
+	}
+	status, raw := svc.Do(t, http.MethodGet, "/api/v1/releases", svc.AdminToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("list releases: status %d, want 200: %s", status, raw)
+	}
+	var page struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	fleetdtest.Decode(t, raw, &page)
+	if len(page.Items) != 1 {
+		t.Fatalf("the list holds %d releases, want 1: %s", len(page.Items), raw)
+	}
+	if got := signalsOf(t, page.Items[0]); !reflect.DeepEqual(got, want) {
+		t.Errorf("the list answered the signals %v, want %v", got, want)
+	}
+}
+
+func TestReleaseStoredBeforeFeaturesHadSignalsIsShownWithNone(t *testing.T) {
+	t.Parallel()
+	svc := fleetdtest.Start(t)
+	mustCreateDeviceType(t, svc, demoA())
+	// The apps as a release held them before a feature could name a signal.
+	apps := `[{"name":"ticker","class":"independent","image":"quay.io/ns/ticker@` + digest("b") + `","config_files":[],"activation":"restart","min_os_version":null},` +
+		`{"name":"radio","class":"feature-on-demand","image":"quay.io/ns/radio@` + digest("c") + `","config_files":[],"activation":"reload","min_os_version":"9.6"}]`
+	if _, err := svc.Server.DB().SqlDB.Exec(
+		`INSERT INTO releases (name, device_type, os_image_digest, apps, created_ns) VALUES ('old', 'demo-a', ?, ?, 1)`,
+		digest("a"), apps); err != nil {
+		t.Fatalf("store the old release: %v", err)
+	}
+
+	if got, want := signalsOf(t, showRelease(t, svc, "old")), (map[string]any{"radio": nil}); !reflect.DeepEqual(got, want) {
+		t.Errorf("the old release is shown with the signals %v, want %v", got, want)
+	}
+	var shown release
+	fleetdtest.Decode(t, showRelease(t, svc, "old"), &shown)
+	if len(shown.Apps) != 2 || shown.Apps[0].Name != "ticker" || shown.Apps[1].Name != "radio" {
+		t.Errorf("the old release is shown with the apps %v, want ticker and radio", shown.Apps)
+	}
+}
+
+func TestSignalThatIsNoPairOrOfAnAppThatIsNoFeatureIsRefusedNamingIt(t *testing.T) {
+	t.Parallel()
+	svc := fleetdtest.Start(t)
+	mustCreateDeviceType(t, svc, demoA())
+
+	// The app at index 2 of a release is radio, a feature; ticker, at 1, is
+	// independent and base, at 0, platform-bound.
+	tests := []struct {
+		name   string
+		index  int
+		app    string
+		signal string
+	}{
+		{"on an independent app", 1, "ticker", "accessory=connected"},
+		{"on a platform-bound app", 0, "base", "accessory=connected"},
+		{"without an equals sign", 2, "radio", "accessory"},
+		{"without a name", 2, "radio", "=x"},
+		{"empty", 2, "radio", ""},
+		{"name with a capital", 2, "radio", "Accessory=x"},
+		{"name that begins with a digit", 2, "radio", "1accessory=x"},
+		{"name that begins with a hyphen", 2, "radio", "-accessory=x"},
+		{"name with an underscore", 2, "radio", "accessory_port=x"},
+		{"name with a space", 2, "radio", "accessory port=x"},
+		{"name of 65 characters", 2, "radio", "a" + strings.Repeat("b", 64) + "=x"},
+		{"without a value", 2, "radio", "a="},
+		{"value of 257 characters", 2, "radio", "a=" + strings.Repeat("x", 257)},
+		{"value with a line feed", 2, "radio", "a=on\noff"},
+		{"value with a control character", 2, "radio", "a=on\x7f"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			body := changedRelease(func(_ map[string]any, a []any) { app(a, tc.index)["signal"] = tc.signal })
+			status, raw := svc.Do(t, http.MethodPost, "/api/v1/releases", svc.AdminToken, body)
+			if status != http.StatusBadRequest {
+				t.Fatalf("status %d, want 400: %s", status, raw)
+			}
+			e := fleetdtest.DecodeError(t, raw)
+			if e.Error.ErrorType != "invalid-request" {
+				t.Errorf("error_type %q, want invalid-request", e.Error.ErrorType)
+			}
+			if field := fmt.Sprintf("apps[%d].signal", tc.index); !strings.Contains(e.Error.Message, field) || !strings.Contains(e.Error.Message, fmt.Sprintf("%q", tc.app)) {
+				t.Errorf("message %q does not name %s and the app %q", e.Error.Message, field, tc.app)
+			}
+			if status, raw := svc.Do(t, http.MethodGet, "/api/v1/releases/r2", svc.AdminToken, nil); status != http.StatusNotFound {
+				t.Errorf("the refused release is shown with the status %d, want 404: %s", status, raw)
+			}
+			if n := releaseCount(t, svc); n != 0 {
+				t.Errorf("%d releases after the refusal, want 0", n)
+			}
+		})
 	}
 }
 

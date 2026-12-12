@@ -49,6 +49,10 @@ var appSchema = map[string]any{
 			"description": "What the device does to the app when its config changes.",
 		},
 		"min_os_version": map[string]any{"type": "string", "description": "The oldest OS version the app runs on."},
+		"signal": map[string]any{
+			"type":        "string",
+			"description": "The in-device signal that starts and stops a feature-on-demand app, one <name>=<value>: the name a lower-case letter and up to 63 more of a-z, 0-9 and '-', the value 1 to 256 characters. Refused for an app of another class; a feature without one is started when it is installed.",
+		},
 	},
 }
 

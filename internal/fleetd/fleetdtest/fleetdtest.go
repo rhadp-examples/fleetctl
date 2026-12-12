@@ -152,6 +152,9 @@ type Config struct {
 	// NoNudges keeps the fleet service from telling a device that its desired
 	// state changed, so that a test sees the device find a change by itself.
 	NoNudges bool
+	// EntitlementPassInterval is how often the fleet service looks for
+	// entitlements that ended; 60 s when 0.
+	EntitlementPassInterval time.Duration
 }
 
 // StartWith starts the fleet service as cfg says on a free loopback port: on
@@ -169,6 +172,7 @@ func StartWith(t testing.TB, cfg Config) *Service {
 	opts := fleetd.Options{
 		DBPath: dbPath, Addr: "127.0.0.1:0", Now: cfg.Now, Signer: cfg.Signer, SignTimeout: cfg.SignTimeout,
 		Extensions: cfg.Extensions, Commands: cfg.Commands, BrokerRetryCap: cfg.BrokerRetryCap, NoNudges: cfg.NoNudges,
+		EntitlementPassInterval: cfg.EntitlementPassInterval,
 	}
 	if b := cfg.Broker; b != nil {
 		opts.BrokerURL = b.URL

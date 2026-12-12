@@ -19,6 +19,7 @@ import (
 	"github.com/txsvc/fleetctl/internal/audit"
 	"github.com/txsvc/fleetctl/internal/catalog"
 	"github.com/txsvc/fleetctl/internal/enrollment"
+	"github.com/txsvc/fleetctl/internal/features"
 	"github.com/txsvc/fleetctl/internal/fleets"
 	"github.com/txsvc/fleetctl/internal/mcpserver"
 )
@@ -81,6 +82,10 @@ type Options struct {
 	// state changed. Only tests set it, to see a device find a change by
 	// itself.
 	NoNudges bool
+	// EntitlementPassInterval is how often the fleet service looks for
+	// entitlements that ended, by Now, and works the desired state of their
+	// devices out again; DefaultEntitlementPassInterval, 60 s, when 0.
+	EntitlementPassInterval time.Duration
 	// Extensions are parts of the fleet service beyond its own, each with
 	// its permissions, its routes and the MCP tools of its actions.
 	Extensions []Extension
@@ -127,6 +132,9 @@ type Server struct {
 	fleets     *fleets.Store
 	enrollment *enrollment.Store
 	approvals  *approvals.Store
+	features   *features.Store
+	// entitlements ends the entitlements whose time has come.
+	entitlements *entitlementPass
 	// broker is the connection to the MQTT broker; nil without one.
 	broker *brokerClient
 }
@@ -195,7 +203,7 @@ func New(opts Options) (*Server, error) {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
 
-	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, settings, opts.Extensions, opts.Commands, brokerCfg)
+	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, settings, opts.Extensions, opts.Commands, brokerCfg, opts.EntitlementPassInterval)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -203,7 +211,7 @@ func New(opts Options) (*Server, error) {
 	return srv, nil
 }
 
-func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration, settings enrollment.Settings, extensions []Extension, commands []string, brokerCfg *brokerConfig) (*Server, error) {
+func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration, settings enrollment.Settings, extensions []Extension, commands []string, brokerCfg *brokerConfig, entitlementPassInterval time.Duration) (*Server, error) {
 	err := apikit.Bootstrap(context.Background(), db, apikit.BootstrapOptions{AdminEmail: adminEmail})
 	if errors.Is(err, apikit.ErrBootstrapComplete) {
 		return nil, &BootstrapCompleteError{TokenFile: tokenFile()}
@@ -228,10 +236,18 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 		return nil, err
 	}
 
-	fl, err := fleets.NewStore(db, cat, now)
+	// The fleets store reads the features when it works devices out, the
+	// first time as it is made; the features store changes through the
+	// fleets store's transactions.
+	feat, err := features.NewStore(db, now)
 	if err != nil {
 		return nil, err
 	}
+	fl, err := fleets.NewStore(db, cat, now, fleets.WithFeatures(feat.Read))
+	if err != nil {
+		return nil, err
+	}
+	feat.Attach(fl)
 	appr, err := approvals.NewStore(db, now)
 	if err != nil {
 		return nil, err
@@ -306,6 +322,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	srv := &Server{
 		api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store, purgeInterval),
 		catalog: cat, fleets: fl, enrollment: enroll, approvals: appr, broker: broker,
+		features: feat, entitlements: newEntitlementPass(feat, entitlementPassInterval),
 	}
 	return srv, nil
 }
@@ -336,7 +353,8 @@ func Bootstrap(opts Options) (string, error) {
 
 // Start listens on ListenAddr and serves until Shutdown, SIGTERM or SIGINT.
 // While it serves, audit entries past the retention are removed at once and
-// every 24 hours. With a broker, it connects to it in the background, with a
+// every 24 hours, and an entitlement that ended is taken out of its device's
+// desired state within Options.EntitlementPassInterval. With a broker, it connects to it in the background, with a
 // wait between two attempts that grows to Options.BrokerRetryCap, and
 // publishes the DIDs of the devices on every connection and after every
 // device added or deleted, and subscribes on every connection to what the
@@ -344,6 +362,8 @@ func Bootstrap(opts Options) (string, error) {
 func (s *Server) Start() error {
 	s.purger.run()
 	defer s.purger.halt()
+	s.entitlements.run()
+	defer s.entitlements.halt()
 	if s.broker != nil {
 		if err := s.broker.start(); err != nil {
 			return err
@@ -362,11 +382,13 @@ func (s *Server) listenAddress() string {
 	return net.JoinHostPort(s.cfg.Server.Bind, strconv.Itoa(s.cfg.Server.Port))
 }
 
-// Shutdown stops the removal of old audit entries, the connection to the
+// Shutdown stops the removal of old audit entries, the pass over the
+// entitlements, the connection to the
 // broker and serving, waiting for requests in flight, and closes the
 // database.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.purger.halt()
+	s.entitlements.halt()
 	if s.broker != nil {
 		s.broker.stop()
 	}
@@ -398,6 +420,10 @@ func (s *Server) Enrollment() *enrollment.Store { return s.enrollment }
 // Approvals is the changes the devices hold back and the operator's
 // decisions on them.
 func (s *Server) Approvals() *approvals.Store { return s.approvals }
+
+// Features is the features operators added to fleets and devices, and the
+// entitlements devices hold.
+func (s *Server) Features() *features.Store { return s.features }
 
 // DB is the fleet service's database.
 func (s *Server) DB() *apikit.DB { return s.db }

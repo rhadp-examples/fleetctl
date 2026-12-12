@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/labstack/echo/v4"
 	"github.com/txsvc/apikit"
@@ -68,6 +69,7 @@ type appBody struct {
 	ConfigFiles  *[]configFileBody `json:"config_files"`
 	Activation   *string           `json:"activation"`
 	MinOSVersion *string           `json:"min_os_version"`
+	Signal       *string           `json:"signal"`
 }
 
 // configFileBody is one config file of an app's body.
@@ -309,7 +311,44 @@ func (b appBody) app(i int) (a App, notPinned, err error) {
 		v := *b.MinOSVersion
 		a.MinOSVersion = &v
 	}
+
+	if b.Signal != nil {
+		if a.Class != ClassFeatureOnDemand {
+			return App{}, nil, fmt.Errorf("invalid %s: app %q is %s, and only an app of the class %s has a signal", field("signal"), a.Name, a.Class, ClassFeatureOnDemand)
+		}
+		if !usableSignal(*b.Signal) {
+			return App{}, nil, fmt.Errorf("invalid %s: the signal %q of app %q is not %s", field("signal"), *b.Signal, a.Name, signalRule)
+		}
+		v := *b.Signal
+		a.Signal = &v
+	}
 	return a, notPinned, nil
+}
+
+// signalRule says, in a refusal, what a feature's signal must be.
+const signalRule = "<name>=<value>, the name a lower-case letter and up to 63 more of a-z, 0-9 and '-', the value 1 to 256 characters, none a control character"
+
+// signalNamePattern is the name of a signal: a lower-case letter, then up to
+// 63 lower-case letters, digits and hyphens.
+var signalNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
+
+// The most characters the value of a signal may have.
+const maxSignalValue = 256
+
+// usableSignal reports whether signal is one pair of the device-state
+// service, <name>=<value>, split at its first '=': a name of
+// signalNamePattern, and a value of 1 to maxSignalValue characters without a
+// control character, which may hold a '=' itself. The device-state service
+// holds its pairs to the same rule.
+func usableSignal(signal string) bool {
+	name, value, found := strings.Cut(signal, "=")
+	if !found || !signalNamePattern.MatchString(name) {
+		return false
+	}
+	if n := utf8.RuneCountInString(value); n < 1 || n > maxSignalValue {
+		return false
+	}
+	return !strings.ContainsFunc(value, unicode.IsControl)
 }
 
 // appNameRule and configPathRule say, in a refusal, what an app's name and

@@ -20,8 +20,11 @@ import (
 // in, and once that transaction is committed the devices whose desired state
 // got another change number are told to whoever registered with
 // OnDesiredChange; a change of a device type's default release does so inside the
-// catalog's transaction of the change (defaultReleaseChanged); and NewStore
-// works in whatever a stop left out (catchUp). A test can hold the
+// catalog's transaction of the change (defaultReleaseChanged); a change of
+// what another store keeps, such as a feature added or an entitlement that
+// ended, is worked in under a number taken only when a device comes out
+// other than stored (WorkIn); and NewStore works in whatever a stop left out
+// (catchUp). A test can hold the
 // working-out back (HoldWorkingOut).
 
 // HoldWorkingOut holds the working-out of desired state back, for the tests
@@ -73,7 +76,7 @@ func (s *Store) workOutAll(ctx context.Context, tx *sql.Tx, change int64, device
 	if len(devices) == 0 || s.held.Load() {
 		return nil
 	}
-	in, err := readInputs(ctx, tx, devices)
+	in, err := s.readInputs(ctx, tx, devices)
 	if err != nil {
 		return err
 	}
@@ -134,47 +137,76 @@ func (s *Store) defaultReleaseChanged(ctx context.Context, tx *sql.Tx, deviceTyp
 
 // catchUp works in every change that was written and not worked in, as a
 // change of a default release is when the catalog takes it with no fleets
-// store registered to work it out. It works out every device again by the number of its stored
-// desired state; a device whose fleet, conditions or desired state come out
-// other than stored is behind, and every one behind is worked out under one
-// new change number. When none is behind it takes no number.
+// store registered to work it out, and an entitlement that ended while the
+// fleet service was stopped.
 func (s *Store) catchUp(ctx context.Context) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error { return s.workIn(ctx, tx) })
+}
+
+// WorkIn runs write, a change of what a working-out rests on that another
+// store keeps, in a transaction, and works the change in before the
+// transaction ends, so that whoever made it reads devices that have it
+// already: every device whose fleet, conditions or desired state come out
+// other than stored is worked out under one new change number, and told to
+// whoever registered with OnDesiredChange once the transaction is
+// committed. A change that leaves every device as it is takes no number. The
+// error of write undoes it and is returned; a nil write works in what
+// changed by itself, as an entitlement does when it ends. While the
+// working-out is held (HoldWorkingOut), write runs and the devices stay as
+// they are.
+func (s *Store) WorkIn(ctx context.Context, write func(tx *sql.Tx) error) error {
 	return s.withTx(ctx, func(tx *sql.Tx) error {
-		devices, err := readDevices(ctx, tx, s.now(), ``)
-		if err != nil {
-			return err
-		}
-		if len(devices) == 0 {
-			return nil
-		}
-		in, err := readInputs(ctx, tx, devices)
-		if err != nil {
-			return err
-		}
-		var behind []Device
-		for _, d := range devices {
-			same, err := sameWorkedOut(d, WorkOut(d, in, d.Desired.Change))
-			if err != nil {
-				return err
-			}
-			if !same {
-				behind = append(behind, d)
-			}
-		}
-		if len(behind) == 0 {
-			return nil
-		}
-		change, err := nextChange(ctx, tx)
-		if err != nil {
-			return err
-		}
-		for _, d := range behind {
-			if err := s.storeWorkedOut(ctx, tx, d, WorkOut(d, in, change)); err != nil {
+		if write != nil {
+			if err := write(tx); err != nil {
 				return err
 			}
 		}
-		return nil
+		if s.held.Load() {
+			return nil
+		}
+		return s.workIn(ctx, tx)
 	})
+}
+
+// workIn works out every device again, inside tx, by the number of its
+// stored desired state; a device whose fleet, conditions or desired state
+// come out other than stored is behind, and every one behind is worked out
+// under one new change number. When none is behind it takes no number.
+func (s *Store) workIn(ctx context.Context, tx *sql.Tx) error {
+	devices, err := readDevices(ctx, tx, s.now(), ``)
+	if err != nil {
+		return err
+	}
+	if len(devices) == 0 {
+		return nil
+	}
+	in, err := s.readInputs(ctx, tx, devices)
+	if err != nil {
+		return err
+	}
+	var behind []Device
+	for _, d := range devices {
+		same, err := sameWorkedOut(d, WorkOut(d, in, d.Desired.Change))
+		if err != nil {
+			return err
+		}
+		if !same {
+			behind = append(behind, d)
+		}
+	}
+	if len(behind) == 0 {
+		return nil
+	}
+	change, err := nextChange(ctx, tx)
+	if err != nil {
+		return err
+	}
+	for _, d := range behind {
+		if err := s.storeWorkedOut(ctx, tx, d, WorkOut(d, in, change)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // sameWorkedOut reports whether a and b have the same fleet, conditions and
@@ -241,10 +273,18 @@ func readDevices(ctx context.Context, tx *sql.Tx, now time.Time, where string, a
 }
 
 // readInputs reads, through tx, what working out devices rests on: every
-// device type with its default release, every fleet, and the releases of the
-// device types of devices, the only ones a device of those types can run.
-func readInputs(ctx context.Context, tx *sql.Tx, devices []Device) (Inputs, error) {
+// device type with its default release, every fleet, the releases of the
+// device types of devices, the only ones a device of those types can run,
+// and, from a store with features, the feature adds and the entitlements in
+// force at the clock's time.
+func (s *Store) readInputs(ctx context.Context, tx *sql.Tx, devices []Device) (Inputs, error) {
 	var in Inputs
+	if s.features != nil {
+		var err error
+		if in.FeatureAdds, in.Entitlements, err = s.features(ctx, tx, s.now()); err != nil {
+			return Inputs{}, err
+		}
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT name, default_release FROM device_types`)
 	if err != nil {
 		return Inputs{}, fmt.Errorf("reading device types: %w", err)

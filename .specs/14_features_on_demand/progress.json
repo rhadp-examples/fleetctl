@@ -3,11 +3,99 @@
   "spec_id": "14",
   "spec_name": "features_on_demand",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-12T22:52:28Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "./internal/catalog:TestFeatureSignalIsAcceptedAndShownWhereverTheReleaseIs",
+              "failed": {
+                "at": "2026-12-12T22:43:35Z",
+                "tree": "7da698a8ddd4f34c946780746e2cb1ceca04af22"
+              },
+              "passed": {
+                "at": "2026-12-12T22:52:23Z",
+                "tree": "53dd483dc5ab6f6ffddad6767a712c94d75882ed"
+              }
+            },
+            {
+              "test": "./internal/catalog:TestCreatedReleaseIsAnsweredAndShownTheSame",
+              "failed": {
+                "at": "2026-12-12T22:43:35Z",
+                "tree": "7da698a8ddd4f34c946780746e2cb1ceca04af22"
+              },
+              "passed": {
+                "at": "2026-12-12T22:52:23Z",
+                "tree": "53dd483dc5ab6f6ffddad6767a712c94d75882ed"
+              }
+            },
+            {
+              "test": "./internal/catalog:TestReleaseStoredBeforeFeaturesHadSignalsIsShownWithNone",
+              "failed": {
+                "at": "2026-12-12T22:43:35Z",
+                "tree": "7da698a8ddd4f34c946780746e2cb1ceca04af22"
+              },
+              "passed": {
+                "at": "2026-12-12T22:52:23Z",
+                "tree": "53dd483dc5ab6f6ffddad6767a712c94d75882ed"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "tests": [
+            {
+              "test": "./internal/catalog:TestSignalThatIsNoPairOrOfAnAppThatIsNoFeatureIsRefusedNamingIt",
+              "failed": {
+                "at": "2026-12-12T22:43:35Z",
+                "tree": "7da698a8ddd4f34c946780746e2cb1ceca04af22"
+              },
+              "passed": {
+                "at": "2026-12-12T22:52:23Z",
+                "tree": "53dd483dc5ab6f6ffddad6767a712c94d75882ed"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestPutsAddedAndEntitledFeaturesIntoTheDesiredStateAndNamesTheOthersAsAvailable",
+              "failed": {
+                "at": "2026-12-12T22:43:35Z",
+                "tree": "7da698a8ddd4f34c946780746e2cb1ceca04af22"
+              },
+              "passed": {
+                "at": "2026-12-12T22:52:23Z",
+                "tree": "53dd483dc5ab6f6ffddad6767a712c94d75882ed"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.4",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestWorksTheDesiredStateOutAgainAndNudgesWhenAFeatureOrAnEntitlementComesOrGoes",
+              "failed": {
+                "at": "2026-12-12T22:43:35Z",
+                "tree": "7da698a8ddd4f34c946780746e2cb1ceca04af22"
+              },
+              "passed": {
+                "at": "2026-12-12T22:52:23Z",
+                "tree": "53dd483dc5ab6f6ffddad6767a712c94d75882ed"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,

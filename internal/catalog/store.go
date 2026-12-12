@@ -69,7 +69,9 @@ type Release struct {
 
 // App is one app of a release. Image, a reference pinned by digest, is nil
 // for a platform-bound app, which comes with the OS image; MinOSVersion is
-// nil when the app runs on any.
+// nil when the app runs on any. Signal is the in-device signal of a
+// feature-on-demand app, one <name>=<value>, nil for a feature without one;
+// an app of another class has none.
 type App struct {
 	Name         string       `json:"name"`
 	Class        string       `json:"class"`
@@ -77,6 +79,27 @@ type App struct {
 	ConfigFiles  []ConfigFile `json:"config_files"`
 	Activation   string       `json:"activation"`
 	MinOSVersion *string      `json:"min_os_version"`
+	Signal       *string      `json:"signal,omitempty"`
+}
+
+// appFields is an App as encoding/json writes it by itself: without a
+// signal that is nil.
+type appFields App
+
+// MarshalJSON writes a feature-on-demand app with its signal, null for none,
+// after its other fields, and an app of another class without the key: only
+// a feature has a signal, and a device refuses an app with a key it does not
+// know. A type that embeds App is given this method with it, and so is
+// written as the app alone unless it writes itself.
+func (a App) MarshalJSON() ([]byte, error) {
+	if a.Class != ClassFeatureOnDemand {
+		a.Signal = nil
+		return json.Marshal(appFields(a))
+	}
+	return json.Marshal(struct {
+		appFields
+		Signal *string `json:"signal"`
+	}{appFields(a), a.Signal})
 }
 
 // ConfigFile is a file an app is given: its path and its content.
