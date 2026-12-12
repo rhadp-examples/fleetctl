@@ -5,7 +5,9 @@
 //! {"pending": {"digest": "sha256:…", "booted_digest": "sha256:…",
 //!              "boot_id": "6c0b…"},
 //!  "rolled_back": {"digest": "sha256:…", "reason": "health-check-failed",
-//!                  "failed_checks": ["qm-not-running"]}}
+//!                  "failed_checks": ["qm-not-running"]},
+//!  "staged": {"digest": "sha256:…", "booted_digest": "sha256:…",
+//!             "boot_id": "6c0b…"}}
 //! ```
 //!
 //! `pending` is the image the host agent was about to boot when it last
@@ -13,7 +15,10 @@
 //! the id of the host's boot then. It stays until a host agent that starts
 //! has seen what is booted, or the update has ended: a reboot that could not
 //! be asked for does not remove it. `rolled_back` is the image the host left again, with why. Each is `null`
-//! when there is none. The file is written whole beside its place and then
+//! when there is none. `staged` is the image the host agent queued for the
+//! next boot and was not asked to boot, in the same form as `pending`: a
+//! host that boots it all the same is checked as after an activation. The
+//! key is left out when there is none. The file is written whole beside its place and then
 //! renamed into it, so that a reboot finds the old file or the new one.
 
 use std::fs::File;
@@ -38,9 +43,14 @@ pub struct Kept {
     /// The image the host left again.
     #[serde(default)]
     pub rolled_back: Option<RolledBack>,
+    /// The image the host agent queued for the next boot, staged or the
+    /// rollback image, and was not asked to boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged: Option<Pending>,
 }
 
-/// The image the host agent was about to boot when it asked for a reboot.
+/// The image the host agent was about to boot when it asked for a reboot,
+/// or the one it queued for the next boot.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Pending {
     /// The image's digest.
@@ -134,6 +144,7 @@ mod tests {
                 reason: "health-check-failed".into(),
                 failed_checks: vec!["qm-not-running".into()],
             }),
+            staged: None,
         };
         save(&dir, &kept).expect("the file is written");
         assert_eq!(load(&dir), kept);

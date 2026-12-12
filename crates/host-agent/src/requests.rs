@@ -50,11 +50,11 @@ impl Requests {
     /// the answer was sent.
     ///
     /// Whatever the request's payload says, the only file written is the
-    /// host agent's own state file, before a reboot, and the only processes
+    /// host agent's own state file, and the only processes
     /// started are the device's own `bootc`, `systemctl` and `skopeo`, each
     /// with arguments the host agent built: fixed ones for a status, a roll
-    /// back and a reboot, and for a stage request the one image the request
-    /// names, and only once the host agent's own check found it pinned by
+    /// back, a drop and a reboot, and for a stage request the one image the
+    /// request names, and only once the host agent's own check found it pinned by
     /// digest. What a read status request tells is read for the check after
     /// a reboot and for nothing else: see [`crate::update`].
     async fn answer(
@@ -114,6 +114,7 @@ impl Requests {
                 return Ok((json!(update), reboot));
             }
             Operation::RollBack => json!(updates.roll_back().await?),
+            Operation::Drop => json!(updates.drop_queued().await?),
         };
         Ok((answer, None))
     }

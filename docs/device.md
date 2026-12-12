@@ -144,7 +144,7 @@ host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <
            [--boot-id-file <path>] [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]
 ```
 
-The host agent answers these requests, the resources 1 to 5 of its entity,
+The host agent answers these requests, the resources 1 to 6 of its entity,
 and nothing else. Answers carry JSON.
 
 | Resource | Operation | Answer |
@@ -154,10 +154,11 @@ and nothing else. Answers carry JSON.
 | 3 | activate, with `{"digest":"sha256:…"}` | the update, `{"state":"Activating","digest":"sha256:…"}` |
 | 4 | roll back | the update to the rollback image, `{"state":"ReadyToActivate","digest":"sha256:…"}` |
 | 5 | read signals | `{"signals":{...}}`, what the device-state service holds |
+| 6 | drop | `{"digest":"sha256:…"}`, the image that was queued for the next boot and no longer is, or `{"digest":null}` when none was |
 | any other | | status `PERMISSION_DENIED`, message `operation-not-allowed`, and a log line with the event `refused` and the `resource_id` |
 
-Stage, activate and roll back change the host's OS image, each after checks
-of the host agent's own: see [The OS update](#the-os-update). Whatever a
+Stage, activate, roll back and drop change the host's OS image or what it
+boots next, each after checks of the host agent's own: see [The OS update](#the-os-update). Whatever a
 request's payload says, the host agent runs only its own programs, with
 arguments it has checked, and writes one file, `os-update.json` in its state
 directory.
@@ -279,6 +280,45 @@ is `ReadyToActivate` again, so that the next activate request runs it again,
 and `os-update.json` keeps the digest as pending: if the host reboots all
 the same, the image is checked as after any activation.
 
+**Drop.** A drop request takes back what is queued for the next boot, so
+that the host boots the image it runs. bootc 1.17.5 has no command for
+that, and `bootc switch` to the booted image is refused and drops nothing;
+`bootc rollback` does it:
+
+- A rollback image that is queued (`status.rollbackQueued`) is taken back
+  with one `bootc rollback`, which undoes the first.
+- A staged image is dropped with two: the first discards the staged image
+  and queues the rollback image, the second undoes that.
+- A host with a staged image and no rollback image, one that never updated,
+  cannot drop it: the request is refused with `FAILED_PRECONDITION`,
+  message `no-rollback-image`, and the image stays staged.
+- With nothing queued, nothing is run and the answer names no digest.
+
+A `bootc rollback` that fails is answered with `INTERNAL`, message
+`drop-failed`; after the first of two, the rollback image is then the one
+queued, and the next drop request takes it back. While an image is `Staging`
+or `Activating`, or another drop is being answered, the request is refused
+with `ABORTED`, message `busy`. Once an image is dropped, the update of it
+is no longer told, an activate request for it is refused with `not-staged`,
+and it can be staged again.
+
+**A boot nobody asked for.** Once an image is queued for the next boot, by a
+stage or a roll back request, `os-update.json` names it as `staged`, with
+the booted digest and the host's boot id. A host that reboots then, with no
+activate request, boots that image all the same. A host agent that starts
+with such a record looks at what is booted:
+
+- The image of the record is booted: it is checked as after an activation,
+  with the same time, the same three checks, and the same way back when
+  they fail. The record becomes `pending` for as long as the check runs.
+- Another image is booted and the image is still what bootc boots next: the
+  update is `ReadyToActivate`, and the record names the boot the host is in
+  now. That holds after a reboot too: bootc lists a staged image as staged
+  after a power cut, when the host never tried it, as it does for one the
+  bootloader gave up on, so a host agent that did not ask for the reboot
+  does not tell the image as one that did not boot.
+- Else the image is queued no more: the record goes, and no update is told.
+
 **After the reboot.** A host agent that starts with a digest it was about to
 boot looks at what is booted:
 
@@ -292,6 +332,12 @@ boot looks at what is booted:
   to the one before. The update is `RolledBack`, reason `boot-failed`, and
   no program is run. bootc still lists such an image as staged, which is
   why the boot id decides.
+- A third image is booted, neither the pending one nor the one booted when
+  the file was written, in another boot: another image was staged in the
+  pending one's place and the host rebooted into it. Nothing is pending any
+  more, there is no update, and the pending image was not left: it can be
+  staged again. No program is run. With either digest not known, the case
+  above holds.
 - The image is booted: for `--post-boot-timeout-seconds` (default 300) from
   its start, at once and then every 2 s, the host agent checks that
   `systemctl is-active qm.service` prints `active`, that the QM agent has
@@ -340,14 +386,18 @@ whole, by a rename:
 
 ```json
 {"pending": {"digest": "sha256:33…", "booted_digest": "sha256:22…", "boot_id": "6c0b9f0e-…"},
- "rolled_back": {"digest": "sha256:44…", "reason": "boot-failed", "failed_checks": []}}
+ "rolled_back": {"digest": "sha256:44…", "reason": "boot-failed", "failed_checks": []},
+ "staged": {"digest": "sha256:55…", "booted_digest": "sha256:22…", "boot_id": "6c0b9f0e-…"}}
 ```
 
 `pending` is the digest the host agent was about to boot, the one that was
 booted then and the host's boot id then (null when it was not known). It is
 null once a host agent that started has seen what is booted and the update
 is settled, and not before: a `systemctl reboot` that failed leaves it.
-`rolled_back` is the image it left, or null. `Updated` is not kept: a host agent that starts on an image
+`rolled_back` is the image it left, or null. `staged` is the image the host
+agent queued for the next boot and was not asked to boot, in the form of
+`pending`; the key is left out when there is none, and it goes when the
+image is activated, dropped, or no longer what bootc boots next. `Updated` is not kept: a host agent that starts on an image
 that passed its check tells no update.
 
 | Event | Level | When |
@@ -356,9 +406,14 @@ that passed its check tells no update.
 | `staging`, `staged` | info | an image's staging began, and `bootc switch` succeeded |
 | `stage-retry`, `stage-failed` | warn | an attempt failed, and the last one |
 | `activating`, `rebooting` | info | the state file is written, and the reboot is asked for |
+| `never-booted` | warn | a host agent started with a pending digest in another boot, on an image that is neither that one nor the one booted then; with `booted_digest` |
 | `not-rebooted` | info | a host agent started with a pending digest in the boot the file names; with `queued`, whether bootc still boots the digest next |
 | `post-boot-check`, `updated` | info | the check after a reboot began, and passed |
 | `post-boot-check-failed`, `rolled-back` | warn | the check's time ended, and an image was left |
+| `booted-unasked` | warn | a host agent started on the image its file names as queued: the host rebooted into it and nobody had asked; the check follows |
+| `queued-image` | info | a host agent started with a queued image on another image; with `queued`, whether bootc still boots the digest next |
+| `dropped` | info | a drop request took back what was queued; with the digest |
+| `drop-failed` | error | a `bootc rollback` of a drop request failed; with `run` and `of` |
 | `rollback-queued` | info | the `bootc rollback` of a roll back request succeeded, or, with `already`, bootc told the rollback image as queued and nothing was run |
 | `rollback-failed`, `reboot-failed`, `state-not-read`, `state-not-written` | warn or error | a program or the state file failed |
 
@@ -414,9 +469,13 @@ In every round of its questions the agent compares the OS image of its
 desired state (`os_image`, `<repository>@sha256:<digest>`) with the host
 agent's status, and sends one request at most:
 
-- Nothing, when the desired state names no OS image, or the digest is the
-  booted one, the one being staged, or the one the host left again
-  (`rolled_back_digest`).
+- Nothing, when the digest is the one being staged, or the one the host
+  left again (`rolled_back_digest`).
+- Drop, when the desired state names no OS image, or the digest is the
+  booted one, and the host still has an image queued for the next boot: a
+  staged one, or one it tells as `ReadyToActivate`. Without anything queued,
+  nothing. Nothing is dropped while there is no desired state at all, and
+  nothing while the host agent stages or activates an image.
 - Nothing, for a reference that is not pinned by digest: it is reported as
   `Failed`, reason `not-pinned`, and never reaches the host agent.
 - Roll back, when the digest is the rollback image's.
@@ -437,13 +496,14 @@ tells the digest as `ReadyToActivate` and the mode is `automatic`, a later
 round sends it again. After a refused stage or roll back, and for an image
 that failed, the agent does not ask again until it takes a desired state in
 again. For the image the host left it does not ask at all while the host
-agent names it as `rolled_back_digest`. An image the host has staged without
-telling an update of it, as after the host agent restarted, is asked for
-again.
+agent names it as `rolled_back_digest`. A refused drop (`no-rollback-image`,
+`drop-failed`, `busy`, `bootc-unavailable`) changes nothing in the report,
+whose `os.staged` still names the image; it is logged, and sent again only
+once a desired state is taken in again.
 
 | Event | Level | When |
 |---|---|---|
-| `os-stage`, `os-roll-back`, `os-activate` | info | the request was sent |
+| `os-stage`, `os-roll-back`, `os-activate`, `os-drop` | info | the request was sent |
 | `os-request-refused` | warn | the host agent refused it; with the reason |
 | `os-request-unanswered` | warn | it was not answered; it is sent again |
 | `os-update` | info | what the inventory says of the update changed |

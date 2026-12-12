@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hostlink::{
-    Image, Link, Operation, Os, OsUpdate, OsUpdateState, Qm, Signals, Status, HOST_AUTHORITY,
+    Dropped, Image, Link, Operation, Os, OsUpdate, OsUpdateState, Qm, Signals, Status,
+    HOST_AUTHORITY,
 };
 use qm_agent::desired::{self, DesiredState};
 use qm_agent::os::{Driver, Report};
@@ -78,6 +79,8 @@ struct Told {
     stage: Option<Answer>,
     activate: Option<Answer>,
     roll_back: Option<Answer>,
+    /// The refusal of a drop request, when the host refuses it.
+    drop: Option<(UCode, &'static str)>,
 }
 
 /// A host of a test's own on the shared socket: it records every request,
@@ -85,7 +88,8 @@ struct Told {
 /// stage, activate or roll back as the test told it to, or else as a host
 /// agent that takes the request: `Staging` the image, `Activating` the
 /// digest, the rollback image `ReadyToActivate`. An update it answers is the
-/// status's from then on.
+/// status's from then on. A drop request it does not refuse leaves the
+/// status with no staged image and no update.
 struct RecordingHost {
     device: Device,
     told: Arc<Mutex<Told>>,
@@ -138,6 +142,16 @@ impl Answering {
                     scripted,
                     OsUpdate::new(OsUpdateState::ReadyToActivate, ROLLBACK_DIGEST),
                 )
+            }
+            Operation::Drop => {
+                if let Some((code, message)) = told.drop {
+                    return Err(UStatus::fail_with_code(code, message));
+                }
+                let mut digest = told.status.os_update.take().map(|update| update.digest);
+                if let Os::Images { staged, .. } = &mut told.status.os {
+                    digest = staged.take().map(|image| image.digest).or(digest);
+                }
+                Ok(json!(Dropped { digest }))
             }
         }
     }
@@ -217,6 +231,7 @@ impl RecordingHost {
             stage: None,
             activate: None,
             roll_back: None,
+            drop: None,
         }));
         let requests = Arc::new(Mutex::new(Vec::new()));
         transport
@@ -248,6 +263,19 @@ impl RecordingHost {
     /// Changes what the host answers from now on.
     fn tell(&self, change: impl FnOnce(&mut Told)) {
         change(&mut self.told.lock().expect("what the host tells"));
+    }
+
+    /// Makes the image of `of` the staged one of the status, or none.
+    fn tell_staged(&self, of: Option<char>) {
+        self.tell(|told| {
+            if let Os::Images { staged, .. } = &mut told.status.os {
+                *staged = of.map(|of| Image {
+                    image: REPOSITORY.into(),
+                    digest: digest(of),
+                    version: None,
+                });
+            }
+        });
     }
 
     /// Makes `update` the OS update of the status.
@@ -382,6 +410,101 @@ async fn asks_once_to_stage_a_pinned_image_that_is_not_booted_and_for_nothing_it
         [
             (Operation::Stage, json!({"image": pinned('b')})),
             (Operation::Stage, json!({"image": pinned('b')})),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_to_drop_what_the_host_has_queued_once_the_desired_state_names_it_no_more() {
+    let host = RecordingHost::start().await;
+    let link = host.link().await;
+    let mut driver = Driver::new();
+
+    // An image is staged and awaits approval in safe mode.
+    let wanted = desired(1, "safe", Some(&pinned('b')));
+    round(&mut driver, &link, Some(&wanted)).await;
+    host.tell_staged(Some('b'));
+    host.tell_update(Some(OsUpdate::new(
+        OsUpdateState::ReadyToActivate,
+        &digest('b'),
+    )));
+    let held = round(&mut driver, &link, Some(&wanted)).await;
+    assert_eq!(shown(&held), update("AwaitingApproval", &digest('b')));
+    assert_eq!(
+        host.asked(),
+        [(Operation::Stage, json!({"image": pinned('b')}))]
+    );
+
+    // The desired state names the booted image again: one drop request,
+    // and no update to tell of. Nothing more once nothing is queued.
+    let back = desired(2, "safe", Some(&at(BOOTED_DIGEST)));
+    let report = round(&mut driver, &link, Some(&back)).await;
+    assert_eq!(
+        report,
+        Report {
+            change: 2,
+            os_update: None
+        }
+    );
+    for _ in 0..2 {
+        round(&mut driver, &link, Some(&back)).await;
+    }
+    assert_eq!(host.asked().len(), 2, "{:?}", host.asked());
+    assert_eq!(host.asked()[1], (Operation::Drop, Value::Null));
+
+    // The same for a desired state that names no image, with an image the
+    // host only tells as ready, as it does of a queued rollback image, and
+    // in the update mode automatic.
+    host.tell_update(Some(OsUpdate::new(
+        OsUpdateState::ReadyToActivate,
+        ROLLBACK_DIGEST,
+    )));
+    let none = desired(3, "automatic", None);
+    for _ in 0..2 {
+        let report = round(&mut driver, &link, Some(&none)).await;
+        assert_eq!(report.os_update, None);
+    }
+    assert_eq!(host.asked().len(), 3, "{:?}", host.asked());
+    assert_eq!(host.asked()[2], (Operation::Drop, Value::Null));
+
+    // Without a desired state nobody knows what is wanted, and while the
+    // host agent stages or activates an image nothing is dropped.
+    host.tell_staged(Some('c'));
+    round(&mut driver, &link, None).await;
+    host.tell_update(Some(OsUpdate::new(OsUpdateState::Staging, &digest('c'))));
+    let busy = round(&mut driver, &link, Some(&none)).await;
+    assert_eq!(shown(&busy), update("Staging", &digest('c')));
+    host.tell_update(Some(OsUpdate::new(OsUpdateState::Activating, &digest('c'))));
+    round(&mut driver, &link, Some(&back)).await;
+    assert_eq!(host.asked().len(), 3, "{:?}", host.asked());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_to_drop_again_only_for_a_desired_state_taken_in_after_a_refusal() {
+    // A host that never updated has no way to drop a staged image.
+    let host = RecordingHost::start().await;
+    host.tell_staged(Some('b'));
+    host.tell(|told| told.drop = Some((UCode::FAILED_PRECONDITION, "no-rollback-image")));
+    let link = host.link().await;
+    let mut driver = Driver::new();
+
+    let back = desired(1, "automatic", Some(&at(BOOTED_DIGEST)));
+    for _ in 0..3 {
+        let report = round(&mut driver, &link, Some(&back)).await;
+        assert_eq!(report.os_update, None);
+    }
+    assert_eq!(host.asked(), [(Operation::Drop, Value::Null)]);
+
+    // A desired state that is taken in, the same or another, asks anew.
+    driver.taken_in();
+    for _ in 0..2 {
+        round(&mut driver, &link, Some(&back)).await;
+    }
+    assert_eq!(
+        host.asked(),
+        [
+            (Operation::Drop, Value::Null),
+            (Operation::Drop, Value::Null)
         ]
     );
 }
@@ -692,10 +815,17 @@ async fn holds_a_staged_image_in_safe_mode_and_activates_it_once_the_mode_is_aut
         calls(&host, "bootc switch"),
         [format!("bootc switch {}", pinned('b'))]
     );
-    assert!(
-        !host.host_state_dir().join("os-update.json").exists(),
+    // The host agent's file names the image as queued, and none as one it
+    // is about to boot.
+    let kept = std::fs::read_to_string(host.host_state_dir().join("os-update.json"))
+        .expect("the host agent's state file");
+    let kept: Value = serde_json::from_str(&kept).expect("JSON");
+    assert_eq!(
+        kept["pending"],
+        Value::Null,
         "the host agent recorded a reboot"
     );
+    assert_eq!(kept["staged"]["digest"], digest('b'));
 
     let automatic = desired(9, "automatic", Some(&pinned('b')));
     let activating = rounds_until(

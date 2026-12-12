@@ -89,6 +89,10 @@ pub const NO_ROLLBACK_IMAGE: &str = "no-rollback-image";
 /// Why an OS update failed when the rollback image could not be queued.
 pub const ROLLBACK_FAILED: &str = "rollback-failed";
 
+/// The message of the refusal of a drop request when `bootc` did not drop
+/// what is queued for the next boot.
+pub const DROP_FAILED: &str = "drop-failed";
+
 /// Why the host left an image again that it had booted: the check after the
 /// reboot had not passed when its time ended.
 pub const HEALTH_CHECK_FAILED: &str = "health-check-failed";
@@ -127,16 +131,21 @@ pub enum Operation {
     RollBack,
     /// Every signal the device-state service holds.
     ReadSignals,
+    /// Drop what is queued for the next boot, a staged image or the
+    /// rollback image, so that the host boots the image it runs. The answer
+    /// is a [`Dropped`].
+    Drop,
 }
 
 impl Operation {
     /// Every operation, in the order of their resource ids.
-    pub const ALL: [Operation; 5] = [
+    pub const ALL: [Operation; 6] = [
         Operation::ReadStatus,
         Operation::Stage,
         Operation::Activate,
         Operation::RollBack,
         Operation::ReadSignals,
+        Operation::Drop,
     ];
 
     /// The operation's resource id of the host agent.
@@ -148,6 +157,7 @@ impl Operation {
             Operation::Activate => 3,
             Operation::RollBack => 4,
             Operation::ReadSignals => 5,
+            Operation::Drop => 6,
         }
     }
 
@@ -166,6 +176,7 @@ impl Operation {
             Operation::Activate => "activate",
             Operation::RollBack => "roll-back",
             Operation::ReadSignals => "read-signals",
+            Operation::Drop => "drop",
         }
     }
 }
@@ -252,6 +263,15 @@ impl OsUpdate {
             ..OsUpdate::new(OsUpdateState::RolledBack, digest)
         }
     }
+}
+
+/// The answer to a drop request.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Dropped {
+    /// The digest of the image that was queued for the next boot and no
+    /// longer is; `None`, which is `null` on the link, when none was.
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
 /// What a read status request may carry: what the QM agent tells the host
@@ -487,13 +507,13 @@ mod tests {
     }
 
     #[test]
-    fn the_operations_are_resources_one_to_five() {
+    fn the_operations_are_resources_one_to_six() {
         let ids: Vec<u16> = Operation::ALL.iter().map(|op| op.resource_id()).collect();
-        assert_eq!(ids, [1, 2, 3, 4, 5]);
+        assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
         for op in Operation::ALL {
             assert_eq!(Operation::from_resource_id(op.resource_id()), Some(op));
         }
-        for id in [0, 6, 0x0100, 0x7FFF, 0x8000, 0xFFFF] {
+        for id in [0, 7, 0x0100, 0x7FFF, 0x8000, 0xFFFF] {
             assert_eq!(Operation::from_resource_id(id), None, "{id:#06x}");
         }
     }

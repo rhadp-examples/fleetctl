@@ -191,15 +191,19 @@ from the answer and lists the fleet's devices (`GET
 /api/v1/devices?fleet=<name>`, every page) once a second until each is done:
 it shows a desired state worked out under that number or a later one
 ([Change numbers](desired-state.md#change-numbers)), and it rests. A device
-rests when its state is `Offline` or `Enrolled` (it never reported), or when
-its last report names the change of its desired state or a later one
+rests when its state is `Enrolled` (it never reported), when its state is
+`Offline` and its last report does not name an OS update that is
+`Activating`, or when its last report names the change of its desired state or a later one
 (`actual.desired_change`), every app's `update` in it is null, `Updated`,
 `RolledBack`, `Failed`, `Blocked` or `AwaitingApproval`
 ([device.md](device.md#the-apps)), and its OS update (`actual.os_update`) is
 null, `Updated`, `RolledBack`, `Failed` or `AwaitingApproval`
 ([device.md](device.md#the-os-image)). An app or an OS image in `Staging` or
 `Activating`, an OS image in `ReadyToActivate`, and a report that is no
-inventory, keep the wait going. It then prints:
+inventory, keep the wait going. So does a device that went `Offline` while
+its OS update was `Activating`: it is away for the reboot and reports the
+update's end when it is back, so the wait goes on until it does or the
+seconds run out. It then prints:
 
 ```json
 {"fleet": { … }, "devices": [{"did": "…", "state": "Online", "desired_release": "r1", "done": true,

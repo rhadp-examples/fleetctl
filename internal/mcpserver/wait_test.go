@@ -8,11 +8,13 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/fleets"
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
@@ -202,8 +204,15 @@ func TestFleetSetWhoseWaitRunsOutReturnsTheTimeoutWithTheDevicesReachedSoFar(t *
 // fleet service; did(2) never reports.
 func startFleetOfTwoWithAReport(t *testing.T, report string) *fleetdtest.Service {
 	t.Helper()
+	return startFleetOfTwoWithAReportAt(t, report, nil)
+}
+
+// startFleetOfTwoWithAReportAt is startFleetOfTwoWithAReport with now as
+// the fleet service's clock; nil is the clock of the machine.
+func startFleetOfTwoWithAReportAt(t *testing.T, report string, now func() time.Time) *fleetdtest.Service {
+	t.Helper()
 	b := fleetdtest.StartBroker(t)
-	svc := fleetOfTwo(t, fleetdtest.StartWith(t, fleetdtest.Config{Broker: b}))
+	svc := fleetOfTwo(t, fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, Now: now}))
 	b.Connect(t, did(1)).Publish(t, fleetdtest.InventoryPublication(did(1), []byte(report)))
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -301,6 +310,44 @@ func TestFleetSetWithWaitSecondsRunsOutWhileAMemberDoesNotRest(t *testing.T) {
 				t.Errorf("the member that never reported is %+v, want done, Enrolled, with r2 and no updates", got)
 			}
 		})
+	}
+}
+
+func TestFleetSetWithWaitSecondsRunsOutWhileAnOfflineMemberIsAwayActivatingItsOSImage(t *testing.T) {
+	// The member reported its OS update as Activating and then nothing for
+	// as long as a device stays Online: it is away for the reboot.
+	var mu sync.Mutex
+	now := time.Now()
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	svc := startFleetOfTwoWithAReportAt(t, testutil.InventoryReportWithOS(did(1), laterChange, testutil.InventoryOSUpdate("Activating", "")), clock)
+	mu.Lock()
+	now = now.Add(fleets.OnlineFor)
+	mu.Unlock()
+	session := connect(t, svc, svc.AdminToken)
+
+	start := time.Now()
+	res := callTool(t, session, "fleet_set", map[string]any{"name": "prod", "release": "r2", "wait_seconds": 2})
+	if elapsed := time.Since(start); elapsed < 2*time.Second || elapsed > 4*time.Second {
+		t.Errorf("fleet_set with wait_seconds 2 returned after %s, want 2 to 4 s", elapsed)
+	}
+	if !res.IsError {
+		t.Fatalf("fleet_set returned %s, want the timeout: a member is away activating its OS image", resultText(t, res))
+	}
+	if envelope := toolError(t, res); envelope.Error.ErrorType != "timeout" || envelope.Error.Code != http.StatusGatewayTimeout {
+		t.Errorf("error = %+v, want the code 504 and error_type timeout", envelope.Error)
+	}
+	reached := membersByDID(t, []byte(resultText(t, res)))
+	want := waitedDevice{DID: did(1), State: "Offline", DesiredRelease: reached[did(1)].DesiredRelease,
+		Updates: []waitedUpdate{{Target: "os", State: "Activating"}}}
+	if got := reached[did(1)]; !reflect.DeepEqual(got, want) || nameOf(got.DesiredRelease) != "r2" {
+		t.Errorf("the member that is away is %+v with the release %s, want %+v with r2", got, nameOf(got.DesiredRelease), want)
+	}
+	if got := reached[did(2)]; !got.Done || got.State != "Enrolled" {
+		t.Errorf("the member that never reported is %+v, want done and Enrolled", got)
 	}
 }
 

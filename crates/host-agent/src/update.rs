@@ -10,7 +10,16 @@
 //! label that cannot be read and a switch that fails are each tried
 //! [`ATTEMPTS`] times in all, with a wait before the second attempt and
 //! twice that before the third. A roll back request queues the rollback
-//! image instead, with `bootc rollback`, and nothing is pulled.
+//! image instead, with `bootc rollback`, and nothing is pulled. Either way
+//! the state file then names the image as queued: see below.
+//!
+//! **Dropping.** A drop request takes back what is queued for the next
+//! boot, so that the host boots the image it runs. `bootc` has no command
+//! for it; `bootc rollback` does it. Run once it undoes a rollback image
+//! that is queued; run twice it drops a staged image, as the first run
+//! discards the staged image and queues the rollback image, and the second
+//! undoes that. A host without a rollback image can therefore not drop a
+//! staged image, and the request is refused.
 //!
 //! **Activating.** An activate request names the digest that is ready. The
 //! host agent writes that digest, the booted one and the id of the host's
@@ -25,7 +34,10 @@
 //! `ReadyToActivate` again when it is still the one bootc boots next, and
 //! nothing is pending. If it is another one in another boot, or in one
 //! whose id is not known, the image did not boot and the update is
-//! `RolledBack` with the reason `boot-failed`. If it is that one, the host agent checks every [`POLL`], for the time it was
+//! `RolledBack` with the reason `boot-failed`; unless the booted image is
+//! not the one from before either, which means another image took the
+//! pending one's place before the reboot: then nothing is pending and
+//! nothing was left. If it is that one, the host agent checks every [`POLL`], for the time it was
 //! given from its start, that QM runs, that the QM agent has asked it
 //! something since the start, and that the last read status of the QM agent
 //! named no platform-bound app that is not healthy. Once all three hold the
@@ -33,6 +45,14 @@
 //! the image from before with `bootc rollback`, writes the failure to its
 //! state file and asks for the reboot, by itself. The image it left is told
 //! in every status and is not staged again until another image is `Updated`.
+//!
+//! **A boot nobody asked for.** A host can reboot with an image queued and
+//! no activate request: the host agent did not ask for that boot, and it is
+//! one into a new image all the same. A host agent that starts on the image
+//! the state file names as queued therefore treats it as one it was about
+//! to boot: the same check, and the same way back when it fails. One that
+//! starts on another image tells the queued one as `ReadyToActivate` while
+//! bootc still boots it next, and forgets it when it does not.
 //!
 //! Whatever a request says, the programs are run with these arguments and no
 //! others, and the image is an argument only after its form was checked
@@ -43,9 +63,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use hostlink::Dropped;
 use hostlink::{
     pinned, Os, OsUpdate, OsUpdateState, Qm, APP_UNHEALTHY, BOOTC_UNAVAILABLE, BOOT_FAILED, BUSY,
-    HEALTH_CHECK_FAILED, NOT_PINNED, NOT_STAGED, NO_ROLLBACK_IMAGE, PULL_FAILED,
+    DROP_FAILED, HEALTH_CHECK_FAILED, NOT_PINNED, NOT_STAGED, NO_ROLLBACK_IMAGE, PULL_FAILED,
     QM_AGENT_NOT_CONNECTED, QM_NOT_RUNNING, ROLLBACK_FAILED, ROLLED_BACK, TYPE_MISMATCH,
 };
 use serde_json::{json, Value};
@@ -81,6 +102,7 @@ const STATE_NOT_WRITTEN: &str = "state-not-written";
 const STAGE: &str = "stage";
 const ACTIVATE: &str = "activate";
 const ROLL_BACK: &str = "roll-back";
+const DROP: &str = "drop";
 
 /// What the host agent needs to update the OS, apart from the host's `bootc`
 /// and `systemctl`.
@@ -126,6 +148,9 @@ struct State {
     /// The platform-bound apps the last read status named, each with
     /// whether it is healthy.
     apps: Vec<(String, bool)>,
+    /// Whether a drop request is being answered: until `bootc` has
+    /// answered, every request that changes the next boot is refused.
+    dropping: bool,
 }
 
 /// The reboot an activate request is answered with: it is asked for once the
@@ -174,7 +199,10 @@ impl Updates {
     pub async fn resume(&self) {
         let started = Instant::now();
         let kept = state::load(&self.inner.settings.state_dir);
-        let pending = kept.pending.clone();
+        // The image the host agent was about to boot, or else the one it
+        // had queued without being asked to boot it.
+        let asked = kept.pending.is_some();
+        let named = kept.pending.clone().or_else(|| kept.staged.clone());
         {
             let mut state = self.inner.lock();
             state.update = match &kept.pending {
@@ -183,21 +211,28 @@ impl Updates {
             };
             state.kept = kept;
         }
-        let Some(pending) = pending else {
+        let Some(named) = named else {
             return;
         };
         let inner = Arc::clone(&self.inner);
+        let look = move |inner: &Arc<Inner>, seen: &Seen| {
+            if asked {
+                inner.booted_with(&named, seen, started);
+            } else {
+                inner.queued_with(&named, seen, started);
+            }
+        };
         // Asked once before the first request is answered: a host whose
         // bootc answers tells at once what became of the image.
         if let Some(seen) = inner.seen().await {
-            inner.booted_with(&pending, &seen, started);
+            look(&inner, &seen);
             return;
         }
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(POLL).await;
                 if let Some(seen) = inner.seen().await {
-                    inner.booted_with(&pending, &seen, started);
+                    look(&inner, &seen);
                     return;
                 }
             }
@@ -305,6 +340,7 @@ impl Updates {
         let named = named(payload, "digest");
         let activating = {
             let mut state = self.inner.lock();
+            state.refuse_while_dropping(ACTIVATE)?;
             let last = state
                 .update
                 .as_ref()
@@ -362,6 +398,9 @@ impl Updates {
                     boot_id: boot_id(&self.inner.settings.boot_id_file),
                 }),
                 rolled_back: before.rolled_back.clone(),
+                // From here on the image is one the host agent was asked
+                // to boot.
+                staged: None,
             };
             if !self.inner.keep(&mut state, kept) {
                 // Without the record the host agent would not know after
@@ -457,6 +496,7 @@ impl Updates {
         let ended = match self.inner.host.rollback().await {
             Ok(()) => {
                 hostlink::log("info", "rollback-queued", json!({"digest": digest}));
+                self.inner.queued(&digest).await;
                 OsUpdate::new(OsUpdateState::ReadyToActivate, &digest)
             }
             Err(why) => {
@@ -471,6 +511,32 @@ impl Updates {
         self.inner.lock().update = Some(ended.clone());
         Ok(ended)
     }
+
+    /// Answers a drop request: the digest of the image that was queued for
+    /// the next boot and no longer is, none when nothing was queued.
+    ///
+    /// A rollback image that is queued is taken back with one
+    /// `bootc rollback`, a staged image with two: see the module. A host
+    /// with a staged image and no rollback image is refused with
+    /// `FAILED_PRECONDITION` and [`NO_ROLLBACK_IMAGE`], and the image stays
+    /// queued and named in the state file, so that a boot into it is
+    /// checked. A request while an image is being staged or activated, or
+    /// while another drop request is being answered, is refused with
+    /// `ABORTED` and [`BUSY`]; a host whose `bootc` does not tell its images
+    /// with `UNAVAILABLE` and [`BOOTC_UNAVAILABLE`]; and a `bootc rollback`
+    /// that fails with `INTERNAL` and [`DROP_FAILED`], after which the state
+    /// file names what bootc then boots next. Once the image is dropped,
+    /// the update of it, if the host agent told one, is no longer told.
+    pub async fn drop_queued(&self) -> Result<Dropped, ServiceInvocationError> {
+        {
+            let mut state = self.inner.lock();
+            state.refuse_while_busy(DROP, "")?;
+            state.dropping = true;
+        }
+        let answer = self.inner.drop_queued().await;
+        self.inner.lock().dropping = false;
+        answer
+    }
 }
 
 impl State {
@@ -481,6 +547,7 @@ impl State {
         operation: &str,
         digest: &str,
     ) -> Result<(), ServiceInvocationError> {
+        self.refuse_while_dropping(operation)?;
         let Some(last) = self.update.as_ref().filter(|last| {
             matches!(
                 last.state,
@@ -499,6 +566,22 @@ impl State {
                 "state": last.state,
                 "busy_with": last.digest,
             }),
+        );
+        Err(ServiceInvocationError::RpcError(UStatus::fail_with_code(
+            UCode::ABORTED,
+            BUSY,
+        )))
+    }
+
+    /// Refuses a request while a drop request is being answered.
+    fn refuse_while_dropping(&self, operation: &str) -> Result<(), ServiceInvocationError> {
+        if !self.dropping {
+            return Ok(());
+        }
+        hostlink::log(
+            "warn",
+            "refused",
+            json!({"operation": operation, "reason": BUSY, "busy_with": DROP}),
         );
         Err(ServiceInvocationError::RpcError(UStatus::fail_with_code(
             UCode::ABORTED,
@@ -583,7 +666,11 @@ impl Inner {
     /// was never booted when the host's boot is still the one the record
     /// names, and else it did not boot. A boot whose id cannot be read, now
     /// or then, counts as another one: bootc lists an image that failed to
-    /// boot as staged too, so that nothing else tells the two apart.
+    /// boot as staged too, so that nothing else tells the two apart. In
+    /// another boot, a booted image that is neither the pending one nor the
+    /// one booted then is a third one that took the pending one's place
+    /// before the reboot: an image that fails to boot leaves the host on
+    /// the one from before, so the pending one was never booted.
     fn booted_with(self: &Arc<Self>, pending: &Pending, seen: &Seen, started: Instant) {
         let booted = seen.booted.as_deref();
         let same_boot =
@@ -599,7 +686,12 @@ impl Inner {
             );
             tokio::spawn(Arc::clone(self).check(pending.digest.clone(), started));
         } else if same_boot {
-            self.not_rebooted(&pending.digest, seen.next.as_deref());
+            self.not_rebooted(&pending.digest, seen);
+        } else if booted.is_some()
+            && pending.booted_digest.is_some()
+            && booted != pending.booted_digest.as_deref()
+        {
+            self.never_booted(&pending.digest, booted);
         } else {
             self.left(&pending.digest, BOOT_FAILED, Vec::new(), booted);
         }
@@ -607,11 +699,11 @@ impl Inner {
 
     /// Records that the host never rebooted for the image of `digest`,
     /// which the state file names as pending: nothing is pending any more,
-    /// and the image is ready to activate when it is still `next`, the one
-    /// bootc boots next. When it is not, another image took its place, and
-    /// there is no update of it to tell.
-    fn not_rebooted(&self, digest: &str, next: Option<&str>) {
-        let queued = next == Some(digest);
+    /// and the image is ready to activate, and named as queued, when it is
+    /// still the one bootc boots next. When it is not, another image took
+    /// its place, and there is no update of it to tell.
+    fn not_rebooted(&self, digest: &str, seen: &Seen) {
+        let queued = seen.next.as_deref() == Some(digest);
         hostlink::log(
             "info",
             "not-rebooted",
@@ -621,6 +713,7 @@ impl Inner {
         let kept = Kept {
             pending: None,
             rolled_back: state.kept.rolled_back.clone(),
+            staged: queued.then(|| self.record(digest, seen.booted.clone())),
         };
         state.update = if queued {
             Some(OsUpdate::new(OsUpdateState::ReadyToActivate, digest))
@@ -631,6 +724,195 @@ impl Inner {
         // the image as pending, and the next start reads it as this one
         // did.
         self.keep(&mut state, kept);
+    }
+
+    /// Records that the host booted another image than the one of `digest`,
+    /// which the state file names as pending, and than the one it ran then:
+    /// nothing is pending any more, and the image was not left, so that it
+    /// can be asked for again.
+    fn never_booted(&self, digest: &str, booted: Option<&str>) {
+        hostlink::log(
+            "warn",
+            "never-booted",
+            json!({"digest": digest, "booted_digest": booted}),
+        );
+        let mut state = self.lock();
+        let kept = Kept {
+            pending: None,
+            rolled_back: state.kept.rolled_back.clone(),
+            staged: None,
+        };
+        state.update = told_of(kept.rolled_back.as_ref());
+        // A file that could not be written is logged there, and the next
+        // start reads it as this one did.
+        self.keep(&mut state, kept);
+    }
+
+    /// The record of the image of `digest` as one the host agent is about
+    /// to boot or has queued, in the host's boot as it is now.
+    fn record(&self, digest: &str, booted: Option<String>) -> Pending {
+        Pending {
+            digest: digest.into(),
+            booted_digest: booted,
+            boot_id: boot_id(&self.settings.boot_id_file),
+        }
+    }
+
+    /// Records in the state file that the image of `digest` is queued for
+    /// the next boot, and nobody asked for that boot. A file that could not
+    /// be written is logged there: a boot into the image is then not
+    /// checked.
+    async fn queued(&self, digest: &str) {
+        let booted = self.seen().await.and_then(|seen| seen.booted);
+        let mut state = self.lock();
+        let kept = Kept {
+            staged: Some(self.record(digest, booted)),
+            ..state.kept.clone()
+        };
+        self.keep(&mut state, kept);
+    }
+
+    /// What became of the image the state file names as queued, now that a
+    /// host agent has started and the booted image is known. When it is the
+    /// booted one, the host booted it and nobody had asked: it is checked
+    /// as an image the host agent was about to boot, and the file names it
+    /// as that from here on. When it is still the one bootc boots next, it
+    /// is ready to activate, in this boot. Else it is queued no more, and
+    /// the file forgets it. An image that is still queued after a reboot is
+    /// not told as one that did not boot: nothing says that the host tried.
+    fn queued_with(self: &Arc<Self>, queued: &Pending, seen: &Seen, started: Instant) {
+        let digest = queued.digest.as_str();
+        if seen.booted.as_deref() == Some(digest) {
+            hostlink::log(
+                "warn",
+                "booted-unasked",
+                json!({
+                    "digest": digest,
+                    "booted_digest": queued.booted_digest,
+                    "seconds": self.settings.post_boot.as_secs(),
+                }),
+            );
+            {
+                let mut state = self.lock();
+                let kept = Kept {
+                    pending: Some(queued.clone()),
+                    rolled_back: state.kept.rolled_back.clone(),
+                    staged: None,
+                };
+                state.update = Some(OsUpdate::new(OsUpdateState::Activating, digest));
+                // A file that could not be written is logged there; it
+                // still names the image as queued, and the next start
+                // checks it as this one does.
+                self.keep(&mut state, kept);
+            }
+            tokio::spawn(Arc::clone(self).check(digest.to_string(), started));
+            return;
+        }
+        let still = seen.next.as_deref() == Some(digest);
+        hostlink::log(
+            "info",
+            "queued-image",
+            json!({"digest": digest, "queued": still}),
+        );
+        let mut state = self.lock();
+        let kept = Kept {
+            staged: still.then(|| self.record(digest, seen.booted.clone())),
+            ..state.kept.clone()
+        };
+        if still {
+            state.update = Some(OsUpdate::new(OsUpdateState::ReadyToActivate, digest));
+        }
+        if kept != state.kept {
+            self.keep(&mut state, kept);
+        }
+    }
+
+    /// Takes back what is queued for the next boot: see
+    /// [`Updates::drop_queued`].
+    async fn drop_queued(&self) -> Result<Dropped, ServiceInvocationError> {
+        let refused = |reason: &str, digest: Option<&str>| {
+            hostlink::log(
+                "warn",
+                "refused",
+                json!({"operation": DROP, "reason": reason, "digest": digest}),
+            );
+        };
+        let (staged, rollback, rollback_queued) = match self.host.os_and_queue().await {
+            (
+                Os::Images {
+                    staged, rollback, ..
+                },
+                queued,
+            ) => (staged, rollback, queued),
+            (Os::Unknown { .. }, _) => {
+                refused(BOOTC_UNAVAILABLE, None);
+                return Err(ServiceInvocationError::Unavailable(
+                    BOOTC_UNAVAILABLE.into(),
+                ));
+            }
+        };
+        // One `bootc rollback` undoes a queued rollback image. A staged
+        // image goes with the first of two, which queues the rollback
+        // image in its place, and the second undoes that.
+        let (digest, runs) = match (staged, rollback) {
+            (Some(staged), Some(_)) => (staged.digest, 2),
+            (Some(staged), None) => {
+                refused(NO_ROLLBACK_IMAGE, Some(&staged.digest));
+                return Err(ServiceInvocationError::FailedPrecondition(
+                    NO_ROLLBACK_IMAGE.into(),
+                ));
+            }
+            (None, Some(rollback)) if rollback_queued => (rollback.digest, 1),
+            (None, _) => {
+                self.forget_queued(None);
+                return Ok(Dropped::default());
+            }
+        };
+        for run in 1..=runs {
+            let Err(why) = self.host.rollback().await else {
+                continue;
+            };
+            hostlink::log(
+                "error",
+                DROP_FAILED,
+                json!({"digest": digest, "run": run, "of": runs, "reason": why}),
+            );
+            // Whatever bootc boots next now is what the file names: after
+            // the first of two runs that is the rollback image.
+            match self.seen().await.and_then(|seen| seen.next) {
+                Some(next) => self.queued(&next).await,
+                None => self.forget_queued(None),
+            }
+            return Err(ServiceInvocationError::Internal(DROP_FAILED.into()));
+        }
+        hostlink::log("info", "dropped", json!({"digest": digest}));
+        self.forget_queued(Some(&digest));
+        Ok(Dropped {
+            digest: Some(digest),
+        })
+    }
+
+    /// Forgets the image the state file names as queued, and the update of
+    /// the image of `dropped` when that one was ready to activate or had
+    /// failed.
+    fn forget_queued(&self, dropped: Option<&str>) {
+        let mut state = self.lock();
+        if state.update.as_ref().is_some_and(|update| {
+            Some(update.digest.as_str()) == dropped
+                && matches!(
+                    update.state,
+                    OsUpdateState::ReadyToActivate | OsUpdateState::Failed
+                )
+        }) {
+            state.update = told_of(state.kept.rolled_back.as_ref());
+        }
+        if state.kept.staged.is_some() {
+            let kept = Kept {
+                staged: None,
+                ..state.kept.clone()
+            };
+            self.keep(&mut state, kept);
+        }
     }
 
     /// Records that the host left the image of `digest` again, in the state
@@ -655,6 +937,7 @@ impl Inner {
                 reason: reason.into(),
                 failed_checks,
             }),
+            staged: None,
         };
         // A file that could not be written is logged there, and nothing
         // else can be done: the image is told as left, and refused, for as
@@ -769,6 +1052,7 @@ impl Inner {
             return OsUpdate::failed(digest, PULL_FAILED);
         }
         hostlink::log("info", "staged", json!({"image": image, "digest": digest}));
+        self.queued(digest).await;
         OsUpdate::new(OsUpdateState::ReadyToActivate, digest)
     }
 
