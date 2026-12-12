@@ -194,6 +194,51 @@ func TestAnApprovedDeviceConnectsToTheBrokerAndAgainWhenItStartsWithItsStoredCer
 	}
 }
 
+func TestADeviceRefusesABrokerWhoseCertificateDoesNotNameItsAddress(t *testing.T) {
+	c := startCloud(t)
+	d, qm, _ := connectedDevice(t, c)
+	if code := qm.Stop(t); code != 0 {
+		t.Fatalf("the QM agent ended on SIGTERM with the exit code %d, want 0", code)
+	}
+
+	// Another broker under the fleet's CA, whose certificate names a host
+	// the device does not connect to: any server the CA gave a certificate.
+	cert, err := pki.NewServerCert(c.Broker.CA, time.Now(), []string{"elsewhere.example"}, nil)
+	if err != nil {
+		t.Fatalf("make the other broker's server certificate: %v", err)
+	}
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "server.crt"), filepath.Join(dir, "server.key")
+	if err := cert.Write(certFile, keyFile); err != nil {
+		t.Fatalf("write the other broker's server certificate: %v", err)
+	}
+	said := &fleetdtest.Log{}
+	other, err := broker.Start(broker.Options{
+		Addr: "127.0.0.1:0", CertFile: certFile, KeyFile: keyFile, CAFile: c.Broker.CAFile, Log: said,
+	})
+	if err != nil {
+		t.Fatalf("start the other broker: %v", err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	if err := os.WriteFile(filepath.Join(d.StateDir, "broker"), []byte("tls://"+other.Addr()+"\n"), 0o600); err != nil {
+		t.Fatalf("replace the stored address of the broker: %v", err)
+	}
+
+	wary := d.StartQM(t, "--retry-cap-seconds", "1")
+	wary.WaitCount(t, restartLimit, 2, "broker-unreachable", nil)
+	for _, event := range []string{"connected", "broker-refused"} {
+		if n := len(wary.Events(event, nil)); n != 0 {
+			t.Errorf("the device logged %s %d times: it took a server under its CA for the broker, whatever its certificate names", event, n)
+		}
+	}
+	// A device that ends the TLS session never says who it is.
+	for _, line := range said.Lines() {
+		if line["did"] == d.DID || line["common_name"] == d.DID {
+			t.Errorf("the other broker logged the device: %v", line)
+		}
+	}
+}
+
 func TestADeviceRetriesABrokerThatIsAwayAndConnectsAgainOnceItIsBack(t *testing.T) {
 	c := startCloud(t)
 	d, qm, _ := connectedDevice(t, c, "--retry-cap-seconds", "2")

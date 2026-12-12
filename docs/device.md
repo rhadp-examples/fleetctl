@@ -273,12 +273,16 @@ device may publish on `<did>/fleet` and subscribe to `fleet/<did>`
 | `broker-refused` | warn | the broker answered and refused the connection: the device counts as not enrolled. The agent keeps its key and certificate, keeps trying with the same waits, sends nothing to the fleet service, and looks at its seed's token every 10 s | `broker`, `retry_seconds` |
 | `broker-unknown` | warn | the device is enrolled and its approval named no broker; logged once. The agent connects to nothing and looks at its seed's token every 10 s | `did` |
 
-Three things differ from what one might expect
+The broker's certificate must be under the stored CA and name the host or
+the address the device connects to; a server that fails either is
+`broker-unreachable` with the reason `connect`, and no MQTT is sent to it
+([ADR 13](adr/13-build-the-mqtt-transport-from-a-copy-that-checks-the-brokers-name.md)).
+
+Two things differ from what one might expect
 ([ADR 12](adr/12-reconnect-to-the-broker-in-the-qm-agent-not-in-the-mqtt-transport.md)):
 every refusal of the broker is `broker-refused`, since the MQTT client does
-not tell the reason; a loss the transport repairs by itself within 250 ms is
-not logged; and the broker's certificate is checked under the stored CA but
-its names are not compared with the broker's address.
+not tell the reason; and a loss the transport repairs by itself within
+250 ms is not logged.
 
 ## Running the three programs by hand
 

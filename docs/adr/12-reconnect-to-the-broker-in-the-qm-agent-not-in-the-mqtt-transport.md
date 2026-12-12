@@ -1,6 +1,8 @@
 # 12. Reconnect to the broker in the QM agent, not in the MQTT transport
 
-Status: accepted (2026-12-12, package `09_device_link`)
+Status: accepted (2026-12-12, package `09_device_link`); what it says of the
+broker's name is replaced by
+[ADR 13](13-build-the-mqtt-transport-from-a-copy-that-checks-the-brokers-name.md)
 
 ## Context
 
