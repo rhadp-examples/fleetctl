@@ -54,10 +54,16 @@
 //! inventory names each app with where its update stands.
 //!
 //! It asks the host agent for the OS image the desired state names: to
-//! stage it, or to roll back when it is the rollback image, and, in the
-//! update mode `automatic`, to activate it once it is staged: see [`os`].
+//! stage it, or to roll back when it is the rollback image, and to activate
+//! it once it is staged: see [`os`].
 //! A reference that is not pinned by digest is not sent. The inventory
 //! names where that update stands as `os_update`.
+//!
+//! In the update mode `safe` it holds back what would disturb the device, a
+//! restart or the removal of an app that runs and the reboot into an OS
+//! image, until the operator, whose decisions the desired state carries,
+//! and the device, whose signal `safe-to-update` is `true`, both approve
+//! it: see [`approval`]. The inventory lists what waits under `changes`.
 //!
 //! Without a seed or a device type it connects to nothing but the shared
 //! socket. It never listens.
@@ -65,13 +71,14 @@
 //! Exit code 2 is a mistake in how it was called, 0 the end on SIGTERM or
 //! SIGINT.
 
+pub mod approval;
 pub mod apps;
 mod broker;
 pub mod desired;
 mod enroll;
 mod fleet;
-mod host;
-mod inventory;
+pub mod host;
+pub mod inventory;
 pub mod os;
 mod reach;
 mod seed;

@@ -3,11 +3,155 @@
   "spec_id": "13",
   "spec_name": "safe_mode_approval",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-12T20:55:43Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:approval:lists_a_held_restart_and_a_held_reboot_with_what_each_would_do_and_why_it_waits",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:approval:lists_the_held_removal_of_a_running_app_and_removes_it_once_both_approved",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:lib:approval::tests::a_change_is_named_by_what_it_disturbs_and_the_first_twelve_digits_of_what_it_brings",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:approval:takes_the_devices_approval_from_safe_to_update_being_true_and_from_no_other_signal",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:lib:approval::tests::the_device_approves_only_while_the_signals_are_known_and_safe_to_update_is_true",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:approval:keeps_a_change_waiting_while_the_signals_are_unknown_or_safe_to_update_was_never_set",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.4",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:approval:activates_a_change_within_ten_seconds_of_the_second_approval_whichever_came_first",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.5",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:lib:approval::tests::a_change_waits_for_the_device_first_then_for_the_operator_and_is_denied_once_the_operator_denied",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.6",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:approval:a_denied_change_stays_staged_until_it_is_approved_or_leaves_the_desired_state",
+              "failed": {
+                "at": "2026-12-12T20:42:16Z",
+                "tree": "df534aa1634ed5095c79828f20b186e11316e3cb"
+              },
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.7",
+          "no_red": "The code before this task already asks for no approval in these three cases (automatic mode, a reload of config files in safe mode, the return after a failed health check) and lists no pending change; the task keeps that behaviour, and the test passes before and after it.",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:approval:asks_for_no_approval_in_automatic_mode_for_what_restarts_nothing_and_for_a_return",
+              "passed": {
+                "at": "2026-12-12T20:54:40Z",
+                "tree": "cf757224d134a9b8ed1aa7310d374893154b07bb"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,

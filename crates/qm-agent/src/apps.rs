@@ -29,8 +29,11 @@
 //!   `reload` (SIGHUP to the container, after every file is written) or
 //!   `none`. A device in
 //!   the update mode `safe` activates what restarts nothing and holds every
-//!   other staged revision in `AwaitingApproval` until its mode is
-//!   `automatic`. A revision that changes neither the unit nor a file in
+//!   other staged revision until the operator and the device approve the
+//!   restart (see [`crate::approval`]): in `AwaitingApproval`, or in
+//!   `Denied` once the operator denied it. A held revision is looked at
+//!   again with every reconcile, and a device in the mode `automatic` holds
+//!   none. A revision that changes neither the unit nor a file in
 //!   place is the running one at once: nothing is restarted, signalled,
 //!   held or checked. When a file or the unit cannot be written, what the
 //!   running revision had in place is put back, and the revision is
@@ -76,8 +79,12 @@
 //!   that would stop or restart what runs, that of an app with a revision
 //!   running and a unit or a drop-in of the agent's: nothing of the app is
 //!   touched, and it keeps an entry, after those of the desired state, in
-//!   `AwaitingApproval` for `removal`, until the mode is `automatic` or the
-//!   desired state names the app again.
+//!   `AwaitingApproval` or `Denied` for `removal`, until the operator and
+//!   the device approve the removal, the mode is `automatic` or the desired
+//!   state names the app again.
+//!
+//! Every change that is held is told with the entries, as the inventory
+//! lists it under `changes`: see [`Report`].
 //!
 //! Each app is decided for itself: one that failed, is blocked or waits
 //! holds no other back. An app of another class is left alone and has no
@@ -139,6 +146,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::watch;
 
+use crate::approval::{self, Approval, Approvals, Change, Device};
 use crate::desired::{App, DesiredState, UpdateMode};
 use crate::host::Reading;
 use crate::inventory::changed;
@@ -220,7 +228,7 @@ const PLATFORM_BOUND: &str = "platform-bound";
 /// writes.
 const INDEPENDENT: &str = "independent";
 
-/// Why an app that left the desired state waits in `AwaitingApproval`.
+/// Why the update of an app that left the desired state waits.
 const REMOVAL: &str = "removal";
 
 /// What `podman image inspect` prints of an image: its digest, a space, and
@@ -392,6 +400,18 @@ pub enum UpdateState {
     Failed,
     Blocked,
     AwaitingApproval,
+    /// Held as in `AwaitingApproval`, after an operator denied the change.
+    Denied,
+}
+
+impl From<approval::State> for UpdateState {
+    /// The state of an update whose change is held back in `state`.
+    fn from(state: approval::State) -> UpdateState {
+        match state {
+            approval::State::AwaitingApproval => UpdateState::AwaitingApproval,
+            approval::State::Denied => UpdateState::Denied,
+        }
+    }
 }
 
 /// What the inventory says of an app's update.
@@ -448,12 +468,15 @@ pub struct Entry {
     pub update: Option<Update>,
 }
 
-/// The apps' entries, and the change of the desired state they were worked
-/// out for: 0 before any.
+/// The apps' entries, the changes of them that the device holds back, and
+/// the change of the desired state they were worked out for: 0 before any.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub change: u64,
     pub apps: Vec<Entry>,
+    /// The restarts and the removals the device holds back, in the order of
+    /// the entries they are of.
+    pub pending: Vec<Change>,
 }
 
 /// Whether an app is healthy, as the inventory says it.
@@ -1252,6 +1275,29 @@ fn entry(app: &App, class: Class, kept: &Kept, update: Update) -> Entry {
     }
 }
 
+/// What decides whether a change that disturbs what runs is held back: the
+/// update mode and the operator's decisions of a desired state, and where
+/// the device's approval is read when a change is ready.
+struct Hold<'a> {
+    mode: UpdateMode,
+    decisions: &'a [Approval],
+    device: &'a dyn Fn() -> Device,
+}
+
+impl Hold<'_> {
+    /// The approvals a change needs, with the device's as it is now; none
+    /// in the update mode `automatic`, which holds nothing.
+    fn approvals(&self) -> Option<Approvals<'_>> {
+        (self.mode == UpdateMode::Safe).then(|| Approvals::new(self.decisions, (self.device)()))
+    }
+}
+
+/// The changes that are held back as a report lists them: those of the
+/// desired state's apps, in their order, and then the removals.
+fn pending(waiting: &[Option<Change>], removals: &[Change]) -> Vec<Change> {
+    waiting.iter().flatten().chain(removals).cloned().collect()
+}
+
 /// Brings the apps in QM to the revisions a desired state names, and says
 /// where each stands. It keeps what it knows in the state directory, so one
 /// that starts on a directory another left goes on where that one was.
@@ -1288,25 +1334,43 @@ impl Reconciler {
 
     /// Removes what the agent brought somewhere and `desired` names no
     /// more, then brings every app of `desired` that the reconciler acts on
-    /// to its revision, as far as the update mode and `booted_os_version`,
-    /// the version of the OS image the device booted, allow, and returns
+    /// to its revision, as far as the update mode, the approvals and
+    /// `booted_os_version`, the version of the OS image the device booted,
+    /// allow, and returns
     /// each app's entry, in the order of the desired state, and after them,
     /// in the order of their names, the entries of the apps whose removal
-    /// the update mode holds. It returns when
+    /// is held. It returns when
     /// every app rests; until then the entries are told to [`reports`] as
-    /// they change, the first time when the apps that left are removed and
+    /// they change, with the changes that are held, the first time when the
+    /// apps that left are removed and
     /// before anything is done for one that stays.
+    ///
+    /// In the update mode `safe` a restart and the removal of a running app
+    /// wait for the operator's approval, which `desired` carries, and for
+    /// the device's, which `device` reads at the time the change is ready:
+    /// a revision that took long to stage is not activated on what the
+    /// device said before.
     ///
     /// [`reports`]: Reconciler::reports
     pub fn reconcile(
         &mut self,
         desired: &DesiredState,
         booted_os_version: Option<&str>,
+        device: &dyn Fn() -> Device,
     ) -> Vec<Entry> {
+        let hold = Hold {
+            mode: desired.update_mode,
+            decisions: &desired.approvals,
+            device,
+        };
         let mut held: Vec<Entry> = Vec::new();
+        let mut removals: Vec<Change> = Vec::new();
         for name in self.left(desired) {
-            match self.held_removal(&name, desired.update_mode) {
-                Some(entry) => held.push(entry),
+            match self.held_removal(&name, &hold) {
+                Some((entry, change)) => {
+                    held.push(entry);
+                    removals.push(change);
+                }
                 None => self.remove(&name),
             }
         }
@@ -1327,7 +1391,9 @@ impl Reconciler {
         // After the apps of the desired state, so that an entry's place is
         // its app's place there.
         entries.extend(held);
-        self.tell(desired.change, &entries);
+        // The restart each app of the desired state waits for, if any.
+        let mut waiting: Vec<Option<Change>> = vec![None; apps.len()];
+        self.tell(desired.change, &entries, &pending(&waiting, &removals));
         for (index, (app, class, kept)) in apps.iter_mut().enumerate() {
             if !kept.remove_images.is_empty() {
                 self.remove_images(kept);
@@ -1337,10 +1403,12 @@ impl Reconciler {
             if entries[index].update.as_ref() != Some(&staging) {
                 continue;
             }
-            let update = self.bring(app, *class, desired.update_mode, kept, &mut |state| {
+            let mut restart = None;
+            let update = self.bring(app, *class, &hold, kept, &mut restart, &mut |state| {
                 entries[index].update = Some(Update::of(state, &app.revision));
-                self.tell(desired.change, &entries);
+                self.tell(desired.change, &entries, &pending(&waiting, &removals));
             });
+            waiting[index] = restart;
             hostlink::log(
                 "info",
                 "app-update",
@@ -1352,7 +1420,7 @@ impl Reconciler {
                 }),
             );
             entries[index] = entry(app, *class, kept, update);
-            self.tell(desired.change, &entries);
+            self.tell(desired.change, &entries, &pending(&waiting, &removals));
         }
         entries
     }
@@ -1361,18 +1429,20 @@ impl Reconciler {
     /// change. What was told before was worked out for a desired state the
     /// device has discarded.
     pub fn forget(&self) {
-        self.tell(0, &[]);
+        self.tell(0, &[], &[]);
     }
 
-    /// Tells the entries to whoever reads the reports, when they changed.
-    fn tell(&self, change: u64, entries: &[Entry]) {
+    /// Tells the entries and the changes that are held to whoever reads the
+    /// reports, when they changed.
+    fn tell(&self, change: u64, entries: &[Entry], pending: &[Change]) {
         self.reports.send_if_modified(|report| {
-            if report.change == change && report.apps == entries {
+            if report.change == change && report.apps == entries && report.pending == pending {
                 return false;
             }
             *report = Report {
                 change,
                 apps: entries.to_vec(),
+                pending: pending.to_vec(),
             };
             true
         });
@@ -1440,9 +1510,10 @@ impl Reconciler {
     }
 
     /// Brings one app to its desired revision: stages it, activates it
-    /// unless the device's update mode holds it, and returns from it when
+    /// unless `hold` holds the restart it takes, and returns from it when
     /// the app is not running and healthy in time. `told` hears of each state
-    /// the update passes before the one returned, in which it rests.
+    /// the update passes before the one returned, in which it rests. A
+    /// restart that is held is left in `held`, as the inventory lists it.
     ///
     /// An app whose name, image or config paths do not fit a unit, or whose
     /// unit is one the agent did not write, fails before anything is pulled
@@ -1454,8 +1525,9 @@ impl Reconciler {
         &self,
         app: &App,
         class: Class,
-        mode: UpdateMode,
+        hold: &Hold,
         kept: &mut Kept,
+        held: &mut Option<Change>,
         told: &mut dyn FnMut(UpdateState),
     ) -> Update {
         let failed =
@@ -1518,8 +1590,17 @@ impl Reconciler {
             "none" if !unit_changes => Activation::Nothing,
             _ => Activation::Restart,
         };
-        if mode == UpdateMode::Safe && activation == Activation::Restart && !interrupted {
-            return Update::of(UpdateState::AwaitingApproval, &app.revision);
+        if activation == Activation::Restart && !interrupted {
+            // Asked only now that the revision is staged: what the device
+            // said while its image was pulled may be true no more.
+            let waits = hold
+                .approvals()
+                .and_then(|approvals| approvals.restart(&app.name, &app.revision));
+            if let Some(change) = waits {
+                let update = Update::of(change.state.into(), &app.revision);
+                *held = Some(change);
+                return update;
+            }
         }
 
         told(UpdateState::Activating);
@@ -1734,36 +1815,39 @@ impl Reconciler {
     }
 
     /// The entry of the app `name`, which the desired state names no more,
-    /// when its removal waits: the update mode is `safe` and removing it
-    /// would stop or restart what runs, which is an app with a revision
-    /// running and a unit, or a drop-in, of the agent's. It is listed as it
-    /// runs, in `AwaitingApproval` for [`REMOVAL`], and nothing of it is
-    /// touched. `None` for a removal that is done now.
+    /// when its removal waits, and the removal as the inventory lists it
+    /// among the changes that are held: `hold` holds what disturbs, the
+    /// operator and the device have not both approved the removal, and
+    /// removing the app would stop or restart what runs, which is an app
+    /// with a revision running and a unit, or a drop-in, of the agent's. It
+    /// is listed as it runs, in `AwaitingApproval` or `Denied` for
+    /// [`REMOVAL`], and nothing of it is touched. `None` for a removal that
+    /// is done now.
     ///
     /// An app with no revision running is never held: nothing of the
     /// agent's runs of it, or a removal of it began and stopped it already.
-    fn held_removal(&self, name: &str, mode: UpdateMode) -> Option<Entry> {
-        if mode != UpdateMode::Safe {
-            return None;
-        }
+    fn held_removal(&self, name: &str, hold: &Hold) -> Option<(Entry, Change)> {
+        let approvals = hold.approvals()?;
         let kept = self.kept(name);
         let class = kept.class.unwrap_or_else(|| self.class_of(name, &kept));
         let running = kept.running.as_ref()?;
         if !ours(&self.unit_path(name, class)) {
             return None;
         }
-        Some(Entry {
+        let change = approvals.removal(name)?;
+        let entry = Entry {
             name: name.into(),
             class: class.name().into(),
             revision: Some(running.revision.clone()),
             config_digest: Some(running.config_digest.clone()),
             update: Some(Update {
-                state: UpdateState::AwaitingApproval,
+                state: change.state.into(),
                 reason: Some(REMOVAL.into()),
                 revision: None,
                 failed_revision: None,
             }),
-        })
+        };
+        Some((entry, change))
     }
 
     /// Removes the app `name`, which the desired state names no more. An
@@ -2127,7 +2211,12 @@ fn booted_version(host: &Reading) -> Option<String> {
 
 /// Reconciles the apps for as long as the agent runs: with the desired
 /// state the agent holds when it starts, with every one it takes in after
-/// that, and again when the version of the booted OS image changes. While
+/// that, again when the version of the booted OS image changes, and again
+/// when the device's approval ([`Device::read`] of the host's signals) is
+/// no more the one a change that is held was decided with. No other change
+/// of a signal reconciles: a reconcile tries again what could not be
+/// staged. The device's approval is read from `host` each time a change is
+/// ready. While
 /// the agent holds none, as after it discarded the one of an enrollment
 /// that ended, the reconciler reports no app, and touches none. A
 /// reconcile runs off the threads that serve the broker; a desired state
@@ -2141,15 +2230,15 @@ pub async fn run(
     desired: watch::Receiver<Option<DesiredState>>,
     host: watch::Receiver<Reading>,
 ) {
-    let work: Work = |reconciler, desired, booted_os_version| {
-        reconciler.reconcile(desired, booted_os_version);
+    let work: Work = |reconciler, desired, booted_os_version, device| {
+        reconciler.reconcile(desired, booted_os_version, device);
     };
     run_with(reconciler, desired, host, work).await;
 }
 
 /// What [`run`] has a reconciler do for a desired state on the booted OS
-/// version.
-type Work = fn(&mut Reconciler, &DesiredState, Option<&str>);
+/// version, with where the device's approval is read.
+type Work = fn(&mut Reconciler, &DesiredState, Option<&str>, &dyn Fn() -> Device);
 
 /// As [`run`], with `work` as the reconcile.
 async fn run_with(
@@ -2159,13 +2248,16 @@ async fn run_with(
     work: Work,
 ) {
     let mut booted = booted_version(&host.borrow_and_update());
+    let reports = reconciler.reports();
     loop {
         let wanted = desired.borrow_and_update().clone();
         if let Some(wanted) = wanted {
             let version = booted.clone();
             let successor = reconciler.successor();
+            let signals = host.clone();
             let worked = tokio::task::spawn_blocking(move || {
-                work(&mut reconciler, &wanted, version.as_deref());
+                let device = || Device::read(&signals.borrow().signals);
+                work(&mut reconciler, &wanted, version.as_deref(), &device);
                 reconciler
             })
             .await;
@@ -2184,8 +2276,18 @@ async fn run_with(
             tokio::select! {
                 () = changed(&mut desired) => break,
                 () = changed(&mut host) => {
-                    let now = booted_version(&host.borrow_and_update());
-                    if now != booted {
+                    let (now, device) = {
+                        let reading = host.borrow_and_update();
+                        (booted_version(&reading), Device::read(&reading.signals))
+                    };
+                    // A change that was held on another word of the device
+                    // is decided anew, whichever way the word changed.
+                    let decided_otherwise = reports
+                        .borrow()
+                        .pending
+                        .iter()
+                        .any(|change| change.device != device);
+                    if now != booted || decided_otherwise {
                         booted = now;
                         break;
                     }
@@ -2312,12 +2414,12 @@ mod tests {
     async fn a_reconcile_that_panics_does_not_end_the_reconciling_of_later_desired_states() {
         use std::sync::atomic::{AtomicBool, Ordering};
         static PANICKED: AtomicBool = AtomicBool::new(false);
-        let work: Work = |reconciler, desired, booted_os_version| {
+        let work: Work = |reconciler, desired, booted_os_version, device| {
             if desired.change == 1 {
                 PANICKED.store(true, Ordering::SeqCst);
                 panic!("the desired state of change 1 cannot be reconciled");
             }
-            reconciler.reconcile(desired, booted_os_version);
+            reconciler.reconcile(desired, booted_os_version, device);
         };
         let dir = tempfile::tempdir().expect("a directory");
         let config = Config::new(&dir.path().join("state"), &dir.path().join("units"));
@@ -2341,6 +2443,81 @@ mod tests {
             reported.is_ok_and(|report| report.is_ok()),
             "the desired state after the one that panicked was not reconciled"
         );
+        running.abort();
+    }
+
+    /// What the host agent answered with these signals, known.
+    fn reading(signals: serde_json::Value) -> Reading {
+        Reading {
+            signals: json!({"state": "Known", "values": signals}),
+            ..Reading::unreachable()
+        }
+    }
+
+    #[tokio::test]
+    async fn reconciles_again_only_when_the_devices_word_is_not_the_one_a_held_change_was_decided_with(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RECONCILES: AtomicUsize = AtomicUsize::new(0);
+        // The desired state of change 1 has a restart that no operator
+        // approved, and the one of change 2 has nothing to hold.
+        let work: Work = |reconciler, desired, _, device| {
+            RECONCILES.fetch_add(1, Ordering::SeqCst);
+            let held: Vec<Change> = Approvals::new(&[], device())
+                .restart("ticker-extra", "sha256:22")
+                .into_iter()
+                .filter(|_| desired.change == 1)
+                .collect();
+            reconciler.tell(desired.change, &[], &held);
+        };
+        let dir = tempfile::tempdir().expect("a directory");
+        let config = Config::new(&dir.path().join("state"), &dir.path().join("units"));
+        let reconciler = Reconciler::new(config);
+        let mut reports = reconciler.reports();
+        let (desired, wanted_now) = watch::channel(wanted(1));
+        let (told, host) = watch::channel(reading(json!({"safe-to-update": "false"})));
+        let running = tokio::spawn(run_with(reconciler, wanted_now, host, work));
+        let limit = Duration::from_secs(3);
+        let quiet = Duration::from_millis(200);
+        let mut decided_with = async |device: Device| {
+            let held = reports.wait_for(|report| {
+                report.pending.first().map(|change| change.device) == Some(device)
+            });
+            assert!(
+                tokio::time::timeout(limit, held).await.is_ok(),
+                "no change was decided with {device:?}"
+            );
+        };
+        decided_with(Device::NotSafe).await;
+        assert_eq!(RECONCILES.load(Ordering::SeqCst), 1);
+
+        // Another signal, and another value of one, change no word.
+        told.send_replace(reading(json!({"safe-to-update": "false", "door": "open"})));
+        told.send_replace(reading(
+            json!({"safe-to-update": "false", "door": "closed"}),
+        ));
+        tokio::time::sleep(quiet).await;
+        assert_eq!(RECONCILES.load(Ordering::SeqCst), 1);
+
+        // The device's word does, in either direction.
+        told.send_replace(reading(json!({"safe-to-update": "true", "door": "closed"})));
+        decided_with(Device::Approved).await;
+        assert_eq!(RECONCILES.load(Ordering::SeqCst), 2);
+        told.send_replace(Reading::unreachable());
+        decided_with(Device::Unavailable).await;
+        assert_eq!(RECONCILES.load(Ordering::SeqCst), 3);
+
+        // With nothing held it is nobody's reason to reconcile.
+        desired.send_replace(wanted(2));
+        let reached = reports.wait_for(|report| report.change == 2);
+        assert!(
+            tokio::time::timeout(limit, reached).await.is_ok(),
+            "the desired state of change 2 was not reconciled"
+        );
+        told.send_replace(reading(json!({"safe-to-update": "true"})));
+        tokio::time::sleep(quiet).await;
+        assert_eq!(RECONCILES.load(Ordering::SeqCst), 4);
+        assert_eq!(reports.borrow_and_update().pending, []);
         running.abort();
     }
 }

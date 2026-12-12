@@ -15,7 +15,8 @@
 //! apps of QM and whether each is healthy, which it reads for its check
 //! after a reboot into a new OS image. And with every status that is
 //! answered the agent looks at the OS image the desired state names, and
-//! asks the host agent for what is due: see [`crate::os`].
+//! asks the host agent for what is due, with the device's approval as the
+//! signals of that round give it: see [`crate::os`] and [`crate::approval`].
 
 use std::path::Path;
 use std::time::Duration;
@@ -26,6 +27,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 use up_rust::communication::ServiceInvocationError;
 
+use crate::approval::Device;
 use crate::apps::{Observer, Report};
 use crate::desired::DesiredState;
 use crate::inventory::changed;
@@ -202,9 +204,13 @@ pub async fn run(
         let (pause, answered) = match round {
             Round::Answered(status, signals) => {
                 said.answers(&status, signals.as_ref());
-                keep(reading, Reading::answered(&status, signals.as_ref()));
+                let now = Reading::answered(&status, signals.as_ref());
+                let device = Device::read(&now.signals);
+                keep(reading, now);
                 if let Some(link) = &link {
-                    qm.driver.drive(link, &status, wanted.as_ref()).await;
+                    qm.driver
+                        .drive(link, &status, wanted.as_ref(), device)
+                        .await;
                 }
                 tell(&mut told, *status);
                 (options.poll_interval, true)

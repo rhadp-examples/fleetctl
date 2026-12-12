@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use qm_agent::approval;
 use qm_agent::apps::{Config, Entry, Observer, Reconciler, Update, UpdateState};
 use qm_agent::desired::{self, DesiredState};
 use serde_json::{json, Value};
@@ -75,7 +76,8 @@ impl Qm {
 
     /// Reconciles on a device that has booted [`BOOTED`].
     fn reconcile(&mut self, desired: &DesiredState) -> Vec<Entry> {
-        self.reconciler.reconcile(desired, Some(BOOTED))
+        self.reconciler
+            .reconcile(desired, Some(BOOTED), &|| approval::Device::Unavailable)
     }
 
     /// Reconciles, and runs `check` while the stand-ins answer the first
@@ -104,7 +106,9 @@ impl Qm {
         let stand_ins = self.stand_ins.clone();
         let reconciler = &mut self.reconciler;
         thread::scope(|scope| {
-            let run = scope.spawn(move || reconciler.reconcile(desired, Some(BOOTED)));
+            let run = scope.spawn(move || {
+                reconciler.reconcile(desired, Some(BOOTED), &|| approval::Device::Unavailable)
+            });
             loop {
                 let made = calls_of(&stand_ins, call).len();
                 if made >= nth {
@@ -409,7 +413,9 @@ fn gives_up_on_an_image_after_three_pulls_and_leaves_the_running_revision_alone(
     let stand_ins = qm.stand_ins.clone();
     let reconciler = &mut qm.reconciler;
     let entries = thread::scope(|scope| {
-        let run = scope.spawn(|| reconciler.reconcile(&second, Some(BOOTED)));
+        let run = scope.spawn(|| {
+            reconciler.reconcile(&second, Some(BOOTED), &|| approval::Device::Unavailable)
+        });
         loop {
             // Asked before the record is read: the look after the reconcile
             // ended sees a pull it made just before.
@@ -758,7 +764,9 @@ fn an_activated_revision_is_updated_once_the_app_is_active_and_healthy_where_it_
     let reconciler = &mut qm.reconciler;
     let began = Instant::now();
     let entries = thread::scope(|scope| {
-        let run = scope.spawn(|| reconciler.reconcile(&first, Some(BOOTED)));
+        let run = scope.spawn(|| {
+            reconciler.reconcile(&first, Some(BOOTED), &|| approval::Device::Unavailable)
+        });
         while !stand_ins.calls().iter().any(|made| made == asked) {
             assert!(!run.is_finished(), "nobody asked whether the app is active");
             thread::sleep(Duration::from_millis(5));
@@ -1233,7 +1241,9 @@ fn holds_an_app_that_needs_a_newer_os_image_until_the_device_has_booted_one() {
         "1.10.0".into(),
     )]);
 
-    let entries = qm.reconciler.reconcile(&wanted, Some("1.2.0"));
+    let entries = qm
+        .reconciler
+        .reconcile(&wanted, Some("1.2.0"), &|| approval::Device::Unavailable);
 
     let held = entry(&entries, "ticker-extra");
     assert_eq!(held.update, blocked("os-too-old", '1'));
@@ -1245,7 +1255,9 @@ fn holds_an_app_that_needs_a_newer_os_image_until_the_device_has_booted_one() {
     assert!(!qm.unit("ticker-extra").exists());
 
     // The first reconcile on the OS image it needs applies it.
-    let entries = qm.reconciler.reconcile(&wanted, Some("1.10.0"));
+    let entries = qm
+        .reconciler
+        .reconcile(&wanted, Some("1.10.0"), &|| approval::Device::Unavailable);
 
     assert_eq!(qm.calls("podman pull"), [format!("podman pull {extra}")]);
     let applied = entry(&entries, "ticker-extra");
@@ -1271,7 +1283,9 @@ fn holds_an_app_with_a_minimum_on_an_os_image_whose_version_it_cannot_read_and_a
             app("ticker", None, "two\n", '2'),
         ]);
 
-        let entries = qm.reconciler.reconcile(&wanted, booted);
+        let entries = qm
+            .reconciler
+            .reconcile(&wanted, booted, &|| approval::Device::Unavailable);
 
         let held = entry(&entries, "ticker-extra");
         assert_eq!(held.update, blocked("os-version-unknown", '1'), "{case}");

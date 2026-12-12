@@ -8,7 +8,8 @@
 //! update to the desired OS image stands (see [`crate::os`]), `changes`,
 //! which holds one entry while the
 //! fleet service's last answer was no desired state the device could take
-//! in, `apps`, which holds an entry for each app the agent brings to a
+//! in, and after it one for each change the device holds back until the
+//! operator and the device approve it (see [`crate::approval`]), `apps`, which holds an entry for each app the agent brings to a
 //! revision and for each app of the OS image (see [`Listed`]), and
 //! `features`, which is an empty list.
 //!
@@ -32,6 +33,7 @@ use tokio::sync::watch;
 use tokio::time::{sleep_until, Instant};
 use up_rust::{UMessageBuilder, UPayloadFormat};
 
+use crate::approval::Change;
 use crate::apps::{Entry, Listed, Observer, Report};
 use crate::broker::{self, Unsent, Uplink};
 use crate::host::Reading;
@@ -91,8 +93,8 @@ impl Default for Desired {
 /// The inventory of the device `did` apart from the time it is sent at: the
 /// desired state it took in, what the host agent last answered, where the
 /// update to the desired OS image stands, where each app stands, whether
-/// the last desired state could be taken in, and the list that nothing
-/// fills yet.
+/// the last desired state could be taken in, the changes the device holds
+/// back (`pending`), and the list that nothing fills yet.
 ///
 /// Whatever the device holds is named as it holds it: a signal is a name and
 /// a value under `signals.values`, and nothing here knows one signal from
@@ -103,6 +105,7 @@ pub fn content(
     host: &Reading,
     os_update: Option<&os::Update>,
     apps: &[Listed],
+    pending: &[Change],
 ) -> Value {
     json!({
         "did": did,
@@ -113,19 +116,29 @@ pub fn content(
         "signals": host.signals,
         "os_update": os_update,
         "apps": apps,
-        "changes": changes(desired),
+        "changes": changes(desired, pending),
         "features": [],
     })
 }
 
-/// The changes the device has to tell of: none, or that the fleet service's
-/// last answer was no desired state it could take in.
-fn changes(desired: &Desired) -> Value {
-    if desired.invalid {
-        json!([{"kind": "desired-state", "state": "Failed", "reason": "invalid-desired-state"}])
-    } else {
-        json!([])
-    }
+/// The changes the device has to tell of: that the fleet service's last
+/// answer was no desired state it could take in, when that is so, and then
+/// each change it holds back, as `pending` lists them.
+fn changes(desired: &Desired, pending: &[Change]) -> Value {
+    let invalid = desired.invalid.then(
+        || json!({"kind": "desired-state", "state": "Failed", "reason": "invalid-desired-state"}),
+    );
+    invalid
+        .into_iter()
+        .chain(pending.iter().map(|change| json!(change)))
+        .collect()
+}
+
+/// The changes the device holds back, as an inventory lists them: the apps'
+/// first, in the order of their entries, then the OS image's.
+#[must_use]
+pub fn pending(apps: &Report, os: &os::Report) -> Vec<Change> {
+    apps.pending.iter().chain(&os.pending).cloned().collect()
 }
 
 /// The inventory as it is sent: `content` with the time `sent_at`.
@@ -229,6 +242,7 @@ pub async fn run(
             &inputs.host,
             inputs.os.os_update.as_ref(),
             &listed,
+            &pending(&inputs.report, &inputs.os),
         );
         if why == "changed" && sent.as_ref().map(|(_, content)| content) == Some(&now) {
             continue;
@@ -392,7 +406,7 @@ mod tests {
         let told = signals(&[("a", "1"), ("safe-to-update", "true"), ("x-y", "z")]);
         let host = Reading::answered(&status(), Some(&told));
         let inventory = stamped(
-            &content(DID, &Desired::default(), &host, None, &[]),
+            &content(DID, &Desired::default(), &host, None, &[], &[]),
             "2026-12-12T10:00:00.5Z",
         );
 
@@ -453,7 +467,10 @@ mod tests {
             signals(&[("did", "x"), ("os", "y"), ("apps", "z")]),
         ] {
             let host = Reading::answered(&status(), Some(&told));
-            let other = stamped(&content(DID, &Desired::default(), &host, None, &[]), "t");
+            let other = stamped(
+                &content(DID, &Desired::default(), &host, None, &[], &[]),
+                "t",
+            );
             let mut other_keys = keys(&other.to_string());
             other_keys.sort();
             assert_eq!(other_keys, named);
@@ -473,7 +490,7 @@ mod tests {
             update_mode: "manual".into(),
             invalid: false,
         };
-        let taken = stamped(&content(DID, &desired, &host, None, &[]), "t");
+        let taken = stamped(&content(DID, &desired, &host, None, &[], &[]), "t");
         assert_eq!(taken["desired_change"], 7);
         assert_eq!(taken["update_mode"], "manual");
     }
@@ -490,7 +507,7 @@ mod tests {
         let behind = taken.reached(7);
         assert_eq!(behind.change, 7);
         assert_eq!(
-            content(DID, &behind, &Reading::unreachable(), None, &[])["desired_change"],
+            content(DID, &behind, &Reading::unreachable(), None, &[], &[])["desired_change"],
             7
         );
         // What else is said of the desired state is said of the one taken in.
@@ -508,7 +525,14 @@ mod tests {
 
     #[test]
     fn an_inventory_marks_what_the_host_agent_did_not_tell_as_unknown_with_the_reason() {
-        let silent = content(DID, &Desired::default(), &Reading::unreachable(), None, &[]);
+        let silent = content(
+            DID,
+            &Desired::default(),
+            &Reading::unreachable(),
+            None,
+            &[],
+            &[],
+        );
         let unknown = json!({"state": "Unknown", "reason": "host-agent-unreachable"});
         assert_eq!(silent["os"], unknown);
         assert_eq!(silent["signals"], unknown);
@@ -520,6 +544,7 @@ mod tests {
             &Desired::default(),
             &Reading::answered(&status(), None),
             None,
+            &[],
             &[],
         );
         assert_eq!(
@@ -538,7 +563,7 @@ mod tests {
             update_mode: "safe".into(),
             invalid: true,
         };
-        let failed = content(DID, &held, &host, None, &[]);
+        let failed = content(DID, &held, &host, None, &[], &[]);
         assert_eq!(
             failed["changes"],
             json!([{"kind": "desired-state", "state": "Failed", "reason": "invalid-desired-state"}])
@@ -552,9 +577,85 @@ mod tests {
             invalid: false,
             ..held
         };
-        let whole = content(DID, &taken, &host, None, &[]);
+        let whole = content(DID, &taken, &host, None, &[], &[]);
         assert_eq!(whole["changes"], json!([]));
         assert_eq!(whole["desired_change"], 8);
+    }
+
+    #[test]
+    fn an_inventory_lists_the_changes_the_device_holds_back_the_apps_before_the_os_images() {
+        use crate::approval::{Approvals, Device};
+
+        let host = Reading::answered(&status(), None);
+        let approvals = Approvals::new(&[], Device::NotSafe);
+        let revision = format!("sha256:{}", "2".repeat(64));
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let restart = approvals.restart("ticker-extra", &revision);
+        let removal = approvals.removal("gateway");
+        let reboot = approvals.reboot(&digest);
+        let apps = Report {
+            change: 7,
+            apps: vec![],
+            pending: restart.iter().chain(&removal).cloned().collect(),
+        };
+        let os = os::Report {
+            change: 7,
+            os_update: None,
+            pending: reboot.clone(),
+        };
+
+        let held = pending(&apps, &os);
+
+        assert_eq!(held.len(), 3);
+        let waits = |id: &str, kind: &str, target: &str, summary: &str| {
+            json!({
+                "id": id,
+                "kind": kind,
+                "target": target,
+                "summary": summary,
+                "state": "AwaitingApproval",
+                "reason": "device-not-safe",
+                "operator": "none",
+                "device": "not-safe",
+            })
+        };
+        let listed = json!([
+            waits(
+                "app-ticker-extra-222222222222",
+                "app",
+                "ticker-extra",
+                "restart ticker-extra for revision 222222222222"
+            ),
+            waits("app-gateway-removal", "app", "gateway", "remove gateway"),
+            waits("os-bbbbbbbbbbbb", "os", "os", "reboot into bbbbbbbbbbbb"),
+        ]);
+        let taken = Desired {
+            change: 7,
+            update_mode: "safe".into(),
+            invalid: false,
+        };
+        assert_eq!(
+            content(DID, &taken, &host, None, &[], &held)["changes"],
+            listed
+        );
+        // An answer that was no desired state is told before them.
+        let invalid = Desired {
+            invalid: true,
+            ..taken
+        };
+        let mut both = vec![
+            json!({"kind": "desired-state", "state": "Failed", "reason": "invalid-desired-state"}),
+        ];
+        both.extend(listed.as_array().expect("a list").iter().cloned());
+        assert_eq!(
+            content(DID, &invalid, &host, None, &[], &held)["changes"],
+            json!(both)
+        );
+        // A device that holds nothing back lists nothing.
+        assert_eq!(
+            pending(&Report::default(), &os::Report::default()),
+            Vec::new()
+        );
     }
 
     #[test]
@@ -566,7 +667,7 @@ mod tests {
             reason: Some("health-check-failed".into()),
             failed_checks: vec!["qm-not-running".into()],
         };
-        let inventory = content(DID, &Desired::default(), &host, Some(&update), &[]);
+        let inventory = content(DID, &Desired::default(), &host, Some(&update), &[], &[]);
         assert_eq!(
             inventory["os_update"],
             json!({
@@ -583,7 +684,7 @@ mod tests {
             failed_checks: vec![],
             ..update
         };
-        let inventory = content(DID, &Desired::default(), &host, Some(&held), &[]);
+        let inventory = content(DID, &Desired::default(), &host, Some(&held), &[], &[]);
         assert_eq!(inventory["os_update"]["state"], "AwaitingApproval");
         assert_eq!(inventory["os_update"]["reason"], Value::Null);
         assert_eq!(inventory["os_update"]["failed_checks"], json!([]));
@@ -647,10 +748,12 @@ mod tests {
             report: Report {
                 change: 7,
                 apps: vec![entry("ticker-extra")],
+                pending: vec![],
             },
             os: os::Report {
                 change: 7,
                 os_update: None,
+                pending: None,
             },
         };
         // The desired state was taken in again as it was: nothing to ask.
@@ -674,6 +777,7 @@ mod tests {
             report: Report {
                 change: 7,
                 apps: vec![],
+                pending: vec![],
             },
             ..sent.clone()
         };
@@ -681,6 +785,7 @@ mod tests {
             os: os::Report {
                 change: 8,
                 os_update: None,
+                pending: None,
             },
             ..sent.clone()
         };
