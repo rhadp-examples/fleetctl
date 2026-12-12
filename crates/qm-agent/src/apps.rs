@@ -53,6 +53,19 @@
 //! holds no other back. An app of another class is left alone and has no
 //! entry.
 //!
+//! # What the inventory lists
+//!
+//! The reconciler says of each app of the desired state where its update
+//! stands, an [`Entry`]. The [`Observer`] makes of those what the inventory
+//! lists, a [`Listed`] each, by reading of QM what only QM knows, at the
+//! time an inventory is made and not while a reconcile runs: the digest and
+//! the revision label of the image the app's unit names, the state of its
+//! service, and its health. After them it lists every unit of the units
+//! directory that the agent did not write and no entry names: an app as the
+//! OS image holds it, class `platform-bound`, revision `baked`, no update.
+//! That is how an app is listed before a desired state names it, and again
+//! after it left one.
+//!
 //! # Where things are
 //!
 //! - `<state-dir>/apps/<name>/state.json`: the app's class, the revision
@@ -137,6 +150,16 @@ const UNHEALTHY: &str = "health-check-failed";
 /// What `systemctl is-active` prints for a unit that runs.
 const ACTIVE: &str = "active";
 
+/// The state of a unit that `systemctl` did not tell.
+const UNKNOWN: &str = "unknown";
+
+/// The class of an app that comes with the OS image.
+const PLATFORM_BOUND: &str = "platform-bound";
+
+/// What `podman image inspect` prints of an image: its digest, a space, and
+/// its label `org.opencontainers.image.revision`.
+const INSPECT_FORMAT: &str = "{{.Digest}} {{index .Labels \"org.opencontainers.image.revision\"}}";
+
 /// The exit code of `podman` for a call it could not do, which
 /// `healthcheck run` gives for a container without a health check.
 const PODMAN_COULD_NOT: i32 = 125;
@@ -204,6 +227,12 @@ mod call {
     /// and 1 when it is not.
     pub fn health_check(container: &str) -> Vec<String> {
         args(&["healthcheck", "run", container])
+    }
+
+    /// Prints one line of an image in QM's storage: what
+    /// [`INSPECT_FORMAT`](super::INSPECT_FORMAT) says.
+    pub fn inspect(image: &str) -> Vec<String> {
+        args(&["image", "inspect", "--format", super::INSPECT_FORMAT, image])
     }
 }
 
@@ -326,6 +355,199 @@ pub struct Entry {
 pub struct Report {
     pub change: u64,
     pub apps: Vec<Entry>,
+}
+
+/// Whether an app is healthy, as the inventory says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Health {
+    /// The health check of the app's container passes.
+    Healthy,
+    /// It does not, or `podman` could not be asked.
+    Unhealthy,
+    /// The container has no health check, or the app does not run.
+    None,
+}
+
+/// An app as the inventory lists it: what the reconciler says of it, and
+/// what QM said of it when the inventory was made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Listed {
+    pub name: String,
+    pub class: String,
+    /// The revision that runs, as in [`Entry`].
+    pub revision: Option<String>,
+    /// The digest of the image the app's unit names, as QM's storage holds
+    /// it; none when the app has no unit or `podman` does not tell.
+    pub image_digest: Option<String>,
+    /// That image's label `org.opencontainers.image.revision`, if it has
+    /// one.
+    pub image_revision: Option<String>,
+    /// The digest of the running revision's config files.
+    pub config_digest: Option<String>,
+    /// What `systemctl is-active` prints for the app's service; `unknown`
+    /// when it prints nothing or cannot be run.
+    pub unit_state: String,
+    pub health: Health,
+    pub update: Option<Update>,
+}
+
+/// Reads of QM what the inventory lists of each app beside the reconciler's
+/// entries, and finds the apps of the OS image that have none. It changes
+/// nothing, in QM or in the state directory.
+#[derive(Clone, Debug)]
+pub struct Observer {
+    config: Config,
+}
+
+impl Observer {
+    /// An observer of the QM that a reconciler with `config` acts on.
+    #[must_use]
+    pub fn new(config: Config) -> Observer {
+        Observer { config }
+    }
+
+    /// The apps as an inventory lists them now: one for each of `entries`,
+    /// in their order, and after them, in the order of their names, one for
+    /// each unit of the units directory that the agent did not write and
+    /// that no entry names, which is an app as the OS image holds it.
+    ///
+    /// For each app this runs `systemctl is-active` and, for one that is
+    /// active, `podman healthcheck run`, and `podman image inspect` for one
+    /// whose unit names an image.
+    #[must_use]
+    pub fn list(&self, entries: &[Entry]) -> Vec<Listed> {
+        let baked = self
+            .baked()
+            .into_iter()
+            .filter(|name| entries.iter().all(|entry| &entry.name != name))
+            .map(|name| Entry {
+                name,
+                class: PLATFORM_BOUND.into(),
+                revision: Some(BAKED.into()),
+                config_digest: None,
+                update: None,
+            });
+        entries
+            .iter()
+            .cloned()
+            .chain(baked)
+            .map(|entry| self.look(entry))
+            .collect()
+    }
+
+    /// The names of the units in the units directory that the agent did
+    /// not write, sorted.
+    fn baked(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&self.config.units_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|kind| kind == "container"))
+            .filter(|path| fs::read_to_string(path).is_ok_and(|unit| !unit.starts_with(WRITER)))
+            .filter_map(|path| Some(path.file_stem()?.to_str()?.to_string()))
+            .filter(|name| usable_name(name))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The app of `entry` with what QM says of it now.
+    fn look(&self, entry: Entry) -> Listed {
+        let programs = &self.config.programs;
+        // A name that can be no unit's has no unit to ask for.
+        let named = usable_name(&entry.name);
+        let (image_digest, image_revision) = named
+            .then(|| self.unit_image(&entry.name))
+            .flatten()
+            .map_or((None, None), |image| {
+                let ran = ask(&programs.podman, &call::inspect(&image));
+                if ran.succeeded() {
+                    inspected(ran.stdout.lines().next().unwrap_or_default())
+                } else {
+                    (None, None)
+                }
+            });
+        let unit_state = if named {
+            unit_state(programs, &entry.name)
+        } else {
+            UNKNOWN.into()
+        };
+        let health = if unit_state == ACTIVE {
+            health(programs, &entry.name)
+        } else {
+            Health::None
+        };
+        Listed {
+            name: entry.name,
+            class: entry.class,
+            revision: entry.revision,
+            image_digest,
+            image_revision,
+            config_digest: entry.config_digest,
+            unit_state,
+            health,
+            update: entry.update,
+        }
+    }
+
+    /// The image the unit of the app `name` names: the one the agent wrote
+    /// into the unit of an independent app, and the one of the baked unit
+    /// of an app that comes with the OS image. None for an app without a
+    /// unit, as an independent one that does not run yet.
+    fn unit_image(&self, name: &str) -> Option<String> {
+        let unit = self.config.units_dir.join(format!("{name}.container"));
+        fs::read_to_string(unit).ok()?.lines().find_map(|line| {
+            let image = line.trim().strip_prefix("Image=")?.trim();
+            (!image.is_empty()).then(|| image.to_string())
+        })
+    }
+}
+
+/// The digest and the revision label in a line that `podman image inspect`
+/// printed as [`INSPECT_FORMAT`] says: the digest is what stands before the
+/// first space and the label what stands after it. Either is none when
+/// nothing stands there, or something in angle brackets, as the `<no value>`
+/// a template prints for a label the image does not have.
+fn inspected(line: &str) -> (Option<String>, Option<String>) {
+    let (digest, label) = line.split_once(' ').unwrap_or((line, ""));
+    let told = |text: &str| {
+        let text = text.trim();
+        (!text.is_empty() && !text.starts_with('<')).then(|| text.to_string())
+    };
+    (told(digest), told(label))
+}
+
+/// What `systemctl is-active` prints for the service of the app `name`, its
+/// first line: `active` for one that runs. [`UNKNOWN`] when it prints
+/// nothing or cannot be run.
+fn unit_state(programs: &Programs, name: &str) -> String {
+    let ran = ask(&programs.systemctl, &call::is_active(&service(name)));
+    match ran.stdout.lines().next().map(str::trim) {
+        Some(state) if !state.is_empty() => state.into(),
+        _ => UNKNOWN.into(),
+    }
+}
+
+/// The health of the container of the app `name`, which runs: healthy when
+/// `podman healthcheck run` exits 0, and none when it says that the
+/// container has no health check. It says so with the exit code 125, or
+/// with a message, on either output, that holds one of [`NO_HEALTH_CHECK`],
+/// whatever the case of its letters. Anything else is unhealthy, also a
+/// `podman` that cannot be run.
+fn health(programs: &Programs, name: &str) -> Health {
+    let check = ask(&programs.podman, &call::health_check(name));
+    let said = check.printed.to_lowercase();
+    if check.succeeded() {
+        Health::Healthy
+    } else if check.code == Some(PODMAN_COULD_NOT)
+        || NO_HEALTH_CHECK.iter().any(|none| said.contains(none))
+    {
+        Health::None
+    } else {
+        Health::Unhealthy
+    }
 }
 
 /// The classes of apps the reconciler brings to their revisions.
@@ -489,6 +711,8 @@ impl Unit {
 /// signal ended it.
 struct Ran {
     code: Option<i32>,
+    /// What it printed on its output alone, as it printed it.
+    stdout: String,
     /// What it printed, on its output and for errors: why it could not be
     /// run when it could not.
     printed: String,
@@ -516,11 +740,13 @@ fn ask(program: &Path, args: &[String]) -> Ran {
             Ran {
                 code: output.status.code(),
                 printed: format!("{}\n{reason}", printed.trim()),
+                stdout: printed.into_owned(),
                 reason,
             }
         }
         Err(err) => Ran {
             code: None,
+            stdout: String::new(),
             printed: err.to_string(),
             reason: err.to_string(),
         },
@@ -765,6 +991,13 @@ impl Reconciler {
         entries
     }
 
+    /// Says that the device holds no desired state: no entry, for no
+    /// change. What was told before was worked out for a desired state the
+    /// device has discarded.
+    pub fn forget(&self) {
+        self.tell(0, &[]);
+    }
+
     /// Tells the entries to whoever reads the reports, when they changed.
     fn tell(&self, change: u64, entries: &[Entry]) {
         self.reports.send_if_modified(|report| {
@@ -910,21 +1143,11 @@ impl Reconciler {
     /// Whether the app `name` is running and healthy: `systemctl is-active`
     /// prints `active` for its service, and then `podman healthcheck run`
     /// exits 0 for its container, or says that the container has no health
-    /// check. It says so with the exit code 125, or with a message, on
-    /// either output, that holds one of [`NO_HEALTH_CHECK`], whatever the
-    /// case of its letters. `podman` is not asked of an app that is not
+    /// check (see [`health`]). `podman` is not asked of an app that is not
     /// active, and one that cannot be run answers no.
     fn healthy(&self, name: &str) -> bool {
         let programs = &self.config.programs;
-        let state = ask(&programs.systemctl, &call::is_active(&service(name)));
-        if state.printed.lines().next().map(str::trim) != Some(ACTIVE) {
-            return false;
-        }
-        let health = ask(&programs.podman, &call::health_check(name));
-        let said = health.printed.to_lowercase();
-        health.succeeded()
-            || health.code == Some(PODMAN_COULD_NOT)
-            || NO_HEALTH_CHECK.iter().any(|none| said.contains(none))
+        unit_state(programs, name) == ACTIVE && health(programs, name) != Health::Unhealthy
     }
 
     /// Whether the app `name` is running and healthy within the health
@@ -1327,7 +1550,9 @@ fn booted_version(host: &Reading) -> Option<String> {
 
 /// Reconciles the apps for as long as the agent runs: with the desired
 /// state the agent holds when it starts, with every one it takes in after
-/// that, and again when the version of the booted OS image changes. A
+/// that, and again when the version of the booted OS image changes. While
+/// the agent holds none, as after it discarded the one of an enrollment
+/// that ended, the reconciler reports no app, and touches none. A
 /// reconcile runs off the threads that serve the broker; a desired state
 /// that arrives while one runs is next, and of several the latest only.
 pub async fn run(
@@ -1356,6 +1581,8 @@ pub async fn run(
                     return std::future::pending().await;
                 }
             };
+        } else {
+            reconciler.forget();
         }
         loop {
             tokio::select! {
@@ -1403,6 +1630,27 @@ mod tests {
             assert_eq!(older("2.0", text), None, "{text:?} as the minimum");
         }
         assert_eq!(version("01.002"), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn reads_the_digest_and_the_revision_label_of_an_inspected_image() {
+        let some = |text: &str| Some(text.to_string());
+        for (line, digest, label) in [
+            ("sha256:ab 4f2a9c1", some("sha256:ab"), some("4f2a9c1")),
+            (
+                "sha256:ab v1.2 of main",
+                some("sha256:ab"),
+                some("v1.2 of main"),
+            ),
+            ("sha256:ab <no value>", some("sha256:ab"), None),
+            ("sha256:ab <nil>", some("sha256:ab"), None),
+            ("sha256:ab ", some("sha256:ab"), None),
+            ("sha256:ab", some("sha256:ab"), None),
+            (" 4f2a9c1", None, some("4f2a9c1")),
+            ("", None, None),
+        ] {
+            assert_eq!(inspected(line), (digest, label), "{line:?}");
+        }
     }
 
     #[test]

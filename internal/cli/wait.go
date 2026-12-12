@@ -16,7 +16,8 @@ import (
 )
 
 // ErrorTypeTimeout is a --wait whose seconds ran out before every device it
-// waited for had taken the change in. The change itself stays accepted.
+// waited for had taken the change in and come to rest. The change itself
+// stays accepted.
 const ErrorTypeTimeout = "timeout"
 
 // timeoutCode is the code of the timeout envelope, and fleetctl's exit code
@@ -31,20 +32,92 @@ const pollInterval = time.Second
 const waitPageLimit = 1000
 
 // waitDevice is one device as a wait prints it: its DID, its state, the
-// release of its desired state (null for none), and whether its desired state
-// has taken the change in.
+// release of its desired state (null for none), whether the wait is done with
+// it (listedDevice.waited), and the update of each app of its last report
+// that has one, never null.
 type waitDevice struct {
-	DID            string  `json:"did"`
-	State          string  `json:"state"`
-	DesiredRelease *string `json:"desired_release"`
-	Done           bool    `json:"done"`
+	DID            string       `json:"did"`
+	State          string       `json:"state"`
+	DesiredRelease *string      `json:"desired_release"`
+	Done           bool         `json:"done"`
+	Updates        []waitUpdate `json:"updates"`
+}
+
+// waitUpdate is the update of one app of a device as a wait prints it: the
+// app's name, the state of its update, and why it failed or waits, null when
+// the device gives no reason.
+type waitUpdate struct {
+	Target string  `json:"target"`
+	State  string  `json:"state"`
+	Reason *string `json:"reason"`
+}
+
+// The states of a device that reports nothing a wait could wait for: one
+// that never reported, and one that is away.
+const (
+	stateEnrolled = "Enrolled"
+	stateOffline  = "Offline"
+)
+
+// restingStates are the states of an app's update in which nothing more
+// happens to the app until the desired state changes or somebody acts.
+var restingStates = map[string]bool{
+	"Updated": true, "RolledBack": true, "Failed": true, "Blocked": true, "AwaitingApproval": true,
+}
+
+// listedDevice is what a wait reads of a device as GET /devices lists it.
+// Actual is the device's last report as the device sent it, null before the
+// first.
+type listedDevice struct {
+	DID     string `json:"did"`
+	State   string `json:"state"`
+	Desired struct {
+		Release *string `json:"release"`
+		Change  int64   `json:"change"`
+	} `json:"desired"`
+	Actual json.RawMessage `json:"actual"`
+}
+
+// waited returns the device as a wait for change prints it. The device is
+// done when its desired state was worked out under change or a later change
+// and the device rests: it is Offline or Enrolled, or its report names the
+// change of its desired state, or a later one, and every app's update in it
+// is null or in one of restingStates. A report that is not of the shape of an
+// inventory, as the fleet service keeps whatever a device sends, lists no
+// updates and does not rest.
+func (d listedDevice) waited(change int64) waitDevice {
+	out := waitDevice{DID: d.DID, State: d.State, DesiredRelease: d.Desired.Release, Updates: []waitUpdate{}}
+	var report struct {
+		DesiredChange int64 `json:"desired_change"`
+		Apps          []struct {
+			Name   string `json:"name"`
+			Update *struct {
+				State  string  `json:"state"`
+				Reason *string `json:"reason"`
+			} `json:"update"`
+		} `json:"apps"`
+	}
+	reported := len(d.Actual) != 0 && string(d.Actual) != "null"
+	readable := reported && json.Unmarshal(d.Actual, &report) == nil
+	rests := readable && report.DesiredChange >= d.Desired.Change
+	if readable {
+		for _, app := range report.Apps {
+			if app.Update == nil {
+				continue
+			}
+			out.Updates = append(out.Updates, waitUpdate{Target: app.Name, State: app.Update.State, Reason: app.Update.Reason})
+			rests = rests && restingStates[app.Update.State]
+		}
+	}
+	out.Done = d.Desired.Change >= change && (d.State == stateOffline || d.State == stateEnrolled || rests)
+	return out
 }
 
 // waitForDevices asks for the devices filter selects (the query of GET
 // /devices), every page of them, once a second until each shows a desired
-// state worked out under change or a later change, or until deadline. It
-// returns the devices of the last whole pass, never nil, and whether every one
-// of them was done.
+// state worked out under change or a later change and rests
+// (listedDevice.waited), or until deadline. It returns the devices of the
+// last whole pass, never nil, and whether every one of them was done.
 //
 // Every request is bounded by deadline as well as by the client's own cap, so
 // the wait never outlasts deadline: a request it cuts short ends the wait as
@@ -78,7 +151,7 @@ func waitForDevices(ctx context.Context, client *Client, filter url.Values, chan
 }
 
 // listWaitDevices returns the devices filter selects, page after page, each as
-// a wait prints it, done when its desired state's change has reached change.
+// a wait for change prints it (listedDevice.waited).
 func listWaitDevices(ctx context.Context, client *Client, filter url.Values, change int64) ([]waitDevice, error) {
 	devices := []waitDevice{}
 	cursor := ""
@@ -96,24 +169,15 @@ func listWaitDevices(ctx context.Context, client *Client, filter url.Values, cha
 			return nil, err
 		}
 		var page struct {
-			Items []struct {
-				DID     string `json:"did"`
-				State   string `json:"state"`
-				Desired struct {
-					Release *string `json:"release"`
-					Change  int64   `json:"change"`
-				} `json:"desired"`
-			} `json:"items"`
-			NextCursor string `json:"next_cursor"`
+			Items      []listedDevice `json:"items"`
+			NextCursor string         `json:"next_cursor"`
 		}
 		if err := remarshal(answer, &page); err != nil {
 			return nil, &APIError{Code: http.StatusInternalServerError, ErrorType: apierr.TypeFor(http.StatusInternalServerError),
 				Message: fmt.Sprintf("the answer to GET /devices is not a page of devices: %v", err)}
 		}
 		for _, d := range page.Items {
-			devices = append(devices, waitDevice{
-				DID: d.DID, State: d.State, DesiredRelease: d.Desired.Release, Done: d.Desired.Change >= change,
-			})
+			devices = append(devices, d.waited(change))
 		}
 		if page.NextCursor == "" {
 			return devices, nil

@@ -261,11 +261,13 @@ async fn fleet_side(
         watch::channel(desired::held(&options.state_dir));
     // The same desired state for the apps, and where each of them stands.
     let (wanted, apps_wanted) = watch::channel(desired::kept(&options.state_dir));
-    let reconciler = apps::Reconciler::new(apps::Config {
+    let config = apps::Config {
         health_timeout: options.health_timeout,
         pull_retry: options.pull_retry,
         ..apps::Config::new(&options.state_dir, &options.units_dir)
-    });
+    };
+    let observer = apps::Observer::new(config.clone());
+    let reconciler = apps::Reconciler::new(config);
     let reports = reconciler.reports();
     let connection = async {
         let mut enrollment = Enrollment::new(options, socket.into(), status);
@@ -293,6 +295,7 @@ async fn fleet_side(
             host.clone(),
             held,
             reports,
+            observer,
         ),
         desired::run(
             &did,

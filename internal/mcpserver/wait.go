@@ -30,10 +30,12 @@ var waitSecondsArg = Arg{
 	Minimum: func() *int64 { n := minWaitSeconds; return &n }(),
 	Maximum: func() *int64 { n := maxWaitSeconds; return &n }(),
 	Description: fmt.Sprintf("With release: wait at most this many seconds, %d to %d, until every member of the fleet "+
-		"shows a desired state that has taken the change in, and return the fleet with each member's did, state, "+
-		"desired_release and done; when the seconds run out first, the timeout error with the members as reached so "+
-		"far, the change staying accepted. Not sent to the fleet service; without release, or with the release the fleet "+
-		"already has, the call does not wait.",
+		"shows a desired state that has taken the change in and rests: the member is Offline or never reported, or its "+
+		"report names the change of its desired state and every app's update in it is Updated, RolledBack, Failed, "+
+		"Blocked or AwaitingApproval. Returns the fleet with each member's did, state, desired_release, done and "+
+		"updates, its apps' updates as {target, state, reason}; when the seconds run out first, the timeout error with "+
+		"the members as reached so far, the change staying accepted. Not sent to the fleet service; without release, or "+
+		"with the release the fleet already has, the call does not wait.",
 		minWaitSeconds, maxWaitSeconds),
 }
 
@@ -46,7 +48,8 @@ const pollInterval = time.Second
 const waitPageLimit = 1000
 
 // errorTypeTimeout is the error_type of a wait whose seconds ran out before
-// every member had taken the change in. The change itself stays accepted.
+// every member had taken the change in and come to rest. The change itself
+// stays accepted.
 const errorTypeTimeout = "timeout"
 
 // timeoutCode is the code of the timeout envelope. fleetctl's --wait prints
@@ -56,13 +59,85 @@ const errorTypeTimeout = "timeout"
 const timeoutCode = http.StatusGatewayTimeout
 
 // waitDevice is one member of a fleet as a wait returns it: its DID, its
-// state, the release of its desired state (null for none), and whether its
-// desired state has taken the change in.
+// state, the release of its desired state (null for none), whether the wait
+// is done with it (listedDevice.waited), and the update of each app of its
+// last report that has one, never null.
 type waitDevice struct {
-	DID            string  `json:"did"`
-	State          string  `json:"state"`
-	DesiredRelease *string `json:"desired_release"`
-	Done           bool    `json:"done"`
+	DID            string       `json:"did"`
+	State          string       `json:"state"`
+	DesiredRelease *string      `json:"desired_release"`
+	Done           bool         `json:"done"`
+	Updates        []waitUpdate `json:"updates"`
+}
+
+// waitUpdate is the update of one app of a member as a wait returns it: the
+// app's name, the state of its update, and why it failed or waits, null when
+// the device gives no reason.
+type waitUpdate struct {
+	Target string  `json:"target"`
+	State  string  `json:"state"`
+	Reason *string `json:"reason"`
+}
+
+// The states of a device that reports nothing a wait could wait for: one
+// that never reported, and one that is away.
+const (
+	stateEnrolled = "Enrolled"
+	stateOffline  = "Offline"
+)
+
+// restingStates are the states of an app's update in which nothing more
+// happens to the app until the desired state changes or somebody acts.
+var restingStates = map[string]bool{
+	"Updated": true, "RolledBack": true, "Failed": true, "Blocked": true, "AwaitingApproval": true,
+}
+
+// listedDevice is what a wait reads of a device as GET /devices lists it.
+// Actual is the device's last report as the device sent it, null before the
+// first.
+type listedDevice struct {
+	DID     string `json:"did"`
+	State   string `json:"state"`
+	Desired struct {
+		Release *string `json:"release"`
+		Change  int64   `json:"change"`
+	} `json:"desired"`
+	Actual json.RawMessage `json:"actual"`
+}
+
+// waited returns the device as a wait for change returns it, by the rule of
+// fleetctl's --wait. The device is done when its desired state was worked
+// out under change or a later change and the device rests: it is Offline or
+// Enrolled, or its report names the change of its desired state, or a later
+// one, and every app's update in it is null or in one of restingStates. A
+// report that is not of the shape of an inventory, as the fleet service
+// keeps whatever a device sends, lists no updates and does not rest.
+func (d listedDevice) waited(change int64) waitDevice {
+	out := waitDevice{DID: d.DID, State: d.State, DesiredRelease: d.Desired.Release, Updates: []waitUpdate{}}
+	var report struct {
+		DesiredChange int64 `json:"desired_change"`
+		Apps          []struct {
+			Name   string `json:"name"`
+			Update *struct {
+				State  string  `json:"state"`
+				Reason *string `json:"reason"`
+			} `json:"update"`
+		} `json:"apps"`
+	}
+	reported := len(d.Actual) != 0 && string(d.Actual) != "null"
+	readable := reported && json.Unmarshal(d.Actual, &report) == nil
+	rests := readable && report.DesiredChange >= d.Desired.Change
+	if readable {
+		for _, app := range report.Apps {
+			if app.Update == nil {
+				continue
+			}
+			out.Updates = append(out.Updates, waitUpdate{Target: app.Name, State: app.Update.State, Reason: app.Update.Reason})
+			rests = rests && restingStates[app.Update.State]
+		}
+	}
+	out.Done = d.Desired.Change >= change && (d.State == stateOffline || d.State == stateEnrolled || rests)
+	return out
 }
 
 // deviceList and fleetShow are the actions of device_list and fleet_show,
@@ -150,7 +225,8 @@ func watchFleet(ctx context.Context, api http.Handler, authorization string, arg
 
 // waitForFleet waits until every member of the fleet of answer, the fleet
 // that a change of it answered, shows a desired state worked out under the
-// change of answer or a later change; it lists the members with device_list's
+// change of answer or a later change and rests (listedDevice.waited); it
+// lists the members with device_list's
 // REST request to api, with authorization, at most once a second, for at
 // most seconds. It returns the fleet and the members, each done, or, when the
 // seconds run out or the call ends first, the timeout tool error with the
@@ -175,7 +251,7 @@ func waitForFleet(ctx context.Context, api http.Handler, authorization string, a
 		if ctx.Err() != nil {
 			ended = "when the call ended"
 		}
-		return timedOut(fmt.Sprintf("%d of %d members of fleet %q, as last listed, had taken change %d in %s; the change stays accepted",
+		return timedOut(fmt.Sprintf("%d of %d members of fleet %q, as last listed, had taken change %d in and come to rest %s; the change stays accepted",
 			countDone(seen), len(seen), fleet.Name, fleet.Change, ended), seen)
 	}
 	for {
@@ -201,9 +277,9 @@ func waitForFleet(ctx context.Context, api http.Handler, authorization string, a
 }
 
 // listMembers lists the members of the fleet name, every page, with
-// device_list's REST request to api with authorization, each as a wait
-// returns it, done when its desired state's change has reached change. A
-// refusal of the listing is returned as the tool error to return.
+// device_list's REST request to api with authorization, each as a wait for
+// change returns it (listedDevice.waited). A refusal of the listing is
+// returned as the tool error to return.
 func listMembers(ctx context.Context, api http.Handler, authorization, name string, change int64) ([]waitDevice, *mcp.CallToolResult) {
 	fleetArg, err := json.Marshal(name)
 	if err != nil {
@@ -229,24 +305,15 @@ func listMembers(ctx context.Context, api http.Handler, authorization, name stri
 			return nil, toolResult(status, body)
 		}
 		var page struct {
-			Items []struct {
-				DID     string `json:"did"`
-				State   string `json:"state"`
-				Desired struct {
-					Release *string `json:"release"`
-					Change  int64   `json:"change"`
-				} `json:"desired"`
-			} `json:"items"`
-			NextCursor string `json:"next_cursor"`
+			Items      []listedDevice `json:"items"`
+			NextCursor string         `json:"next_cursor"`
 		}
 		if err := json.Unmarshal(body, &page); err != nil {
 			return nil, toolError(http.StatusInternalServerError,
 				fmt.Sprintf("the answer to GET /devices is not a page of devices: %v", err), "internal")
 		}
 		for _, d := range page.Items {
-			devices = append(devices, waitDevice{
-				DID: d.DID, State: d.State, DesiredRelease: d.Desired.Release, Done: d.Desired.Change >= change,
-			})
+			devices = append(devices, d.waited(change))
 		}
 		if page.NextCursor == "" {
 			return devices, nil
@@ -312,7 +379,7 @@ func unwatched(answer []byte, refusal *mcp.CallToolResult, name string, change i
 }
 
 // timedOut is the tool error of a wait that ended before every member had
-// taken the change in: the timeout envelope with message, and the members
+// taken the change in and come to rest: the timeout envelope with message, and the members
 // reached so far beside the error.
 func timedOut(message string, devices []waitDevice) *mcp.CallToolResult {
 	body, err := json.Marshal(struct {

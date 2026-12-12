@@ -3,7 +3,7 @@
   "spec_id": "11",
   "spec_name": "qm_app_updates",
   "schema_version": 3,
-  "updated_at": "2026-12-12T05:01:32Z",
+  "updated_at": "2026-12-12T05:19:32Z",
   "tasks": [
     {
       "id": 1,
@@ -322,7 +322,117 @@
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-5.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:the_inventory_lists_each_app_with_its_image_its_unit_its_health_and_its_update",
+              "failed": {
+                "at": "2026-12-12T05:10:43Z",
+                "tree": "ed577dc322a4b8b5aa841c77110229941ce31cad"
+              },
+              "passed": {
+                "at": "2026-12-12T05:19:09Z",
+                "tree": "4aeaa859c3d8eb264d6109225847b772f23abd89"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:apps:an_app_of_the_os_image_is_listed_as_baked_until_and_after_a_desired_state_names_it",
+              "failed": {
+                "at": "2026-12-12T05:10:43Z",
+                "tree": "ed577dc322a4b8b5aa841c77110229941ce31cad"
+              },
+              "passed": {
+                "at": "2026-12-12T05:19:09Z",
+                "tree": "4aeaa859c3d8eb264d6109225847b772f23abd89"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:lib:inventory::tests::an_inventory_names_no_later_change_than_the_one_its_apps_were_worked_out_for",
+              "failed": {
+                "at": "2026-12-12T05:10:43Z",
+                "tree": "ed577dc322a4b8b5aa841c77110229941ce31cad"
+              },
+              "passed": {
+                "at": "2026-12-12T05:19:09Z",
+                "tree": "4aeaa859c3d8eb264d6109225847b772f23abd89"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.2",
+          "tests": [
+            {
+              "test": "./test/device:TestTheFleetServiceShowsAnAppsUpdateStateWithin5sOfEachChangeOnTheDevice",
+              "failed": {
+                "at": "2026-12-12T05:10:43Z",
+                "tree": "ed577dc322a4b8b5aa841c77110229941ce31cad"
+              },
+              "passed": {
+                "at": "2026-12-12T05:19:09Z",
+                "tree": "4aeaa859c3d8eb264d6109225847b772f23abd89"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.3",
+          "tests": [
+            {
+              "test": "./cmd/fleetctl:TestFleetSetWaitGoesOnWhileADevicesReportLagsTheChangeOrAnAppIsOnItsWay",
+              "failed": {
+                "at": "2026-12-12T05:10:43Z",
+                "tree": "ed577dc322a4b8b5aa841c77110229941ce31cad"
+              },
+              "passed": {
+                "at": "2026-12-12T05:19:09Z",
+                "tree": "4aeaa859c3d8eb264d6109225847b772f23abd89"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetSetWaitEndsOnceEveryDeviceRestsAndPrintsEachAppsUpdate",
+              "failed": {
+                "at": "2026-12-12T05:10:43Z",
+                "tree": "ed577dc322a4b8b5aa841c77110229941ce31cad"
+              },
+              "passed": {
+                "at": "2026-12-12T05:19:09Z",
+                "tree": "4aeaa859c3d8eb264d6109225847b772f23abd89"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.4",
+          "tests": [
+            {
+              "test": "./internal/mcpserver:TestFleetSetWithWaitSecondsRunsOutWhileAMemberDoesNotRest",
+              "failed": {
+                "at": "2026-12-12T05:10:43Z",
+                "tree": "ed577dc322a4b8b5aa841c77110229941ce31cad"
+              },
+              "passed": {
+                "at": "2026-12-12T05:19:09Z",
+                "tree": "4aeaa859c3d8eb264d6109225847b772f23abd89"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestFleetSetWithWaitSecondsReturnsEachMembersUpdatesOnceEveryMemberRests",
+              "failed": {
+                "at": "2026-12-12T05:10:43Z",
+                "tree": "ed577dc322a4b8b5aa841c77110229941ce31cad"
+              },
+              "passed": {
+                "at": "2026-12-12T05:19:09Z",
+                "tree": "4aeaa859c3d8eb264d6109225847b772f23abd89"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,

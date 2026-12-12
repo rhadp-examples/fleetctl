@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use qm_agent::apps::{Config, Entry, Reconciler, Update, UpdateState};
+use qm_agent::apps::{Config, Entry, Observer, Reconciler, Update, UpdateState};
 use qm_agent::desired::{self, DesiredState};
 use serde_json::{json, Value};
 use testkit::{event, Device, StandIns};
@@ -1104,6 +1104,240 @@ fn holds_an_app_with_a_minimum_on_an_os_image_whose_version_it_cannot_read_and_a
             "{case}"
         );
     }
+}
+
+/// What `podman` is asked for the digest and the revision label of `image`
+/// with.
+fn inspect(image: &str) -> String {
+    format!(
+        "podman image inspect --format {{{{.Digest}}}} \
+         {{{{index .Labels \"org.opencontainers.image.revision\"}}}} {image}"
+    )
+}
+
+/// The digest of an image, of the one letter `letter`.
+fn digest(letter: char) -> String {
+    format!("sha256:{}", letter.to_string().repeat(64))
+}
+
+/// The digest [`app`] gives the config files of the revision `letter`.
+fn config_digest(letter: char) -> String {
+    format!("sha256:{}0", letter.to_string().repeat(63))
+}
+
+/// The apps as the inventory lists them after the reconciler's last report.
+fn listed(qm: &Qm, observer: &Observer) -> Value {
+    let report = qm.reconciler.reports().borrow().clone();
+    serde_json::to_value(observer.list(&report.apps)).expect("JSON")
+}
+
+/// The app `name` of `listed`.
+fn listed_app<'a>(listed: &'a Value, name: &str) -> &'a Value {
+    listed
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|app| app["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} in {listed}"))
+}
+
+#[test]
+fn the_inventory_lists_each_app_with_its_image_its_unit_its_health_and_its_update() {
+    let mut qm = Qm::quick();
+    let extra = image("ticker-extra", 'a');
+    // The demo workload as the OS image holds it, which no desired state
+    // names yet.
+    let baked_image = "localhost/fleet-ticker:latest";
+    let baked = format!("[Container]\nContainerName=ticker\nImage={baked_image}\n");
+    std::fs::write(qm.unit("ticker"), &baked).expect("the baked unit");
+    qm.stand_ins
+        .answer(&inspect(&extra), 0, &format!("{} 4f2a9c1", digest('d')));
+    qm.stand_ins.answer(
+        &inspect(baked_image),
+        0,
+        &format!("{} <no value>", digest('e')),
+    );
+    qm.stand_ins.answer(
+        &health_check("ticker"),
+        125,
+        "Error: container ticker has no defined healthcheck",
+    );
+    let independent = app("ticker-extra", Some(&extra), "one\n", '1');
+    let observer = Observer::new(qm.config.clone());
+
+    qm.reconcile(&automatic(std::slice::from_ref(&independent)));
+
+    // Each entry has its nine keys and no other; the app the agent updated
+    // comes first, and the one found in the units directory after it.
+    let extra_entry = json!({
+        "name": "ticker-extra",
+        "class": "independent",
+        "revision": revision('1'),
+        "image_digest": digest('d'),
+        "image_revision": "4f2a9c1",
+        "config_digest": config_digest('1'),
+        "unit_state": "active",
+        "health": "healthy",
+        "update": {
+            "state": "Updated",
+            "reason": null,
+            "revision": revision('1'),
+            "failed_revision": null,
+        },
+    });
+    let baked_entry = json!({
+        "name": "ticker",
+        "class": "platform-bound",
+        "revision": "baked",
+        "image_digest": digest('e'),
+        "image_revision": null,
+        "config_digest": null,
+        "unit_state": "active",
+        "health": "none",
+        "update": null,
+    });
+    assert_eq!(
+        listed(&qm, &observer),
+        json!([extra_entry.clone(), baked_entry.clone()])
+    );
+
+    // What the stand-ins answer at the time of the listing is what is listed:
+    // a unit's state as systemd prints it, and no health of an app that does
+    // not run, which podman is not asked for.
+    qm.stand_ins
+        .answer("systemctl is-active ticker.service", 3, "failed");
+    qm.stand_ins.answer(&health_check("ticker-extra"), 1, "");
+    qm.stand_ins.answer(&inspect(&extra), 125, "");
+    qm.stand_ins
+        .answer(&inspect(baked_image), 0, &format!("{} ", digest('e')));
+    qm.stand_ins.forget_calls();
+    let now = listed(&qm, &observer);
+    let ticker = listed_app(&now, "ticker");
+    assert_eq!(
+        (&ticker["unit_state"], &ticker["health"]),
+        (&json!("failed"), &json!("none"))
+    );
+    assert_eq!(
+        (&ticker["image_digest"], &ticker["image_revision"]),
+        (&json!(digest('e')), &Value::Null)
+    );
+    let asked = qm.stand_ins.calls();
+    assert!(!asked.contains(&health_check("ticker")), "{asked:?}");
+    assert!(asked.contains(&health_check("ticker-extra")), "{asked:?}");
+    let unhealthy = listed_app(&now, "ticker-extra");
+    assert_eq!(
+        (&unhealthy["unit_state"], &unhealthy["health"]),
+        (&json!("active"), &json!("unhealthy"))
+    );
+    assert_eq!(
+        (&unhealthy["image_digest"], &unhealthy["image_revision"]),
+        (&Value::Null, &Value::Null)
+    );
+    // Listing changes nothing of QM, and nothing of what the agent keeps.
+    assert_eq!(qm.changes(), [""; 0]);
+    assert_eq!(
+        qm.calls("podman")
+            .iter()
+            .filter(|call| !call.starts_with("podman image inspect")
+                && !call.starts_with("podman healthcheck run"))
+            .count(),
+        0,
+        "{:?}",
+        qm.stand_ins.calls()
+    );
+
+    // Without the programs nothing is known of the unit or the image.
+    let mut blind = qm.config.clone();
+    blind.programs.podman = qm.dir.path().join("no-podman");
+    blind.programs.systemctl = qm.dir.path().join("no-systemctl");
+    let report = qm.reconciler.reports().borrow().clone();
+    let unseen = serde_json::to_value(Observer::new(blind).list(&report.apps)).expect("JSON");
+    for name in ["ticker", "ticker-extra"] {
+        let app = listed_app(&unseen, name);
+        assert_eq!(
+            (&app["unit_state"], &app["health"], &app["image_digest"]),
+            (&json!("unknown"), &json!("none"), &Value::Null),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_app_of_the_os_image_is_listed_as_baked_until_and_after_a_desired_state_names_it() {
+    let mut qm = Qm::quick();
+    let extra = image("ticker-extra", 'a');
+    let baked_image = "localhost/fleet-ticker:latest";
+    std::fs::write(
+        qm.unit("ticker"),
+        format!("[Container]\nContainerName=ticker\nImage={baked_image}\n"),
+    )
+    .expect("the baked unit");
+    qm.stand_ins
+        .answer(&inspect(baked_image), 0, &format!("{} 1.0.3", digest('e')));
+    let observer = Observer::new(qm.config.clone());
+    let baked_entry = json!({
+        "name": "ticker",
+        "class": "platform-bound",
+        "revision": "baked",
+        "image_digest": digest('e'),
+        "image_revision": "1.0.3",
+        "config_digest": null,
+        "unit_state": "active",
+        "health": "healthy",
+        "update": null,
+    });
+
+    // Before the agent took any desired state in.
+    assert_eq!(listed(&qm, &observer), json!([baked_entry.clone()]));
+
+    // Named by the desired state, it is listed once, as the reconciler
+    // brought it there, with the image its baked unit names.
+    let independent = app("ticker-extra", Some(&extra), "one\n", '1');
+    qm.reconcile(&automatic(&[
+        app("ticker", None, "fleet\n", '2'),
+        independent.clone(),
+    ]));
+    let both = listed(&qm, &observer);
+    assert_eq!(both.as_array().map(Vec::len), Some(2), "{both}");
+    assert_eq!(
+        listed_app(&both, "ticker"),
+        &json!({
+            "name": "ticker",
+            "class": "platform-bound",
+            "revision": revision('2'),
+            "image_digest": digest('e'),
+            "image_revision": "1.0.3",
+            "config_digest": config_digest('2'),
+            "unit_state": "active",
+            "health": "healthy",
+            "update": {
+                "state": "Updated",
+                "reason": null,
+                "revision": revision('2'),
+                "failed_revision": null,
+            },
+        })
+    );
+    assert_eq!(listed_app(&both, "ticker-extra")["revision"], revision('1'));
+
+    // It left the desired state: it runs on as the OS image holds it.
+    qm.reconcile(&automatic(std::slice::from_ref(&independent)));
+    let after = listed(&qm, &observer);
+    assert_eq!(after.as_array().map(Vec::len), Some(2), "{after}");
+    assert_eq!(listed_app(&after, "ticker"), &baked_entry);
+
+    // An independent app that left is listed no more, and neither is a
+    // unit the agent wrote for one.
+    qm.reconcile(&automatic(&[]));
+    assert_eq!(listed(&qm, &observer), json!([baked_entry.clone()]));
+
+    // A device that discarded its desired state reports no app of it, for
+    // no change, whatever it reported before.
+    qm.reconcile(&automatic(&[independent]));
+    assert_eq!(qm.reconciler.reports().borrow().change, 1);
+    qm.reconciler.forget();
+    assert_eq!(qm.reconciler.reports().borrow().change, 0);
+    assert_eq!(listed(&qm, &observer), json!([baked_entry]));
 }
 
 #[test]

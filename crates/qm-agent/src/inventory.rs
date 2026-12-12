@@ -7,7 +7,15 @@
 //! answered, see [`Reading`]), `changes`, which holds one entry while the
 //! fleet service's last answer was no desired state the device could take
 //! in, `apps`, which holds an entry for each app the agent brings to a
-//! revision (see [`crate::apps`]), and `features`, which is an empty list.
+//! revision and for each app of the OS image (see [`Listed`]), and
+//! `features`, which is an empty list.
+//!
+//! `desired_change` never runs ahead of `apps`: it is the change of the
+//! desired state the device took in only once the apps listed are those the
+//! reconciler worked out for that desired state, and the change they were
+//! worked out for until then (see [`Desired::reached`]). Whoever reads an
+//! inventory that names a change reads where the apps of that change stand.
+//!
 //! It is a uProtocol notification from the device's
 //! resource [`INVENTORY`] to the fleet service's resource [`REPORTS`], sent
 //! over whatever connection to the broker the agent holds: see [`run`].
@@ -21,7 +29,7 @@ use tokio::sync::watch;
 use tokio::time::{sleep_until, Instant};
 use up_rust::{UMessageBuilder, UPayloadFormat};
 
-use crate::apps::{Entry, Report};
+use crate::apps::{Listed, Observer, Report};
 use crate::broker::{self, Unsent, Uplink};
 use crate::host::Reading;
 
@@ -49,6 +57,22 @@ pub struct Desired {
     pub invalid: bool,
 }
 
+impl Desired {
+    /// What an inventory says of this desired state when the apps it lists
+    /// were worked out for the desired state of `change`: the earlier of the
+    /// two changes, so that it names the one taken in only once its apps
+    /// are the ones listed, and none for a device that discarded its
+    /// desired state. The update mode and whether the last answer could be
+    /// taken in are said as they are.
+    #[must_use]
+    pub fn reached(&self, change: u64) -> Desired {
+        Desired {
+            change: self.change.min(change),
+            ..self.clone()
+        }
+    }
+}
+
 impl Default for Desired {
     fn default() -> Desired {
         Desired {
@@ -67,7 +91,7 @@ impl Default for Desired {
 /// Whatever the device holds is named as it holds it: a signal is a name and
 /// a value under `signals.values`, and nothing here knows one signal from
 /// another.
-pub fn content(did: &str, desired: &Desired, host: &Reading, apps: &[Entry]) -> Value {
+pub fn content(did: &str, desired: &Desired, host: &Reading, apps: &[Listed]) -> Value {
     json!({
         "did": did,
         "desired_change": desired.change,
@@ -103,7 +127,14 @@ pub fn stamped(content: &Value, sent_at: &str) -> Value {
 /// differs from the one last sent over the connection, and whenever
 /// `interval` has passed since the last one. `host` holds what the host
 /// agent last answered, `desired` the desired state last taken in and `apps`
-/// where each app stands.
+/// where the reconciler says each app stands.
+///
+/// What QM alone knows of an app is read with `observer` each time an
+/// inventory is made, which is when one of the above happens and there is a
+/// connection to send it over, and at no other time: a unit that fails
+/// between two of them shows in the next one, at the interval at the
+/// latest. The inventory names the desired state's change only once `apps`
+/// holds the apps of that change ([`Desired::reached`]).
 pub async fn run(
     did: &str,
     interval: Duration,
@@ -111,6 +142,7 @@ pub async fn run(
     mut host: watch::Receiver<Reading>,
     mut desired: watch::Receiver<Desired>,
     mut apps: watch::Receiver<Report>,
+    observer: Observer,
 ) {
     let mut connections = uplink.connections();
     // The content last sent over the connection of now, and when it is sent
@@ -128,7 +160,36 @@ pub async fn run(
             () = changed(&mut apps) => "changed",
             () = at(again) => "interval",
         };
-        let now = content(did, &desired.borrow(), &host.borrow(), &apps.borrow().apps);
+        // Without a connection there is nobody to tell, and so nothing to
+        // ask QM for; the next one begins with an inventory.
+        if !uplink.connected() {
+            sent = None;
+            again = None;
+            continue;
+        }
+        let report = apps.borrow().clone();
+        let listed = {
+            let observer = observer.clone();
+            let entries = report.apps;
+            tokio::task::spawn_blocking(move || observer.list(&entries)).await
+        };
+        let listed = match listed {
+            Ok(listed) => listed,
+            Err(err) => {
+                hostlink::log(
+                    "error",
+                    "apps-not-listed",
+                    json!({"did": did, "reason": err.to_string()}),
+                );
+                Vec::new()
+            }
+        };
+        let now = content(
+            did,
+            &desired.borrow().reached(report.change),
+            &host.borrow(),
+            &listed,
+        );
         if why == "changed" && sent.as_ref() == Some(&now) {
             continue;
         }
@@ -323,6 +384,34 @@ mod tests {
         let taken = stamped(&content(DID, &desired, &host, &[]), "t");
         assert_eq!(taken["desired_change"], 7);
         assert_eq!(taken["update_mode"], "manual");
+    }
+
+    #[test]
+    fn an_inventory_names_no_later_change_than_the_one_its_apps_were_worked_out_for() {
+        let taken = Desired {
+            change: 8,
+            update_mode: "safe".into(),
+            invalid: true,
+        };
+        // The apps still stand as the change before left them: the device
+        // has not got to the one it took in.
+        let behind = taken.reached(7);
+        assert_eq!(behind.change, 7);
+        assert_eq!(
+            content(DID, &behind, &Reading::unreachable(), &[])["desired_change"],
+            7
+        );
+        // What else is said of the desired state is said of the one taken in.
+        assert_eq!(
+            (behind.update_mode.as_str(), behind.invalid),
+            ("safe", true)
+        );
+        // Once the apps are worked out for it, it is named.
+        assert_eq!(taken.reached(8), taken);
+        // A device that discarded its desired state names none, whatever the
+        // apps were last worked out for.
+        assert_eq!(taken.reached(9), taken);
+        assert_eq!(Desired::default().reached(9), Desired::default());
     }
 
     #[test]

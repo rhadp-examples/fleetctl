@@ -155,6 +155,14 @@ impl Uplink {
         self.connections.subscribe()
     }
 
+    /// Whether there is a connection to the broker at this moment.
+    pub fn connected(&self) -> bool {
+        self.live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
     /// Sends a message over the connection of the moment and returns when
     /// the broker has taken it.
     ///

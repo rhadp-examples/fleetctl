@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -338,10 +339,71 @@ type waitOutput struct {
 
 // waitDevice is one device of fleet set --wait's output.
 type waitDevice struct {
-	DID            string  `json:"did"`
-	State          string  `json:"state"`
-	DesiredRelease *string `json:"desired_release"`
-	Done           bool    `json:"done"`
+	DID            string       `json:"did"`
+	State          string       `json:"state"`
+	DesiredRelease *string      `json:"desired_release"`
+	Done           bool         `json:"done"`
+	Updates        []waitUpdate `json:"updates"`
+}
+
+// waitUpdate is one app's update in a device of fleet set --wait's output.
+type waitUpdate struct {
+	Target string  `json:"target"`
+	State  string  `json:"state"`
+	Reason *string `json:"reason"`
+}
+
+// reportingDevice is deviceObject for a device in state whose last report is
+// actual, a JSON value: null for a device that never reported.
+func reportingDevice(did string, change int, release, state, actual string) string {
+	device := strings.Replace(deviceObject(did, change, release), `"state":"Enrolled"`, fmt.Sprintf(`"state":%q`, state), 1)
+	return strings.TrimSuffix(device, "}") + `,"actual":` + actual + `,"last_seen":null}`
+}
+
+// report is a device's inventory that names the desired change and lists
+// apps, each an entry of appEntry.
+func report(desiredChange int, apps ...string) string {
+	return fmt.Sprintf(`{"did":"d","desired_change":%d,"update_mode":"automatic","apps":[%s],"changes":[],"features":[]}`,
+		desiredChange, strings.Join(apps, ","))
+}
+
+// appEntry is an app of a device's inventory whose update is in state for
+// reason; without a state the app has no update, and without a reason the
+// update has none.
+func appEntry(name, state, reason string) string {
+	update := "null"
+	if state != "" {
+		why := "null"
+		if reason != "" {
+			why = fmt.Sprintf("%q", reason)
+		}
+		update = fmt.Sprintf(`{"state":%q,"reason":%s,"revision":"sha256:1","failed_revision":null}`, state, why)
+	}
+	return fmt.Sprintf(`{"name":%q,"class":"independent","revision":"sha256:1","image_digest":null,"image_revision":null,`+
+		`"config_digest":null,"unit_state":"active","health":"none","update":%s}`, name, update)
+}
+
+// printedDevices decodes the devices of fleet set --wait's output, and fails
+// the test when one of them lacks a key or has no list of updates.
+func printedDevices(t *testing.T, stdout string) []waitDevice {
+	t.Helper()
+	var raw struct {
+		Devices []map[string]json.RawMessage `json:"devices"`
+	}
+	testutil.DecodeOneJSON(t, stdout, &raw)
+	for _, d := range raw.Devices {
+		for _, key := range []string{"did", "state", "desired_release", "done", "updates"} {
+			if _, ok := d[key]; !ok {
+				t.Errorf("the device %s is printed without %q", d["did"], key)
+			}
+		}
+		if updates := string(d["updates"]); !strings.HasPrefix(updates, "[") {
+			t.Errorf("the device %s is printed with the updates %s, want a list", d["did"], updates)
+		}
+	}
+	var out waitOutput
+	testutil.DecodeOneJSON(t, stdout, &out)
+	return out.Devices
 }
 
 func TestFleetSetWaitsUntilEveryMemberHasReachedTheChange(t *testing.T) {
@@ -485,6 +547,113 @@ func TestFleetSetWaitThatRunsOutPrintsTheDevicesReachedAndExitsOne(t *testing.T)
 				t.Errorf("the change was not sent first: %+v", reqs)
 			}
 		})
+	}
+}
+
+func TestFleetSetWaitGoesOnWhileADevicesReportLagsTheChangeOrAnAppIsOnItsWay(t *testing.T) {
+	t.Parallel()
+	updated := waitUpdate{Target: "ticker", State: "Updated"}
+	tests := []struct {
+		name   string
+		device string
+		want   waitDevice
+	}{
+		{"a report that names an earlier change than the desired state's",
+			reportingDevice(did1, 9, "r2", "Online", report(8, appEntry("ticker", "Updated", ""))),
+			waitDevice{DID: did1, State: "Online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{updated}}},
+		{"a report that names no change",
+			reportingDevice(did1, 9, "r2", "Online", `{"did":"d","qm":"Running"}`),
+			waitDevice{DID: did1, State: "Online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{}}},
+		{"an app that is activating",
+			reportingDevice(did1, 9, "r2", "Online", report(9, appEntry("ticker", "Updated", ""), appEntry("ticker-extra", "Activating", ""))),
+			waitDevice{DID: did1, State: "Online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{updated, {Target: "ticker-extra", State: "Activating"}}}},
+		{"an app that is staging",
+			reportingDevice(did1, 10, "r2", "Online", report(10, appEntry("ticker-extra", "Staging", ""))),
+			waitDevice{DID: did1, State: "Online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "ticker-extra", State: "Staging"}}}},
+		{"an app in a state the wait does not know",
+			reportingDevice(did1, 9, "r2", "Online", report(9, appEntry("ticker-extra", "Verifying", ""))),
+			waitDevice{DID: did1, State: "Online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "ticker-extra", State: "Verifying"}}}},
+		{"an offline device whose desired state is not worked out under the change yet",
+			reportingDevice(did1, 8, "r1", "Offline", report(8, appEntry("ticker", "Updated", ""))),
+			waitDevice{DID: did1, State: "Offline", DesiredRelease: ptr("r1"), Updates: []waitUpdate{updated}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			// A second device that rests, so that the first alone holds the
+			// wait.
+			resting := reportingDevice(did2, 9, "r2", "Online", report(9, appEntry("ticker", "Updated", "")))
+			s := &waitServer{change: 9, devices: func(int, string) string { return devicePage("", tt.device, resting) }}
+			flags := startWaitServer(t, s)
+			start := time.Now()
+			stdout, stderr, exit := runFleetctl(t, nil, append([]string{"fleet", "set", "f1", "--release", "r2", "--wait", "2"}, flags...)...)
+			if elapsed := time.Since(start); exit != 1 || elapsed < 2*time.Second || elapsed > 4*time.Second {
+				t.Fatalf("exit = %d after %s, want 1 after 2 to 4 s; stdout: %s stderr: %s", exit, elapsed, stdout, stderr)
+			}
+			var out waitOutput
+			testutil.DecodeOneJSON(t, stdout, &out)
+			if out.Error == nil || out.Error.Code != 1 || out.Error.ErrorType != "timeout" || out.Fleet != nil {
+				t.Errorf("stdout = %s, want the timeout envelope with the code 1", stdout)
+			}
+			want := []waitDevice{tt.want, {DID: did2, State: "Online", DesiredRelease: ptr("r2"), Done: true, Updates: []waitUpdate{updated}}}
+			if got := printedDevices(t, stdout); !reflect.DeepEqual(got, want) {
+				t.Errorf("devices = %s, want %+v", stdout, want)
+			}
+		})
+	}
+}
+
+func TestFleetSetWaitEndsOnceEveryDeviceRestsAndPrintsEachAppsUpdate(t *testing.T) {
+	t.Parallel()
+	// The first pass shows one device with an app on its way; from the
+	// second on every device rests, each in its own way.
+	s := &waitServer{change: 7, devices: func(pass int, _ string) string {
+		first := reportingDevice(did1, 7, "r2", "Online", report(7,
+			appEntry("gateway", "Activating", ""), appEntry("ticker", "", "")))
+		if pass >= 2 {
+			first = reportingDevice(did1, 7, "r2", "Online", report(8,
+				appEntry("gateway", "Updated", ""),
+				appEntry("ticker", "", ""),
+				appEntry("ticker-extra", "RolledBack", "health-check-failed"),
+				appEntry("logger", "Failed", "pull-failed"),
+				appEntry("maps", "Blocked", "os-too-old"),
+				appEntry("radio", "AwaitingApproval", "")))
+		}
+		return devicePage("", first,
+			// Away: its last report, of an earlier change, is all there is.
+			reportingDevice(did2, 7, "r2", "Offline", report(5, appEntry("gateway", "Activating", ""))),
+			// Never reported.
+			reportingDevice(did3, 7, "r2", "Enrolled", "null"))
+	}}
+	flags := startWaitServer(t, s)
+	stdout, stderr, exit := runFleetctl(t, nil, append([]string{"fleet", "set", "f1", "--release", "r2", "--wait", "30"}, flags...)...)
+	if exit != 0 {
+		t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
+	}
+	var out waitOutput
+	testutil.DecodeOneJSON(t, stdout, &out)
+	if out.Error != nil || out.Fleet == nil || out.Fleet.Change != 7 {
+		t.Errorf("stdout = %s, want the fleet the change was answered with and no error", stdout)
+	}
+	want := []waitDevice{
+		{DID: did1, State: "Online", DesiredRelease: ptr("r2"), Done: true, Updates: []waitUpdate{
+			{Target: "gateway", State: "Updated"},
+			{Target: "ticker-extra", State: "RolledBack", Reason: ptr("health-check-failed")},
+			{Target: "logger", State: "Failed", Reason: ptr("pull-failed")},
+			{Target: "maps", State: "Blocked", Reason: ptr("os-too-old")},
+			{Target: "radio", State: "AwaitingApproval"},
+		}},
+		{DID: did2, State: "Offline", DesiredRelease: ptr("r2"), Done: true, Updates: []waitUpdate{{Target: "gateway", State: "Activating"}}},
+		{DID: did3, State: "Enrolled", DesiredRelease: ptr("r2"), Done: true, Updates: []waitUpdate{}},
+	}
+	if got := printedDevices(t, stdout); !reflect.DeepEqual(got, want) {
+		t.Errorf("devices = %s, want %+v", stdout, want)
+	}
+	s.passesMu.Lock()
+	passes := s.passes
+	s.passesMu.Unlock()
+	if passes != 2 {
+		t.Errorf("the wait listed the devices %d times, want twice: once with an app activating, once with every device at rest", passes)
 	}
 }
 
