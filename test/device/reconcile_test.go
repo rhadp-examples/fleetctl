@@ -526,3 +526,61 @@ func TestADeviceKeepsItsDesiredStateAndSaysSoWhenTheAnswerIsNoneItCanTakeIn(t *t
 		t.Errorf("the inventory after the next try has the changes %v and the update mode %v, want none and automatic", last["changes"], last["update_mode"])
 	}
 }
+
+// shownTakenIn waits, at most limit, until `fleetctl device show` prints the
+// device with an inventory that names the change number of its desired state,
+// and returns what it printed then: what the operator sees, where takenIn
+// reads the fleet service itself.
+func shownTakenIn(t *testing.T, c *cloud, did string, limit time.Duration) shownDevice {
+	t.Helper()
+	var shown shownDevice
+	eventually(t, limit, func() string {
+		shown = c.Show(t, did)
+		if shown.Desired.Change == 0 || shown.Actual["desired_change"] != float64(shown.Desired.Change) {
+			return fmt.Sprintf("fleetctl device show prints the desired change %d and the reported one %v, want them equal",
+				shown.Desired.Change, shown.Actual["desired_change"])
+		}
+		return ""
+	})
+	return shown
+}
+
+// The whole way of a change, with nothing of it played: the operator sets a
+// fleet up with the built fleetctl, the device's three programs enroll,
+// connect and report through the broker, the operator gives the fleet another
+// release, and the device has taken it in when the operator looks, and
+// answers when the operator tells it to update now.
+func TestAnOperatorChangesAFleetsReleaseAndSeesTheDeviceTakeTheChangeIn(t *testing.T) {
+	c := startCloud(t)
+	c.CreateRelease(t, "r1", "a")
+	c.CreateRelease(t, "r2", "b")
+	c.CreateFleet(t, "r1")
+	d, qm, _ := connectedDevice(t, c)
+
+	first := shownTakenIn(t, c, d.DID, reconcileLimit)
+	osPart, _ := first.Actual["os"].(map[string]any)
+	booted, _ := osPart["booted"].(map[string]any)
+	if first.State != "Online" || booted["digest"] != bootedDigest || first.Actual["qm"] != "Running" {
+		t.Errorf("fleetctl device show prints the state %s, the booted digest %v and qm %v, want Online, %s and Running",
+			first.State, booted["digest"], first.Actual["qm"], bootedDigest)
+	}
+	if first.Desired.Release == nil || *first.Desired.Release != "r1" {
+		t.Fatalf("the device's desired release is %v, want r1", first.Desired.Release)
+	}
+
+	c.Fleetctl(t, "fleet", "set", fleetName, "--release", "r2")
+	second := shownTakenIn(t, c, d.DID, reconcileLimit)
+	if second.Desired.Change <= first.Desired.Change || second.Desired.Release == nil || *second.Desired.Release != "r2" {
+		t.Errorf("after fleet set, fleetctl device show prints the change %d of %v, want a later one than %d of r2",
+			second.Desired.Change, second.Desired.Release, first.Desired.Change)
+	}
+
+	nudges, _ := c.UpdateNow(t, "device", d.DID)
+	if len(nudges) != 1 || nudges[0] != (nudgeOutcome{d.DID, "Acknowledged"}) {
+		t.Errorf("fleetctl device update --now printed the nudges %v, want %s Acknowledged alone", nudges, d.DID)
+	}
+	if status := c.Status(t); status.Broker != "connected" || status.Devices.Online != 1 || status.Devices.Offline != 0 || status.Devices.Enrolled != 0 {
+		t.Errorf("fleetctl status prints %+v, want the broker connected and one device, online", status)
+	}
+	noneDropped(t, c, qm)
+}

@@ -3,7 +3,7 @@
   "spec_id": "10",
   "spec_name": "device_reconcile",
   "schema_version": 3,
-  "updated_at": "2026-12-12T03:06:49Z",
+  "updated_at": "2026-12-12T03:09:02Z",
   "tasks": [
     {
       "id": 1,
@@ -694,7 +694,21 @@
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "tests": [
+            {
+              "test": "./test/device:TestAnOperatorChangesAFleetsReleaseAndSeesTheDeviceTakeTheChangeIn",
+              "passed": {
+                "at": "2026-12-12T03:08:57Z",
+                "tree": "2b25e55cfa9d3f948aaae39d24ad4039a9f3895d"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
