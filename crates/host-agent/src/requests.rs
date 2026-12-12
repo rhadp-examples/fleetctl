@@ -11,6 +11,8 @@ use serde_json::json;
 use up_rust::communication::ServiceInvocationError;
 use up_rust::{UListener, UMessage, UMessageBuilder, UPayloadFormat, UStatus, UTransport};
 
+use crate::os::Host;
+
 /// What the host agent knows of its device when it starts.
 pub struct Device {
     /// The device's id.
@@ -19,6 +21,9 @@ pub struct Device {
     pub device_type: Option<String>,
     /// The socket of the device-state service, which holds the signals.
     pub device_state: PathBuf,
+    /// The host's `bootc` and `systemctl`, which tell the OS images and
+    /// whether QM runs.
+    pub host: Host,
 }
 
 /// The listener for every request addressed to the host agent.
@@ -29,7 +34,8 @@ pub struct Requests {
 
 impl Requests {
     /// A listener that answers over `transport` for `device`, and reads the
-    /// signals from its device-state service.
+    /// signals from its device-state service and the OS images and QM's
+    /// state from its two programs.
     pub fn new(transport: Arc<dyn UTransport>, device: Device) -> Requests {
         Requests { transport, device }
     }
@@ -37,8 +43,9 @@ impl Requests {
     /// The answer to a request for the resource `resource_id`: a JSON
     /// payload, or the status the caller gets instead.
     ///
-    /// Whatever the request's payload says, nothing here starts a process
-    /// or writes a file.
+    /// Whatever the request's payload says, nothing here writes a file, and
+    /// the only processes started are the device's own `bootc` and
+    /// `systemctl`, for a status, with arguments that are fixed.
     async fn answer(&self, resource_id: u16) -> Result<serde_json::Value, ServiceInvocationError> {
         let Some(operation) = Operation::from_resource_id(resource_id) else {
             hostlink::log(
@@ -51,11 +58,16 @@ impl Requests {
             ));
         };
         match operation {
-            Operation::ReadStatus => Ok(json!(Status {
-                did: self.device.did.clone(),
-                architecture: std::env::consts::ARCH.into(),
-                device_type: self.device.device_type.clone(),
-            })),
+            Operation::ReadStatus => {
+                let (os, qm) = self.device.host.read().await;
+                Ok(json!(Status {
+                    did: self.device.did.clone(),
+                    architecture: std::env::consts::ARCH.into(),
+                    device_type: self.device.device_type.clone(),
+                    os,
+                    qm,
+                }))
+            }
             Operation::ReadSignals => {
                 let socket = self.device.device_state.clone();
                 // The client blocks for up to two seconds.

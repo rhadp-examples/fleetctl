@@ -1,6 +1,7 @@
 //! A device in a directory of one test: the socket shared with QM, the
 //! device-state service's socket, the machine-id file, the device-type file,
-//! the seed and the QM agent's state, with the programs started on them.
+//! the stand-ins for `bootc` and `systemctl`, the seed and the QM agent's
+//! state, with the programs started on them.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -15,6 +16,73 @@ use crate::{program, run, Line, Program};
 /// The DID of every test device.
 pub const DID: &str = "0123456789abcdef0123456789abcdef";
 
+/// The image a new device's stand-in for `bootc` names as the booted one.
+pub const BOOTED_IMAGE: &str = "quay.io/ns/os:2";
+
+/// The digest of [`BOOTED_IMAGE`].
+pub const BOOTED_DIGEST: &str =
+    "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+/// The version of [`BOOTED_IMAGE`].
+pub const BOOTED_VERSION: &str = "2.0";
+
+/// The image a new device's stand-in for `bootc` names as the one to roll
+/// back to.
+pub const ROLLBACK_IMAGE: &str = "quay.io/ns/os:1";
+
+/// The digest of [`ROLLBACK_IMAGE`].
+pub const ROLLBACK_DIGEST: &str =
+    "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+/// The version of [`ROLLBACK_IMAGE`].
+pub const ROLLBACK_VERSION: &str = "1.0";
+
+/// What `bootc status --json` prints for a slot that holds this image: the
+/// part of it a device's programs read, among what else bootc prints there.
+#[must_use]
+pub fn bootc_slot(image: &str, digest: &str, version: &str) -> Value {
+    serde_json::json!({
+        "image": {
+            "image": {"image": image, "transport": "registry"},
+            "version": version,
+            "timestamp": "2026-01-01T00:00:00Z",
+            "imageDigest": digest,
+            "architecture": "arm64",
+        },
+        "cachedUpdate": null,
+        "incompatible": false,
+        "pinned": false,
+        "store": "ostreeContainer",
+        "ostree": {"checksum": "0f", "deploySerial": 0},
+    })
+}
+
+/// What `bootc status --json` prints for a host with these three slots, each
+/// `Value::Null` or a [`bootc_slot`].
+#[must_use]
+pub fn bootc_status(booted: &Value, staged: &Value, rollback: &Value) -> Value {
+    serde_json::json!({
+        "apiVersion": "org.containers.bootc/v1",
+        "kind": "BootcHost",
+        "metadata": {"name": "host"},
+        "spec": {"image": null, "bootOrder": "default"},
+        "status": {
+            "staged": staged,
+            "booted": booted,
+            "rollback": rollback,
+            "rollbackQueued": false,
+            "type": "bootcHost",
+        },
+    })
+}
+
+/// A shell script that prints `text` and exits 0: a stand-in for a program
+/// whose answer a test chooses.
+#[must_use]
+pub fn printing(text: &str) -> String {
+    format!("#!/bin/sh\ncat <<'END_OF_ANSWER'\n{text}\nEND_OF_ANSWER\n")
+}
+
 /// One test's device. Its directory is under `/tmp`, so that the socket
 /// paths stay within a Unix socket's limit, and is removed with it.
 pub struct Device {
@@ -28,11 +96,14 @@ impl Default for Device {
 }
 
 impl Device {
-    /// A new directory with a machine-id file that holds [`DID`].
+    /// A new directory with a machine-id file that holds [`DID`], a stand-in
+    /// for `bootc` whose status names [`BOOTED_IMAGE`] as booted,
+    /// [`ROLLBACK_IMAGE`] as the rollback and no staged image, and a
+    /// stand-in for `systemctl` that calls QM active.
     ///
     /// # Panics
     ///
-    /// Panics when the directory or the file cannot be created.
+    /// Panics when the directory or a file cannot be created.
     #[must_use]
     pub fn new() -> Device {
         let dir = tempfile::Builder::new()
@@ -40,7 +111,58 @@ impl Device {
             .tempdir_in("/tmp")
             .expect("a temporary directory");
         std::fs::write(dir.path().join("machine-id"), format!("{DID}\n")).expect("the machine id");
-        Device { dir }
+        let device = Device { dir };
+        let booted = bootc_slot(BOOTED_IMAGE, BOOTED_DIGEST, BOOTED_VERSION);
+        let rollback = bootc_slot(ROLLBACK_IMAGE, ROLLBACK_DIGEST, ROLLBACK_VERSION);
+        device.set_bootc(&printing(
+            &bootc_status(&booted, &Value::Null, &rollback).to_string(),
+        ));
+        device.set_systemctl(&printing("active"));
+        device
+    }
+
+    /// The stand-in for `bootc`, a shell script.
+    #[must_use]
+    pub fn bootc(&self) -> PathBuf {
+        self.path("bootc")
+    }
+
+    /// The stand-in for `systemctl`, a shell script.
+    #[must_use]
+    pub fn systemctl(&self) -> PathBuf {
+        self.path("systemctl")
+    }
+
+    /// Makes `script` the stand-in for `bootc`: what the host agent runs
+    /// with `status --json`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the script cannot be written.
+    pub fn set_bootc(&self, script: &str) {
+        self.write_script(&self.bootc(), script);
+    }
+
+    /// Makes `script` the stand-in for `systemctl`: what the host agent runs
+    /// with `is-active qm.service`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the script cannot be written.
+    pub fn set_systemctl(&self, script: &str) {
+        self.write_script(&self.systemctl(), script);
+    }
+
+    /// Writes a script that can be run, and replaces the one at `path` in
+    /// one step: a host agent that runs it meanwhile runs the old one or the
+    /// new one, never half of either.
+    fn write_script(&self, path: &std::path::Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let new = self.dir.path().join(".script");
+        std::fs::write(&new, script).expect("a script");
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))
+            .expect("a script that can be run");
+        std::fs::rename(&new, path).expect("the script in its place");
     }
 
     /// The path of a file in the device's directory.
@@ -167,7 +289,8 @@ impl Device {
         assert_eq!(set.code, Some(0), "device-state set: {}", set.stderr);
     }
 
-    /// The host agent's arguments for this device: its four paths.
+    /// The host agent's arguments for this device: its four paths and the
+    /// two stand-ins.
     #[must_use]
     pub fn host_agent_args(&self) -> Vec<OsString> {
         vec![
@@ -179,6 +302,10 @@ impl Device {
             self.machine_id().into(),
             "--device-type-file".into(),
             self.device_type_file().into(),
+            "--bootc".into(),
+            self.bootc().into(),
+            "--systemctl".into(),
+            self.systemctl().into(),
         ]
     }
 

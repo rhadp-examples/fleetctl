@@ -3,7 +3,7 @@
   "spec_id": "10",
   "spec_name": "device_reconcile",
   "schema_version": 3,
-  "updated_at": "2026-12-12T02:13:55Z",
+  "updated_at": "2026-12-12T02:31:59Z",
   "tasks": [
     {
       "id": 1,
@@ -224,7 +224,127 @@
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "cargo:host-agent:boundary:answers_read_status_with_the_os_images_bootc_names_and_whether_qm_is_active",
+              "failed": {
+                "at": "2026-12-12T02:21:17Z",
+                "tree": "72980e212c7fff58803d2719215ba09720920a50"
+              },
+              "passed": {
+                "at": "2026-12-12T02:31:15Z",
+                "tree": "70899d7b15d66b9cd73152c3eb72e14eb1cc9fbb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "cargo:host-agent:boundary:answers_read_status_with_an_unknown_os_while_bootc_does_not_tell_its_status",
+              "failed": {
+                "at": "2026-12-12T02:21:17Z",
+                "tree": "72980e212c7fff58803d2719215ba09720920a50"
+              },
+              "passed": {
+                "at": "2026-12-12T02:31:15Z",
+                "tree": "70899d7b15d66b9cd73152c3eb72e14eb1cc9fbb"
+              }
+            },
+            {
+              "test": "cargo:host-agent:boundary:answers_read_status_within_its_limit_while_bootc_and_systemctl_hang",
+              "failed": {
+                "at": "2026-12-12T02:21:17Z",
+                "tree": "72980e212c7fff58803d2719215ba09720920a50"
+              },
+              "passed": {
+                "at": "2026-12-12T02:31:15Z",
+                "tree": "70899d7b15d66b9cd73152c3eb72e14eb1cc9fbb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "tests": [
+            {
+              "test": "./test/device:TestAConnectedDeviceSendsItsInventoryOnConnectingAndWithin5sOfAChangedSignal",
+              "failed": {
+                "at": "2026-12-12T02:21:17Z",
+                "tree": "72980e212c7fff58803d2719215ba09720920a50"
+              },
+              "passed": {
+                "at": "2026-12-12T02:31:15Z",
+                "tree": "70899d7b15d66b9cd73152c3eb72e14eb1cc9fbb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "tests": [
+            {
+              "test": "./test/device:TestAConnectedDeviceSendsItsInventoryAgainAtItsIntervalWhileNothingChanges",
+              "failed": {
+                "at": "2026-12-12T02:21:17Z",
+                "tree": "72980e212c7fff58803d2719215ba09720920a50"
+              },
+              "passed": {
+                "at": "2026-12-12T02:31:15Z",
+                "tree": "70899d7b15d66b9cd73152c3eb72e14eb1cc9fbb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.5",
+          "tests": [
+            {
+              "test": "./test/device:TestADeviceReportsAsUnknownWhatItsHostAgentOrItsDeviceStateServiceDoesNotAnswer",
+              "failed": {
+                "at": "2026-12-12T02:21:17Z",
+                "tree": "72980e212c7fff58803d2719215ba09720920a50"
+              },
+              "passed": {
+                "at": "2026-12-12T02:31:15Z",
+                "tree": "70899d7b15d66b9cd73152c3eb72e14eb1cc9fbb"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:bin:inventory::tests::an_inventory_marks_what_the_host_agent_did_not_tell_as_unknown_with_the_reason",
+              "failed": {
+                "at": "2026-12-12T02:21:17Z",
+                "tree": "72980e212c7fff58803d2719215ba09720920a50"
+              },
+              "passed": {
+                "at": "2026-12-12T02:31:15Z",
+                "tree": "70899d7b15d66b9cd73152c3eb72e14eb1cc9fbb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.6",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:bin:inventory::tests::an_inventory_holds_its_ten_keys_and_the_signals_as_the_device_holds_them",
+              "failed": {
+                "at": "2026-12-12T02:21:17Z",
+                "tree": "72980e212c7fff58803d2719215ba09720920a50"
+              },
+              "passed": {
+                "at": "2026-12-12T02:31:15Z",
+                "tree": "70899d7b15d66b9cd73152c3eb72e14eb1cc9fbb"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,

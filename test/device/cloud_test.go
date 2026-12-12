@@ -205,6 +205,36 @@ func (c *cloud) Enrollment(t *testing.T, did string) (enrollmentRequest, bool) {
 	return enrollmentRequest{}, false
 }
 
+// shownDevice is a device as the fleet service shows it: its state, and its
+// last inventory with the time it arrived, both nil before the first one.
+type shownDevice struct {
+	DID      string         `json:"did"`
+	State    string         `json:"state"`
+	Actual   map[string]any `json:"actual"`
+	LastSeen *time.Time     `json:"last_seen"`
+}
+
+// Show returns a device as `fleetctl device show` prints it.
+func (c *cloud) Show(t *testing.T, did string) shownDevice {
+	t.Helper()
+	var shown shownDevice
+	testutil.DecodeOneJSON(t, c.Fleetctl(t, "device", "show", did), &shown)
+	return shown
+}
+
+// Stored returns a device as the fleet service holds it now, asked without
+// fleetctl and without the TLS proxy: what a test reads many times a second.
+func (c *cloud) Stored(t *testing.T, did string) shownDevice {
+	t.Helper()
+	status, raw := c.Service.Do(t, http.MethodGet, "/api/v1/devices/"+did, c.Service.AdminToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("read the device %s: status %d: %s", did, status, raw)
+	}
+	var shown shownDevice
+	fleetdtest.Decode(t, raw, &shown)
+	return shown
+}
+
 // exchange is one request that arrived at the fleet service, and its answer.
 type exchange struct {
 	// At is when the request arrived.

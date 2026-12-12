@@ -7,7 +7,8 @@
 // What the tests share is in three files: this one builds the programs,
 // cloud_test.go starts the fleet service behind TLS with the broker under
 // one CA and runs fleetctl as the operator, and device_test.go gives a test
-// a device: its directory, its seed and its three programs with their logs.
+// a device: its directory, its seed, its stand-ins for bootc and systemctl,
+// and its three programs with their logs.
 //
 // The tests run in parallel: each has a cloud and devices of its own, and
 // the fleet service of a test is given its CA and its broker's address as
