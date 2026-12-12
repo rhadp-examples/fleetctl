@@ -23,6 +23,7 @@ const BOOTED: &str = "2.0";
 struct Qm {
     dir: tempfile::TempDir,
     stand_ins: StandIns,
+    config: Config,
     reconciler: Reconciler,
 }
 
@@ -41,8 +42,24 @@ impl Qm {
         Qm {
             dir,
             stand_ins,
-            reconciler: Reconciler::new(config),
+            reconciler: Reconciler::new(config.clone()),
+            config,
         }
+    }
+
+    /// A QM whose reconciler gives an activated revision `health_timeout`
+    /// to be running and healthy.
+    fn patient(health_timeout: Duration) -> Qm {
+        let mut qm = Qm::quick();
+        qm.config.health_timeout = health_timeout;
+        qm.restart();
+        qm
+    }
+
+    /// Has a new reconciler go on with the directories, as an agent that
+    /// started again does.
+    fn restart(&mut self) {
+        self.reconciler = Reconciler::new(self.config.clone());
     }
 
     /// A QM whose failed pulls cost a test no time.
@@ -63,6 +80,19 @@ impl Qm {
         call: &str,
         check: impl FnOnce(&StandIns),
     ) -> Vec<Entry> {
+        self.reconcile_and_check_during_the(1, desired, call, check)
+    }
+
+    /// Reconciles, and runs `check` while the stand-ins answer call number
+    /// `nth` of those that begin with `call`, which this gives a delay for
+    /// it.
+    fn reconcile_and_check_during_the(
+        &mut self,
+        nth: usize,
+        desired: &DesiredState,
+        call: &str,
+        check: impl FnOnce(&StandIns),
+    ) -> Vec<Entry> {
         self.stand_ins
             .answer_after(call, Duration::from_millis(500), 0, "");
         let stand_ins = self.stand_ins.clone();
@@ -70,11 +100,19 @@ impl Qm {
         thread::scope(|scope| {
             let run = scope.spawn(move || reconciler.reconcile(desired, Some(BOOTED)));
             loop {
-                if stand_ins.calls().iter().any(|made| made.starts_with(call)) {
+                let made = stand_ins
+                    .calls()
+                    .iter()
+                    .filter(|made| made.starts_with(call))
+                    .count();
+                if made >= nth {
                     check(&stand_ins);
                     break;
                 }
-                assert!(!run.is_finished(), "the reconcile ended without {call:?}");
+                assert!(
+                    !run.is_finished(),
+                    "the reconcile ended with {made} of {nth} {call:?}"
+                );
                 thread::sleep(Duration::from_millis(5));
             }
             run.join().expect("the reconcile")
@@ -206,6 +244,22 @@ fn updated(letter: char) -> Option<Update> {
         revision: Some(revision(letter)),
         failed_revision: None,
     })
+}
+
+/// The update of the revision `letter` that was not healthy in time, after
+/// which the app is in `state`.
+fn unhealthy(state: UpdateState, letter: char) -> Option<Update> {
+    Some(Update {
+        state,
+        reason: Some("health-check-failed".into()),
+        revision: Some(revision(letter)),
+        failed_revision: Some(revision(letter)),
+    })
+}
+
+/// What `podman` is asked for the health of the app `name` with.
+fn health_check(name: &str) -> String {
+    format!("podman healthcheck run {name}")
 }
 
 /// The index of the first call that begins with `call`.
@@ -580,6 +634,260 @@ fn safe_mode_activates_what_does_not_disrupt_and_holds_a_restart_until_the_mode_
 }
 
 #[test]
+fn an_activated_revision_is_updated_once_the_app_is_active_and_healthy_where_it_has_a_health_check()
+{
+    let mut qm = Qm::patient(Duration::from_secs(4));
+    let (one, two) = (image("ticker-extra", 'a'), image("ticker-extra", 'b'));
+    let asked = "systemctl is-active ticker-extra.service";
+    qm.stand_ins.answer("systemctl is-active", 3, "activating");
+    let first = automatic(&[app("ticker-extra", Some(&one), "one\n", '1')]);
+
+    // The app takes its time to start: it is active a little before the
+    // second time the agent asks, 2 s after the first.
+    let slow_start = Duration::from_millis(1800);
+    let stand_ins = qm.stand_ins.clone();
+    let reports = qm.reconciler.reports();
+    let reconciler = &mut qm.reconciler;
+    let began = Instant::now();
+    let entries = thread::scope(|scope| {
+        let run = scope.spawn(|| reconciler.reconcile(&first, Some(BOOTED)));
+        while !stand_ins.calls().iter().any(|made| made == asked) {
+            assert!(!run.is_finished(), "nobody asked whether the app is active");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let asked_at = Instant::now();
+        while asked_at.elapsed() < slow_start {
+            assert!(!run.is_finished(), "updated before the app was active");
+            let report = reports.borrow().clone();
+            let update = entry(&report.apps, "ticker-extra").update.clone();
+            assert_eq!(
+                update.map(|update| update.state),
+                Some(UpdateState::Activating)
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        stand_ins.answer("systemctl is-active", 0, "active");
+        run.join().expect("the reconcile")
+    });
+
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        began.elapsed()
+    );
+    let extra_entry = entry(&entries, "ticker-extra");
+    assert_eq!(extra_entry.update, updated('1'));
+    assert_eq!(extra_entry.revision, Some(revision('1')));
+    // It was asked at once and 2 s later, and for its health when it was
+    // active.
+    assert_eq!(qm.calls(asked).len(), 2, "{:?}", qm.stand_ins.calls());
+    assert_eq!(
+        qm.calls("podman healthcheck"),
+        [health_check("ticker-extra")]
+    );
+
+    // An app whose image defines no health check is updated when it is
+    // active.
+    qm.stand_ins.forget_calls();
+    qm.stand_ins.answer(
+        "podman healthcheck run",
+        125,
+        "Error: container ticker-extra has no defined healthcheck",
+    );
+    let began = Instant::now();
+    let entries = qm.reconcile(&automatic(&[app("ticker-extra", Some(&two), "two\n", '2')]));
+    let extra_entry = entry(&entries, "ticker-extra");
+    assert_eq!(extra_entry.update, updated('2'));
+    assert_eq!(extra_entry.revision, Some(revision('2')));
+    assert_eq!(
+        qm.calls("podman healthcheck"),
+        [health_check("ticker-extra")]
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+#[test]
+fn returns_to_the_previous_revision_when_the_new_one_is_not_healthy_in_time() {
+    let mut qm = Qm::quick();
+    let (one, two) = (image("ticker-extra", 'a'), image("ticker-extra", 'b'));
+    let restart = "systemctl restart ticker-extra.service";
+    qm.reconcile(&automatic(&[app("ticker-extra", Some(&one), "one\n", '1')]));
+    qm.stand_ins.forget_calls();
+    qm.stand_ins
+        .answer("podman healthcheck run", 1, "unhealthy");
+
+    // The second revision is never healthy; the first is again, once the
+    // app is restarted with it.
+    let second = automatic(&[app("ticker-extra", Some(&two), "two\n", '2')]);
+    let entries = qm.reconcile_and_check_during_the(2, &second, restart, |stand_ins| {
+        stand_ins.answer("podman healthcheck run", 0, "");
+    });
+
+    let unit = read(&qm.unit("ticker-extra"));
+    assert!(unit.contains(&format!("Image={one}\n")), "{unit}");
+    assert!(!unit.contains(&two), "{unit}");
+    assert_eq!(read(&qm.config_file("ticker-extra", CONFIG_PATH)), "one\n");
+    assert_eq!(
+        qm.changes(),
+        [
+            "systemctl daemon-reload",
+            restart,
+            "systemctl daemon-reload",
+            restart
+        ]
+    );
+    let extra_entry = entry(&entries, "ticker-extra");
+    assert_eq!(extra_entry.update, unhealthy(UpdateState::RolledBack, '2'));
+    assert_eq!(extra_entry.revision, Some(revision('1')));
+}
+
+#[test]
+fn returns_to_the_previous_revision_without_approval_in_safe_mode_after_a_reload() {
+    let mut qm = Qm::quick();
+    let one = image("ticker-extra", 'a');
+    let reloaded = |content: &str, letter: char| {
+        with(
+            app("ticker-extra", Some(&one), content, letter),
+            "activation",
+            "reload".into(),
+        )
+    };
+    qm.reconcile(&automatic(&[reloaded("one\n", '1')]));
+    let unit = read(&qm.unit("ticker-extra"));
+    qm.stand_ins.forget_calls();
+    qm.stand_ins
+        .answer("podman healthcheck run", 1, "unhealthy");
+
+    let restart = "systemctl restart ticker-extra.service";
+    let second = desired("safe", &[reloaded("two\n", '2')]);
+    let entries = qm.reconcile_and_check_during(&second, restart, |stand_ins| {
+        stand_ins.answer("podman healthcheck run", 0, "");
+    });
+
+    assert_eq!(read(&qm.unit("ticker-extra")), unit);
+    assert_eq!(read(&qm.config_file("ticker-extra", CONFIG_PATH)), "one\n");
+    assert_eq!(
+        qm.changes(),
+        [
+            "systemctl kill --signal=SIGHUP ticker-extra.service",
+            restart
+        ]
+    );
+    let extra_entry = entry(&entries, "ticker-extra");
+    assert_eq!(extra_entry.update, unhealthy(UpdateState::RolledBack, '2'));
+    assert_eq!(extra_entry.revision, Some(revision('1')));
+}
+
+#[test]
+fn returns_to_what_the_os_image_holds_when_the_previous_revision_is_not_healthy_either() {
+    let mut qm = Qm::quick();
+    let restart = "systemctl restart ticker.service";
+    qm.reconcile(&automatic(&[app("ticker", None, "one\n", '1')]));
+    assert!(qm.drop_in("ticker").exists());
+    qm.stand_ins.forget_calls();
+    qm.stand_ins
+        .answer("podman healthcheck run", 1, "unhealthy");
+
+    // Neither revision is healthy; the app is, as the OS image holds it.
+    let second = automatic(&[app("ticker", None, "two\n", '2')]);
+    let entries = qm.reconcile_and_check_during_the(3, &second, restart, |stand_ins| {
+        stand_ins.answer("podman healthcheck run", 0, "");
+    });
+
+    assert!(!qm.drop_in("ticker").exists());
+    assert!(!qm.config_file("ticker", CONFIG_PATH).exists());
+    assert_eq!(
+        qm.changes(),
+        [restart, restart, "systemctl daemon-reload", restart]
+    );
+    let failed = unhealthy(UpdateState::Failed, '2');
+    let ticker = entry(&entries, "ticker");
+    assert_eq!(ticker.update, failed);
+    assert_eq!(ticker.revision.as_deref(), Some("baked"));
+
+    // The revision that failed is not tried again.
+    qm.stand_ins.forget_calls();
+    let again = qm.reconcile(&second);
+    assert_eq!(qm.changes(), [""; 0]);
+    assert_eq!(entry(&again, "ticker").update, failed);
+}
+
+#[test]
+fn stops_an_app_that_has_no_revision_to_return_to() {
+    let mut qm = Qm::quick();
+    let one = image("ticker-extra", 'a');
+    qm.stand_ins
+        .answer("podman healthcheck run", 1, "unhealthy");
+
+    let entries = qm.reconcile(&automatic(&[app("ticker-extra", Some(&one), "one\n", '1')]));
+
+    let changes = qm.changes();
+    let stopped = first(&changes, "systemctl stop ticker-extra.service");
+    assert!(stopped.is_some(), "{changes:?}");
+    assert_eq!(
+        qm.calls("systemctl restart"),
+        ["systemctl restart ticker-extra.service"]
+    );
+    assert!(!qm.unit("ticker-extra").exists());
+    let extra_entry = entry(&entries, "ticker-extra");
+    assert_eq!(extra_entry.update, unhealthy(UpdateState::Failed, '1'));
+    assert_eq!(extra_entry.revision, None);
+}
+
+#[test]
+fn does_not_try_a_revision_that_failed_again_while_the_desired_state_names_it() {
+    let mut qm = Qm::quick();
+    let (one, two, three) = (
+        image("ticker-extra", 'a'),
+        image("ticker-extra", 'b'),
+        image("ticker-extra", 'c'),
+    );
+    let restart = "systemctl restart ticker-extra.service";
+    qm.reconcile(&automatic(&[app("ticker-extra", Some(&one), "one\n", '1')]));
+    qm.stand_ins.forget_calls();
+    qm.stand_ins
+        .answer("podman healthcheck run", 1, "unhealthy");
+    let second = automatic(&[app("ticker-extra", Some(&two), "two\n", '2')]);
+    let entries = qm.reconcile_and_check_during_the(2, &second, restart, |stand_ins| {
+        stand_ins.answer("podman healthcheck run", 0, "");
+    });
+    let rolled_back = unhealthy(UpdateState::RolledBack, '2');
+    assert_eq!(entry(&entries, "ticker-extra").update, rolled_back);
+
+    // The same desired state, three more times and once after the agent
+    // started again: nothing is pulled or told to systemd.
+    qm.stand_ins.forget_calls();
+    for time in 1..=4 {
+        if time == 4 {
+            qm.restart();
+        }
+        let again = qm.reconcile(&second);
+        assert_eq!(again, entries, "time {time}");
+        assert_eq!(qm.calls("podman pull"), [""; 0], "time {time}");
+        assert_eq!(qm.changes(), [""; 0], "time {time}");
+    }
+    assert!(read(&qm.unit("ticker-extra")).contains(&one));
+
+    // Another revision is staged and activated.
+    let third = automatic(&[app("ticker-extra", Some(&three), "three\n", '3')]);
+    let entries = qm.reconcile(&third);
+    assert_eq!(qm.calls("podman pull"), [format!("podman pull {three}")]);
+    assert_eq!(qm.changes(), ["systemctl daemon-reload", restart]);
+    let extra_entry = entry(&entries, "ticker-extra");
+    assert_eq!(extra_entry.update, updated('3'));
+    assert_eq!(extra_entry.revision, Some(revision('3')));
+    assert!(read(&qm.unit("ticker-extra")).contains(&three));
+    assert_eq!(
+        read(&qm.config_file("ticker-extra", CONFIG_PATH)),
+        "three\n"
+    );
+}
+
+#[test]
 fn the_agent_brings_the_apps_to_the_desired_state_it_kept_when_it_starts() {
     let device = Device::new();
     let extra = image("ticker-extra", 'a');
@@ -609,6 +917,8 @@ fn the_agent_brings_the_apps_to_the_desired_state_it_kept_when_it_starts() {
             format!("podman pull {extra}"),
             "systemctl daemon-reload".to_string(),
             "systemctl restart ticker-extra.service".to_string(),
+            "systemctl is-active ticker-extra.service".to_string(),
+            health_check("ticker-extra"),
         ]
     );
     let unit = read(&device.units_dir().join("ticker-extra.container"));

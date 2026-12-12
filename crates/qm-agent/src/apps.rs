@@ -20,6 +20,18 @@
 //!   other staged revision in `AwaitingApproval` until its mode is
 //!   `automatic`.
 //!
+//! - **Checking** follows every activation, whatever it told systemd: the
+//!   app has `--health-timeout-seconds` to be running and healthy (see
+//!   `Reconciler::healthy`), asked at once and then every [`HEALTH_POLL`].
+//!   One that is not returns to the revision that ran before, which is put
+//!   back, unit and config files, and restarted, in either update mode and
+//!   without approval: `RolledBack` when that one is healthy in the time.
+//!   When it is not either, or there is none, an app that comes with the OS
+//!   image loses its drop-in and its config files and is restarted as the
+//!   OS image holds it, and any other app is stopped and its unit removed:
+//!   `Failed`. A revision that failed is kept as such and not tried again
+//!   while the desired state names it.
+//!
 //! Each app is decided for itself: one that failed, is blocked or waits
 //! holds no other back. An app of another class is left alone and has no
 //! entry.
@@ -51,7 +63,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -65,6 +77,10 @@ use crate::state::State;
 /// How long an activated revision has to be running and healthy, unless
 /// `--health-timeout-seconds` says otherwise.
 pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The wait between two looks at whether an activated revision is running
+/// and healthy; the last one is as long as the time that is left.
+pub const HEALTH_POLL: Duration = Duration::from_secs(2);
 
 /// The wait before an image that could not be pulled is pulled again, unless
 /// `--pull-retry-seconds` says otherwise. The wait after that is twice it.
@@ -93,6 +109,24 @@ const DROP_IN: &str = "10-fleet.conf";
 
 /// The revision of an app that runs as the OS image holds it.
 const BAKED: &str = "baked";
+
+/// Why an app left a revision that was not running and healthy in time.
+const UNHEALTHY: &str = "health-check-failed";
+
+/// What `systemctl is-active` prints for a unit that runs.
+const ACTIVE: &str = "active";
+
+/// The exit code of `podman` for a call it could not do, which
+/// `healthcheck run` gives for a container without a health check.
+const PODMAN_COULD_NOT: i32 = 125;
+
+/// What `podman healthcheck run` says of a container whose image defines no
+/// health check, in small letters.
+const NO_HEALTH_CHECK: [&str; 3] = [
+    "no defined healthcheck",
+    "no healthcheck",
+    "no health check",
+];
 
 /// The command lines of `podman` and `systemctl`, without the program.
 mod call {
@@ -128,6 +162,22 @@ mod call {
     /// Tells a unit's processes to read their config again.
     pub fn reload(unit: &str) -> Vec<String> {
         args(&["kill", "--signal=SIGHUP", unit])
+    }
+
+    /// Stops a unit.
+    pub fn stop(unit: &str) -> Vec<String> {
+        args(&["stop", unit])
+    }
+
+    /// Prints the unit's state, `active` for one that runs.
+    pub fn is_active(unit: &str) -> Vec<String> {
+        args(&["is-active", unit])
+    }
+
+    /// Runs the health check of a container: exits 0 when it is healthy
+    /// and 1 when it is not.
+    pub fn health_check(container: &str) -> Vec<String> {
+        args(&["healthcheck", "run", container])
     }
 }
 
@@ -218,6 +268,15 @@ impl Update {
         Update {
             reason: Some(reason.into()),
             ..Update::of(state, revision)
+        }
+    }
+
+    /// The update of a revision that failed, as it is kept. A revision the
+    /// app ran and returned from is named as the one that failed.
+    fn of_failed(failed: &Failed) -> Update {
+        Update {
+            failed_revision: (failed.reason == UNHEALTHY).then(|| failed.revision.clone()),
+            ..Update::because(failed.state, &failed.reason, &failed.revision)
         }
     }
 }
@@ -382,6 +441,11 @@ impl Unit {
 /// signal ended it.
 struct Ran {
     code: Option<i32>,
+    /// What it printed, on its output and for errors: why it could not be
+    /// run when it could not.
+    printed: String,
+    /// What it printed for errors alone, or why it could not be run.
+    reason: String,
 }
 
 impl Ran {
@@ -390,28 +454,42 @@ impl Ran {
     }
 }
 
-/// Runs a program to its end. What it prints is read and dropped.
-fn execute(program: &Path, args: &[String]) -> Ran {
-    let ran = Command::new(program)
+/// Runs a program to its end and says nothing of how it ended: for a
+/// question whose answer may be no.
+fn ask(program: &Path, args: &[String]) -> Ran {
+    match Command::new(program)
         .args(args)
         .stdin(Stdio::null())
-        .output();
-    let code = match &ran {
-        Ok(output) => output.status.code(),
-        Err(_) => None,
-    };
-    if code != Some(0) {
-        let reason = match &ran {
-            Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            Err(err) => err.to_string(),
-        };
+        .output()
+    {
+        Ok(output) => {
+            let reason = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let printed = String::from_utf8_lossy(&output.stdout);
+            Ran {
+                code: output.status.code(),
+                printed: format!("{}\n{reason}", printed.trim()),
+                reason,
+            }
+        }
+        Err(err) => Ran {
+            code: None,
+            printed: err.to_string(),
+            reason: err.to_string(),
+        },
+    }
+}
+
+/// Runs a program to its end. One that does not exit 0 is logged.
+fn execute(program: &Path, args: &[String]) -> Ran {
+    let ran = ask(program, args);
+    if !ran.succeeded() {
         hostlink::log(
             "warn",
             "app-call-failed",
-            json!({"program": program.display().to_string(), "args": args, "code": code, "reason": reason}),
+            json!({"program": program.display().to_string(), "args": args, "code": ran.code, "reason": ran.reason}),
         );
     }
-    Ran { code }
+    ran
 }
 
 /// The systemd service of an app's unit.
@@ -667,8 +745,9 @@ impl Reconciler {
         }
     }
 
-    /// Brings one app to its desired revision: stages it, and activates it
-    /// unless the device's update mode holds it. `told` hears of each state
+    /// Brings one app to its desired revision: stages it, activates it
+    /// unless the device's update mode holds it, and returns from it when
+    /// the app is not running and healthy in time. `told` hears of each state
     /// the update passes before the one returned, in which it rests.
     fn bring(
         &self,
@@ -749,8 +828,151 @@ impl Reconciler {
             return failed("activation-failed");
         }
 
-        self.settle(&app.name, kept);
-        Update::of(UpdateState::Updated, &app.revision)
+        if self.healthy_in_time(&app.name) {
+            self.settle(&app.name, kept);
+            return Update::of(UpdateState::Updated, &app.revision);
+        }
+        self.fall_back(&app.name, class, kept, &wanted)
+    }
+
+    /// Whether the app `name` is running and healthy: `systemctl is-active`
+    /// prints `active` for its service, and then `podman healthcheck run`
+    /// exits 0 for its container, or says that the container has no health
+    /// check. It says so with the exit code 125, or with a message, on
+    /// either output, that holds one of [`NO_HEALTH_CHECK`], whatever the
+    /// case of its letters. `podman` is not asked of an app that is not
+    /// active, and one that cannot be run answers no.
+    fn healthy(&self, name: &str) -> bool {
+        let programs = &self.config.programs;
+        let state = ask(&programs.systemctl, &call::is_active(&service(name)));
+        if state.printed.lines().next().map(str::trim) != Some(ACTIVE) {
+            return false;
+        }
+        let health = ask(&programs.podman, &call::health_check(name));
+        let said = health.printed.to_lowercase();
+        health.succeeded()
+            || health.code == Some(PODMAN_COULD_NOT)
+            || NO_HEALTH_CHECK.iter().any(|none| said.contains(none))
+    }
+
+    /// Whether the app `name` is running and healthy within the health
+    /// timeout: it is asked at once, then every [`HEALTH_POLL`], and a last
+    /// time when the timeout ends.
+    fn healthy_in_time(&self, name: &str) -> bool {
+        let began = Instant::now();
+        loop {
+            if self.healthy(name) {
+                return true;
+            }
+            let left = self.config.health_timeout.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                hostlink::log(
+                    "warn",
+                    "app-not-healthy",
+                    json!({"app": name, "seconds": self.config.health_timeout.as_secs()}),
+                );
+                return false;
+            }
+            std::thread::sleep(HEALTH_POLL.min(left));
+        }
+    }
+
+    /// Takes the app `name` off the revision `unhealthy`, which was
+    /// activated and is not running and healthy in time, and says where the
+    /// app rests then: on the revision that ran before, when there is one
+    /// and it is healthy in time after a restart with its unit and config
+    /// files, and else on what the OS image holds of it, which is nothing
+    /// for an independent app. The revision is kept as failed.
+    fn fall_back(&self, name: &str, class: Class, kept: &mut Kept, unhealthy: &Revision) -> Update {
+        let restored = kept.running.clone().is_some_and(|before| {
+            let put_back = self.unit(name, class, &before).and_then(|unit| {
+                let unit = unit.differs().then_some(&unit);
+                self.activate(name, &before, unit, Activation::Restart)
+            });
+            match put_back {
+                Ok(()) => self.healthy_in_time(name),
+                Err(reason) => {
+                    hostlink::log(
+                        "warn",
+                        "app-not-restored",
+                        json!({"app": name, "revision": before.revision, "reason": reason}),
+                    );
+                    false
+                }
+            }
+        });
+        let state = if restored {
+            if let Some(gone) = kept.staged.take() {
+                kept.discard_image(&gone);
+            }
+            UpdateState::RolledBack
+        } else {
+            self.leave(name, class);
+            let gone = [
+                kept.staged.take(),
+                kept.running.take(),
+                kept.previous.take(),
+            ];
+            for gone in gone.iter().flatten() {
+                kept.discard_image(gone);
+            }
+            UpdateState::Failed
+        };
+        let failed = Failed {
+            revision: unhealthy.revision.clone(),
+            state,
+            reason: UNHEALTHY.into(),
+        };
+        let update = Update::of_failed(&failed);
+        kept.failed.push(failed);
+        self.forget_revisions(name, kept);
+        self.remove_images(kept);
+        self.keep(name, kept);
+        update
+    }
+
+    /// Leaves the app `name` with nothing of the agent's: one that comes
+    /// with the OS image loses its drop-in and its config files and is
+    /// restarted as the OS image holds it, and an independent one is
+    /// stopped and its unit removed.
+    fn leave(&self, name: &str, class: Class) {
+        let systemctl = &self.config.programs.systemctl;
+        let unit = self.unit_path(name, class);
+        match class {
+            Class::PlatformBound => {
+                let removed = fs::remove_file(&unit).is_ok();
+                if let Some(dir) = unit.parent() {
+                    // Only when nothing else is in it.
+                    let _ = fs::remove_dir(dir);
+                }
+                let _ = fs::remove_dir_all(self.app_dir(name).join(CONFIG));
+                if removed {
+                    execute(systemctl, &call::daemon_reload());
+                }
+                execute(systemctl, &call::restart(&service(name)));
+            }
+            Class::Independent => {
+                execute(systemctl, &call::stop(&service(name)));
+                let _ = fs::remove_file(&unit);
+                let _ = fs::remove_dir_all(self.app_dir(name).join(CONFIG));
+                execute(systemctl, &call::daemon_reload());
+            }
+        }
+    }
+
+    /// Removes the config files of every revision that is not kept.
+    fn forget_revisions(&self, name: &str, kept: &Kept) {
+        let ids: BTreeSet<String> = [&kept.running, &kept.previous, &kept.staged]
+            .into_iter()
+            .flatten()
+            .map(Revision::id)
+            .collect();
+        let revisions = self.app_dir(name).join(REVISIONS);
+        for entry in fs::read_dir(&revisions).into_iter().flatten().flatten() {
+            if !ids.contains(entry.file_name().to_string_lossy().as_ref()) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
     }
 
     /// Whether QM's storage holds the image.
@@ -802,6 +1024,16 @@ impl Reconciler {
         Ok(())
     }
 
+    /// Where the file is that makes the unit of the app `name` what a
+    /// revision needs.
+    fn unit_path(&self, name: &str, class: Class) -> PathBuf {
+        let container = self.config.units_dir.join(format!("{name}.container"));
+        match class {
+            Class::Independent => container,
+            Class::PlatformBound => container.with_extension("container.d").join(DROP_IN),
+        }
+    }
+
     /// The file that makes the unit of the app `name` what `revision`
     /// needs: the unit of an independent app, and the drop-in of the baked
     /// unit of an app that comes with the OS image, which exists only while
@@ -815,12 +1047,12 @@ impl Reconciler {
             let shown = self.in_place(name, path)?;
             volumes.push_str(&format!("Volume={}:{path}:ro\n", shown.display()));
         }
-        let container = self.config.units_dir.join(format!("{name}.container"));
+        let path = self.unit_path(name, class);
         Ok(match class {
             Class::Independent => {
                 let image = revision.image.as_deref().unwrap_or_default();
                 Unit {
-                    path: container,
+                    path,
                     content: Some(format!(
                         "{WRITER}\n[Unit]\nDescription={name}, as the fleet service names it\n\n\
                          [Container]\nContainerName={name}\nImage={image}\nPull=never\n{volumes}\n\
@@ -830,7 +1062,7 @@ impl Reconciler {
                 }
             }
             Class::PlatformBound => Unit {
-                path: container.with_extension("container.d").join(DROP_IN),
+                path,
                 content: (!volumes.is_empty()).then(|| format!("{WRITER}\n[Container]\n{volumes}")),
             },
         })
@@ -897,17 +1129,7 @@ impl Reconciler {
         if let Some(gone) = gone {
             kept.discard_image(&gone);
         }
-        let ids: BTreeSet<String> = [&kept.running, &kept.previous]
-            .into_iter()
-            .flatten()
-            .map(Revision::id)
-            .collect();
-        let revisions = self.app_dir(name).join(REVISIONS);
-        for entry in fs::read_dir(&revisions).into_iter().flatten().flatten() {
-            if !ids.contains(entry.file_name().to_string_lossy().as_ref()) {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
+        self.forget_revisions(name, kept);
         self.remove_images(kept);
         self.keep(name, kept);
     }
@@ -946,7 +1168,7 @@ fn standing(app: &App, kept: &Kept, booted_os_version: Option<&str>) -> Update {
         .iter()
         .find(|failed| failed.revision == revision)
     {
-        return Update::because(failed.state, &failed.reason, revision);
+        return Update::of_failed(failed);
     }
     if let Some(reason) = blocked(app, booted_os_version) {
         return Update::because(UpdateState::Blocked, reason, revision);

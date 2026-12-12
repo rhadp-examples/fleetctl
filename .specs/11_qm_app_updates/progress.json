@@ -3,7 +3,7 @@
   "spec_id": "11",
   "spec_name": "qm_app_updates",
   "schema_version": 3,
-  "updated_at": "2026-12-12T04:46:27Z",
+  "updated_at": "2026-12-12T04:54:14Z",
   "tasks": [
     {
       "id": 1,
@@ -157,7 +157,95 @@
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:an_activated_revision_is_updated_once_the_app_is_active_and_healthy_where_it_has_a_health_check",
+              "failed": {
+                "at": "2026-12-12T04:49:23Z",
+                "tree": "66719d45ccb5c4b58fd1efc9aa153bff7c70d19c"
+              },
+              "passed": {
+                "at": "2026-12-12T04:53:52Z",
+                "tree": "8a01669c404cc60d3f096c24ff463e89b15032ff"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:returns_to_the_previous_revision_when_the_new_one_is_not_healthy_in_time",
+              "failed": {
+                "at": "2026-12-12T04:49:23Z",
+                "tree": "66719d45ccb5c4b58fd1efc9aa153bff7c70d19c"
+              },
+              "passed": {
+                "at": "2026-12-12T04:53:52Z",
+                "tree": "8a01669c404cc60d3f096c24ff463e89b15032ff"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:apps:returns_to_the_previous_revision_without_approval_in_safe_mode_after_a_reload",
+              "failed": {
+                "at": "2026-12-12T04:49:23Z",
+                "tree": "66719d45ccb5c4b58fd1efc9aa153bff7c70d19c"
+              },
+              "passed": {
+                "at": "2026-12-12T04:53:52Z",
+                "tree": "8a01669c404cc60d3f096c24ff463e89b15032ff"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:returns_to_what_the_os_image_holds_when_the_previous_revision_is_not_healthy_either",
+              "failed": {
+                "at": "2026-12-12T04:49:23Z",
+                "tree": "66719d45ccb5c4b58fd1efc9aa153bff7c70d19c"
+              },
+              "passed": {
+                "at": "2026-12-12T04:53:52Z",
+                "tree": "8a01669c404cc60d3f096c24ff463e89b15032ff"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:apps:stops_an_app_that_has_no_revision_to_return_to",
+              "failed": {
+                "at": "2026-12-12T04:49:23Z",
+                "tree": "66719d45ccb5c4b58fd1efc9aa153bff7c70d19c"
+              },
+              "passed": {
+                "at": "2026-12-12T04:53:52Z",
+                "tree": "8a01669c404cc60d3f096c24ff463e89b15032ff"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.4",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:apps:does_not_try_a_revision_that_failed_again_while_the_desired_state_names_it",
+              "failed": {
+                "at": "2026-12-12T04:49:23Z",
+                "tree": "66719d45ccb5c4b58fd1efc9aa153bff7c70d19c"
+              },
+              "passed": {
+                "at": "2026-12-12T04:53:52Z",
+                "tree": "8a01669c404cc60d3f096c24ff463e89b15032ff"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,
