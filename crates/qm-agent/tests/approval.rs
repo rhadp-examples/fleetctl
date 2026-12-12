@@ -508,6 +508,29 @@ async fn lists_the_held_removal_of_a_running_app_and_removes_it_once_both_approv
 
 #[tokio::test(flavor = "multi_thread")]
 async fn takes_the_devices_approval_from_safe_to_update_being_true_and_from_no_other_signal() {
+    // Each on a device of its own, all at the same time.
+    tokio::join!(
+        takes_the_devices_word(&["safe-to-update=true"], "approved"),
+        takes_the_devices_word(
+            &["safe-to-update=true", "door=open", "safe=false"],
+            "approved",
+        ),
+        takes_the_devices_word(&["safe-to-update=TRUE"], "not-safe"),
+        takes_the_devices_word(&["safe-to-update=1"], "not-safe"),
+        takes_the_devices_word(
+            &["safe=true", "safe-to-update-now=true", "update=true"],
+            "unavailable",
+        ),
+        // The last one, which the device approves later.
+        takes_the_devices_word(&["safe-to-update=false"], "not-safe"),
+    );
+}
+
+/// Has a device whose device-state service holds `signals` stage a change
+/// the operator approved, and checks that the device `says` so of it: that
+/// it restarts the app when it approves, and holds the change back when it
+/// does not, until `safe-to-update` is true.
+async fn takes_the_devices_word(signals: &[&str], says: &str) {
     let approved = [(restart_of('2'), "approved")];
     let approved: Vec<(&str, &str)> = approved
         .iter()
@@ -522,82 +545,66 @@ async fn takes_the_devices_approval_from_safe_to_update_being_true_and_from_no_o
             Some(&approved),
         )
     };
-    for (signals, says) in [
-        (&["safe-to-update=true"][..], "approved"),
-        (
-            &["safe-to-update=true", "door=open", "safe=false"],
-            "approved",
-        ),
-        (&["safe-to-update=TRUE"], "not-safe"),
-        (&["safe-to-update=1"], "not-safe"),
-        (
-            &["safe=true", "safe-to-update-now=true", "update=true"],
-            "unavailable",
-        ),
-        // The last one, which the device approves later.
-        (&["safe-to-update=false"], "not-safe"),
-    ] {
-        let case = format!("with {signals:?}");
-        let (device, _state, _host) = device_with(signals);
-        let agent = Agent::start(&device);
-        agent.runs_the_first_revision().await;
+    let case = format!("with {signals:?}");
+    let (device, _state, _host) = device_with(signals);
+    let agent = Agent::start(&device);
+    agent.runs_the_first_revision().await;
 
-        agent.take_in(wanted());
+    agent.take_in(wanted());
 
-        if says == "approved" {
-            // The operator approved already: nothing is left to wait for.
-            agent.until_called(RESTART, SOON).await;
-            let inventory = agent
-                .until(&case, SOON, |inventory| {
-                    update(inventory)["state"] == "Updated"
-                })
-                .await;
-            assert_eq!(update(&inventory)["revision"], sha256('2'), "{case}");
-            assert_eq!(inventory["changes"], json!([]), "{case}");
-            continue;
-        }
-        let reason = if says == "not-safe" {
-            "device-not-safe"
-        } else {
-            "device-state-unavailable"
-        };
-        let held = held_restart('2', "AwaitingApproval", reason, "approved", says);
-        agent
-            .until(&case, SOON, |inventory| {
-                inventory["changes"] == json!([held])
-            })
-            .await;
-        // Two rounds with the host agent later it still waits.
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(agent.inventory()["changes"], json!([held]), "{case}");
-        assert_eq!(agent.called("systemctl restart"), [""; 0], "{case}");
-        if signals != ["safe-to-update=false"] {
-            continue;
-        }
-
-        // No other signal's name or value is taken for the device's word.
-        device.set(&["door=open", "safe=true", "ok-to-update=true", "update=true"]);
-        agent
-            .until(&case, SOON, |inventory| {
-                inventory["signals"]["values"]["ok-to-update"] == "true"
-            })
-            .await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(agent.inventory()["changes"], json!([held]), "{case}");
-        assert_eq!(agent.called("systemctl restart"), [""; 0], "{case}");
-
-        // Its own, set to true, is the second approval.
-        device.set(&["safe-to-update=true"]);
-        let took = agent.until_called(RESTART, SOON).await;
-        assert!(took <= SOON, "restarted after {took:?}");
+    if says == "approved" {
+        // The operator approved already: nothing is left to wait for.
+        agent.until_called(RESTART, SOON).await;
         let inventory = agent
             .until(&case, SOON, |inventory| {
                 update(inventory)["state"] == "Updated"
             })
             .await;
-        assert_eq!(update(&inventory)["revision"], sha256('2'));
-        assert_eq!(inventory["changes"], json!([]));
+        assert_eq!(update(&inventory)["revision"], sha256('2'), "{case}");
+        assert_eq!(inventory["changes"], json!([]), "{case}");
+        return;
     }
+    let reason = if says == "not-safe" {
+        "device-not-safe"
+    } else {
+        "device-state-unavailable"
+    };
+    let held = held_restart('2', "AwaitingApproval", reason, "approved", says);
+    agent
+        .until(&case, SOON, |inventory| {
+            inventory["changes"] == json!([held])
+        })
+        .await;
+    // Two rounds with the host agent later it still waits.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(agent.inventory()["changes"], json!([held]), "{case}");
+    assert_eq!(agent.called("systemctl restart"), [""; 0], "{case}");
+    if signals != ["safe-to-update=false"] {
+        return;
+    }
+
+    // No other signal's name or value is taken for the device's word.
+    device.set(&["door=open", "safe=true", "ok-to-update=true", "update=true"]);
+    agent
+        .until(&case, SOON, |inventory| {
+            inventory["signals"]["values"]["ok-to-update"] == "true"
+        })
+        .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(agent.inventory()["changes"], json!([held]), "{case}");
+    assert_eq!(agent.called("systemctl restart"), [""; 0], "{case}");
+
+    // Its own, set to true, is the second approval.
+    device.set(&["safe-to-update=true"]);
+    let took = agent.until_called(RESTART, SOON).await;
+    assert!(took <= SOON, "restarted after {took:?}");
+    let inventory = agent
+        .until(&case, SOON, |inventory| {
+            update(inventory)["state"] == "Updated"
+        })
+        .await;
+    assert_eq!(update(&inventory)["revision"], sha256('2'));
+    assert_eq!(inventory["changes"], json!([]));
 }
 
 /// A device whose agent holds a change, with the programs of it that run.
@@ -636,37 +643,43 @@ async fn keeps_a_change_waiting_while_the_signals_are_unknown_or_safe_to_update_
         (device, Some(state), Some(host))
     };
     let silent = (demo_a_device(), None, None);
-    let mut devices: Vec<Waiting> = Vec::new();
-    for (case, (device, state, host)) in [
-        ("the service stopped", stopped),
-        ("never set", never_set),
-        ("a silent host agent", silent),
-    ] {
-        let agent = Agent::start(&device);
-        agent.runs_the_first_revision().await;
-        agent.take_in(decided(
-            2,
-            "safe",
-            None,
-            &[extra('b', "two\n", '2')],
-            Some(&approved),
-        ));
-        agent
-            .until(case, SOON, |inventory| {
-                inventory["changes"] == json!([held])
-            })
-            .await;
-        devices.push(Waiting {
-            case,
-            device,
-            state,
-            host,
-            agent,
-        });
-    }
+    // The three at the same time: each stages the change the operator
+    // approved, and holds it back.
+    let holds_back =
+        async |case: &'static str,
+               (device, state, host): (Device, Option<Program>, Option<Program>)| {
+            let agent = Agent::start(&device);
+            agent.runs_the_first_revision().await;
+            agent.take_in(decided(
+                2,
+                "safe",
+                None,
+                &[extra('b', "two\n", '2')],
+                Some(&approved),
+            ));
+            agent
+                .until(case, SOON, |inventory| {
+                    inventory["changes"] == json!([held])
+                })
+                .await;
+            Waiting {
+                case,
+                device,
+                state,
+                host,
+                agent,
+            }
+        };
+    let (stopped, never_set, silent) = tokio::join!(
+        holds_back("the service stopped", stopped),
+        holds_back("never set", never_set),
+        holds_back("a silent host agent", silent),
+    );
+    let mut devices = [stopped, never_set, silent];
 
-    // However long that lasts, and whatever the operator approved.
-    let until = Instant::now() + Duration::from_secs(6);
+    // Through four rounds with the host agent, two tries to reach the silent
+    // one, and whatever the operator approved.
+    let until = Instant::now() + Duration::from_secs(4);
     while Instant::now() < until {
         for Waiting { case, agent, .. } in &devices {
             assert_eq!(agent.called("systemctl restart"), [""; 0], "{case}");
@@ -688,8 +701,9 @@ async fn keeps_a_change_waiting_while_the_signals_are_unknown_or_safe_to_update_
         assert_eq!(inventory["signals"], signals, "{case}");
     }
 
-    // Once the signal is there and true, the change is activated.
-    for waiting in &mut devices {
+    // Once the signal is there and true, the change is activated, on the
+    // three at the same time again.
+    let lets_go = async |waiting: &mut Waiting| {
         let Waiting {
             case,
             device,
@@ -712,11 +726,24 @@ async fn keeps_a_change_waiting_while_the_signals_are_unknown_or_safe_to_update_
             .await;
         assert_eq!(inventory["changes"], json!([]), "{case}");
         assert_eq!(update(&inventory)["revision"], sha256('2'), "{case}");
-    }
+    };
+    let [stopped, never_set, silent] = &mut devices;
+    tokio::join!(lets_go(stopped), lets_go(never_set), lets_go(silent));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn activates_a_change_within_ten_seconds_of_the_second_approval_whichever_came_first() {
+    // Each order on a device of its own, both at the same time.
+    tokio::join!(
+        activates_on_the_second_approval("the device's"),
+        activates_on_the_second_approval("the operator's"),
+    );
+}
+
+/// Has a device hold a restart and a reboot with one approval, and checks
+/// that both are activated within ten seconds of the other one, which is
+/// `second`: "the device's" or "the operator's".
+async fn activates_on_the_second_approval(second: &str) {
     let approved = [
         (restart_of('2'), "approved"),
         (reboot_into('b'), "approved"),
@@ -730,69 +757,67 @@ async fn activates_a_change_within_ten_seconds_of_the_second_approval_whichever_
     let with_decisions = || decided(2, "safe", Some(&os_image), &apps, Some(&approved));
     let without = || decided(2, "safe", Some(&os_image), &apps, Some(&[]));
 
-    for second in ["the device's", "the operator's"] {
-        let signal = if second == "the device's" {
-            "safe-to-update=false"
-        } else {
-            "safe-to-update=true"
-        };
-        let (device, _state, _host) = device_with(&[signal]);
-        let agent = Agent::start(&device);
-        agent.runs_the_first_revision().await;
+    let signal = if second == "the device's" {
+        "safe-to-update=false"
+    } else {
+        "safe-to-update=true"
+    };
+    let (device, _state, _host) = device_with(&[signal]);
+    let agent = Agent::start(&device);
+    agent.runs_the_first_revision().await;
 
-        // The first approval alone moves nothing.
-        let (reason, operator, says) = if second == "the device's" {
-            agent.take_in(with_decisions());
-            ("device-not-safe", "approved", "not-safe")
-        } else {
-            agent.take_in(without());
-            ("operator-approval-missing", "none", "approved")
-        };
-        let waiting = json!([
-            held_restart('2', "AwaitingApproval", reason, operator, says),
-            held_reboot('b', "AwaitingApproval", reason, operator, says),
-        ]);
-        agent
-            .until(second, Duration::from_secs(20), |inventory| {
-                inventory["changes"] == waiting
-            })
-            .await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(agent.inventory()["changes"], waiting, "{second}");
-        assert_eq!(agent.called("systemctl restart"), [""; 0], "{second}");
-        assert_eq!(calls(&device, "systemctl reboot"), [""; 0], "{second}");
+    // The first approval alone moves nothing.
+    let (reason, operator, says) = if second == "the device's" {
+        agent.take_in(with_decisions());
+        ("device-not-safe", "approved", "not-safe")
+    } else {
+        agent.take_in(without());
+        ("operator-approval-missing", "none", "approved")
+    };
+    let waiting = json!([
+        held_restart('2', "AwaitingApproval", reason, operator, says),
+        held_reboot('b', "AwaitingApproval", reason, operator, says),
+    ]);
+    agent
+        .until(second, Duration::from_secs(20), |inventory| {
+            inventory["changes"] == waiting
+        })
+        .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(agent.inventory()["changes"], waiting, "{second}");
+    assert_eq!(agent.called("systemctl restart"), [""; 0], "{second}");
+    assert_eq!(calls(&device, "systemctl reboot"), [""; 0], "{second}");
 
-        // The second one does, in either order.
-        let began = Instant::now();
-        if second == "the device's" {
-            device.set(&["safe-to-update=true"]);
-        } else {
-            agent.take_in(with_decisions());
-        }
-        agent.until_called(RESTART, SOON).await;
-        while calls(&device, "systemctl reboot").is_empty() {
-            assert!(
-                began.elapsed() < SOON,
-                "{second}: no reboot after {SOON:?}; the inventory is {:#}",
-                agent.inventory()
-            );
-            tokio::time::sleep(POLL).await;
-        }
-        assert!(began.elapsed() <= SOON, "{second}: {:?}", began.elapsed());
-
-        // Neither is pending any more, and each takes its usual course.
-        let inventory = agent
-            .until(second, SOON, |inventory| {
-                inventory["changes"] == json!([])
-                    && update(inventory)["state"] == "Updated"
-                    && inventory["os_update"]["state"] == "Activating"
-            })
-            .await;
-        assert_eq!(update(&inventory)["revision"], sha256('2'), "{second}");
-        assert_eq!(inventory["os_update"]["digest"], digest('b'), "{second}");
-        assert_eq!(agent.called(RESTART).len(), 1, "{second}");
-        assert_eq!(calls(&device, "systemctl reboot").len(), 1, "{second}");
+    // The second one does, in either order.
+    let began = Instant::now();
+    if second == "the device's" {
+        device.set(&["safe-to-update=true"]);
+    } else {
+        agent.take_in(with_decisions());
     }
+    agent.until_called(RESTART, SOON).await;
+    while calls(&device, "systemctl reboot").is_empty() {
+        assert!(
+            began.elapsed() < SOON,
+            "{second}: no reboot after {SOON:?}; the inventory is {:#}",
+            agent.inventory()
+        );
+        tokio::time::sleep(POLL).await;
+    }
+    assert!(began.elapsed() <= SOON, "{second}: {:?}", began.elapsed());
+
+    // Neither is pending any more, and each takes its usual course.
+    let inventory = agent
+        .until(second, SOON, |inventory| {
+            inventory["changes"] == json!([])
+                && update(inventory)["state"] == "Updated"
+                && inventory["os_update"]["state"] == "Activating"
+        })
+        .await;
+    assert_eq!(update(&inventory)["revision"], sha256('2'), "{second}");
+    assert_eq!(inventory["os_update"]["digest"], digest('b'), "{second}");
+    assert_eq!(agent.called(RESTART).len(), 1, "{second}");
+    assert_eq!(calls(&device, "systemctl reboot").len(), 1, "{second}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
