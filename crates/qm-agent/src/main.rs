@@ -21,13 +21,20 @@
 //! the outcome of a pending request every `--outcome-interval-seconds`
 //! (default 10) and of a rejected one every `--rejected-interval-seconds`
 //! (default 300), and tries a fleet service it cannot reach again after 1 s,
-//! 2 s, 4 s and so on, up to `--retry-cap-seconds` (default 300). Without a
-//! seed or a device type it connects to nothing but the shared socket. It
-//! never listens.
+//! 2 s, 4 s and so on, up to `--retry-cap-seconds` (default 300).
+//!
+//! Once the device is enrolled, it holds the device's connection to the MQTT
+//! broker the fleet service named, and connects again, with the same waits,
+//! whenever the broker cannot be reached: see [`broker`]. A device the broker
+//! refuses enrolls anew when its seed holds a new token.
+//!
+//! Without a seed or a device type it connects to nothing but the shared
+//! socket. It never listens.
 //!
 //! Exit code 2 is a mistake in how it was called, 0 the end on SIGTERM or
 //! SIGINT.
 
+mod broker;
 mod enroll;
 mod fleet;
 mod host;
@@ -196,15 +203,19 @@ async fn run(socket: &Path, options: &Options) {
 }
 
 /// Enrolls the device once the host agent's status is known, and then
-/// waits.
+/// holds its connection to the broker. A device the broker refuses, whose
+/// seed holds a new token, enrolls anew.
 async fn fleet_side(socket: &Path, options: &Options, status: oneshot::Receiver<Status>) {
-    if let Ok(status) = status.await {
-        Enrollment::new(options, socket.into(), status)
-            .until_enrolled()
-            .await;
+    let Ok(status) = status.await else {
+        // Nobody tells the status only while the agent ends.
+        return std::future::pending().await;
+    };
+    let did = status.did.clone();
+    let mut enrollment = Enrollment::new(options, socket.into(), status);
+    loop {
+        enrollment.until_enrolled().await;
+        broker::hold(options, &did).await;
     }
-    // An enrolled device has nothing more to ask the fleet service.
-    std::future::pending::<()>().await;
 }
 
 #[cfg(test)]

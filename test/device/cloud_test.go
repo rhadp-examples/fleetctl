@@ -67,7 +67,10 @@ func newCloud(t *testing.T) *cloud {
 	// Asked.
 	fleetdtest.CaptureLog(t)
 	broker := fleetdtest.StartBroker(t)
-	service := fleetdtest.StartWith(t, fleetdtest.Config{Broker: broker})
+	// A fleet service that lost its broker tries again within a second, so
+	// that a test of a broker that comes back does not wait a minute for the
+	// list of devices.
+	service := fleetdtest.StartWith(t, fleetdtest.Config{Broker: broker, BrokerRetryCap: time.Second})
 	status, raw := service.Do(t, http.MethodPost, "/api/v1/device-types", service.AdminToken, map[string]any{
 		"name": deviceType, "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
 	})

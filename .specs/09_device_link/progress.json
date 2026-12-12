@@ -3,7 +3,7 @@
   "spec_id": "09",
   "spec_name": "device_link",
   "schema_version": 3,
-  "updated_at": "2026-12-12T00:06:36Z",
+  "updated_at": "2026-12-12T00:46:42Z",
   "tasks": [
     {
       "id": 1,
@@ -510,7 +510,116 @@
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "./test/device:TestADeletedDeviceIsDroppedAndRefusedByTheBrokerAndKeepsItsKeyAndCertificate",
+              "failed": {
+                "at": "2026-12-12T00:18:25Z",
+                "tree": "47860a62bc30f2cd12da04c31ec63f35aeead691"
+              },
+              "passed": {
+                "at": "2026-12-12T00:45:50Z",
+                "tree": "319e0a83d0a91c446c218a2f48bccb1a0ebd8bc0"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.1",
+          "tests": [
+            {
+              "test": "./test/device:TestAnApprovedDeviceConnectsToTheBrokerAndAgainWhenItStartsWithItsStoredCertificate",
+              "failed": {
+                "at": "2026-12-12T00:18:25Z",
+                "tree": "47860a62bc30f2cd12da04c31ec63f35aeead691"
+              },
+              "passed": {
+                "at": "2026-12-12T00:45:50Z",
+                "tree": "319e0a83d0a91c446c218a2f48bccb1a0ebd8bc0"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.2",
+          "tests": [
+            {
+              "test": "./test/device:TestADeviceRetriesABrokerThatIsAwayAndConnectsAgainOnceItIsBack",
+              "failed": {
+                "at": "2026-12-12T00:18:25Z",
+                "tree": "47860a62bc30f2cd12da04c31ec63f35aeead691"
+              },
+              "passed": {
+                "at": "2026-12-12T00:45:50Z",
+                "tree": "319e0a83d0a91c446c218a2f48bccb1a0ebd8bc0"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.3",
+          "tests": [
+            {
+              "test": "./test/device:TestADeletedDeviceIsDroppedAndRefusedByTheBrokerAndKeepsItsKeyAndCertificate",
+              "failed": {
+                "at": "2026-12-12T00:18:25Z",
+                "tree": "47860a62bc30f2cd12da04c31ec63f35aeead691"
+              },
+              "passed": {
+                "at": "2026-12-12T00:45:50Z",
+                "tree": "319e0a83d0a91c446c218a2f48bccb1a0ebd8bc0"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.4",
+          "tests": [
+            {
+              "test": "./test/device:TestADeletedDeviceStartedAgainWithANewTokenEnrollsWithANewKeyAndConnects",
+              "failed": {
+                "at": "2026-12-12T00:18:25Z",
+                "tree": "47860a62bc30f2cd12da04c31ec63f35aeead691"
+              },
+              "passed": {
+                "at": "2026-12-12T00:45:50Z",
+                "tree": "319e0a83d0a91c446c218a2f48bccb1a0ebd8bc0"
+              }
+            },
+            {
+              "test": "./test/device:TestARefusedDeviceEnrollsAnewWhenItFindsANewTokenInItsSeed",
+              "failed": {
+                "at": "2026-12-12T00:18:25Z",
+                "tree": "47860a62bc30f2cd12da04c31ec63f35aeead691"
+              },
+              "passed": {
+                "at": "2026-12-12T00:45:50Z",
+                "tree": "319e0a83d0a91c446c218a2f48bccb1a0ebd8bc0"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.5",
+          "tests": [
+            {
+              "test": "./test/device:TestAConnectedDeviceHoldsNoSocketButToTheBrokerAndListensOnNone",
+              "failed": {
+                "at": "2026-12-12T00:18:25Z",
+                "tree": "47860a62bc30f2cd12da04c31ec63f35aeead691"
+              },
+              "passed": {
+                "at": "2026-12-12T00:45:50Z",
+                "tree": "319e0a83d0a91c446c218a2f48bccb1a0ebd8bc0"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 6,

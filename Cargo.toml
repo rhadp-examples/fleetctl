@@ -29,6 +29,11 @@ time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8"
 up-rust = { version = "0.9", features = ["communication"] }
+# The device's connection to the broker. It builds the Paho C client and an
+# OpenSSL of its own, which need a C compiler, CMake and Perl where the
+# workspace is built. Without its default feature it brings no command-line
+# parser.
+up-transport-mqtt5 = { version = "0.4.0", default-features = false }
 up-transport-zenoh = "0.9.1"
 # Without its default features ureq brings no TLS library and no root
 # certificates of its own: the QM agent gives it rustls on ring and the one

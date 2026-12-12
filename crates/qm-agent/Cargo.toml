@@ -1,6 +1,6 @@
 [package]
 name = "qm-agent"
-description = "The OTA agent in QM: it reads the host agent's status and signals over the shared socket and enrolls the device with the fleet service"
+description = "The OTA agent in QM: it reads the host agent's status and signals over the shared socket enrolls the device with the fleet service, and holds its connection to the MQTT broker"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,6 +17,7 @@ serde_json.workspace = true
 time.workspace = true
 tokio.workspace = true
 up-rust.workspace = true
+up-transport-mqtt5.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
