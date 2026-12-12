@@ -485,8 +485,12 @@ agent's status, and sends one request at most:
   reason while it lasts.
 - Activate, once the host agent tells the digest as `ReadyToActivate` and
   the device's update mode is `automatic`. In update mode `safe` the image
-  stays staged and is reported as `AwaitingApproval`; the activation follows
-  when the mode is `automatic`.
+  stays staged and is reported as `AwaitingApproval`, or `Denied`, until
+  the operator and the device have approved the reboot or the desired state
+  carries `force` ([Approvals](#approvals)); each round decides anew. An
+  activation that was forced is told as `"forced": true` in `os_update`,
+  and the digest is kept in the file `os-forced` of the state directory, so
+  that the agent that starts after the reboot still says it.
 
 A request the host agent refuses is reported as `Failed` with the refusal's
 message as the reason (`busy`, `rolled-back`, `not-staged`,
@@ -612,7 +616,10 @@ keeps the last one whole and shows it as the device's `actual`
            "image_digest": "sha256:aa…", "image_revision": "1f0e9d2", "config_digest": "sha256:9d…",
            "unit_state": "active", "health": "healthy",
            "update": {"state": "Updated", "reason": null, "revision": "sha256:5c…", "failed_revision": null}}],
- "changes": [],
+ "changes": [{"id": "app-ticker-extra-7a1b2c3d4e5f", "kind": "app", "target": "ticker-extra",
+              "summary": "restart ticker-extra for revision 7a1b2c3d4e5f",
+              "state": "AwaitingApproval", "reason": "device-not-safe",
+              "operator": "approved", "device": "not-safe"}],
  "features": []}
 ```
 
@@ -622,10 +629,10 @@ keeps the last one whole and shows it as the device's `actual`
 | `sent_at` | when it was sent, RFC 3339 in UTC |
 | `desired_change`, `update_mode` | the change number and the update mode of the desired state the device last took in; `0` and `automatic` before the first. `desired_change` is never later than the change `apps` and `os_update` were worked out for: a desired state the device took in is named once its reconcile has reported and a round with the host agent has looked at its OS image, so an inventory that names change N lists the apps and the OS update of N |
 | `os` | the host agent's `os`, as it answered it |
-| `os_update` | null, or where the update to the desired state's OS image stands: `state` (`Staging`, `ReadyToActivate`, `Activating`, `Updated`, `Failed`, `RolledBack` as the host agent tells them, `Failed` as the QM agent found it for a reference that is not pinned, a refused request or a host whose OS images cannot be read, or `AwaitingApproval` for a staged image the device holds in update mode `safe`), `digest` (null for a reference that names none), `reason` and `failed_checks`: see [The OS image](#the-os-image) |
+| `os_update` | null, or where the update to the desired state's OS image stands: `state` (`Staging`, `ReadyToActivate`, `Activating`, `Updated`, `Failed`, `RolledBack` as the host agent tells them, `Failed` as the QM agent found it for a reference that is not pinned, a refused request or a host whose OS images cannot be read, or `AwaitingApproval` or `Denied` for a staged image the device holds in update mode `safe`), `digest` (null for a reference that names none), `reason` and `failed_checks`, and `"forced": true` for an activation that was forced: see [The OS image](#the-os-image) |
 | `qm` | `Running`, `Stopped`, or `Unknown` |
 | `signals` | `{"state":"Known","values":{...}}` with every signal the device-state service holds, by name, or `{"state":"Unknown","reason":"device-state-unavailable"}` |
-| `changes` | empty, or the one entry `{"kind":"desired-state","state":"Failed","reason":"invalid-desired-state"}` while the fleet service's last answer was no desired state the device could take in |
+| `changes` | the entry `{"kind":"desired-state","state":"Failed","reason":"invalid-desired-state"}` while the fleet service's last answer was no desired state the device could take in, then one entry for each change the device holds back in update mode `safe`, the apps' before the OS image's: see [Approvals](#approvals) |
 | `apps` | one entry for each app of class platform-bound or independent that the desired state names, whose removal waits in update mode `safe`, or that QM runs from a unit of the OS image: see [The apps](#the-apps) |
 | `features` | an empty list in this version |
 
@@ -660,7 +667,11 @@ is kept in memory and, as it was answered, in `desired.json` of the state
 directory (mode 0600), and the next inventory names its `change` and its
 `update_mode`. Any other answer changes nothing the device holds: the event
 `invalid-desired-state` is logged, and the inventory's `changes` say so
-until a later answer is taken in. An agent that starts reads `desired.json`
+until a later answer is taken in. Two keys may be left out: `approvals`, a
+list of `{"id", "decision"}` with the decision `approved` or `denied`, which
+is none without the key, and `force`, a boolean that is false without it
+([Approvals](#approvals)). With either key of another shape the answer is
+no desired state. An agent that starts reads `desired.json`
 and names that desired state until the fleet service answers.
 
 The apps of a desired state are applied: see [The apps](#the-apps). An
@@ -784,8 +795,9 @@ that stays:
    restarts, `reload` runs `podman kill --signal=SIGHUP <name>`, which
    signals the container's first process and not conmon beside it,
    `none` does nothing more. In update mode `safe`, whatever would restart
-   the app is staged and held in `AwaitingApproval`; nothing approves it in
-   this version, and it is activated once the mode is `automatic`. A held
+   the app is staged and held in `AwaitingApproval`, or `Denied`, until the
+   operator and the device have approved it, the desired state carries
+   `force`, or the mode is `automatic` ([Approvals](#approvals)). A held
    revision that the desired state names no more is dropped. A revision that
    changes neither the unit nor a file in place is `Updated` at once, with
    nothing told to systemd. An activation that fails half way puts the
@@ -835,8 +847,10 @@ independent app) or a drop-in of the agent's (a platform-bound app). Nothing
 of the app is stopped, restarted or deleted, and it stays in the inventory,
 after the apps of the desired state, with the revision that runs and the
 update `{"state": "AwaitingApproval", "reason": "removal", "revision":
-null}`. Nothing approves it in this version: the removal is done once the
-mode is `automatic`, and dropped when the desired state names the app again.
+null}`, or `Denied` in place of `AwaitingApproval`. The removal is done once
+the operator and the device have approved it, the desired state carries
+`force`, or the mode is `automatic` ([Approvals](#approvals)), and dropped
+when the desired state names the app again.
 An independent app that never ran, and a platform-bound app without a
 drop-in, are removed at once in either mode.
 
@@ -850,7 +864,7 @@ An entry of the inventory's `apps`:
 | `config_digest` | the `config_digest` of the revision that runs, or null |
 | `unit_state` | what `systemctl is-active <name>.service` prints; `unknown` when it prints nothing or cannot be run |
 | `health` | `healthy`, `unhealthy`, or `none` for a container without a health check and for a unit that is not `active` |
-| `update` | null, or `{"state", "reason", "revision", "failed_revision"}`: `state` is `Staging`, `Activating`, `Updated`, `RolledBack`, `Failed`, `Blocked` or `AwaitingApproval`; `revision` is the one the update is for |
+| `update` | null, or `{"state", "reason", "revision", "failed_revision"}`: `state` is `Staging`, `Activating`, `Updated`, `RolledBack`, `Failed`, `Blocked`, `AwaitingApproval` or `Denied`; `revision` is the one the update is for; `"forced": true` is there beside them for a revision that was activated by force |
 
 Every unit of the units directory that the agent did not write and that no
 desired state names is listed as a platform-bound app at revision `baked`
@@ -875,6 +889,62 @@ entries go out with `image_digest` and `image_revision` null, `unit_state`
 | `app-state-unreadable`, `app-state-not-kept` | warn | `state.json` could not be read or written | `app`, `reason` |
 | `apps-not-reconciled` | error | a reconcile ended abnormally; the next desired state, or the next one taken in again, is reconciled anew | `reason` |
 | `apps-not-listed` | error | the apps could not be listed for an inventory | `reason` |
+
+### Approvals
+
+In update mode `safe` the agent holds back every disruptive change: an
+app's restart, the removal of a running app, and the reboot into a staged
+OS image. Each waits for two approvals, in either order:
+
+- the operator's: the desired state the device holds carries the decision
+  `approved` for the change's id in its `approvals`
+  ([api.md](api.md#approvals));
+- the device's: the signal `safe-to-update` has the value `true`, exactly.
+  Any other value (`false`, `TRUE`, `1`) is not safe, and no other signal
+  counts. While the signals are unknown, because the host agent or the
+  device-state service does not answer, or the signal was never set, the
+  device's approval is unavailable: the change waits however long that
+  lasts and whatever the operator approved.
+
+A change with both is activated: an app within one reconcile, which runs
+again when the device's word is no longer the one the change was decided
+with, and the OS image with the next round with the host agent, so within
+10 s of the second approval at the default `--poll-interval-seconds`. It
+then leaves `changes` and takes the usual course to `Updated`, `RolledBack`
+or `Failed`. Update mode `automatic`, a change that restarts nothing (a
+`reload` or `none` change of config files the unit already shows), and the
+return after a failed health check or a failed boot check ask for no
+approval and list nothing.
+
+An entry of the inventory's `changes`:
+
+| Key | Content |
+|---|---|
+| `id` | `app-<name>-<the first 12 hexadecimal digits of the revision>`, `app-<name>-removal`, or `os-<the first 12 hexadecimal digits of the digest>` |
+| `kind`, `target` | `app` and the app's name, or `os` and `os` |
+| `summary` | `restart <app> for revision <12 digits>`, `remove <app>`, or `reboot into <12 digits>` |
+| `state` | `AwaitingApproval`, or `Denied` once the operator denied it; the app's `update.state`, or `os_update.state`, is the same |
+| `reason` | why it waits: `device-state-unavailable` when the device's approval cannot be read, else `device-not-safe` when the signal is not `true`, else `operator-approval-missing`, or `operator-denied` for a denied change the device approves |
+| `operator` | `approved`, `denied` or `none`: the decision of the desired state for this id |
+| `device` | `approved`, `not-safe` or `unavailable` |
+
+A denied change stays staged in `Denied` until a later desired state
+carries `approved` for it or asks for it no more; another revision or image
+is another change, with no decision.
+
+**Force.** A desired state that carries `"force": true`
+([api.md](api.md#forcing)) has the agent activate every change it holds in
+`AwaitingApproval`, and every disruptive change of that desired state it
+stages later, without the operator's approval and whatever `safe-to-update`
+says; a change in `Denied` stays denied. A desired state taken in later
+comes without `force` unless an operator forced that one too. What force
+activated is marked: the app's `update`, or `os_update`, carries `"forced":
+true` for as long as it is for that revision or image, also after the agent
+restarts. A change both had approved is activated as approved and is not
+marked, and a forced removal leaves no entry to mark.
+
+To try it by hand, set the signal with the device-state service
+([above](#the-device-state-service)): `device-state set safe-to-update=true`.
 
 ## Running the three programs by hand
 

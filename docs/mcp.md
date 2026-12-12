@@ -88,14 +88,14 @@ Every tool has `openWorldHint: false`: it acts on the fleet service alone.
 | `fleet_list` | `GET /api/v1/fleets` | `limit`, `cursor` | `fleets:read` |
 | `fleet_show` | `GET /api/v1/fleets/<name>` | **`name`** | `fleets:read` |
 | `fleet_set` | `PATCH /api/v1/fleets/<name>` | **`name`**, `release` (string or null), `selector`, `update_mode`, `config_values`, at least one of them; `wait_seconds` | `fleets:write` (and `fleets:read` and `devices:read` to wait) |
-| `fleet_update` | `POST /api/v1/fleets/<name>/update` | **`name`**, **`now`**, `ttl_seconds`, `wait_seconds` | `fleets:write` |
+| `fleet_update` | `POST /api/v1/fleets/<name>/update` | **`name`**, **`now`**, `force`, `ttl_seconds`, `wait_seconds` | `fleets:write` (and `approvals:force` with `force` true) |
 | `fleet_delete` | `DELETE /api/v1/fleets/<name>` | **`name`**, **`confirm`** | `fleets:write` |
 | `device_list` | `GET /api/v1/devices` | `fleet`, `type`, `label` (array of `k=v`), `state`, `limit`, `cursor` | `devices:read` |
 | `device_show` | `GET /api/v1/devices/<did>` | **`did`** | `devices:read` |
 | `device_label` | `PATCH /api/v1/devices/<did>/labels` | **`did`**, **`labels`** (key to a value, or null to remove) | `devices:write` |
 | `device_override_set` | `PUT /api/v1/devices/<did>/override` | **`did`**, `release`, `update_mode` (each string or null) | `devices:write` |
 | `device_override_clear` | `DELETE /api/v1/devices/<did>/override` | **`did`** | `devices:write` |
-| `device_update` | `POST /api/v1/devices/<did>/update` | **`did`**, **`now`**, `ttl_seconds`, `wait_seconds` | `devices:write` |
+| `device_update` | `POST /api/v1/devices/<did>/update` | **`did`**, **`now`**, `force`, `ttl_seconds`, `wait_seconds` | `devices:write` (and `approvals:force` with `force` true) |
 | `device_delete` | `DELETE /api/v1/devices/<did>` | **`did`**, **`confirm`** | `devices:write` |
 | `enrollment_token_create` | `POST /api/v1/enrollment-tokens` | `count`, `ttl` | `enrollments:write` |
 | `enrollment_token_list` | `GET /api/v1/enrollment-tokens` | `limit`, `cursor` | `enrollments:read` |
@@ -104,6 +104,9 @@ Every tool has `openWorldHint: false`: it acts on the fleet service alone.
 | `enrollment_approve` | `POST /api/v1/enrollments/<did>/approve` | **`did`**, `labels` | `enrollments:write` |
 | `enrollment_deny` | `POST /api/v1/enrollments/<did>/deny` | **`did`**, **`reason`** | `enrollments:write` |
 | `enrollment_reopen` | `POST /api/v1/enrollments/<did>/reopen` | **`did`** | `enrollments:write` |
+| `approval_list` | `GET /api/v1/approvals` | `did`, `limit`, `cursor` | `approvals:read` |
+| `approval_approve` | `POST /api/v1/approvals/<did>/<change>/approve` | **`did`**, **`change`** | `approvals:write` |
+| `approval_deny` | `POST /api/v1/approvals/<did>/<change>/deny` | **`did`**, **`change`** | `approvals:write` |
 
 A path argument goes into the path, the others into the query of a GET and
 into the JSON body of any other method (`device_label`'s `labels` is the whole
@@ -114,7 +117,7 @@ argument types:
 | Type | Arguments |
 |---|---|
 | integer | `limit`, `count`, `wait_seconds`, `ttl_seconds`: a JSON number without a fraction; `1e2` and `5.0` are taken as `100` and `5`, and a string such as `"5"` is refused |
-| boolean | `confirm`, `now` |
+| boolean | `confirm`, `now`, `force` |
 | string or null | `release` (of `fleet_create`, `fleet_set` and `device_override_set`), `default_release`, `device_override_set`'s `update_mode` |
 | array of strings | `device_list`'s `label`, each `k=v` |
 | array of objects | `release_create`'s `apps`, each an app as the REST API takes it |
@@ -135,7 +138,18 @@ with 400 `invalid-request` and nothing is sent. `ttl_seconds` (1 to 86400)
 and `wait_seconds` (1 to 300) are checked before any request. The result is
 the endpoint's `{"nudges": [...]}` ([api.md](api.md#updating-on-demand)), and
 the tool call returns when the endpoint answers, after `wait_seconds` at the
-latest.
+latest. `force` is the flag `--force`: it is sent in the body as given, and
+with `true` each device activates the changes it holds back in safe mode
+without either approval ([api.md](api.md#forcing)). A `force` that is no
+boolean is refused with 400 `invalid-request` naming it before any request,
+and `force` true from a credential without `approvals:force` is the
+endpoint's 403 `forbidden`: nothing is sent to a device.
+
+`approval_list`, `approval_approve` and `approval_deny` are the commands of
+`fleetctl approval` ([api.md](api.md#approvals)): the list returns the
+changes devices in safe mode hold back, and a decision is stored and
+recorded with the caller's credential, as the REST request's is. `change`
+is the `id` `approval_list` gives.
 
 ## Results
 
@@ -184,9 +198,9 @@ one and the member rests, by the rule of `fleetctl fleet set --wait`
 ([cli.md](cli.md#fleets-and-devices)): it is `Enrolled`, or `Offline` with a
 last report whose `os_update` is not `Activating`, or its
 last report names the change of its desired state, every app's `update`
-in it is null, `Updated`, `RolledBack`, `Failed`, `Blocked` or
-`AwaitingApproval`, and its `os_update` is null, `Updated`, `RolledBack`,
-`Failed` or `AwaitingApproval`. The OS update is the first of a member's
+in it is null, `Updated`, `RolledBack`, `Failed`, `Blocked`,
+`AwaitingApproval` or `Denied`, and its `os_update` is null, `Updated`,
+`RolledBack`, `Failed`, `AwaitingApproval` or `Denied`. The OS update is the first of a member's
 `updates`, with the `target` `os`. It then returns:
 
 ```json

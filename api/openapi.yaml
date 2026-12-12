@@ -668,6 +668,8 @@ paths:
         Needs fleets:write. fleetctl fleet update --now. As
         /api/v1/devices/{did}/update, for every member of the fleet; a fleet
         without members answers an empty list. Audit action fleet.update.
+        With force true it needs approvals:force too, checked before the
+        fleet is read, and records approval.force once per member.
       operationId: fleet.update
       requestBody:
         required: false
@@ -900,7 +902,12 @@ paths:
         time-to-live ended, after wait_seconds at the latest. While the fleet
         service is not connected to the broker the device is Expired at once.
         Changes neither the desired state nor the stored report. Audit action
-        device.update; a refusal sends no nudge and is not audited.
+        device.update; a refusal sends no nudge and is not audited. With
+        force true it needs approvals:force too, checked before the device
+        is read: the device then activates the changes it holds back in safe
+        mode without either approval, but the denied ones, and the audit log
+        also holds approval.force on approvals/<did>/<id>,<id>,... with the
+        ids that waited.
       operationId: device.update
       requestBody:
         required: false
@@ -923,6 +930,105 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/UnknownDevice"
+  /api/v1/approvals:
+    get:
+      summary: List the changes devices in safe mode hold back
+      description: >-
+        Needs approvals:read. fleetctl approval list. The changes of each
+        device's last report, in the order of the DIDs and then of the ids,
+        each with the decision stored for it. A device that is Offline is
+        listed with what its last report held.
+      operationId: approval.list
+      parameters:
+        - name: did
+          in: query
+          description: Only the changes of this device.
+          schema: {$ref: "#/components/schemas/DID"}
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of pending changes.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [approvals]
+                properties:
+                  approvals:
+                    type: array
+                    items: {$ref: "#/components/schemas/Approval"}
+                  next_cursor:
+                    type: string
+                    description: Left out on the last page.
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /api/v1/approvals/{did}/{change}/approve:
+    parameters:
+      - $ref: "#/components/parameters/DID"
+      - $ref: "#/components/parameters/Change"
+    post:
+      summary: Approve a change a device holds back
+      description: >-
+        Needs approvals:write. fleetctl approval approve. Stores the decision
+        with who made it and when, in place of an earlier one, and nudges the
+        device, whose desired state carries it from then on. The decision
+        holds until a report of the device no longer lists the change. Audit
+        action approval.approve, resource approvals/<did>/<change>. The body
+        is left out or {}.
+      operationId: approval.approve
+      responses:
+        "200":
+          description: The change with its decision.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Approval"}
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownChange"
+        "409":
+          $ref: "#/components/responses/ChangeOver"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/approvals/{did}/{change}/deny:
+    parameters:
+      - $ref: "#/components/parameters/DID"
+      - $ref: "#/components/parameters/Change"
+    post:
+      summary: Deny a change a device holds back
+      description: >-
+        Needs approvals:write. fleetctl approval deny. As approve, with the
+        decision denied: the change stays staged on the device in Denied
+        until it is approved or leaves the desired state. Audit action
+        approval.deny, resource approvals/<did>/<change>.
+      operationId: approval.deny
+      responses:
+        "200":
+          description: The change with its decision.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Approval"}
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/UnknownChange"
+        "409":
+          $ref: "#/components/responses/ChangeOver"
+        "503":
+          $ref: "#/components/responses/Unavailable"
   /api/v1/enrollment-tokens:
     post:
       summary: Make enrollment tokens, each answered with its plaintext once
@@ -1330,6 +1436,12 @@ components:
       required: true
       description: The device's DID; anything else is 404 unknown-device.
       schema: {$ref: "#/components/schemas/DID"}
+    Change:
+      name: change
+      in: path
+      required: true
+      description: The id of a held change, as GET /api/v1/approvals gives it.
+      schema: {type: string, maxLength: 200, pattern: "^[A-Za-z0-9._-]+$"}
     EnrollmentDID:
       name: did
       in: path
@@ -1404,6 +1516,18 @@ components:
             $ref: "#/components/schemas/Error"
     WrongState:
       description: The token or the request is not in the state the action needs (error_type wrong-state); the message names its state.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    UnknownChange:
+      description: No device has the DID (error_type unknown-device), or the device never listed a change of this id (error_type unknown-change).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ChangeOver:
+      description: The device listed the change once and its last report does not (error_type wrong-state); nothing is stored, recorded or sent.
       content:
         application/json:
           schema:
@@ -1551,6 +1675,39 @@ components:
           maximum: 300
           default: 10
           description: How long the answer waits at most for the devices.
+        force:
+          type: boolean
+          default: false
+          description: >-
+            With true, each device activates the changes it holds back in safe
+            mode without either approval; needs approvals:force. Written as
+            true or false; anything else, null included, is refused.
+    Approval:
+      type: object
+      required: [did, id, kind, target, summary, state, reason, decision, decided_by, decided_at]
+      properties:
+        did: {$ref: "#/components/schemas/DID"}
+        id:
+          type: string
+          description: app-<name>-<12 hex of the revision>, app-<name>-removal or os-<12 hex of the digest>.
+        kind: {type: string, description: "app or os, as the device reported it."}
+        target: {type: string, description: "The app's name, or os."}
+        summary: {type: string, description: "What the change would do, as the device reported it."}
+        state: {type: string, enum: [AwaitingApproval, Denied]}
+        reason:
+          type: [string, "null"]
+          description: >-
+            Why it waits, as the device reported it: device-state-unavailable,
+            device-not-safe, operator-approval-missing or operator-denied.
+        decision:
+          type: [string, "null"]
+          enum: [approved, denied, null]
+        decided_by:
+          type: [string, "null"]
+          description: The user's id, or admin-token; null without a decision.
+        decided_at:
+          type: [string, "null"]
+          format: date-time
     Fleet:
       type: object
       required: [name, device_type, selector, release, update_mode, config_values, change, created_at]
