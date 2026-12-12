@@ -12,6 +12,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -93,13 +94,8 @@ func newCloudWith(t *testing.T, cfg fleetdtest.Config) *cloud {
 		t.Fatalf("create the device type %s: status %d: %s", deviceType, status, raw)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("find a free port for the TLS proxy: %v", err)
-	}
-	addr := ln.Addr().String()
-	ln.Close()
-
+	// The TLS proxy's port, which is the test's until it ends.
+	addr := testutil.ClaimPort(t)
 	c := &cloud{
 		Service: service, Broker: broker,
 		Endpoint: "https://" + addr, CAFile: broker.CAFile,
@@ -136,11 +132,15 @@ func (c *cloud) Listen(t *testing.T, ca *pki.KeyPair) {
 	if err := cert.Write(certFile, keyFile); err != nil {
 		t.Fatalf("write the proxy's server certificate: %v", err)
 	}
-	proxy, err := local.ListenProxy(local.ProxyOptions{
-		Listen: c.addr, Upstream: plain.Addr().String(), CertFile: certFile, KeyFile: keyFile,
-		// A device that does not trust the certificate ends the handshake,
-		// which the proxy would log for every attempt.
-		ErrorLog: log.New(io.Discard, "", 0),
+	var proxy *local.Proxy
+	err = testutil.ListenWhenFree(func() (err error) {
+		proxy, err = local.ListenProxy(local.ProxyOptions{
+			Listen: c.addr, Upstream: plain.Addr().String(), CertFile: certFile, KeyFile: keyFile,
+			// A device that does not trust the certificate ends the handshake,
+			// which the proxy would log for every attempt.
+			ErrorLog: log.New(io.Discard, "", 0),
+		})
+		return err
 	})
 	if err != nil {
 		t.Fatalf("start the TLS proxy on %s: %v", c.addr, err)
@@ -152,6 +152,34 @@ func (c *cloud) Listen(t *testing.T, ca *pki.KeyPair) {
 		_ = proxy.Shutdown(ctx)
 		_ = recorder.Shutdown(ctx)
 	})
+}
+
+// A cloud's endpoint is its own before its TLS proxy listens: the system
+// gives the port to no listener on port 0 and to no connection that leaves,
+// and a proxy whose port something else holds for a moment listens once the
+// port is free, instead of failing the test.
+func TestACloudsEndpointIsAPortTheSystemGivesNobodyElseAndItsProxyWaitsForIt(t *testing.T) {
+	c := newCloud(t)
+	_, port, err := net.SplitHostPort(c.addr)
+	if err != nil {
+		t.Fatalf("the endpoint's address %q: %v", c.addr, err)
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < testutil.FirstClaimedPort || n > testutil.LastClaimedPort {
+		t.Errorf("the endpoint's port is %s, want one of %d to %d, which the system hands out to nobody",
+			port, testutil.FirstClaimedPort, testutil.LastClaimedPort)
+	}
+
+	taken, err := net.Listen("tcp", c.addr)
+	if err != nil {
+		t.Fatalf("take the endpoint's port: %v", err)
+	}
+	freed := time.AfterFunc(300*time.Millisecond, func() { _ = taken.Close() })
+	defer freed.Stop()
+	defer taken.Close()
+
+	c.Listen(t, c.Broker.CA)
+	// The proxy answers there, not the listener that held the port.
+	c.Fleetctl(t, "enrollment", "list")
 }
 
 // Fleetctl runs the built fleetctl as the operator, with the admin's
