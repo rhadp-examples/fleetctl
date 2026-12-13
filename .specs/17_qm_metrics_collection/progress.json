@@ -3,11 +3,45 @@
   "spec_id": "17",
   "spec_name": "qm_metrics_collection",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-13T15:03:19Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "./test/e2e:TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM",
+              "failed": {
+                "at": "2026-12-13T14:41:18Z",
+                "tree": "4a4c1f74bf1b84a4353fab737f11522a8501fa6b"
+              },
+              "passed": {
+                "at": "2026-12-13T15:00:53Z",
+                "tree": "8f847eaedc6f37c22002177eeb7ffbcbb3863e46"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "tests": [
+            {
+              "test": "./test/e2e:TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM",
+              "failed": {
+                "at": "2026-12-13T14:41:18Z",
+                "tree": "4a4c1f74bf1b84a4353fab737f11522a8501fa6b"
+              },
+              "passed": {
+                "at": "2026-12-13T15:00:53Z",
+                "tree": "8f847eaedc6f37c22002177eeb7ffbcbb3863e46"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,

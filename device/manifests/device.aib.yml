@@ -74,6 +74,10 @@ content:
 
 qm:
   content:
+    # Performance Co-Pilot, which the QM agent starts and stops when the
+    # desired state asks for metrics. Nothing of it runs before that.
+    rpms:
+      - pcp
     container_images:
       - source: localhost/fleet-ticker
         tag: latest
@@ -98,6 +102,32 @@ qm:
         source_path: ../units/qm-agent.container
       - path: /etc/ticker/config.toml
         source_path: ../units/ticker-config.toml
+      # In place of the package's own primary logger: the one that reads
+      # the QM agent's configuration and writes to /var/log/pcp/pmlogger/fleet.
+      - path: /etc/pcp/pmlogger/control.d/local
+        source_path: ../units/pcp-pmlogger-control
+    # The package's presets would have some of its units start at boot: the
+    # QM agent starts the collector and the logger, and nothing else of
+    # Performance Co-Pilot runs on its own.
+    systemd:
+      disabled_services:
+        - pmcd.service
+        - pmlogger.service
+        - pmlogger_farm.service
+        - pmie.service
+        - pmie_farm.service
+        - pmproxy.service
+        - pmfind.service
+        - pmlogger_check.timer
+        - pmlogger_daily.timer
+        - pmlogger_farm_check.timer
+        - pmie_check.timer
+        - pmie_daily.timer
+        - pmie_farm_check.timer
+        - pmproxy_check.timer
+        - pmproxy_daily.timer
+        - pmsearch_daily.timer
+        - pmfind.timer
 
 image:
   # QM's SELinux policy lets a container of QM reach the host through

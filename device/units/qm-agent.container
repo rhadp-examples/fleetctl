@@ -37,9 +37,14 @@ PodmanArgs=--pid=host
 
 [Service]
 # QM's systemd makes /var/lib/qm-agent before the container starts and keeps
-# it when the container stops.
+# it when the container stops. Others may pass through it but not list it:
+# Performance Co-Pilot's logger, which runs as its own user, reads the
+# configuration the agent writes under metrics/. The agent's key,
+# certificate and desired state are its owner's alone by their own mode.
+# Whether a recording is written the agent judges by the logger's unit and
+# that configuration, so the container is shown nothing of /var/log/pcp.
 StateDirectory=qm-agent
-StateDirectoryMode=0700
+StateDirectoryMode=0711
 Restart=always
 RestartSec=5
 
