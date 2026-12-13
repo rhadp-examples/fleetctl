@@ -1,0 +1,349 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "19",
+  "spec_name": "host_metrics_image_option",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "The build option",
+      "rationale": "The host changes only with its image, so whether it records is decided where the image is built.",
+      "system": "devkit",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "optional",
+          "condition": "`make image` or `devkit image` is given `HOST_METRICS=on` (`--host-metrics on`)",
+          "action": "build the image with Performance Co-Pilot on the host, enabled, and with the file `/usr/lib/fleet/host-metrics` holding `on`",
+          "contract": "exit code 0 and the image's path as the last line of stdout, as without the option; the image is written to the same path",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/devkit/image_test.go, modelled on TestImageWritesTheDeviceTypeFileAndLabelsTheContainerImage with its stand-in builder: run devkit image --device-type demo-a --host-metrics on; assert device/build/host-metrics holds `on` and the one builder call carries the option's way into the manifest; in internal/devkit/manifest_test.go assert the manifest gives the host, for on only, the packages pcp and pcp-export-pcp2opentelemetry, pmcd.service and pmlogger.service among the enabled services, the logger's configuration, the label file and the keeper's unit"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "optional",
+          "condition": "`HOST_METRICS` is `off` or not given",
+          "action": "build the image without any package, unit, configuration or label of Performance Co-Pilot on the host, and with `/usr/lib/fleet/host-metrics` holding `off`",
+          "contract": "QM's content, with Performance Co-Pilot stopped and disabled, is the same in both images",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/devkit/image_test.go: run devkit image without the option and with --host-metrics off; assert device/build/host-metrics holds `off` both times and the builder calls are the same as each other; in internal/devkit/manifest_test.go assert that for off the host's packages, enabled services and files are those of TestManifestRunsDeviceStateAndTheHostAgentAsEnabledHostServices and TestManifestInstallsSkopeoForTheHostAgent and nothing of Performance Co-Pilot; QM's content is the same for on and off"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "unwanted",
+          "condition": "`HOST_METRICS` is given with a value other than `on` or `off`",
+          "action": "refuse before anything is built",
+          "contract": "exit code 2 and one line on stderr `devkit: invalid-host-metrics: …` that names `HOST_METRICS` and the two values; no image is written and an image built before stays as it was; `make` exits non-zero",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/devkit/image_test.go, modelled on TestImageRefusesADeviceTypeThatIsNotAName, a table over --host-metrics {\"\", yes, ON, true, 1, \"on \"} for devkit image and devkit device-images: assert exit code 2, `invalid-host-metrics` and HOST_METRICS on stderr, no builder or podman call in the stand-ins' record, and no file under images/ or device/build written or changed; and `make image DEVICE_TYPE=demo-a HOST_METRICS=yes` exits non-zero with the same line"
+          }
+        },
+        {
+          "id": "REQ-1.4",
+          "pattern": "optional",
+          "condition": "`make device-images` or `devkit device-images` is given `HOST_METRICS` (`--host-metrics`)",
+          "action": "build and push the OS image of the release with or without host metrics as `make image` does, by the same rules for the value",
+          "contract": "the OS image a release names records on the host exactly when it was built with `on`; what the command prints is as without the option",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/devkit/images_test.go, extending TestMakeDeviceImagesRunsDevkitWithTheVariables and TestDeviceImagesBuildsPushesAndPrintsTheImagesOfARelease: HOST_METRICS=on reaches devkit device-images as --host-metrics on and the build writes device/build/host-metrics `on`; without the variable it is `off`"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "The host's recording",
+      "rationale": "A fault of the host, or of QM as the host sees it, needs figures from before anything on the device was asked to record.",
+      "system": "device image",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "optional",
+          "condition": "the image was built with `HOST_METRICS=on`",
+          "action": "start Performance Co-Pilot on the host at boot and record every 10 s: CPU, memory, disk and network for the host as a whole, and CPU and memory for every systemd unit on the host, `qm.service` among them",
+          "contract": "within 120 s of a boot `systemctl is-active pmcd.service pmlogger.service` on the host says `active` twice, with no request from the fleet service and no desired state; the archive under `/var/log/pcp/pmlogger/fleet` on the host holds samples 10 s apart",
+          "check": {
+            "same_as": "PATH-2"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "optional",
+          "condition": "the image was built with `HOST_METRICS=on`",
+          "action": "keep the host's recording to 24 h and 50 MB, the oldest archives deleted first, and keep it through a reboot",
+          "contract": "`metrics-keeper.service` is active on the host from boot, looking at `/var/log/pcp/pmlogger/fleet`; the archive files written before a reboot are there after it",
+          "check": {
+            "same_as": "PATH-2"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "optional",
+          "condition": "the image was built with `HOST_METRICS=on`",
+          "action": "make the host's recording convertible to OpenTelemetry metrics that keep each sample's name, unit, value, timestamp, the partition `host` and the unit's control group",
+          "contract": "on the host the conversion command `docs/device.md` names exits 0 on an archive of the recording, and a sample of `cgroup.memory.current` of `qm.service` is in its output with the same value and time as Performance Co-Pilot's own tool prints, the control group, and `partition` `host`",
+          "check": {
+            "same_as": "PATH-2"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "optional",
+          "condition": "the image was built without `HOST_METRICS=on`",
+          "action": "hold no package of Performance Co-Pilot on the host and record nothing there",
+          "contract": "on the host `rpm -q pcp` says the package is not installed, no unit `pmcd.service`, `pmlogger.service` or `metrics-keeper.service` exists, and `/var/log/pcp` does not exist",
+          "check": {
+            "same_as": "PATH-2"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "The program that keeps the host's limits",
+      "rationale": "The limits are the same on both partitions; one implementation keeps them the same.",
+      "system": "metrics-keeper",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "ubiquitous",
+          "action": "look at its archive directory every 30 s and, at each look, have the logger begin a new archive when the one being written has reached 5 MB, delete every archive whose newest file is older than 24 h, and delete the oldest archives until at most 40 MB are left when it finds more",
+          "contract": "the limits and the look are those the QM agent applies to QM's recording, from the same library; the options `--dir`, `--look-seconds`, `--max-megabytes` and `--max-age-seconds` default to `/var/log/pcp/pmlogger/fleet`, 30, 50 and 86400; it logs `metrics-pruned` and `metrics-prune-failed` as JSON lines",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/metrics-keeper/tests/keeper.rs (new), running the built metrics-keeper with --dir a directory of the test, --look-seconds 1, --max-age-seconds 10 and --max-megabytes 12: archives aged 5 s and 60 s -> the older is gone within 3 s; five archives of 1 MB -> the three oldest go; an archive of 5 MB + 1 byte -> the stand-in systemctl's record holds the request for a new archive; notes.txt and a subdirectory are untouched"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "ubiquitous",
+          "system": "QM agent",
+          "action": "leave the QM agent's keeping of QM's recording as it was",
+          "contract": "the QM agent's options, events and entry `metrics.qm` are unchanged; it deletes nothing outside its own directory",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "the tests of the look in crates/qm-agent/tests/metrics.rs pass unchanged with the look's code in the shared library; add to them one run in which the QM agent and a metrics-keeper each look at a directory of their own and neither touches the other's"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "unwanted",
+          "condition": "the archive directory does not exist or cannot be read at a look",
+          "action": "log the failure and look again at the next interval, without ending",
+          "contract": "the event `metrics-look-failed` at level warn with the path and the error; the program keeps running; a wrong option is exit code 2",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/metrics-keeper/tests/keeper.rs: start the keeper with --dir a path that does not exist; assert it runs on, logs metrics-look-failed with the path once per look, and prunes once the directory exists and holds an old archive; assert an unknown option or --look-seconds 0 exits with code 2 and a usage line"
+          }
+        },
+        {
+          "id": "REQ-3.4",
+          "pattern": "event_driven",
+          "condition": "the program receives SIGTERM or SIGINT",
+          "action": "end with exit code 0 within 5 s",
+          "contract": "exit code 0; an archive's files are deleted together or the deletion is finished at the next start",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/metrics-keeper/tests/keeper.rs: send the running keeper SIGTERM, during a look of a directory with 2000 files; assert exit code 0 within 5 s and that no archive is left with only some of its files deleted because of the signal"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "The inventory's entry for the host",
+      "rationale": "An operator who looks at a device should see whether its image records on the host without logging in.",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "ubiquitous",
+          "system": "host agent",
+          "action": "answer read status with `metrics`: `Active` when the image was built with host metrics and `pmlogger.service` is active on the host, `Inactive` otherwise",
+          "contract": "the answer carries `\"metrics\": {\"state\": \"Active\"}` or `{\"state\": \"Inactive\"}`; the host agent reads `/usr/lib/fleet/host-metrics` once at its start, the path an option for tests; an answer without the key, as of a host agent from before, reads as `Inactive`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/boundary.rs, beside answers_read_status_with_the_os_images_bootc_names_and_whether_qm_is_active, a table: {file on, is-active pmlogger.service prints active -> Active}, {file on, prints inactive or failed, or exits 3 -> Inactive}, {file off -> Inactive and no call that names pmlogger.service}, {no file -> Inactive, no call}, {file on, systemctl hangs -> Inactive within the answer's limit}"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "ubiquitous",
+          "system": "host agent",
+          "action": "never start, stop, restart, enable or configure Performance Co-Pilot on the host",
+          "contract": "of `pmcd.service` and `pmlogger.service`, the stand-in's record holds only `is-active`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs, across a stage, an activation with its post-boot check, a rollback and a drop on a host whose file says on: assert the stand-in systemctl's record holds, of Performance Co-Pilot's units, only is-active calls"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "ubiquitous",
+          "system": "QM agent",
+          "action": "name the host agent's answer in every inventory as `metrics.host`",
+          "contract": "`actual.metrics.host` is `{\"state\": \"Active\"}` or `{\"state\": \"Inactive\"}`, and `{\"state\": \"Unknown\", \"reason\": \"host-agent-unreachable\"}` while the host agent is silent; `metrics.qm` is as before",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs, with the host agent's stand-in of the link tests: status with metrics Active -> the inventory has metrics.host {state Active} beside metrics.qm; Inactive -> {state Inactive}; a status without the key -> Inactive; the host agent stopped -> {state Unknown, reason host-agent-unreachable}; an inventory is sent within 5 s of the entry changing"
+          }
+        },
+        {
+          "id": "REQ-4.4",
+          "pattern": "unwanted",
+          "condition": "the host's collection did not start at boot or stopped",
+          "system": "host agent",
+          "action": "report `Inactive`, pass the post-boot check of an OS update as without host metrics, and let the device run on",
+          "contract": "`metrics.state` is `Inactive`; `os_update` ends `Updated` when the three checks of the OS update pass; no check names the collection",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs, modelled on the test of an activation that ends Updated: the booted image's file says on and is-active pmlogger.service prints failed; assert the update ends Updated with no failed check, no bootc rollback in the record, and read status says metrics Inactive"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "An operator sees in the inventory whether a device's host records",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "starts a device whose image was built with host metrics and enrolls it"
+        },
+        {
+          "actor": "host agent",
+          "action": "reads the image's file and the logger's unit state and answers read status with `metrics` `Active`"
+        },
+        {
+          "actor": "QM agent",
+          "action": "sends the inventory with `metrics.host` `Active` beside `metrics.qm`"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl device show <did>` and sees both entries"
+        },
+        {
+          "actor": "host agent",
+          "action": "answers `Inactive` once the logger no longer runs"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the fleet service, the broker and the built fleetctl",
+          "the built host-agent, qm-agent and device-state over the real host link",
+          "the host's stand-in for systemctl of the device tests"
+        ],
+        "setup": [
+          "the set-up of the device tests in test/device with an enrolled, connected device",
+          "the host agent started with its host-metrics file holding `on` and the stand-in answering is-active pmlogger.service with active"
+        ],
+        "end_state": [
+          "within 30 s `fleetctl device show <did>` shows actual.metrics.host {state Active} and actual.metrics.qm {state Inactive, interval_seconds null, reason null}",
+          "after the stand-in answers inactive, device show shows metrics.host {state Inactive} within 30 s",
+          "a second device whose file holds `off` shows metrics.host {state Inactive}, and the host stand-in's record holds no call that names pmlogger.service for it",
+          "the host stand-in's record holds no start, stop, restart or enable of any unit"
+        ],
+        "pseudocode": "extends test/device/metrics_test.go with the helpers AnswerHostStandIn and HostStandInCalls of test/device/device_test.go: write the file, start the device, poll device show with the built fleetctl"
+      }
+    },
+    {
+      "id": "PATH-2",
+      "title": "An image built with HOST_METRICS=on records on the host from boot, and one built without holds no collector there",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "runs `make image DEVICE_TYPE=<type> HOST_METRICS=on`"
+        },
+        {
+          "actor": "devkit",
+          "action": "checks the value and builds the image with Performance Co-Pilot on the host"
+        },
+        {
+          "actor": "operator",
+          "action": "starts a device from the image and approves its enrollment"
+        },
+        {
+          "actor": "device image",
+          "action": "starts the collector, the logger and the keeper at boot and records every 10 s"
+        },
+        {
+          "actor": "host agent",
+          "action": "answers read status with `metrics` `Active`"
+        },
+        {
+          "actor": "operator",
+          "action": "sees `metrics.host` `Active` in `fleetctl device show`, reads and converts the recording on the host, and reboots the device"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "devkit with the real image builder, and the image booted in QEMU",
+          "Performance Co-Pilot, its exporter and metrics-keeper on the host",
+          "the host agent, the QM agent, the local fleet service, the broker and the built fleetctl"
+        ],
+        "setup": [
+          "`make e2e-device DEVICE_TYPE=<type> HOST_METRICS=on`, which builds every image of the run with the option; the check is skipped without FLEETD_E2E_DEVICE_TYPE",
+          "run without HOST_METRICS, the same check asserts the last end state alone"
+        ],
+        "end_state": [
+          "within 120 s of the device being Online, `fleetctl device show <did>` shows actual.metrics.host {state Active} while actual.metrics.qm is Inactive, and on the host pmcd.service, pmlogger.service and metrics-keeper.service are active",
+          "60 s later Performance Co-Pilot's tools read from the host's archive at least 5 samples, 10 s apart, of a CPU, a memory, a disk and a network metric of the host and of cgroup.cpu.stat.usage and cgroup.memory.current for qm.service and for host-agent.service",
+          "the documented conversion command exits 0 on the host and its output holds a sample of cgroup.memory.current of qm.service with the value and time Performance Co-Pilot's tool prints and partition host",
+          "after a reboot the archive files of before are there with their sizes and metrics.host is Active again within 120 s",
+          "built without the option: `rpm -q pcp` on the host says not installed, /var/log/pcp does not exist there, metrics.host is {state Inactive}, and QM still holds Performance Co-Pilot disabled"
+        ],
+        "pseudocode": "extends test/e2e/metrics_test.go: read FLEETD_E2E_HOST_METRICS, which make e2e-device sets from HOST_METRICS; run the host's commands over SSH with the helpers of test/e2e/device_test.go; compare one sample of the dump with the conversion's output"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "pcp",
+      "version": "7.2.3",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "cgroup.cpu.stat.usage, cgroup.memory.current",
+          "import_path": "PCP metrics of the proc agent",
+          "signature": "CPU time and memory of a control group, one instance per group; names read in src/pmdas/linux_proc/root_proc"
+        }
+      ]
+    },
+    {
+      "package": "pcp",
+      "version": "7.2.3",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "host units as instances",
+          "import_path": "PCP metrics of the proc agent",
+          "signature": "the control groups of the host's systemd units, qm.service and host-agent.service among them, are instances of the cgroup metrics when pmcd runs on the host"
+        },
+        {
+          "name": "kernel.all.cpu, mem.util, disk.all, network.interface",
+          "import_path": "PCP metrics of the linux agent",
+          "signature": "kernel-wide CPU time by state, memory use, disk reads and writes, and bytes per network interface"
+        }
+      ]
+    },
+    {
+      "package": "automotive-image-builder",
+      "version": "as devkit runs it",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "build variable",
+          "import_path": "auto-image-builder.sh build",
+          "signature": "a variable given at build time (--define name=value) by which one manifest adds packages, files and enabled services"
+        }
+      ]
+    }
+  ]
+}

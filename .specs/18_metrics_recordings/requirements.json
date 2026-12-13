@@ -1,0 +1,349 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "18",
+  "spec_name": "metrics_recordings",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "The archives and their survival",
+      "rationale": "A recording that is one growing file can only be kept or lost whole; one that is gone after a reboot is no use for the fault that caused the reboot.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "event_driven",
+          "condition": "a look finds the archive being written at 5 MB or more while collection is active",
+          "action": "have the logger end that archive and begin a new one in the same directory",
+          "contract": "the logger goes on recording in a new archive; `pmcd.service` and the logger's unit are not stopped; the entry `metrics.qm` stays `Active`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs, with the helpers of the collection's tests: collection active, --metrics-dir a directory of the test and --metrics-look-seconds 1; write an archive's three files there, the data volume 5 MB + 1 byte; assert within 3 s the stand-in's record holds the one call that tells the logger to begin a new archive and no stop or restart of pmlogger.service; a volume of 5 MB - 1 byte brings no call"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "event_driven",
+          "condition": "the QM agent starts, with collection on or off",
+          "action": "leave every archive in the directory in place",
+          "contract": "no file younger than the age limit is deleted or changed by a start of the agent; with collection on, recording goes on in a new archive beside the old ones",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: archives of 1 minute, 1 hour and 23 hours of age (modification times set by the test) in --metrics-dir; start the agent with metrics on, then stop it and start it with metrics off; assert after each start and two looks that all three are there, byte for byte"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "ubiquitous",
+          "system": "device image",
+          "action": "keep the recording through a reboot, an OS update and an OS rollback of the device",
+          "contract": "the archive files written before are in `/var/log/pcp/pmlogger/fleet` in QM, unchanged, after the device booted again, after it booted into another OS image, and after it returned to the first",
+          "check": {
+            "same_as": "PATH-3"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "The limits of 24 h and 50 MB",
+      "rationale": "A diagnostic recording must not become the fault: it may cost the device a known, small part of QM's storage and nothing more.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "a look finds such an archive, with collection on or off",
+          "action": "delete every archive whose newest file was last written more than 24 h ago",
+          "contract": "all files of the archive are gone within 30 s of it passing the age; an archive that is younger keeps all its files; the event `metrics-pruned` is logged with the archives deleted and `why` `age`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: --metrics-max-age-seconds 10 and --metrics-look-seconds 1; archives aged 5 s, 11 s and 60 s; assert within 3 s the two older ones are gone with all their files and the youngest is whole; assert the event metrics-pruned names two archives and why (age)"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "event_driven",
+          "condition": "a look finds the archives of the directory at more than 40 MB in all",
+          "action": "delete whole archives, the oldest first, until at most the limit less 10 MB is left",
+          "contract": "after the look the archives take at most 40 MB; no archive is deleted while an older one is kept; the directory never holds more than 50 MB while the logger writes at most 10 MB between two looks; `metrics-pruned` is logged with `why` `size`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: --metrics-max-megabytes 12 (so the mark is 2 MB) and --metrics-look-seconds 1; five archives of 1 MB with rising modification times; assert within 3 s the three oldest are gone, the two youngest whole, and metrics-pruned says why (size); then add 1 MB archives one per second for 10 s and assert at every 100 ms the directory holds at most 12 MB"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "state_driven",
+          "condition": "collection is off and the directory holds an archive",
+          "action": "go on looking every 30 s until the directory holds no archive, and delete by the same two rules",
+          "contract": "files written before collection was switched off stay until they are 24 h old and are gone within 30 s after; nothing is started for it",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: with --metrics-max-age-seconds 6 and looks of 1 s, an archive written now; switch metrics off; assert the archive is there for 5 s and gone within 9 s, the entry is Inactive throughout, and the record holds no start of pmlogger.service"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "ubiquitous",
+          "action": "delete nothing but the files of archives in the archive directory",
+          "contract": "a file that is not part of an archive, a subdirectory, and anything outside the directory are neither deleted nor counted",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: beside old archives, put a file notes.txt and a subdirectory with a file into --metrics-dir, and an old archive into a sibling directory; after a look that deletes the old archives assert the three others are untouched; a symbolic link in the directory to a file elsewhere is removed as a link or left, and its target is untouched"
+          }
+        },
+        {
+          "id": "REQ-2.5",
+          "pattern": "unwanted",
+          "condition": "a file of an archive cannot be deleted",
+          "action": "log the failure, leave collection as it is, and try again at the next look",
+          "contract": "the event `metrics-prune-failed` is logged at level warn with the file and the error; `metrics.qm` does not change because of it",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: make an old archive's directory entry undeletable (a read-only directory of the test, skipped when the test runs as root); assert the event metrics-prune-failed with the file and the error, the entry still Active, and after making it deletable that the next look deletes it"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "A full storage",
+      "rationale": "QM's storage is shared with the apps; the recording gives way first.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "unwanted",
+          "condition": "a look finds less than 20 MB free on the file system of the archive directory while collection is active",
+          "action": "stop `pmlogger.service`, report the entry `Failed` with the reason `storage-full`, and stop nothing else",
+          "contract": "`metrics.qm` is `{\"state\": \"Failed\", \"interval_seconds\": null, \"reason\": \"storage-full\"}` within 30 s; no app, no feature and no other unit is stopped; the archives stay, under the two limits",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: --metrics-min-free-megabytes set above what the test's file system has free, collection active; assert within two looks a stop of pmlogger.service in the record, the entry {Failed, null, storage-full}, the event metrics-failed, and no call that names an app's unit or pmcd.service"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "event_driven",
+          "condition": "a reconcile finds `metrics` on, the entry `Failed` with `storage-full`, and 20 MB or more free",
+          "action": "start collection again as for a desired state that switches it on",
+          "contract": "the entry is `Active` within 60 s of that reconcile; while less than 20 MB are free no start is asked for",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: after the test above, with --reconcile-interval-seconds 2 and the floor still too high, assert over three reconciles no start and the entry still storage-full; then stop the agent and start it with --metrics-min-free-megabytes 0, which stands for space that was freed: assert a start of pmlogger.service in its first reconcile and the entry Active"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "unwanted",
+          "condition": "`metrics` is on, `pmlogger.service` is not active, and less than 20 MB are free",
+          "action": "report the reason `storage-full`, not `metrics-start-failed`",
+          "contract": "`metrics.qm.reason` is `storage-full`; no start is asked for until space is free",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: the floor above what is free, is-active answering failed, metrics switched on; assert the entry's reason is storage-full and the record holds no start"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Conversion to OpenTelemetry",
+      "rationale": "The recordings are meant for an OpenTelemetry infrastructure later; what cannot be converted today would have to be recorded again differently.",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "ubiquitous",
+          "system": "device image",
+          "action": "hold Performance Co-Pilot's OpenTelemetry exporter in QM, and set in QM the Performance Co-Pilot label `partition` to `qm`",
+          "contract": "in QM of a booted device the command `docs/device.md` names converts an archive of the recording and exits 0",
+          "check": {
+            "same_as": "PATH-2"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "ubiquitous",
+          "system": "recording",
+          "action": "for any sample of the recording, give an OpenTelemetry data point that keeps the metric's name, its unit, the sample's value and timestamp, the partition, and the control group it belongs to",
+          "contract": "for a sample of `cgroup.memory.current` of ticker's unit that Performance Co-Pilot's own tool prints from the archive, the conversion's output holds a data point of a metric of that name with the same unit, the same value, the same time to the millisecond, an attribute naming that control group and the attribute or resource attribute `partition` `qm`; the same holds for a sample of a metric of QM as a whole",
+          "check": {
+            "same_as": "PATH-2"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "A recording grows past its limits and is cut back, and is gone a day after collection was switched off",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl device metrics enable <did> --interval 1 --wait 60`"
+        },
+        {
+          "actor": "QM agent",
+          "action": "starts the collection and reports `Active`"
+        },
+        {
+          "actor": "QM agent",
+          "action": "at its looks has the logger begin a new archive at 5 MB, and deletes the oldest archives when the recording passes its size"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl device metrics disable <did> --wait 60` and sees `Inactive`"
+        },
+        {
+          "actor": "QM agent",
+          "action": "keeps the archives until they pass the age limit and then deletes them"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the fleet service, the broker and the built fleetctl",
+          "the built qm-agent with its looks and its real deletion of files, and host-agent",
+          "the stand-ins for podman and systemctl of qm_metrics_collection's path"
+        ],
+        "setup": [
+          "the set-up of qm_metrics_collection's path in test/device/metrics_test.go",
+          "qm-agent started with --metrics-dir a directory of the test, --metrics-max-megabytes 12, --metrics-max-age-seconds 20 and --metrics-look-seconds 1",
+          "the test stands in for the logger: while the stand-in says pmlogger.service is active it writes archives of 1 MB, one a second, and begins a new one when the record shows the agent's request"
+        ],
+        "end_state": [
+          "while collection is on, the directory never holds more than 12 MB over 15 s, and the archives left are the youngest",
+          "the record holds no stop or restart of pmlogger.service between the enable and the disable",
+          "after the disable the archives are still there, and within 25 s of the last write the directory holds none",
+          "`fleetctl device show <did>` shows actual.metrics.qm Active while on and Inactive after, never Failed"
+        ],
+        "pseudocode": "extends test/device/metrics_test.go: a goroutine writes the archives; poll the directory's size every 100 ms; assert the end state"
+      }
+    },
+    {
+      "id": "PATH-2",
+      "title": "A recording of a booted device is converted to OpenTelemetry metrics and survives a reboot",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl device metrics enable <did> --interval 1 --wait 120` on a device booted from the image"
+        },
+        {
+          "actor": "QM agent",
+          "action": "starts the collection and reports `Active`"
+        },
+        {
+          "actor": "operator",
+          "action": "logs in to the device and runs the documented conversion command on the recording in QM"
+        },
+        {
+          "actor": "recording",
+          "action": "gives each sample as an OpenTelemetry data point with its name, unit, value, timestamp, partition and control group"
+        },
+        {
+          "actor": "operator",
+          "action": "reboots the device"
+        },
+        {
+          "actor": "QM agent",
+          "action": "starts collection again after the boot, beside the archives written before"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the device image built by devkit, booted in QEMU, with Performance Co-Pilot and its exporter in QM",
+          "the QM agent's container and QM's systemd",
+          "the local fleet service, the broker and the built fleetctl"
+        ],
+        "setup": [
+          "the booted-device check of qm_metrics_collection in test/e2e/metrics_test.go, after its enable; run by `make e2e-device DEVICE_TYPE=<type>`"
+        ],
+        "end_state": [
+          "after 30 s of recording, the documented command exits 0 in QM and its output parses as OpenTelemetry metrics in JSON",
+          "for one sample of cgroup.memory.current of ticker's unit and one of a metric of QM as a whole, read from the archive with Performance Co-Pilot's own tool, the output holds a data point with the same name, unit, value and time, the control group and partition qm",
+          "after `systemctl reboot` and the device's return, the archive files of before the reboot are in the directory with the sizes they had, `fleetctl device show` shows metrics.qm Active again within 120 s of the device being Online, and a new archive is being written"
+        ],
+        "pseudocode": "extends test/e2e/metrics_test.go with the helper inQM of test/e2e/apps_test.go: run the conversion and Performance Co-Pilot's dump of the same archive in QM, compare one sample of each kind; reboot over SSH; list the directory before and after"
+      }
+    },
+    {
+      "id": "PATH-3",
+      "title": "A recording survives an OS update and an OS rollback",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "switches collection on for a booted device and lets it record"
+        },
+        {
+          "actor": "operator",
+          "action": "assigns a release with another OS image and, once the device runs it, the first release again"
+        },
+        {
+          "actor": "host agent",
+          "action": "stages and activates the new OS image, and later rolls back to the first"
+        },
+        {
+          "actor": "QM agent",
+          "action": "starts collection again after each boot and keeps the archives written before"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "two OS images built by devkit and pushed to the check's registry, and a device booted in QEMU",
+          "the host agent with bootc, the QM agent, QM's systemd and Performance Co-Pilot"
+        ],
+        "setup": [
+          "the booted-device check of an OS update and its rollback, TestADeviceUpdatesToAHealthyOSImageReturnsToItsFirstOnRequestAndLeavesOneWhoseAppIsNotHealthy in test/e2e/os_test.go",
+          "collection switched on before the update, with 30 s of recording"
+        ],
+        "end_state": [
+          "after the device runs the second OS image, the archive files listed before the update are in /var/log/pcp/pmlogger/fleet in QM with the sizes they had, and metrics.qm is Active",
+          "after the device returned to the first OS image, the same files are still there, and metrics.qm is Active"
+        ],
+        "pseudocode": "extends that test in test/e2e/os_test.go: enable with the built fleetctl before the first assignment; list the directory in QM before the update, after it and after the return, and compare names and sizes"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "pcp-export-pcp2opentelemetry",
+      "version": "7.2.3",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "pcp2opentelemetry",
+          "import_path": "pcp2opentelemetry(1)",
+          "signature": "options -a/--archive <archive>, -F/--output-file <file>, -t/--interval, -r/--raw (raw counter values, no rate conversion), -s/--samples, -S/--start, -T/--finish; read in PCP's source, src/pcp2opentelemetry/pcp2opentelemetry.py"
+        }
+      ]
+    },
+    {
+      "package": "pcp",
+      "version": "7.2.3",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "pmlogger archive roll",
+          "import_path": "pmlogger(1)",
+          "signature": "a running pmlogger ends its archive and begins a new one in the same directory when signalled to re-exec (SIGUSR2), without a restart of its unit"
+        },
+        {
+          "name": "pcp2opentelemetry output",
+          "import_path": "pcp2opentelemetry(1)",
+          "signature": "OpenTelemetry metrics as JSON: per metric its name and unit, per data point its value, time and attributes with the instance name and the archive's labels"
+        },
+        {
+          "name": "labels",
+          "import_path": "/etc/pcp/labels/optional/<file>.json",
+          "signature": "a JSON object of labels pmcd gives every metric and pmlogger records in the archive's metadata"
+        },
+        {
+          "name": "archive files",
+          "import_path": "pmlogger(1)",
+          "signature": "<base>.meta, <base>.index and <base>.0, <base>.1 and so on, possibly compressed, in one directory"
+        }
+      ]
+    }
+  ]
+}

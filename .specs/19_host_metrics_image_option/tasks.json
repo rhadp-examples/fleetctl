@@ -1,0 +1,147 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "19",
+  "spec_name": "host_metrics_image_option",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "evidence_tests": "go run ./internal/evidencetests {tests}"
+  },
+  "dependencies": [
+    {
+      "spec": "18",
+      "reason": "shares its look and its two limits with the host, and uses its exporter and its label on the host"
+    },
+    {
+      "spec": "17",
+      "reason": "adds `host` beside `qm` in the inventory's `metrics`"
+    },
+    {
+      "spec": "12",
+      "reason": "keeps the collection out of its post-boot check"
+    },
+    {
+      "spec": "08",
+      "reason": "adds an option to its devkit commands and make targets, and content to its manifest"
+    },
+    {
+      "spec": "07",
+      "reason": "adds a key to the host agent's answer to read status"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Take HOST_METRICS in make image and make device-images",
+      "criteria": [
+        "REQ-1"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first in internal/devkit/image_test.go, images_test.go and manifest_test.go, with the stand-in builder: the file the build writes, the builder call for on and for off, the manifest's host content for each, the refusals, and the two make targets passing the variable",
+        "Give `devkit image` and `devkit device-images` the option --host-metrics, `off` when not given, checked with the device type before the build's lock is taken: another value is `invalid-host-metrics`, exit code 2, naming HOST_METRICS",
+        "Pass HOST_METRICS from `make image`, `make device-images` and `make e2e-device` to devkit and to the tests' environment; without the variable nothing is passed",
+        "Write `on` or `off` to device/build/host-metrics and have the manifest install it as /usr/lib/fleet/host-metrics",
+        "Make the one manifest add the host's Performance Co-Pilot content only for on, in the way the image builder offers for a variable of the build, confirmed against the builder devkit runs; where it offers none, build the manifest the builder is given from the one in the repository, and say so in an ADR",
+        "Describe the option, the refusal and its exit code in docs/device.md under The device image and The images a release names, and in the Makefile's help"
+      ],
+      "touches": [
+        "internal/devkit/image.go",
+        "internal/devkit/images.go",
+        "internal/devkit/devkit.go",
+        "cmd/devkit/main.go",
+        "internal/devkit/image_test.go",
+        "internal/devkit/images_test.go",
+        "internal/devkit/manifest_test.go",
+        "Makefile",
+        "device/manifests/device.aib.yml",
+        "docs/device.md"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Keep the limits with a program the QM agent and the host share",
+      "criteria": [
+        "REQ-3"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first in a new crates/metrics-keeper/tests/keeper.rs: the three rules of a look, the directory that is not there, the options, and the end on a signal; and the one run beside the QM agent in crates/qm-agent/tests/metrics.rs",
+        "Move the look of the QM agent, its listing of archives, its two deletions and its request for a new archive, into a library crate the workspace shares, without changing what the QM agent does or logs",
+        "Add the crate metrics-keeper with a program that runs that look on --dir every --look-seconds, with --max-megabytes and --max-age-seconds, logging JSON lines as the other programs do",
+        "Keep running when the directory is missing or unreadable, and end with exit code 0 on SIGTERM or SIGINT within 5 s",
+        "Build the program for Linux with the host's other programs in device/Containerfile, and add it to the workspace's checks",
+        "Describe the program and its options in docs/device.md"
+      ],
+      "touches": [
+        "crates/metrics-keeper",
+        "crates/qm-agent/src/metrics.rs",
+        "crates/qm-agent/Cargo.toml",
+        "crates/qm-agent/tests/metrics.rs",
+        "Cargo.toml",
+        "Cargo.lock",
+        "device/Containerfile",
+        "docs/device.md"
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Report the host's collection from the host agent into the inventory",
+      "criteria": [
+        "REQ-4"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the table of read status in crates/host-agent/tests/boundary.rs, the record of systemctl calls and the post-boot check with a failed logger in crates/host-agent/tests/os.rs, and the inventory's entry in crates/qm-agent/tests/metrics.rs",
+        "Add `metrics` with a state to `hostlink::Status`, `Inactive` for an answer without it",
+        "Have the host agent read the host-metrics file once at its start, from a path an option names for tests, and answer `Active` only when it says on and `systemctl is-active pmlogger.service` says active, within the limit its other status calls have; it calls nothing else of Performance Co-Pilot",
+        "Keep the collection out of the three checks after an OS update's boot",
+        "Have the QM agent put the answer into the inventory as `metrics.host`, and `Unknown` with `host-agent-unreachable` while the host agent is silent",
+        "Extend test/device/metrics_test.go with the path of the two devices, one whose file says on and one off",
+        "Describe the entry in docs/device.md under the host agent's read status and under The inventory"
+      ],
+      "touches": [
+        "crates/hostlink/src/lib.rs",
+        "crates/host-agent/src/os.rs",
+        "crates/host-agent/src/requests.rs",
+        "crates/host-agent/src/main.rs",
+        "crates/host-agent/tests/boundary.rs",
+        "crates/host-agent/tests/os.rs",
+        "crates/qm-agent/src/inventory.rs",
+        "crates/qm-agent/src/host.rs",
+        "crates/qm-agent/tests/metrics.rs",
+        "crates/testkit/src/device.rs",
+        "test/device/metrics_test.go",
+        "test/device/device_test.go",
+        "docs/device.md"
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Put Performance Co-Pilot, its configuration and the keeper onto the host of an image built with the option",
+      "criteria": [
+        "REQ-2"
+      ],
+      "steps": [
+        "Extend the booted-device check in test/e2e/metrics_test.go first: with FLEETD_E2E_HOST_METRICS=on the units' states, the samples of the host and of two units, the conversion, the reboot and the entry; without it the absence of Performance Co-Pilot on the host",
+        "For on, add to the host's content the packages pcp and pcp-export-pcp2opentelemetry, enable pmcd.service and pmlogger.service, and add the logger's configuration at a fixed 10 s with the host's metrics and the control groups' CPU and memory, writing to /var/log/pcp/pmlogger/fleet",
+        "Set the Performance Co-Pilot label `partition` to `host` on the host",
+        "Add /usr/bin/metrics-keeper and its unit, enabled, started at boot and restarted when it ends, for on only",
+        "Confirm that a logger that fails to start leaves the boot, the host agent and QM as they are",
+        "Run `make e2e-device DEVICE_TYPE=<type> HOST_METRICS=on` and once without the variable, and say in the commit what each returned, or that they could not be run and why",
+        "Describe in docs/device.md what the host records, where, the command to convert it, and that only a new OS image changes it"
+      ],
+      "touches": [
+        "device/manifests/device.aib.yml",
+        "device/units",
+        "device/Containerfile",
+        "test/e2e/metrics_test.go",
+        "test/e2e/device_test.go",
+        "docs/device.md"
+      ],
+      "depends_on": [
+        1,
+        2,
+        3
+      ]
+    }
+  ]
+}

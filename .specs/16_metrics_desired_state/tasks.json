@@ -1,0 +1,157 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "16",
+  "spec_name": "metrics_desired_state",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "evidence_tests": "go run ./internal/evidencetests {tests}"
+  },
+  "dependencies": [
+    {
+      "spec": "03",
+      "reason": "adds the metrics setting to its fleets and devices, to the working-out of the desired state and to the change numbers"
+    },
+    {
+      "spec": "05",
+      "reason": "registers two tools in its registry and waits as its fleet_set does"
+    },
+    {
+      "spec": "10",
+      "reason": "adds `metrics` to the desired state it delivers and to the answer its QM agent reads, and reads the inventory it keeps"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Keep the metrics setting of a fleet and of a device and work it into the desired state",
+      "criteria": [
+        "REQ-1"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: WorkOut's table in internal/fleets/desired_test.go, and in a new internal/fleetd/metrics_test.go the three endpoints, the change numbers, the nudges, the refusals and the audit log",
+        "Add the metrics setting (enabled, interval in whole seconds from 1 to 10) to a fleet and, as an override of its own, to a device in the fleets store; a migration reads fleets and devices from before as off at 10 and without an override",
+        "Work `metrics` into `Desired` in `WorkOut`: the device's override, else its fleet's setting, else off at 10",
+        "Add `PUT /api/v1/fleets/{name}/metrics`, `PUT /api/v1/devices/{did}/metrics` and `DELETE /api/v1/devices/{did}/metrics` beside the fleets' and devices' handlers, each a change of the fleet or of the device that takes a change number and works out every device concerned under it, as a change of a fleet and an override do",
+        "Refuse a body that is not `enabled` with an optional `interval_seconds` before anything is written, naming the field; 404 and 403 as the other fleet and device routes answer them",
+        "Show `metrics` on a fleet and `metrics_override` on a device wherever they are shown, and leave the device's `override` of release and update mode untouched by the metrics routes and the other way round",
+        "Describe the routes and the fields in api/openapi.yaml, docs/api.md and docs/desired-state.md"
+      ],
+      "touches": [
+        "internal/fleets/store.go",
+        "internal/fleets/fleets.go",
+        "internal/fleets/devices.go",
+        "internal/fleets/desired.go",
+        "internal/fleets/desired_test.go",
+        "internal/fleetd/metrics_test.go",
+        "api/openapi.yaml",
+        "docs/api.md",
+        "docs/desired-state.md"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Deliver the setting to the device and have the QM agent take it in",
+      "criteria": [
+        "REQ-2"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: the answer's `metrics` in internal/fleetd/desired_test.go, and in crates/qm-agent/src/desired.rs an answer with the key taken in and kept, one without it read as off at 10, and the malformed ones refused",
+        "Add `metrics` to what `fleets.Deliver` gives a device, as the desired state holds it",
+        "Add the key to the answer the QM agent reads and to the desired state it keeps: a boolean `enabled` and a whole `interval_seconds` from 1 to 10 and nothing else; an answer or a kept file without the key is off at 10",
+        "Leave the agent's reconcile as it is: the setting starts and stops nothing, restarts no app and is no pending change in update mode safe",
+        "Describe the key in docs/desired-state.md under what is delivered and in docs/device.md under the QM agent's desired state"
+      ],
+      "touches": [
+        "internal/fleets/desired.go",
+        "internal/fleetd/desired_test.go",
+        "crates/qm-agent/src/desired.rs",
+        "docs/desired-state.md",
+        "docs/device.md"
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Add the fleet and device metrics commands to fleetctl",
+      "criteria": [
+        "REQ-3"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first, as rows of the two tables in cmd/fleetctl/fleets_test.go: the request each command sends and what it prints, and the commands that send nothing",
+        "Add `fleet metrics enable|disable <fleet>` under the fleet command and `device metrics enable|disable|clear <did>` under the device command, each sending its one request through the client the other commands use and printing the answer",
+        "Take `--interval` on `enable` alone: a whole number from 1 to 10, else a usage error before any request, as a `--wait` out of range is",
+        "Describe the commands in docs/cli.md under Fleets and devices"
+      ],
+      "touches": [
+        "internal/cli/metrics.go",
+        "internal/cli/fleet.go",
+        "internal/cli/device.go",
+        "cmd/fleetctl/fleets_test.go",
+        "docs/cli.md"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Offer the metrics actions as MCP tools",
+      "criteria": [
+        "REQ-4"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first in internal/mcpserver/calls_test.go: metrics_set for a fleet and for a device, metrics_clear, their refusals, and what tools/list says of their arguments",
+        "Register `metrics_set` as one tool over the fleet's and the device's PUT, taking exactly one of `fleet` and `device` as feature_add does, with a required boolean `enabled` and an optional integer `interval_seconds` from 1 to 10",
+        "Register `metrics_clear` over the device's DELETE; it takes back a setting and needs no confirmation",
+        "Keep the parity of tools and routes that internal/mcpserver/parity_test.go checks",
+        "List the two tools in docs/mcp.md"
+      ],
+      "touches": [
+        "internal/mcpserver/tools_write.go",
+        "internal/mcpserver/registry.go",
+        "internal/mcpserver/calls_test.go",
+        "internal/mcpserver/parity_test.go",
+        "docs/mcp.md"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Wait until the devices report where their collection stands",
+      "criteria": [
+        "REQ-5"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first: in cmd/fleetctl/fleets_test.go the waits of the five commands against the stand-in fleet service, the table of when a device is done and the wait that runs out; in internal/mcpserver/wait_test.go the same for `wait_seconds`",
+        "Give the five commands `--wait <seconds>`, 1 to 3600, checked before any request; after the change is answered, list the fleet's members or read the one device once a second, as the wait of `fleet set` does, until each is done or the seconds run out",
+        "Decide that a device is done by the metrics rule, not by the rule of `fleet set`: its desired state shows the change's number, and it is Enrolled or Offline or its last report names that change and carries `metrics.qm.state` Active, Inactive or Failed; apps and the OS image are not looked at",
+        "Print the fleet or the device with the devices, each with `did`, `state`, `done` and `metrics`; when the seconds run out, the timeout envelope with the devices of the last complete pass and exit code 1",
+        "Give `metrics_set` and `metrics_clear` an optional integer `wait_seconds`, 1 to 300, never sent to the REST API: check the permissions the wait needs before the change, wait by the same rule and return the same shape, the timeout as a tool error with code 504",
+        "Describe the waits in docs/cli.md and docs/mcp.md, and the entry `metrics.qm` the waits read in docs/device.md under the inventory, saying that an agent sends it from qm_metrics_collection on"
+      ],
+      "touches": [
+        "internal/cli/metrics.go",
+        "internal/cli/wait.go",
+        "cmd/fleetctl/fleets_test.go",
+        "internal/mcpserver/wait.go",
+        "internal/mcpserver/tools_write.go",
+        "internal/mcpserver/wait_test.go",
+        "test/device/metrics_test.go",
+        "docs/cli.md",
+        "docs/mcp.md",
+        "docs/device.md"
+      ],
+      "depends_on": [
+        2,
+        3,
+        4
+      ],
+      "done_when": [
+        "a wait for an Online device whose reports carry no `metrics` key runs out, as one for an agent from before this package must"
+      ]
+    }
+  ]
+}

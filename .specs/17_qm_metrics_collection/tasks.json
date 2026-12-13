@@ -1,0 +1,128 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "17",
+  "spec_name": "qm_metrics_collection",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "evidence_tests": "go run ./internal/evidencetests {tests}"
+  },
+  "dependencies": [
+    {
+      "spec": "16",
+      "reason": "acts on the `metrics` its desired state carries and sends the entry its waits read"
+    },
+    {
+      "spec": "11",
+      "reason": "switches collection in its reconcile with its wrapper for QM's systemctl, and is tested against its stand-ins"
+    },
+    {
+      "spec": "10",
+      "reason": "adds an entry to its inventory and holds a change number back as its reconcile does"
+    },
+    {
+      "spec": "13",
+      "reason": "keeps the switch out of the changes it holds in update mode safe"
+    },
+    {
+      "spec": "08",
+      "reason": "adds Performance Co-Pilot to the QM content of its image"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Put Performance Co-Pilot into the image's QM content, stopped and disabled",
+      "criteria": [
+        "REQ-1"
+      ],
+      "steps": [
+        "Write the first part of the booted-device check in a new test/e2e/metrics_test.go, with the helpers of test/e2e/apps_test.go: in QM both units exist, are disabled and are inactive; it is skipped without FLEETD_E2E_DEVICE_TYPE, so say in the commit that it was run with `make e2e-device` and what it returned, or that it could not be run and why",
+        "Add `pcp` to the manifest's QM content and confirm on a built image that the image builder installs it there from CentOS Stream 10's AppStream; where it cannot, stop and report it, since everything after rests on it",
+        "Keep `pmcd.service`, `pmlogger.service` and every timer of Performance Co-Pilot disabled in QM",
+        "Add to QM's content the Performance Co-Pilot control file that has the logger read `/var/lib/qm-agent/metrics/pmlogger.config` and write its archives to `/var/log/pcp/pmlogger/fleet`, and make that configuration readable by the user the logger runs as",
+        "Show the QM agent's container, in `qm-agent.container`, what it needs beyond its state directory to see whether a recording is written",
+        "Describe in docs/device.md, under The device image, what QM holds of Performance Co-Pilot and where a recording is written, in QM and on the host"
+      ],
+      "touches": [
+        "device/manifests/device.aib.yml",
+        "device/units/qm-agent.container",
+        "device/units",
+        "test/e2e/metrics_test.go",
+        "docs/device.md"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Have the QM agent start, re-time and stop the collection",
+      "criteria": [
+        "REQ-2"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first in a new crates/qm-agent/tests/metrics.rs, with the helpers of crates/qm-agent/tests/common and the systemctl stand-in of the apps' tests: the start with its configuration, the restart for another interval, the stop that leaves the files, the reconciles that call nothing, the switch in update mode safe, and the agent's start",
+        "Add a module for the collection to the QM agent that, in each reconcile and at the agent's start, compares the kept desired state's `metrics` with `systemctl is-active pmlogger.service` and the interval of the configuration on disk",
+        "Write the configuration under the state directory: the metrics of QM as a whole and of every control group, each at the interval; write it whole and replace the file in one step",
+        "Start `pmcd.service` and `pmlogger.service` without waiting for the start to end, restart `pmlogger.service` alone for another interval, stop both for off, through the agent's wrapper for systemctl and never through an app's path",
+        "Keep the switch out of the pending changes of update mode safe and out of the apps' and features' reconciles",
+        "Log `metrics-started` and `metrics-stopped` with the interval",
+        "Describe the switching in docs/device.md under the QM agent, with the metrics the configuration names"
+      ],
+      "touches": [
+        "crates/qm-agent/src/metrics.rs",
+        "crates/qm-agent/src/lib.rs",
+        "crates/qm-agent/src/apps.rs",
+        "crates/qm-agent/src/desired.rs",
+        "crates/qm-agent/tests/metrics.rs",
+        "crates/qm-agent/tests/common/mod.rs",
+        "docs/device.md"
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Report the collection in the inventory",
+      "criteria": [
+        "REQ-3"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first in crates/qm-agent/tests/metrics.rs: the entry in its three forms, the change number named only with the entry of its setting, and the looks every 5 s after a start",
+        "Add `metrics.qm` to the inventory's content from the collection's state: Active with the interval, Inactive, or Failed with a reason",
+        "After a start was asked for, look at the unit every 5 s for at most 60 s, and hold the desired state's change number back from the inventory until the entry tells of that desired state",
+        "Extend test/device/metrics_test.go with a systemctl stand-in that keeps the units' states, and run the three waits of the path against it",
+        "Describe the entry in docs/device.md under The inventory"
+      ],
+      "touches": [
+        "crates/qm-agent/src/metrics.rs",
+        "crates/qm-agent/src/inventory.rs",
+        "crates/qm-agent/tests/metrics.rs",
+        "test/device/metrics_test.go",
+        "test/device/device_test.go",
+        "docs/device.md"
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Report a collection that cannot be started or stopped, and keep it from holding anything up",
+      "criteria": [
+        "REQ-4"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first in crates/qm-agent/tests/metrics.rs: the start that fails in each of its ways, the image without Performance Co-Pilot, the stop that fails, the call that hangs, and the updates that go on beside a failed collection",
+        "Report `metrics-start-failed` when the configuration cannot be written, a start fails, or the unit is failed or not active 60 s after the start, and ask for the start again at every reconcile",
+        "Before the first start ask `systemctl cat pmlogger.service`; when it fails report `metrics-unavailable`, remember it with the booted OS image's digest the host agent names, and ask again only for another digest",
+        "Report `metrics-stop-failed` when a stop fails and try it at the next reconcile",
+        "End a call for Performance Co-Pilot that has not returned after 30 s, with a limit the tests can shorten, and count it as failed",
+        "Log `metrics-failed` at level warn with the reason and what the program printed",
+        "Finish the booted-device check in test/e2e/metrics_test.go: the enable with its wait, the samples read from the archive in QM, the apps' start times, the disable; run it with `make e2e-device` and say in the commit what it returned",
+        "Describe the reasons and the events in docs/device.md"
+      ],
+      "touches": [
+        "crates/qm-agent/src/metrics.rs",
+        "crates/qm-agent/src/lib.rs",
+        "crates/qm-agent/tests/metrics.rs",
+        "test/e2e/metrics_test.go",
+        "docs/device.md"
+      ]
+    }
+  ]
+}
