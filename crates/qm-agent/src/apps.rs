@@ -100,8 +100,14 @@
 //! started, checked or held. A feature is kept as an app is, under its name
 //! in the same directories and with the class `feature-on-demand`, and has
 //! its entry among the report's features, never among its apps. One that is
-//! installed is not an app that left the desired state: nothing here
-//! removes a feature.
+//! installed is not an app that left the desired state: it is removed when
+//! the desired state's features name it no more, as an independent app that
+//! left is, first in a reconcile. In the update mode `safe` the stop of one
+//! that runs is held as the change [`approval::stop_id`] names, and the
+//! feature keeps its entry, after those of the desired state, until the
+//! operator and the device approve, the desired state is forced, the mode is
+//! `automatic`, its signal stops it or the desired state names it again; one
+//! that is installed and not started is removed at once in either mode.
 //!
 //! A feature with a signal is started and stopped by that signal, with
 //! `systemctl start` and `systemctl stop`, as [`crate::features`] says:
@@ -1466,8 +1472,9 @@ fn activation(app: &App, unit_changes: bool) -> Activation {
 }
 
 /// The changes that are held back as a report lists them: those of the
-/// desired state's apps, in their order, then the removals, and then those
-/// of its features, in their order.
+/// desired state's apps, in their order, then the removals, of the apps and
+/// then of the features that left, and then those of its features, in their
+/// order.
 fn pending(
     waiting: &[Option<Change>],
     removals: &[Change],
@@ -1497,6 +1504,9 @@ enum Slot {
     /// Nothing of the feature is installed: the entry that says what it
     /// waits for.
     Waiting(features::Entry),
+    /// The feature left the desired state and runs on while its stop is
+    /// held: the entry that says so.
+    Leaving(features::Entry),
 }
 
 /// The features' entries as a report lists them: one for each of `slots`,
@@ -1507,7 +1517,7 @@ fn told_features(slots: &[Slot], brought: &[features::Entry]) -> Vec<features::E
         .iter()
         .map(|slot| match slot {
             Slot::Brought(index) => brought[*index].clone(),
-            Slot::Waiting(entry) => entry.clone(),
+            Slot::Waiting(entry) | Slot::Leaving(entry) => entry.clone(),
         })
         .collect()
 }
@@ -1566,8 +1576,11 @@ impl Reconciler {
     /// After the apps, each feature of `desired` that [`features::plan`]
     /// has installed is brought to its revision the same way, started or
     /// not as the plan says. Their entries are not among those returned:
-    /// they are told to [`reports`] with the apps', from the first time on,
-    /// and a feature the desired state names no more is left as it is.
+    /// they are told to [`reports`] with the apps', from the first time on.
+    /// A feature that is installed and that the desired state's features
+    /// name no more is removed with the apps that left, and the stop of one
+    /// that runs is held in the update mode `safe` as an app's removal is;
+    /// its entry is told after those of the desired state's features.
     ///
     /// The device's signals are taken for unknown, so that no feature is
     /// started or stopped by its signal, and no feature for called for: see
@@ -1619,6 +1632,24 @@ impl Reconciler {
             match self.held_removal(&name, &hold) {
                 Some((entry, change)) => {
                     held.push(entry);
+                    removals.push(change);
+                }
+                None => self.remove(&name),
+            }
+        }
+        // The features that left, after the apps that did. One whose stop
+        // is held keeps its entry, and is known by the signal the desired
+        // state still tells for it, if it does.
+        let mut leaving: Vec<features::Entry> = Vec::new();
+        for name in self.left_features(desired) {
+            let signal = desired
+                .available_features
+                .iter()
+                .find(|available| available.name == name)
+                .and_then(|available| available.signal.as_deref());
+            match self.held_stop(&name, signal, &hold, demand, resumed) {
+                Some((entry, change)) => {
+                    leaving.push(entry);
                     removals.push(change);
                 }
                 None => self.remove(&name),
@@ -1676,16 +1707,24 @@ impl Reconciler {
                 continue;
             }
             let mut kept = self.kept_for(app, Class::FeatureOnDemand);
-            self.switch(feature, &mut kept, demand, resumed);
+            self.switch(
+                &app.name,
+                feature.signal.as_deref(),
+                &mut kept,
+                demand,
+                resumed,
+            );
             slots.push(Slot::Brought(wanted.len()));
             wanted.push((feature, plan, kept));
         }
         for available in &desired.available_features {
-            // The desired state names a feature in one of its lists.
+            // The desired state names a feature in one of its lists, and
+            // one that runs on until its stop is approved does not wait.
             if desired
                 .features
                 .iter()
                 .any(|feature| feature.app.name == available.name)
+                || leaving.iter().any(|entry| entry.name == available.name)
             {
                 continue;
             }
@@ -1693,6 +1732,7 @@ impl Reconciler {
             let waiting = features::Entry::waiting(&available.name, signal, None, demand);
             slots.extend(waiting.map(Slot::Waiting));
         }
+        slots.extend(leaving.into_iter().map(Slot::Leaving));
         let mut installing: Vec<bool> = Vec::new();
         let mut listed: Vec<features::Entry> = Vec::new();
         for (feature, plan, kept) in &wanted {
@@ -1818,7 +1858,7 @@ impl Reconciler {
             feature_waiting[index] = restart;
             // What was put in place without a start runs when its signal
             // is on.
-            self.switch(feature, kept, demand, false);
+            self.switch(&app.name, feature.signal.as_deref(), kept, demand, false);
             hostlink::log(
                 "info",
                 "feature-update",
@@ -1843,7 +1883,8 @@ impl Reconciler {
         entries
     }
 
-    /// Starts or stops what is in place of `feature` as its signal says in
+    /// Starts or stops what is in place of the feature `name` as `signal`,
+    /// its signal, says in
     /// `demand`: one that was not started is started when the signal is on,
     /// and one that was started is stopped when it is off. A feature that
     /// is kept as started is started all the same when the reconciler is
@@ -1855,12 +1896,18 @@ impl Reconciler {
     /// are unknown, for one of which nothing is in place or whose
     /// activation has not settled, and for one whose unit is not the
     /// agent's.
-    fn switch(&self, feature: &Feature, kept: &mut Kept, demand: &Demand, resumed: bool) {
-        let name = &feature.app.name;
+    fn switch(
+        &self,
+        name: &str,
+        signal: Option<&str>,
+        kept: &mut Kept,
+        demand: &Demand,
+        resumed: bool,
+    ) {
         if kept.running.is_none() || kept.activating.is_some() {
             return;
         }
-        let to = match features::switch(feature.signal.as_deref(), &demand.signals) {
+        let to = match features::switch(signal, &demand.signals) {
             Some(Switch::On) if kept.stopped || resumed => Switch::On,
             Some(Switch::Off) if !kept.stopped => Switch::Off,
             _ => return,
@@ -1884,7 +1931,7 @@ impl Reconciler {
             event,
             json!({
                 "feature": name,
-                "signal": feature.signal,
+                "signal": signal,
                 "reason": (!done).then_some(ran.reason),
             }),
         );
@@ -2344,23 +2391,96 @@ impl Reconciler {
         removed
     }
 
-    /// The apps the agent keeps something of that `desired` does not name,
-    /// in the order of their names. An app the desired state names stays,
-    /// whatever its class there, and so does what is kept as a feature: the
-    /// desired state's apps never name one, and it has not left for that.
-    fn left(&self, desired: &DesiredState) -> Vec<String> {
+    /// The apps and the features the agent keeps something of that the apps
+    /// of `desired` do not name, in the order of their names.
+    fn unnamed(&self, desired: &DesiredState) -> Vec<String> {
         let apps = self.config.state_dir.join(APPS);
-        let mut left: Vec<String> = fs::read_dir(apps)
+        let mut unnamed: Vec<String> = fs::read_dir(apps)
             .into_iter()
             .flatten()
             .flatten()
             .filter(|entry| entry.path().is_dir())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| usable_name(name) && desired.apps.iter().all(|app| &app.name != name))
-            .filter(|name| self.kept(name).class != Some(Class::FeatureOnDemand))
             .collect();
-        left.sort();
+        unnamed.sort();
+        unnamed
+    }
+
+    /// The apps the agent keeps something of that `desired` does not name,
+    /// in the order of their names. An app the desired state names stays,
+    /// whatever its class there, and what is kept as a feature is none of
+    /// them: the desired state's apps never name one, and it has not left
+    /// for that ([`left_features`](Reconciler::left_features)).
+    fn left(&self, desired: &DesiredState) -> Vec<String> {
+        let mut left = self.unnamed(desired);
+        left.retain(|name| self.kept(name).class != Some(Class::FeatureOnDemand));
         left
+    }
+
+    /// The features the agent keeps something of that the features of
+    /// `desired` name no more, in the order of their names: what is kept as
+    /// a feature, whatever the desired state says the device could ask for.
+    /// One whose name an app of the desired state has is that app's now.
+    fn left_features(&self, desired: &DesiredState) -> Vec<String> {
+        let mut left = self.unnamed(desired);
+        left.retain(|name| {
+            desired
+                .features
+                .iter()
+                .all(|feature| &feature.app.name != name)
+                && self.kept(name).class == Some(Class::FeatureOnDemand)
+        });
+        left
+    }
+
+    /// The entry of the feature `name`, which the desired state's features
+    /// name no more, when its stop waits, and the stop as the inventory
+    /// lists it among the changes that are held: `hold` holds what
+    /// disturbs, the feature runs, which is one with a revision in place
+    /// that was started and a unit of the agent's, and the operator and the
+    /// device have not both approved the stop. It is listed as it runs,
+    /// with `signal`, in `AwaitingApproval` or `Denied` for [`REMOVAL`],
+    /// and nothing of it is touched. `None` for a feature that is removed
+    /// now.
+    ///
+    /// A feature that is in place and was not started is never held:
+    /// nothing of it runs. One that runs is first stopped when `signal`,
+    /// the signal the desired state still tells for it, is off in `demand`,
+    /// as any feature is and without an approval, and is not held then; for
+    /// a reconciler that `resumed` it is started again while that signal is
+    /// on, as it runs until its stop is approved.
+    fn held_stop(
+        &self,
+        name: &str,
+        signal: Option<&str>,
+        hold: &Hold,
+        demand: &Demand,
+        resumed: bool,
+    ) -> Option<(features::Entry, Change)> {
+        let approvals = hold.approvals()?;
+        let mut kept = self.kept(name);
+        if kept.running.is_none() || kept.stopped {
+            return None;
+        }
+        if !ours(&self.unit_path(name, Class::FeatureOnDemand)) {
+            return None;
+        }
+        self.switch(name, signal, &mut kept, demand, resumed);
+        if kept.stopped {
+            return None;
+        }
+        let running = kept.running.as_ref()?;
+        let change = approvals.stop(name)?;
+        let update = Update {
+            state: change.state.into(),
+            reason: Some(REMOVAL.into()),
+            revision: None,
+            failed_revision: None,
+            forced: false,
+        };
+        let entry = features::Entry::leaving(name, signal, &running.revision, update);
+        Some((entry, change))
     }
 
     /// The entry of the app `name`, which the desired state names no more,

@@ -21,7 +21,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 mod common;
-use common::{health_check, image, read, sha256, Qm, BOOTED, CONFIG_PATH};
+use common::{first, health_check, image, read, sha256, Qm, BOOTED, CONFIG_PATH};
 
 /// The device the inventories of these tests are of.
 const DID: &str = "0123456789abcdef0123456789abcdef";
@@ -70,20 +70,42 @@ fn desired_of(
     features: &[Value],
     available: &[(&str, &str)],
 ) -> DesiredState {
+    decided_of(change, update_mode, apps, features, available, &[], false)
+}
+
+/// As [`desired_of`], with the operator's decisions, each the id of a
+/// change with `approved` or `denied`, and with the operator's force when
+/// `force` says so.
+fn decided_of(
+    change: u64,
+    update_mode: &str,
+    apps: &[Value],
+    features: &[Value],
+    available: &[(&str, &str)],
+    approvals: &[(&str, &str)],
+    force: bool,
+) -> DesiredState {
     let available: Vec<Value> = available
         .iter()
         .map(|(name, signal)| json!({"name": name, "signal": signal}))
         .collect();
-    let answer = json!({
+    let approvals: Vec<Value> = approvals
+        .iter()
+        .map(|(id, decision)| json!({"id": id, "decision": decision}))
+        .collect();
+    let mut answer = json!({
         "change": change,
         "release": "r",
         "update_mode": update_mode,
         "os_image": null,
         "apps": apps,
-        "approvals": [],
+        "approvals": approvals,
         "features": features,
         "available_features": available,
     });
+    if force {
+        answer["force"] = true.into();
+    }
     desired::parse(answer.to_string().as_bytes()).expect("a desired state")
 }
 
@@ -1292,4 +1314,288 @@ fn starts_a_feature_its_signal_calls_for_again_when_the_agent_started_again() {
         reconcile(&mut qm, &Demand::default()),
         (Some(State::Active), vec![])
     );
+}
+
+/// The signals of a device that holds `a=1`, or holds `a` with another
+/// value.
+fn holding(on: bool) -> Demand {
+    let value = if on { "1" } else { "0" };
+    Demand {
+        signals: Signals::Known([("a".to_string(), value.to_string())].into()),
+        ..Demand::default()
+    }
+}
+
+/// The entry of a feature that runs as the revision `letter` while its stop
+/// waits for the approvals.
+fn held_stop(name: &str, signal: Option<&str>, letter: char) -> Entry {
+    Entry {
+        update: Some(Update {
+            state: UpdateState::AwaitingApproval,
+            reason: Some("removal".into()),
+            revision: None,
+            failed_revision: None,
+            forced: false,
+        }),
+        ..installed(name, State::Active, signal, letter)
+    }
+}
+
+/// Asserts that nothing of the feature `name` is left in `qm`: its unit,
+/// its config files and what the agent kept of it are gone, and QM was told
+/// to remove its image and its data.
+fn assert_deleted(qm: &Qm, name: &str, image: &str, case: &str) {
+    let calls = qm.stand_ins.calls();
+    assert!(!qm.unit(name).exists(), "{case}: {calls:?}");
+    assert!(!qm.app_dir(name).exists(), "{case}: {calls:?}");
+    assert_eq!(
+        qm.calls("podman rmi"),
+        [format!("podman rmi {image}")],
+        "{case}: {calls:?}"
+    );
+    assert_eq!(
+        qm.calls("podman volume"),
+        [format!("podman volume rm {name}-data")],
+        "{case}: {calls:?}"
+    );
+}
+
+#[test]
+fn removes_a_feature_the_desired_state_names_no_more_with_its_unit_its_config_its_image_and_its_data(
+) {
+    // One that is installed and not started goes at once in either mode,
+    // and one that runs where nothing is held back.
+    for (case, mode, on) in [
+        ("staged, in safe mode", "safe", false),
+        ("running, in automatic mode", "automatic", true),
+    ] {
+        let mut qm = Qm::quick();
+        let seats = image("seats", 'a');
+        let device = || approval::Device::NotSafe;
+        let demand = holding(on);
+        let wanted = desired(
+            mode,
+            &[],
+            &[feature(
+                "heated-seats",
+                &seats,
+                '1',
+                Some("a=1"),
+                false,
+                true,
+            )],
+        );
+        qm.reconciler
+            .reconcile_with(&wanted, Some(BOOTED), &device, &demand);
+        let state = if on { State::Active } else { State::Staged };
+        assert_eq!(
+            qm.reconciler.reports().borrow().features,
+            [installed("heated-seats", state, Some("a=1"), '1')],
+            "{case}"
+        );
+        assert!(
+            qm.config_file("heated-seats", CONFIG_PATH).exists(),
+            "{case}"
+        );
+        qm.stand_ins.forget_calls();
+
+        // The entitlement ended: the release still lists the feature, and
+        // the desired state names it no more.
+        let without = desired_of(2, mode, &[], &[], &[("heated-seats", "a=1")]);
+        qm.reconciler
+            .reconcile_with(&without, Some(BOOTED), &device, &demand);
+        let report = qm.reconciler.reports().borrow().clone();
+
+        let calls = qm.stand_ins.calls();
+        if on {
+            // It is stopped before anything of it is deleted.
+            let stop = first(&calls, "systemctl stop heated-seats.service");
+            assert!(
+                stop.is_some() && stop < first(&calls, "podman rmi"),
+                "{case}: {calls:?}"
+            );
+        }
+        assert_deleted(&qm, "heated-seats", &seats, case);
+        assert_eq!(report.change, 2, "{case}");
+        assert_eq!(report.features, [], "{case}");
+        assert_eq!(report.pending, [], "{case}");
+        assert_eq!(report.apps, [], "{case}");
+        let inventory = inventory_of(&qm, &report);
+        assert_eq!(inventory["features"], json!([]), "{case}");
+        assert_eq!(inventory["changes"], json!([]), "{case}");
+
+        // Nothing is left that a later reconcile would remove again.
+        qm.stand_ins.forget_calls();
+        qm.reconciler
+            .reconcile_with(&without, Some(BOOTED), &device, &demand);
+        assert_eq!(qm.stand_ins.calls(), [""; 0], "{case}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn holds_the_stop_of_a_running_feature_in_safe_mode_until_both_approve_or_the_operator_forces_it(
+) {
+    let stop = "feature-heated-seats-stop";
+    // The release may still list the feature the device has no right to any
+    // more, or not.
+    for (case, available, forced) in [
+        ("approved", &[("heated-seats", "a=1")][..], false),
+        ("forced", &[], true),
+    ] {
+        let fleet = FleetSide::new(true, Answer::NotEntitled);
+        let mut agent = Agent::start(&fleet);
+        let seats = image("seats", 'a');
+        agent.signals(&[("safe-to-update", "false"), ("a", "1")]);
+        agent.take_in(desired(
+            "safe",
+            &[],
+            &[feature(
+                "heated-seats",
+                &seats,
+                '1',
+                Some("a=1"),
+                false,
+                true,
+            )],
+        ));
+        agent.until_in("heated-seats", State::Active).await;
+        agent.qm.stand_ins.forget_calls();
+
+        agent.take_in(desired_of(2, "safe", &[], &[], available));
+        let report = agent
+            .until("the stop waits", |report| {
+                report.change == 2 && !report.pending.is_empty()
+            })
+            .await;
+
+        let inventory = inventory_of(&agent.qm, &report);
+        assert_eq!(
+            inventory["changes"],
+            json!([{
+                "id": stop,
+                "kind": "feature",
+                "target": "heated-seats",
+                "summary": "stop heated-seats",
+                "state": "AwaitingApproval",
+                "reason": "device-not-safe",
+                "operator": "none",
+                "device": "not-safe",
+            }]),
+            "{case}"
+        );
+        // The feature keeps running, and is listed as it runs, with its
+        // signal while the desired state still tells it.
+        let signal = available.first().map(|(_, signal)| *signal);
+        assert_eq!(
+            report.features,
+            [held_stop("heated-seats", signal, '1')],
+            "{case}"
+        );
+        assert_eq!(inventory["features"][0]["state"], "Active", "{case}");
+        agent.quiet().await;
+        assert_eq!(starts_and_stops(&agent.qm), [""; 0], "{case}");
+        // Nothing of it is deleted: the inventory alone asked QM of it.
+        assert_eq!(agent.qm.calls("podman rmi"), [""; 0], "{case}");
+        assert_eq!(agent.qm.calls("podman volume"), [""; 0], "{case}");
+        assert!(agent.qm.unit("heated-seats").exists(), "{case}");
+        // Nobody is asked for a feature that is still installed.
+        assert_eq!(fleet.asked(), [""; 0], "{case}");
+        assert_eq!(agent.reports.borrow().clone(), report, "{case}");
+
+        let began = Instant::now();
+        if forced {
+            // The operator's force needs neither approval.
+            agent.take_in(decided_of(2, "safe", &[], &[], available, &[], true));
+        } else {
+            // The device's approval alone leaves the operator's missing,
+            agent.signals(&[("safe-to-update", "true"), ("a", "1")]);
+            let report = agent
+                .until("the operator's approval is missing", |report| {
+                    report.pending.first().map(|change| change.reason.as_str())
+                        == Some("operator-approval-missing")
+                })
+                .await;
+            assert_eq!(
+                report.features,
+                [held_stop("heated-seats", signal, '1')],
+                "{case}"
+            );
+            assert_eq!(starts_and_stops(&agent.qm), [""; 0], "{case}");
+            // and the operator's is the second.
+            agent.take_in(decided_of(
+                2,
+                "safe",
+                &[],
+                &[],
+                available,
+                &[(stop, "approved")],
+                false,
+            ));
+        }
+        agent
+            .until_called("systemctl stop heated-seats.service")
+            .await;
+        let report = agent
+            .until("the feature is gone", |report| {
+                report.pending.is_empty() && state_of(report, "heated-seats") != Some(State::Active)
+            })
+            .await;
+        assert!(began.elapsed() < SOON, "{case}");
+        assert_deleted(&agent.qm, "heated-seats", &seats, case);
+        assert_eq!(inventory_of(&agent.qm, &report)["changes"], json!([]));
+        if forced {
+            assert_eq!(report.features, [], "{case}");
+        } else {
+            // Its signal is still on, and the release still lists it: the
+            // device asks for it as for any feature it does not have.
+            let refused = waiting("heated-seats", State::NotEntitled, None, "a=1", None);
+            let report = agent.until_in("heated-seats", State::NotEntitled).await;
+            assert_eq!(report.features, [refused], "{case}");
+            assert_eq!(fleet.asked(), ["heated-seats"], "{case}");
+            assert_eq!(agent.qm.calls("podman pull"), [""; 0], "{case}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removes_a_feature_whose_stop_waits_once_its_signal_turned_off_and_stopped_it() {
+    let fleet = FleetSide::new(true, Answer::NotEntitled);
+    let mut agent = Agent::start(&fleet);
+    let seats = image("seats", 'a');
+    agent.signals(&[("a", "1")]);
+    agent.take_in(desired(
+        "safe",
+        &[],
+        &[feature(
+            "heated-seats",
+            &seats,
+            '1',
+            Some("a=1"),
+            false,
+            true,
+        )],
+    ));
+    agent.until_in("heated-seats", State::Active).await;
+    agent.take_in(desired_of(2, "safe", &[], &[], &[("heated-seats", "a=1")]));
+    let report = agent
+        .until("the stop waits", |report| !report.pending.is_empty())
+        .await;
+    assert_eq!(report.pending[0].reason, "device-state-unavailable");
+    agent.qm.stand_ins.forget_calls();
+
+    // The device's own signal stops it, which needs no approval, and what
+    // does not run is removed at once.
+    agent.signals(&[("a", "0")]);
+    let report = agent
+        .until("the feature is gone", |report| {
+            report.pending.is_empty() && report.features.is_empty()
+        })
+        .await;
+    assert_eq!(report.change, 2);
+    assert_eq!(
+        agent.qm.calls("systemctl stop")[0],
+        "systemctl stop heated-seats.service"
+    );
+    assert_deleted(&agent.qm, "heated-seats", &seats, "signal off");
+    assert_eq!(fleet.asked(), [""; 0]);
 }

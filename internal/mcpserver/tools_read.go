@@ -182,8 +182,9 @@ func approvalReadActions() []Action {
 		{
 			Name: "approval_list",
 			Description: "List the changes devices in safe mode hold back, in the order of their DIDs and then the changes' ids: " +
-				"each an app restart, an app removal or a reboot into an OS image that waits for the operator's approval and " +
-				"the device's own. Returns approvals, each with did, id, kind (app or os), target, summary, state " +
+				"each an app restart, an app removal, the stop of a running feature the device is to have no more or a reboot " +
+				"into an OS image that waits for the operator's approval and the device's own. Returns approvals, each with " +
+				"did, id, kind (app, os or feature), target, summary, state " +
 				"(AwaitingApproval or Denied), reason (why it waits: device-state-unavailable, device-not-safe, " +
 				"operator-approval-missing or operator-denied), and the operator's decision (approved, denied or null) with " +
 				"decided_by and decided_at; and next_cursor when more remain. Needs approvals:read.",

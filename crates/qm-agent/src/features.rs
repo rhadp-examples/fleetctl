@@ -77,6 +77,26 @@
 //!
 //! A signal that turns off takes the entry, and the question, with it.
 //!
+//! # Removing
+//!
+//! A feature that is installed and that the desired state names among its
+//! features no more, because an entitlement ended or was revoked or an
+//! operator removed it, is removed by the reconciler as an independent app
+//! that left is: it is stopped, and its unit, its config files, its images,
+//! its data volume and what the agent kept of it are deleted, first in the
+//! reconcile, and it has no entry any more. One that is installed and not
+//! started goes so in either update mode. In the update mode `safe` the stop
+//! of one that runs is a change that waits for the operator's approval and
+//! the device's ([`crate::approval::stop_id`]): until both are there, or the
+//! operator forces the desired state, the feature keeps running and keeps
+//! its entry, `Active`, with an update that waits for `removal`. While the
+//! desired state still tells the feature's signal, as one of the features
+//! the device could ask for, that signal turning off stops it as it stops
+//! any feature, without an approval, and what does not run is removed at
+//! once. A feature that is removed while its signal is on, and that the
+//! device could ask for, is called for as any feature the device does not
+//! have.
+//!
 //! # What the inventory lists
 //!
 //! The reconciler says of each feature it has a plan for where it stands,
@@ -228,7 +248,9 @@ impl Demand {
 /// which is one of the desired state's features that no operator pre-staged,
 /// that the device holds no entitlement for and that `entries`, the features
 /// as the reconciler last reported them, do not show as installed, and one
-/// of the features the device could ask for.
+/// of the features the device could ask for that they do not show as
+/// installed either, as they do while the stop of one that left the desired
+/// state waits for its approvals.
 #[must_use]
 pub fn called_for(desired: &DesiredState, signals: &Signals, entries: &[Entry]) -> Vec<String> {
     let on = |signal: &Option<String>| switch(signal.as_deref(), signals) == Some(Switch::On);
@@ -248,7 +270,7 @@ pub fn called_for(desired: &DesiredState, signals: &Signals, entries: &[Entry]) 
     let available = desired
         .available_features
         .iter()
-        .filter(|one| on(&one.signal) && !named(&one.name))
+        .filter(|one| on(&one.signal) && !named(&one.name) && !installed(&one.name))
         .map(|one| one.name.clone());
     wanted.chain(available).collect()
 }
@@ -522,7 +544,9 @@ pub struct Entry {
     pub state: State,
     /// Why the feature is `Pending` or `Failed`.
     pub reason: Option<String>,
-    /// The signal the desired state names for it, as it names it.
+    /// The signal the desired state names for it, as it names it; none also
+    /// for a feature that waits to be removed and that the desired state
+    /// names nowhere any more.
     pub signal: Option<String>,
     /// The revision in place; for a feature without one, the revision the
     /// desired state names, which is the one that failed for a feature that
@@ -597,6 +621,22 @@ impl Entry {
             revision: revision.map(Into::into),
             update: None,
         })
+    }
+
+    /// The entry of the feature `name`, which the desired state names among
+    /// its features no more and whose `revision` runs on while its stop
+    /// waits: `Active`, with the `signal` the desired state still tells for
+    /// it, if any, and with `update` as where its removal stands.
+    #[must_use]
+    pub fn leaving(name: &str, signal: Option<&str>, revision: &str, update: Update) -> Entry {
+        Entry {
+            name: name.into(),
+            state: State::Active,
+            reason: None,
+            signal: signal.map(Into::into),
+            revision: Some(revision.into()),
+            update: Some(update),
+        }
     }
 
     /// Takes in a state the update of the feature passes, which shows only

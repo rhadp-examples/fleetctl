@@ -4,12 +4,14 @@
 // which the device is given with its desired state.
 //
 // A device in the update mode safe holds back every change that restarts an
-// app or reboots the device, and lists each in its report under an id it
-// makes. A change is pending while the device's last report lists it; an
-// operator approves or denies a pending change, and the decision stays until
-// a report no longer lists the change. The ids a device ever listed are kept
-// until the device is deleted, so that a change that is over can be told
-// from one that never was.
+// app, removes one that runs, stops a running feature it is to have no more
+// or reboots the device, and lists each in its report under an id it makes,
+// with a kind in its own words that the store keeps as it is. A change is
+// pending while the device's last report lists it; an operator approves or
+// denies a pending change, and the decision stays until a report no longer
+// lists the change. The ids a device ever listed are kept until the device
+// is deleted, so that a change that is over can be told from one that never
+// was.
 //
 // An operator with the permission to can also force a device's desired
 // state: the device then activates every change of that desired state that
@@ -83,7 +85,8 @@ type Entry struct {
 	// ID is the id the device gave the change.
 	ID string `json:"id"`
 	// Kind, Target and Summary say what the change would do, in the
-	// device's words: app or os, the app's name or os, and one line.
+	// device's words: app, os or feature, the app's or the feature's name
+	// or os, and one line.
 	Kind    string `json:"kind"`
 	Target  string `json:"target"`
 	Summary string `json:"summary"`

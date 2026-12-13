@@ -1,8 +1,9 @@
 //! Who has to agree before a device in the update mode `safe` is disturbed,
 //! and what the inventory says of a change that waits for it.
 //!
-//! A change that restarts an app, removes one that runs, or reboots the
-//! device into another OS image needs two approvals, in either order: the
+//! A change that restarts an app, removes one that runs, stops a running
+//! feature the device is to have no more, or reboots the device into
+//! another OS image needs two approvals, in either order: the
 //! operator's, which the desired state carries as a decision for the
 //! change's id, and the device's, which is the signal [`SIGNAL`] having the
 //! value `true` and nothing else. [`decide`] is the whole rule, and
@@ -14,8 +15,8 @@
 //!
 //! A change is named by an id the device makes of what the change disturbs
 //! and of what it brings, so that the fleet service and the device mean the
-//! same change without asking each other: [`app_id`], [`removal_id`] and
-//! [`os_id`].
+//! same change without asking each other: [`app_id`], [`removal_id`],
+//! [`stop_id`] and [`os_id`].
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -112,6 +113,9 @@ pub enum State {
 pub enum Kind {
     App,
     Os,
+    /// The stop of a feature that runs and that the desired state names no
+    /// more.
+    Feature,
 }
 
 /// A change the device holds back, as the inventory lists it.
@@ -119,7 +123,7 @@ pub enum Kind {
 pub struct Change {
     pub id: String,
     pub kind: Kind,
-    /// The app's name, or `os`.
+    /// The app's name, the feature's name, or `os`.
     pub target: String,
     /// What the change would do.
     pub summary: String,
@@ -178,6 +182,14 @@ pub fn app_id(name: &str, revision: &str) -> String {
 #[must_use]
 pub fn removal_id(name: &str) -> String {
     format!("app-{name}-removal")
+}
+
+/// The id of the change that stops the feature `name`, which the desired
+/// state names no more, to remove it. There is one such change for a
+/// feature, whatever its revision.
+#[must_use]
+pub fn stop_id(name: &str) -> String {
+    format!("feature-{name}-stop")
 }
 
 /// The id of the change that reboots the device into the image of `digest`.
@@ -256,6 +268,15 @@ impl<'a> Approvals<'a> {
     #[must_use]
     pub fn removal(&self, name: &str) -> Option<Change> {
         self.held(removal_id(name), Kind::App, name, format!("remove {name}"))
+    }
+
+    /// The stop of the feature `name`, which runs and which the desired
+    /// state names no more, as a change that is held back, or none when
+    /// both approved it or the desired state was forced and the operator
+    /// did not deny it.
+    #[must_use]
+    pub fn stop(&self, name: &str) -> Option<Change> {
+        self.held(stop_id(name), Kind::Feature, name, format!("stop {name}"))
     }
 
     /// The reboot into the OS image of `digest` as a change that is held

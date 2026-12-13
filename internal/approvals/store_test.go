@@ -275,3 +275,31 @@ func TestAForceIsForOneChangeNumberNamesWhatWaitsAndNotesItSoThatAReportAddsOnly
 		t.Errorf("for a device enrolled again the report adds %v (%v), want both changes anew", got, err)
 	}
 }
+
+func TestListsAndDecidesTheHeldStopOfAFeatureAsAnyOtherChange(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	const id = "feature-heated-seats-stop"
+	report := []byte(`{"changes":[{"id":"` + id + `","kind":"feature","target":"heated-seats","summary":"stop heated-seats","state":"AwaitingApproval","reason":"device-not-safe"}]}`)
+	if _, err := store.Observe(ctx, device, report); err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	entries, err := store.List(ctx, "", "", "", 10)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("the list holds %v (%v), want the stop of the feature alone", entries, err)
+	}
+	if got := entries[0]; got.ID != id || got.Kind != "feature" || got.Target != "heated-seats" || got.Summary != "stop heated-seats" ||
+		got.State != "AwaitingApproval" || got.Decision != nil {
+		t.Errorf("the list holds %+v, want the change %s of kind feature as the device reported it, undecided", got, id)
+	}
+	entry, err := store.Decide(ctx, device, id, Approved, "someone")
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	if entry.Kind != "feature" || entry.Decision == nil || *entry.Decision != Approved {
+		t.Errorf("the decided change is %+v, want of kind feature and approved", entry)
+	}
+	if decisions, err := store.Decisions(ctx, device); err != nil || len(decisions) != 1 || decisions[0].ID != id || decisions[0].Decision != Approved {
+		t.Errorf("the device is given the decisions %v (%v), want the approval of %s", decisions, err, id)
+	}
+}

@@ -167,6 +167,45 @@ test (`test/device/features_test.go`), which reads it at the fleet service.
 an agent whose pause before a repeated request is 50 ms instead of 5 s:
 eight of its pauses, where 10 s hold two of a device's.
 
+**A feature that left the desired state is removed as an app that left is,
+and only the stop of one that runs is held.** `apps::Reconciler` removes what
+it keeps as a feature and the desired state's `features` name no more, first
+in a reconcile, with the removal of an independent app: `systemctl stop`, the
+unit, the config files, `podman rmi` of every kept image, `podman volume rm
+<name>-data` and the state directory, under that removal's rules. The stop is
+issued for every feature with a unit of the agent's, also for one that was not
+started: what is kept says what the agent did, not what runs. In the update
+mode `safe` a feature that is in place and was started is not touched until
+the operator and the device approve the change `feature-<name>-stop` (kind
+`feature`, target the feature's name, summary `stop <name>`) or the desired
+state is forced; its change is listed with the removals of apps, before the
+restarts of features. The fleet service keeps a change's kind as free text,
+so nothing there changed but the words that said "app or os".
+
+**A feature whose stop is held keeps an entry, after those of the desired
+state.** It is `Active` at the revision in place, with an `update` in
+`AwaitingApproval` or `Denied` for the reason `removal` and no revision, as
+the entry of an app whose removal is held has. The agent does not keep a
+feature's signal: the entry's `signal` is the one the desired state still
+tells for the feature among `available_features`, and null when the release
+lists the feature no more. While the desired state tells that signal, the
+signal turning off stops the feature as it stops any, without an approval,
+and what does not run is then removed in the same reconcile; a held feature
+the desired state names nowhere runs until its stop is approved or forced.
+The device does not ask the fleet service for a feature while it is still
+installed.
+
+**A feature that was removed while its signal is on is called for like any
+other the device does not have.** After a revoke the release still lists the
+feature, so the desired state names it among `available_features`; with its
+signal on the device asks for it once, is refused, and lists it as
+`NotEntitled` with nothing installed. The package's path ends with "device
+show shows no feature" while the signal `accessory=connected` is still set:
+the path's test (`test/device/features_test.go`) asserts that end as "no
+installed feature", which is no entry or a `NotEntitled` entry without a
+revision and a unit state, beside the stand-ins' record of the stop, the
+`podman rmi` and the `podman volume rm`, and the unit file being gone.
+
 ## Consequences
 
 - The audit log holds an entry for a remove of a feature that was not added.
@@ -183,3 +222,7 @@ eight of its pauses, where 10 s hold two of a device's.
   only while no image is being pulled for another app or feature.
 - A feature that was granted and never installed, because its signal turned
   off first, is asked for again when the signal turns on anew.
+- A device whose entitlement ended while the feature's signal is on shows the
+  feature as `NotEntitled` after it was removed, until the signal turns off.
+- The held stop of a feature that the release lists no more shows no signal,
+  and no signal stops it: only the approvals or a forced desired state do.

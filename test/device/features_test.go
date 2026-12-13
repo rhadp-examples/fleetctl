@@ -7,7 +7,11 @@ package device_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -111,4 +115,86 @@ func TestADeviceAsksForAFeatureAnOperatorAddedWhenItsSignalTurnsOnAndInstallsAnd
 		}
 	}
 	noneDropped(t, c, qm)
+}
+
+func TestAnEntitledFeatureIsStagedStartsOnItsSignalWithoutTheBrokerAndIsDeletedOnceTheEntitlementIsRevoked(t *testing.T) {
+	const feature, signal = "ticker-ondemand", "accessory=connected"
+	image := appImage(feature, "d")
+	start, stop := "systemctl start "+feature+".service", "systemctl stop "+feature+".service"
+	c := startCloud(t)
+	c.CreateReleaseOf(t, "r0", featureApp(feature, image, signal))
+	c.CreateFleet(t, "r0")
+	d, qm, _ := connectedDevice(t, c, "--poll-interval-seconds", "1", "--health-timeout-seconds", "3", "--retry-cap-seconds", "2")
+	if first := takenIn(t, c, d.DID, reconcileLimit); first.Desired.UpdateMode != "automatic" {
+		t.Fatalf("the device's update mode is %s, want automatic", first.Desired.UpdateMode)
+	}
+	unit := filepath.Join(d.UnitsDir, feature+".container")
+
+	// The operator grants the feature: the device pulls it, writes its unit
+	// and does not start it.
+	c.Fleetctl(t, "entitlement", "grant", d.DID, feature)
+	shown := featureShown(t, c, d, qm, feature, "Staged", 30*time.Second)
+	if listed, _ := shown.Feature(t, feature); listed.State != "Staged" || text(listed.Signal) != signal {
+		t.Errorf("fleetctl device show prints the feature as %+v, want Staged with the signal %s", listed, signal)
+	}
+	calls := d.StandInCalls(t)
+	if pulls, starts := count(calls, "podman pull "+image), count(calls, start); pulls != 1 || starts != 0 {
+		t.Fatalf("the stand-ins' record of the staged feature holds %d pulls and %d starts, want 1 and 0: %v", pulls, starts, calls)
+	}
+	if _, err := os.Stat(unit); err != nil {
+		t.Fatalf("the unit of the staged feature: %v", err)
+	}
+
+	// Without a connection to the fleet service the signal starts it.
+	c.Broker.Stop(t)
+	qm.Wait(t, 10*time.Second, "broker-unreachable", nil)
+	d.Set(t, signal)
+	eventually(t, 10*time.Second, func() string {
+		if calls := d.StandInCalls(t); count(calls, start) == 0 {
+			return fmt.Sprintf("with the broker stopped the stand-ins' record holds no %q: %v; the agent's log is:\n%s", start, calls, qm.Log())
+		}
+		return ""
+	})
+
+	// The device says so once it is connected again.
+	c.Broker.Start(t)
+	shown = featureShown(t, c, d, qm, feature, "Active", 30*time.Second)
+	if listed, _ := shown.Feature(t, feature); listed.State != "Active" {
+		t.Errorf("fleetctl device show prints the feature as %+v, want Active", listed)
+	}
+	if calls := d.StandInCalls(t); count(calls, start) != 1 || count(calls, stop) != 0 {
+		t.Errorf("the stand-ins' record of the running feature holds %d starts and %d stops, want 1 and 0: %v", count(calls, start), count(calls, stop), calls)
+	}
+
+	// The operator revokes the entitlement: nothing of the feature stays on
+	// the device. Its signal is still on and its release still lists it, so
+	// the device may list it as one it is not entitled to.
+	c.Fleetctl(t, "entitlement", "revoke", d.DID, feature)
+	gone := func(s shownDevice) string {
+		if listed, ok := s.Feature(t, feature); ok && (listed.State != "NotEntitled" || listed.Revision != nil || listed.UnitState != "") {
+			return fmt.Sprintf("the device lists the feature as %+v, want no installed feature", listed)
+		}
+		return ""
+	}
+	eventually(t, 30*time.Second, func() string {
+		if missing := gone(c.Stored(t, d.DID)); missing != "" {
+			return fmt.Sprintf("%s; the stand-ins were called %v, and the agent's log is:\n%s", missing, d.StandInCalls(t), qm.Log())
+		}
+		return ""
+	})
+	if missing := gone(c.Show(t, d.DID)); missing != "" {
+		t.Errorf("fleetctl device show: %s", missing)
+	}
+	calls = d.StandInCalls(t)
+	for _, call := range []string{stop, "podman rmi " + image, "podman volume rm " + feature + "-data"} {
+		if got := count(calls, call); got != 1 {
+			t.Errorf("the stand-ins' record holds %q %d times after the revoke, want once: %v", call, got, calls)
+		}
+	}
+	if _, err := os.Stat(unit); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the unit %s after the revoke: %v, want it gone", unit, err)
+	}
+	if dropped := c.Log.With(map[string]any{"event": "message-dropped"}); len(dropped) != 0 {
+		t.Errorf("the fleet service dropped messages: %v", dropped)
+	}
 }

@@ -3,7 +3,7 @@
   "spec_id": "14",
   "spec_name": "features_on_demand",
   "schema_version": 3,
-  "updated_at": "2026-12-12T23:56:10Z",
+  "updated_at": "2026-12-13T00:07:51Z",
   "tasks": [
     {
       "id": 1,
@@ -585,7 +585,57 @@
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-6.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:features:removes_a_feature_the_desired_state_names_no_more_with_its_unit_its_config_its_image_and_its_data",
+              "failed": {
+                "at": "2026-12-13T00:01:28Z",
+                "tree": "85b583352a51ac54e22ad652ad80055ce421de18"
+              },
+              "passed": {
+                "at": "2026-12-13T00:07:41Z",
+                "tree": "5673c6d34607b47f50f102a51f878d18bdcb9ac7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:features:holds_the_stop_of_a_running_feature_in_safe_mode_until_both_approve_or_the_operator_forces_it",
+              "failed": {
+                "at": "2026-12-13T00:01:28Z",
+                "tree": "85b583352a51ac54e22ad652ad80055ce421de18"
+              },
+              "passed": {
+                "at": "2026-12-13T00:07:41Z",
+                "tree": "5673c6d34607b47f50f102a51f878d18bdcb9ac7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.3",
+          "tests": [
+            {
+              "test": "./test/device:TestAnEntitledFeatureIsStagedStartsOnItsSignalWithoutTheBrokerAndIsDeletedOnceTheEntitlementIsRevoked",
+              "failed": {
+                "at": "2026-12-13T00:01:28Z",
+                "tree": "85b583352a51ac54e22ad652ad80055ce421de18"
+              },
+              "passed": {
+                "at": "2026-12-13T00:07:41Z",
+                "tree": "5673c6d34607b47f50f102a51f878d18bdcb9ac7"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 6,
