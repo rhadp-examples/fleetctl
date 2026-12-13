@@ -245,7 +245,9 @@ device is so never recorded under a CA the fleet service does not know.
 The fleet service records the first certificate of `FLEETD_CA_CERT_FILE` as
 the current CA when it starts (`ca-recorded`) and reads the file once a
 minute, and at once when it issued a certificate that tells of a CA it has
-not seen in the file ([above](#renewing-a-certificate)). When the file's
+not seen in the file ([above](#renewing-a-certificate)) or answers an
+approved device the outcome of its enrollment while the file's first
+certificate is another than the recorded one. When the file's
 first certificate is another, an **overlap** starts (`ca-overlap-started`): the former CA is kept, with its certificate, as the
 old one, the file's is the current one, and the overlap ends 30 days later
 (`FLEETD_CA_OVERLAP`, a duration such as `720h`; a value that is no duration
@@ -292,15 +294,16 @@ still the old CA's. An operator brings it back as a deleted device:
 `fleetctl device delete <did> --confirm`, then a new enrollment token and
 the new CA certificate in the device's seed.
 
-Two moments in which a newly issued certificate may not work at once:
+From the file's replacement until the fleet service has seen it, no device is
+answered the new CA alone. Issuing a certificate makes the fleet service look
+at the file, and so does answering an approved device the outcome of its
+enrollment while the file's first certificate is not the CA recorded as
+current: the overlap starts with that look, and a device that renews, is
+approved, or was approved before the replacement and asks for its outcome
+only now, is answered both CAs.
 
-- From the file's replacement until the fleet service has seen it. Issuing a
-  certificate makes the fleet service look at the file, so a device that
-  renews, or is approved, in that time is answered both CAs. What is left is
-  a device approved before the replacement that asks for its enrollment's
-  outcome after it and before the next look, up to a minute later: it is
-  answered the file's CA alone and cannot verify a broker whose certificate
-  is still under the old one.
+One moment in which a newly issued certificate may not work at once:
+
 - From the overlap's end until the broker's certificate was issued anew: a
   device that enrolls or renews is answered the new CA alone and cannot
   verify the broker yet. A device that renews falls back to the key and

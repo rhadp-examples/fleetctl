@@ -106,11 +106,31 @@ func (s *Store) fileCAs() ([]*x509.Certificate, error) {
 // OnUnseenCA has look called when a certificate was issued that tells of a
 // CA the fleet service has not seen in its file: one under none of the CAs
 // it trusts, or one issued while the file's first certificate is another
-// than the CA recorded as current. look is the look at the file that WatchCA
-// is part of, with whatever its caller does with what it finds; when it
-// returns, the certificate is held against the trusted CAs once more. It is
-// set before the store issues anything, and nil for none.
+// than the CA recorded as current; and when an approved device is answered
+// its outcome while the file's first certificate is another than that CA.
+// look is the look at the file that WatchCA is part of, with whatever its
+// caller does with what it finds; when it returns, the trusted CAs are read
+// once more. It is set before the store issues anything, and nil for none.
 func (s *Store) OnUnseenCA(look func()) { s.lookAtCA = look }
+
+// trustedOnceSeen returns what TrustedCAs returns, after the file was looked
+// at (OnUnseenCA) when its first certificate is another than the CA recorded
+// as current. A device approved under the CA before asks for its outcome
+// whenever it likes: answered in that time the file's CA alone, it could not
+// verify a broker whose certificate is still under the old one, would never
+// connect and so never renew. The look starts the overlap, and with it the
+// old CA is among the trusted ones.
+func (s *Store) trustedOnceSeen(ctx context.Context) ([]*x509.Certificate, error) {
+	certs, recorded, err := s.fileAndRecordedCAs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if recorded != nil && !recorded.current.Equal(certs[0]) && s.lookAtCA != nil {
+		s.lookAtCA()
+	}
+	certs, _, err = s.TrustedCAsAndOverlap(ctx)
+	return certs, err
+}
 
 // errCAsNotRead is what errors.Is finds in the error of underTrusted when the
 // trusted CA certificates could not be read.

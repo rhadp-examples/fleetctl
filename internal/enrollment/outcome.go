@@ -93,7 +93,9 @@ type outcomeAnswer struct {
 // Rejected, and its certificate with every CA certificate the fleet service
 // trusts (Store.TrustedCAs) and the value of FLEETD_BROKER_PUBLIC_URL, read
 // for each answer, when it is Approved; 503 unavailable when the CA
-// certificates cannot be read. Every refusal, an unknown DID included, is the same
+// certificates cannot be read. When the file's CA is another than the one
+// recorded as current, the file is looked at first, so that the answer
+// carries the old CA too. Every refusal, an unknown DID included, is the same
 // 401 unauthenticated.
 func (h *deviceHandlers) outcome(c echo.Context) error {
 	did := c.Param("did")
@@ -149,7 +151,7 @@ func (h *deviceHandlers) outcome(c echo.Context) error {
 	case StateRejected:
 		answer.Reason = req.Reason
 	case StateApproved:
-		trusted, err := h.store.TrustedCAs()
+		trusted, err := h.store.trustedOnceSeen(c.Request().Context())
 		if err != nil {
 			logrus.WithFields(logrus.Fields{
 				"request_id": c.Response().Header().Get(echo.HeaderXRequestID),

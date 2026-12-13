@@ -159,11 +159,11 @@ package before, the checks run the built `fleetctl`.
   `fleetd-broker-client` is issued anew. The package does not cover this
   case; it is tracked as an open item.
 - From the file's replacement until the fleet service saw it, issuing a
-  certificate has the file looked at at once, so a renewal or an approval
-  is answered both CAs. Left is a device approved before the replacement
-  that reads its enrollment's outcome within the minute after it: it is
-  answered the file's CA alone and cannot verify a broker whose certificate
-  is under the old one.
+  certificate has the file looked at at once, and so has answering an
+  approved device its enrollment's outcome while the file's first
+  certificate is not the CA recorded as current. A renewal, an approval and
+  the outcome of a device approved before the replacement are answered both
+  CAs, and the overlap starts with that look, not up to a minute later.
 - From the overlap's end until `fleetd-broker` was issued anew, a device
   that enrolls or renews is answered the new CA alone and cannot verify the
   broker. One that renews falls back to its old certificate and asks again

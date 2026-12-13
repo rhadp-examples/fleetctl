@@ -3,10 +3,15 @@ package fleetd_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"reflect"
@@ -1110,6 +1115,97 @@ func TestLooksAtItsCAFileAtOnceWhenItIssuesAfterTheFileWasReplacedAndAnswersBoth
 	}
 	if got := certificateOf(t, svc, secondApproved); got.CA != fingerprintOf(next.Cert) {
 		t.Errorf("the approved device is shown under the CA %q, want the new one, %s", got.CA, fingerprintOf(next.Cert))
+	}
+}
+
+// enrollmentOutcome asks for the outcome of the enrollment request of did as
+// the device does, with a request signed by key at the machine's time, fails
+// the test unless it is answered 200, and returns the certificate and the CA
+// certificates of the answer.
+func enrollmentOutcome(t *testing.T, svc *fleetdtest.Service, key *ecdsa.PrivateKey, did string) (certificate, caCertificates string) {
+	t.Helper()
+	stamp := time.Now().UTC().Format(time.RFC3339)
+	digest := sha256.Sum256([]byte("GET /enroll/requests/" + did + "\n" + stamp))
+	sig, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatalf("sign the request for the outcome: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodGet, svc.URL+"/enroll/requests/"+did, nil)
+	if err != nil {
+		t.Fatalf("make the request for the outcome: %v", err)
+	}
+	req.Header.Set("X-Fleet-Timestamp", stamp)
+	req.Header.Set("X-Fleet-Signature", base64.StdEncoding.EncodeToString(sig))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET the outcome of %s: %v", did, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read the outcome of %s: %v", did, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("the outcome of %s is answered %d, want 200: %s", did, resp.StatusCode, raw)
+	}
+	var answer struct {
+		Certificate    string `json:"certificate"`
+		CACertificates string `json:"ca_certificates"`
+	}
+	fleetdtest.Decode(t, raw, &answer)
+	return answer.Certificate, answer.CACertificates
+}
+
+func TestLooksAtItsCAFileAtOnceWhenADeviceApprovedBeforeTheFileWasReplacedAsksForItsOutcome(t *testing.T) {
+	t.Parallel()
+	b := fleetdtest.StartBroker(t)
+	log := b.FollowLog(t)
+	// The fleet service reads its CA file at its start and not again for an
+	// hour: what it sees of the file in between, it sees because it was asked.
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, NoNudges: true, CAPollInterval: time.Hour})
+	createDeviceType(t, svc)
+	var issued struct {
+		Items []struct {
+			Token string `json:"token"`
+		} `json:"items"`
+	}
+	fleetdtest.Decode(t, mustDo(t, svc, http.MethodPost, "/api/v1/enrollment-tokens", map[string]any{}, http.StatusCreated), &issued)
+	if len(issued.Items) != 1 {
+		t.Fatalf("issued %d enrollment tokens, want 1", len(issued.Items))
+	}
+	csr, key := fleetdtest.SigningRequest(t, firstApproved)
+	if status, raw := svc.Do(t, http.MethodPost, "/enroll/requests", "", map[string]string{
+		"token": issued.Items[0].Token, "did": firstApproved, "device_type": "demo-a", "architecture": "aarch64", "csr": csr,
+	}); status != http.StatusAccepted {
+		t.Fatalf("the enrollment request is answered %d, want 202: %s", status, raw)
+	}
+	mustDo(t, svc, http.MethodPost, "/api/v1/enrollments/"+firstApproved+"/approve", nil, http.StatusOK)
+
+	// The device was approved under the CA the broker's certificate is under,
+	// and reads the outcome only once the file holds another.
+	next := b.ReplaceCA(t)
+	certificate, cas := enrollmentOutcome(t, svc, key, firstApproved)
+	if own := certificatesIn(t, certificate); len(own) != 1 || !verifiesUnder(own[0], b.CA) {
+		t.Errorf("the certificate of the outcome does not verify under the CA it was approved under: %s", certificate)
+	}
+	// With the new CA alone the device could verify neither the broker nor
+	// be told to renew: it would never connect.
+	if trusted := certificatesIn(t, cas); !sameCertificates(trusted, next.Cert, b.CA.Cert) {
+		t.Errorf("ca_certificates holds %d certificates, want the new CA and the old one: %s", len(trusted), cas)
+	}
+	shown := showCA(t, svc)
+	if shown.Overlap == nil || shown.Overlap.OldCA != fingerprintOf(b.CA.Cert) || shown.Overlap.NewCA != fingerprintOf(next.Cert) {
+		t.Errorf("once the outcome is answered GET /api/v1/ca shows the overlap %s, want one from %s to %s", shown.overlap, fingerprintOf(b.CA.Cert), fingerprintOf(next.Cert))
+	}
+	if lines := log.With(map[string]any{"event": "ca-overlap-started"}); len(lines) != 1 {
+		t.Errorf("the fleet service logged %d lines ca-overlap-started, want one: %v", len(lines), lines)
+	}
+	// A second request finds the file seen and starts nothing more.
+	if _, again := enrollmentOutcome(t, svc, key, firstApproved); again != cas {
+		t.Errorf("the outcome asked for again answers the CA certificates %s, want the same as before: %s", again, cas)
+	}
+	if lines := log.With(map[string]any{"event": "ca-overlap-started"}); len(lines) != 1 {
+		t.Errorf("after a second request the fleet service logged %d lines ca-overlap-started, want one: %v", len(lines), lines)
 	}
 }
 
