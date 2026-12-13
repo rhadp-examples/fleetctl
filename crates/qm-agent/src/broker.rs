@@ -252,12 +252,16 @@ impl Uplink {
     /// that this connection is to be given up: see [`Uplink::listen`].
     fn open(&self, connection: &Connection) -> Arc<Notify> {
         let given_up = Arc::new(Notify::new());
-        *self.live.lock().unwrap_or_else(PoisonError::into_inner) = Some(Live {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        *live = Some(Live {
             transport: connection.transport.clone(),
             runtime: connection.handle.clone(),
             given_up: given_up.clone(),
         });
+        // Counted before anybody can see it: whoever finds a connection
+        // reads its number, not the one before's.
         self.connections.send_modify(|count| *count += 1);
+        drop(live);
         given_up
     }
 
