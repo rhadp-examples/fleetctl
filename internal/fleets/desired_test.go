@@ -671,7 +671,7 @@ func TestADeviceIsGivenItsDesiredStateWithTheOSImageAsOneReferenceAndEachAppsRev
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	if want := `{"change":3,"release":null,"update_mode":"automatic","os_image":null,"apps":[],"features":[],"available_features":[],"approvals":[]}`; string(raw) != want {
+	if want := `{"change":3,"release":null,"update_mode":"automatic","os_image":null,"apps":[],"features":[],"available_features":[],"approvals":[],"metrics":{"enabled":false,"interval_seconds":10}}`; string(raw) != want {
 		t.Errorf("a desired state without a release is delivered as %s, want %s", raw, want)
 	}
 }

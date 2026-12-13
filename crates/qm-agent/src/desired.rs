@@ -130,6 +130,55 @@ pub struct DesiredState {
     /// The other features of the device's release, which it could ask for;
     /// none in an answer without the key.
     pub available_features: Vec<AvailableFeature>,
+    /// Whether resource metrics are recorded in QM and how often; off at
+    /// [`DEFAULT_METRICS_INTERVAL`] in an answer without the key.
+    pub metrics: Metrics,
+}
+
+/// The bounds of a metrics setting's interval, in seconds.
+pub const METRICS_INTERVALS: std::ops::RangeInclusive<u64> = 1..=10;
+
+/// The interval of the metrics setting of an answer that names none.
+pub const DEFAULT_METRICS_INTERVAL: u64 = 10;
+
+/// A metrics setting: whether resource metrics are recorded in QM, and the
+/// sampling interval in whole seconds. A setting with a key that is not
+/// here, without one that is, or with an interval out of
+/// [`METRICS_INTERVALS`] is none.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Metrics {
+    pub enabled: bool,
+    #[serde(deserialize_with = "metrics_interval")]
+    pub interval_seconds: u64,
+}
+
+impl Default for Metrics {
+    /// Collection off, at the interval of a setting that names none.
+    fn default() -> Metrics {
+        Metrics {
+            enabled: false,
+            interval_seconds: DEFAULT_METRICS_INTERVAL,
+        }
+    }
+}
+
+/// Reads a metrics setting's interval: a whole number in
+/// [`METRICS_INTERVALS`].
+fn metrics_interval<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let seconds = u64::deserialize(deserializer)?;
+    if METRICS_INTERVALS.contains(&seconds) {
+        Ok(seconds)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "interval_seconds {seconds} is not from {} to {}",
+            METRICS_INTERVALS.start(),
+            METRICS_INTERVALS.end()
+        )))
+    }
 }
 
 impl DesiredState {
@@ -173,6 +222,11 @@ struct Answer {
     /// change number an operator forced.
     #[serde(default)]
     force: bool,
+    /// A fleet service from before there were metrics settings leaves the
+    /// key out, as does a desired state the device kept from one: that is
+    /// collection off.
+    #[serde(default)]
+    metrics: Metrics,
 }
 
 /// An app of the desired state.
@@ -302,6 +356,7 @@ pub fn parse(payload: &[u8]) -> Result<DesiredState, String> {
         force: answer.force,
         features: answer.features,
         available_features: answer.available_features,
+        metrics: answer.metrics,
     })
 }
 
@@ -1158,8 +1213,60 @@ mod tests {
                 force: false,
                 features: vec![],
                 available_features: vec![],
+                metrics: Metrics {
+                    enabled: false,
+                    interval_seconds: 10,
+                },
             })
         );
+        // The metrics setting is taken in with the desired state and read
+        // back from the file it is kept in; an answer without the key, as a
+        // desired state kept from before there was one, has collection off
+        // at 10 s.
+        let collecting = with(
+            &["metrics"],
+            Some(json!({"enabled": true, "interval_seconds": 5})),
+        );
+        let on_at_five = Metrics {
+            enabled: true,
+            interval_seconds: 5,
+        };
+        assert_eq!(read(&collecting).map(|state| state.metrics), Ok(on_at_five));
+        let dir = tempfile::tempdir().expect("a directory");
+        State::new(dir.path())
+            .write(DESIRED, &collecting.to_string())
+            .expect("written");
+        assert_eq!(
+            kept(dir.path()).map(|state| state.metrics),
+            Some(on_at_five)
+        );
+        State::new(dir.path())
+            .write(DESIRED, &answered().to_string())
+            .expect("written");
+        assert_eq!(
+            kept(dir.path()).map(|state| state.metrics),
+            Some(Metrics {
+                enabled: false,
+                interval_seconds: 10,
+            })
+        );
+        assert_eq!(
+            read(&with(
+                &["metrics"],
+                Some(json!({"enabled": false, "interval_seconds": 10}))
+            )),
+            read(&answered())
+        );
+        for interval in [1, 10] {
+            assert_eq!(
+                read(&with(
+                    &["metrics"],
+                    Some(json!({"enabled": true, "interval_seconds": interval}))
+                ))
+                .map(|state| state.metrics.interval_seconds),
+                Ok(interval),
+            );
+        }
         // An operator's decisions come as a list, each for the id of a
         // change; without the key, and with an empty list, there are none.
         let decided = with(
@@ -1460,6 +1567,78 @@ mod tests {
                 with(
                     &["apps", "0", "config_files"],
                     Some(json!([{"path": "/p", "content": "c", "mode": "0600"}])),
+                ),
+            ),
+            (
+                "metrics that are null",
+                with(&["metrics"], Some(Value::Null)),
+            ),
+            (
+                "metrics that are a text",
+                with(&["metrics"], Some("on".into())),
+            ),
+            (
+                "metrics whose enabled is a text",
+                with(
+                    &["metrics"],
+                    Some(json!({"enabled": "on", "interval_seconds": 5})),
+                ),
+            ),
+            (
+                "metrics that do not say whether they are enabled",
+                with(&["metrics"], Some(json!({"interval_seconds": 5}))),
+            ),
+            (
+                "metrics without an interval",
+                with(&["metrics"], Some(json!({"enabled": true}))),
+            ),
+            (
+                "metrics with an interval of 0",
+                with(
+                    &["metrics"],
+                    Some(json!({"enabled": true, "interval_seconds": 0})),
+                ),
+            ),
+            (
+                "metrics with an interval of 11",
+                with(
+                    &["metrics"],
+                    Some(json!({"enabled": true, "interval_seconds": 11})),
+                ),
+            ),
+            (
+                "metrics with an interval that is negative",
+                with(
+                    &["metrics"],
+                    Some(json!({"enabled": true, "interval_seconds": -5})),
+                ),
+            ),
+            (
+                "metrics with an interval with a fraction",
+                with(
+                    &["metrics"],
+                    Some(json!({"enabled": true, "interval_seconds": 2.5})),
+                ),
+            ),
+            (
+                "metrics with an interval that is a text",
+                with(
+                    &["metrics"],
+                    Some(json!({"enabled": true, "interval_seconds": "5"})),
+                ),
+            ),
+            (
+                "metrics with an interval that is null",
+                with(
+                    &["metrics"],
+                    Some(json!({"enabled": true, "interval_seconds": null})),
+                ),
+            ),
+            (
+                "metrics with a key nobody knows",
+                with(
+                    &["metrics"],
+                    Some(json!({"enabled": true, "interval_seconds": 5, "extra": 1})),
                 ),
             ),
         ] {

@@ -432,6 +432,9 @@ type DeliveredApproval struct {
 // state and Deliver leaves them empty: whoever answers the device adds the
 // decisions kept for it.
 //
+// Metrics is the metrics setting of the stored desired state, always
+// there.
+//
 // Force tells the device to activate every change of this desired state
 // that disturbs it without waiting for an approval, except a change an
 // operator denied. The key is there only while it is true. It is no part of
@@ -446,6 +449,7 @@ type Delivered struct {
 	Features          []Feature           `json:"features"`
 	AvailableFeatures []AvailableFeature  `json:"available_features"`
 	Approvals         []DeliveredApproval `json:"approvals"`
+	Metrics           Metrics             `json:"metrics"`
 	Force             bool                `json:"force,omitempty"`
 }
 
@@ -511,6 +515,9 @@ func Deliver(d Desired, repository, osImageDigest string) Delivered {
 		Features:          append([]Feature{}, d.Features...),
 		AvailableFeatures: append([]AvailableFeature{}, d.AvailableFeatures...),
 		Approvals:         []DeliveredApproval{},
+		// A desired state that was not read from the store may name no
+		// interval; a device is given the setting of none all the same.
+		Metrics: d.Metrics.orDefault(),
 	}
 	if d.Release != nil {
 		image := repository + "@" + osImageDigest
