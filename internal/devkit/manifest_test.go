@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"gopkg.in/yaml.v3"
 
+	"github.com/txsvc/fleetctl/internal/devkit"
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
@@ -91,13 +93,20 @@ func loadManifest(t *testing.T) (manifest, string) {
 	if err != nil {
 		t.Fatalf("read the manifest: %v", err)
 	}
+	return parseManifest(t, manifestFile, b), string(b)
+}
+
+// parseManifest parses b, the manifest name, and fails the test for a key
+// the manifest's types do not name.
+func parseManifest(t *testing.T, name string, b []byte) manifest {
+	t.Helper()
 	var m manifest
 	dec := yaml.NewDecoder(bytes.NewReader(b))
 	dec.KnownFields(true)
 	if err := dec.Decode(&m); err != nil {
-		t.Fatalf("parse %s: %v", manifestFile, err)
+		t.Fatalf("parse %s: %v", name, err)
 	}
-	return m, string(b)
+	return m
 }
 
 // added returns the file c adds at path, and fails the test when it adds
@@ -623,5 +632,201 @@ func TestManifestCopiesTheSeedOnceAndShowsItReadOnlyInQM(t *testing.T) {
 	agent := read(t, m.QM.Content, qmQuadletDir+"qm-agent.container")
 	if !slices.Contains(values(agent, "Container", "Volume"), "/etc/fleet/seed:/etc/fleet/seed:ro") {
 		t.Errorf("qm-agent.container does not mount /etc/fleet/seed read-only: %q", values(agent, "Container", "Volume"))
+	}
+}
+
+// The fragment of the host's metrics, relative to the repository's root.
+const hostMetricsFragmentFile = "device/manifests/host-metrics.aib.yml"
+
+// hostMetricsManifest is the manifest a build with the host's metrics gives
+// the builder: the repository's, with the fragment added.
+func hostMetricsManifest(t *testing.T) manifest {
+	t.Helper()
+	_, base := loadManifest(t)
+	fragment, err := os.ReadFile(filepath.Join(testutil.RepoRoot(t), filepath.FromSlash(hostMetricsFragmentFile)))
+	if err != nil {
+		t.Fatalf("read the fragment of the host's metrics: %v", err)
+	}
+	built, err := devkit.ManifestWithHostMetrics([]byte(base), fragment)
+	if err != nil {
+		t.Fatalf("the manifest with the host's metrics: %v", err)
+	}
+	return parseManifest(t, "the manifest with the host's metrics", built)
+}
+
+// hostMetricsFile is where the image says whether its host records metrics.
+const hostMetricsFile = "/usr/lib/fleet/host-metrics"
+
+// performanceCoPilot names what of the host's content belongs to Performance
+// Co-Pilot or to the host's recording, with what is not of it.
+func performanceCoPilot(c content) []string {
+	var out []string
+	for _, rpm := range c.RPMs {
+		if strings.HasPrefix(rpm, "pcp") || rpm == "python3-requests" {
+			out = append(out, "the package "+rpm)
+		}
+	}
+	for _, unit := range append(slices.Clone(c.Systemd.EnabledServices), c.Systemd.DisabledServices...) {
+		if strings.HasPrefix(unit, "pm") || strings.HasPrefix(unit, "metrics-keeper") {
+			out = append(out, "the unit "+unit)
+		}
+	}
+	for _, f := range c.AddFiles {
+		if strings.Contains(f.Path, "pcp") || strings.Contains(f.Path, "pmlogger") ||
+			strings.Contains(f.Path, "metrics-keeper") || strings.Contains(f.Path, "opentelemetry") {
+			out = append(out, "the file "+f.Path)
+		}
+	}
+	return out
+}
+
+func TestManifestWithHostMetricsGivesTheHostPerformanceCoPilotAndTheKeeper(t *testing.T) {
+	m := hostMetricsManifest(t)
+	off, _ := loadManifest(t)
+
+	for _, rpm := range []string{"pcp", "pcp-export-pcp2opentelemetry", "python3-requests"} {
+		if !slices.Contains(m.Content.RPMs, rpm) {
+			t.Errorf("the host's packages do not hold %s: %q", rpm, m.Content.RPMs)
+		}
+	}
+	for _, unit := range []string{"pmcd.service", "pmlogger.service", "metrics-keeper.service"} {
+		if !slices.Contains(m.Content.Systemd.EnabledServices, unit) {
+			t.Errorf("%s is not enabled on the host: %q", unit, m.Content.Systemd.EnabledServices)
+		}
+		if slices.Contains(m.Content.Systemd.DisabledServices, unit) {
+			t.Errorf("%s is disabled on the host", unit)
+		}
+	}
+
+	// The logger: the primary one writes to the host's archive directory
+	// with a configuration of the image, every metric at 10 s, and leaves
+	// the archives to the keeper.
+	const archiveDir = "/var/log/pcp/pmlogger/fleet"
+	control := read(t, m.Content, "/etc/pcp/pmlogger/control.d/local")
+	var logger []string
+	for _, line := range strings.Split(control, "\n") {
+		if fields := strings.Fields(line); len(fields) >= 4 && fields[0] == "LOCALHOSTNAME" {
+			logger = fields
+		}
+	}
+	if len(logger) == 0 || logger[1] != "y" || logger[3] != archiveDir {
+		t.Fatalf("the control file names no primary logger writing to %s:\n%s", archiveDir, control)
+	}
+	at := slices.Index(logger, "-c")
+	if at < 0 || at+1 >= len(logger) {
+		t.Fatalf("the logger is given no configuration (-c): %q", logger)
+	}
+	config := read(t, m.Content, logger[at+1])
+	if !strings.Contains(config, "log mandatory on every 10 sec {") {
+		t.Errorf("the logger's configuration does not log every 10 sec:\n%s", config)
+	}
+	for _, metric := range []string{"kernel.all.cpu", "mem.util", "disk.all", "network.interface", "cgroup.cpu.stat.usage", "cgroup.memory.current"} {
+		if !strings.Contains(withoutComments(config), metric) {
+			t.Errorf("the logger's configuration does not record %s:\n%s", metric, config)
+		}
+	}
+	for _, never := range []string{"$PCP_COMPRESSAFTER=never", "$PCP_CULLAFTER=never"} {
+		if !strings.Contains(control, never) {
+			t.Errorf("the control file does not set %s", never)
+		}
+	}
+	if timers := read(t, m.Content, "/etc/sysconfig/pmlogger_timers"); !strings.Contains(timers, `PMLOGGER_DAILY_PARAMS="-E -M"`) {
+		t.Errorf("pmlogger_timers does not keep pmlogger_daily from merging the archives:\n%s", timers)
+	}
+	archiveDirMade := false
+	for _, f := range m.Content.AddFiles {
+		if strings.HasPrefix(f.Path, "/usr/lib/tmpfiles.d/") {
+			for _, line := range strings.Split(read(t, m.Content, f.Path), "\n") {
+				if fields := strings.Fields(line); len(fields) >= 2 && fields[0] == "d" && fields[1] == archiveDir {
+					archiveDirMade = true
+				}
+			}
+		}
+	}
+	if !archiveDirMade {
+		t.Errorf("no tmpfiles.d file of the host makes %s", archiveDir)
+	}
+
+	// The label every recorded metric carries.
+	var label map[string]any
+	if err := json.Unmarshal([]byte(read(t, m.Content, "/etc/pcp/labels/partition.json")), &label); err != nil {
+		t.Fatalf("the label file is not JSON: %v", err)
+	}
+	if !reflect.DeepEqual(label, map[string]any{"partition": "host"}) {
+		t.Errorf("the label file holds %v, want the label partition with the value host", label)
+	}
+
+	// The conversion to OpenTelemetry, as QM's.
+	if got, want := read(t, m.Content, "/usr/bin/fleet-pcp2opentelemetry"), read(t, off.QM.Content, "/usr/bin/fleet-pcp2opentelemetry"); got != want {
+		t.Error("the host's fleet-pcp2opentelemetry is not QM's")
+	}
+
+	// The keeper: its program from the build, executable, and its unit.
+	if got, want := sourceOf(t, added(t, m.Content, "/usr/bin/metrics-keeper")), "device/build/metrics-keeper"; got != want {
+		t.Errorf("/usr/bin/metrics-keeper comes from %s, want %s, where the programs' build leaves it", got, want)
+	}
+	for _, program := range []string{"/usr/bin/metrics-keeper", "/usr/bin/fleet-pcp2opentelemetry"} {
+		if !slices.ContainsFunc(m.Content.ChmodFiles, func(c struct {
+			Path string `yaml:"path"`
+			Mode string `yaml:"mode"`
+		}) bool {
+			return c.Path == program && c.Mode == "0755"
+		}) {
+			t.Errorf("the manifest does not make %s executable", program)
+		}
+	}
+	keeper := read(t, m.Content, hostUnitDir+"metrics-keeper.service")
+	if start := values(keeper, "Service", "ExecStart"); len(start) != 1 || !strings.HasPrefix(start[0], "/usr/bin/metrics-keeper") {
+		t.Errorf("metrics-keeper.service does not start /usr/bin/metrics-keeper: %q", start)
+	} else if args := strings.Fields(start[0]); !hasWords(strings.Join(args, " "), "--dir", archiveDir) {
+		t.Errorf("metrics-keeper.service does not keep %s: %q", archiveDir, start)
+	}
+	if got := values(keeper, "Install", "WantedBy"); len(got) == 0 {
+		t.Error("metrics-keeper.service has no WantedBy, so enabling it starts it at no boot")
+	}
+
+	if got, want := sourceOf(t, added(t, m.Content, hostMetricsFile)), "device/build/host-metrics"; got != want {
+		t.Errorf("%s comes from %s, want %s, which the build writes", hostMetricsFile, got, want)
+	}
+
+	// Everything else is the manifest's without the option: the host's
+	// content is added to, and QM's is the same.
+	for _, rpm := range off.Content.RPMs {
+		if !slices.Contains(m.Content.RPMs, rpm) {
+			t.Errorf("with the host's metrics the host has no %s", rpm)
+		}
+	}
+	for _, unit := range off.Content.Systemd.EnabledServices {
+		if !slices.Contains(m.Content.Systemd.EnabledServices, unit) {
+			t.Errorf("with the host's metrics %s is not enabled", unit)
+		}
+	}
+	for _, f := range off.Content.AddFiles {
+		if !slices.Contains(m.Content.AddFiles, f) {
+			t.Errorf("with the host's metrics the host has no %s", f.Path)
+		}
+	}
+	if !reflect.DeepEqual(m.QM, off.QM) {
+		t.Errorf("QM's content differs with the host's metrics:\n%+v\nwant\n%+v", m.QM, off.QM)
+	}
+	if m.Name != off.Name || !reflect.DeepEqual(m.Image, off.Image) || !reflect.DeepEqual(m.Auth, off.Auth) {
+		t.Error("the image's name, settings or login differ with the host's metrics")
+	}
+}
+
+func TestManifestWithoutHostMetricsGivesTheHostNothingOfPerformanceCoPilot(t *testing.T) {
+	m, _ := loadManifest(t)
+	if got, want := m.Content.RPMs, []string{"openssh-server", "chrony", "skopeo"}; !slices.Equal(got, want) {
+		t.Errorf("the host's packages are %q, want %q", got, want)
+	}
+	want := []string{"sshd.service", "chronyd.service", "device-state.service", "host-agent.service", "fleet-device-id.service", "fleet-seed.service"}
+	if got := m.Content.Systemd.EnabledServices; !slices.Equal(got, want) {
+		t.Errorf("the host's enabled services are %q, want %q", got, want)
+	}
+	if found := performanceCoPilot(m.Content); len(found) != 0 {
+		t.Errorf("without the host's metrics the host holds %q", found)
+	}
+	if got, want := sourceOf(t, added(t, m.Content, hostMetricsFile)), "device/build/host-metrics"; got != want {
+		t.Errorf("%s comes from %s, want %s, which the build writes", hostMetricsFile, got, want)
 	}
 }

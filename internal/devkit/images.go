@@ -16,6 +16,8 @@ const DefaultRegistry = "quay.io"
 type DeviceImagesOptions struct {
 	// DeviceType is the device type the OS image is built for.
 	DeviceType string
+	// HostMetrics is whether the OS image's host records metrics: on or off.
+	HostMetrics string
 	// Version is the version of the release, the tag of both images.
 	Version string
 	// Namespace is the namespace of the registry the images are pushed to.
@@ -54,14 +56,19 @@ var digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 // DeviceImages builds the images a release of opts.DeviceType names, the
 // bootc container image <registry>/<namespace>/<type>-os:<version> and
 // <registry>/<namespace>/ticker:<version>, pushes both with the login Podman
-// already holds and returns them with the digests the registry reported. It
-// refuses, before anything runs, a device type that is not a name, a missing
-// version or namespace, and a place the build cannot run in. It builds both
+// already holds and returns them with the digests the registry reported. The
+// OS image's host has Performance Co-Pilot when opts.HostMetrics is on, as
+// Image builds it. It refuses, before anything runs, a device type that is
+// not a name, a HostMetrics that is not on or off, a missing version or
+// namespace, and a place the build cannot run in. It builds both
 // images before it pushes either, and returns no image when a push fails. It
 // waits for a build that runs in the same directory, as Image does, and holds
 // the build's lock until both images are pushed.
 func DeviceImages(opts DeviceImagesOptions) (*ReleaseImages, error) {
 	if err := CheckDeviceType(opts.DeviceType); err != nil {
+		return nil, err
+	}
+	if err := CheckHostMetrics(opts.HostMetrics); err != nil {
 		return nil, err
 	}
 	// The messages name the Makefile's variables, which is how the command
@@ -99,7 +106,7 @@ func DeviceImages(opts DeviceImagesOptions) (*ReleaseImages, error) {
 	osRepository, tickerRepository := base+opts.DeviceType+"-os", base+"ticker"
 	osImage, ticker := osRepository+":"+opts.Version, tickerRepository+":"+opts.Version
 
-	b := build{deviceType: opts.DeviceType, podman: podman, out: opts.Stderr}
+	b := build{deviceType: opts.DeviceType, hostMetrics: opts.HostMetrics, podman: podman, out: opts.Stderr}
 	err = b.run(osImage, "", "device.type="+opts.DeviceType, "version="+opts.Version)
 	if err == nil {
 		// The programs' build left ticker's image in Podman's storage; the

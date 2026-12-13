@@ -1,0 +1,18 @@
+# The keeper of the host's recording of metrics, in an image built with
+# HOST_METRICS=on: every 30 s it looks at the archives Performance Co-Pilot's
+# logger writes to /var/log/pcp/pmlogger/fleet, has the logger begin a new
+# archive when the one it writes reaches 5 MB, and deletes the oldest ones to
+# keep the recording within 24 h and 50 MB. It needs nothing of the logger: a
+# logger that does not start leaves it looking at a directory without
+# archives, and nothing else of the device waits for it.
+
+[Unit]
+Description=Keeper of the host's metrics recording
+
+[Service]
+ExecStart=/usr/bin/metrics-keeper --dir /var/log/pcp/pmlogger/fleet
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
