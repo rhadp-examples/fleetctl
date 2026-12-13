@@ -1,0 +1,35 @@
+#!/usr/bin/pmpython
+#
+# Performance Co-Pilot's OpenTelemetry exporter, pcp2opentelemetry, run on
+# the samples of an archive as they were recorded: it takes the exporter's
+# options and metrics, and prints each record of the archive as one object of
+# OpenTelemetry metrics in JSON, one per line, every data point with the time
+# and the value of its sample.
+#
+# The exporter alone replays an archive at a step of its own (-t, 10 s by
+# default) from the archive's start and gives each step a value interpolated
+# from the samples around it, and has no option to do otherwise: a data point
+# is then not a sample of the recording, its time not the sample's time. This
+# runs the exporter's own code with that interpolation off, which an archive
+# allows; a live source is replayed as the exporter does.
+
+import runpy
+import sys
+
+from pcp import pmapi
+
+EXPORTER = "/usr/bin/pcp2opentelemetry"
+
+try:
+    exporter = runpy.run_path(EXPORTER, run_name="pcp2opentelemetry")["PCP2OPENTELEMETRY"]()
+    exporter.interpol = 0
+    exporter.connect()
+    exporter.validate_config()
+    exporter.execute()
+    exporter.finalize()
+except pmapi.pmErr as error:
+    sys.stderr.write("%s: %s\n" % (error.progname(), error.message()))
+    sys.exit(1)
+except pmapi.pmUsageErr as usage:
+    usage.message()
+    sys.exit(1)

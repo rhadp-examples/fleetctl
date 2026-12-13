@@ -8,6 +8,14 @@
 # === VARIABLE ASSIGNMENTS ===
 # DO NOT REMOVE OR EDIT THE FOLLOWING LINE
 $version=1.1
+# The QM agent alone keeps the archives within their limits, and leaves
+# them as the logger wrote them: Performance Co-Pilot's own housekeeping,
+# which pmlogger_check runs when the logger starts or stops and
+# pmlogger_daily runs from the timers pmlogger.service binds to, neither
+# compresses nor culls them. pmlogger_timers keeps it from merging,
+# rewriting and renaming them.
+$PCP_COMPRESSAFTER=never
+$PCP_CULLAFTER=never
 
 # === LOGGER CONTROL SPECIFICATIONS ===
 #Host		P?  S?	directory			args

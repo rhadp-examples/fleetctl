@@ -3,7 +3,7 @@
   "spec_id": "18",
   "spec_name": "metrics_recordings",
   "schema_version": 3,
-  "updated_at": "2026-12-13T17:59:45Z",
+  "updated_at": "2026-12-13T20:08:27Z",
   "tasks": [
     {
       "id": 1,
@@ -196,7 +196,57 @@
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "./test/e2e:TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM",
+              "failed": {
+                "at": "2026-12-13T18:09:27Z",
+                "tree": "f8b8ac225b99519fa1194304da4e2f663ea4060f"
+              },
+              "passed": {
+                "at": "2026-12-13T19:49:29Z",
+                "tree": "4155ea7028266f0855824541685a16b523b45c9e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "tests": [
+            {
+              "test": "./test/e2e:TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM",
+              "failed": {
+                "at": "2026-12-13T18:09:27Z",
+                "tree": "f8b8ac225b99519fa1194304da4e2f663ea4060f"
+              },
+              "passed": {
+                "at": "2026-12-13T19:49:29Z",
+                "tree": "4155ea7028266f0855824541685a16b523b45c9e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "./test/e2e:TestADeviceUpdatesToAHealthyOSImageReturnsToItsFirstOnRequestAndLeavesOneWhoseAppIsNotHealthy",
+              "failed": {
+                "at": "2026-12-13T18:32:05Z",
+                "tree": "3361455200e8f1e834c6b07e1e6e32a28d343d5a"
+              },
+              "passed": {
+                "at": "2026-12-13T19:49:29Z",
+                "tree": "4155ea7028266f0855824541685a16b523b45c9e"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,

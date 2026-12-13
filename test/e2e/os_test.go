@@ -641,6 +641,14 @@ func TestADeviceUpdatesToAHealthyOSImageReturnsToItsFirstOnRequestAndLeavesOneWh
 		time.Sleep(5 * time.Second)
 	}
 
+	// The operator switches metrics on before the first update, and the
+	// device records for 30 s: the recording in QM is to outlive the
+	// updates and the return.
+	waitForMetrics(t, op, *d.DID, collectionEntry("Active", convertedInterval, nil),
+		"enable", *d.DID, "--interval", strconv.Itoa(convertedInterval))
+	time.Sleep(35 * time.Second)
+	recorded, writing := listArchives(t, d)
+
 	osRelease := func(name, digest string) {
 		t.Helper()
 		op.Create(t, "release", map[string]any{"name": name, "device_type": deviceType, "os_image_digest": digest, "apps": []map[string]any{}})
@@ -688,6 +696,7 @@ func TestADeviceUpdatesToAHealthyOSImageReturnsToItsFirstOnRequestAndLeavesOneWh
 	if events := hostAgentEvents(t, d, -1); occurrences(events, "staged") != 1 || occurrences(events, "activating") != 1 || occurrences(events, "rebooting") != 1 {
 		t.Errorf("device %d: before its reboot into the second image the host agent logged the events %v, want one staged, one activating and one rebooting", d.Index, events)
 	}
+	keepsTheRecording(t, op, d, "on the second image", recorded, writing)
 
 	// A release that names the first image again. That image is in no
 	// registry, and since the reboot the host takes none without TLS: it can
@@ -699,6 +708,7 @@ func TestADeviceUpdatesToAHealthyOSImageReturnsToItsFirstOnRequestAndLeavesOneWh
 		occurrences(events, "activating") != 1 || occurrences(events, "rebooting") != 1 {
 		t.Errorf("device %d: before its reboot back into the first image the host agent logged the events %v, want one rollback-queued, one activating, one rebooting and no staging", d.Index, events)
 	}
+	keepsTheRecording(t, op, d, "back on the first image", recorded, writing)
 
 	// A release whose image boots with ticker not healthy. Nobody helps from
 	// here on: the host agent gives the image its time, queues the image
