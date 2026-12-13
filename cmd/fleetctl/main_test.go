@@ -762,6 +762,35 @@ func TestServerUnderAnotherCAGetsNoRequestAndNoCredential(t *testing.T) {
 	}
 }
 
+func TestServerUnderAnotherCAWithASlowHandshakeIsStillAnUntrustedCertificate(t *testing.T) {
+	t.Parallel()
+	for _, command := range [][]string{{"ca", "show"}, {"audit", "list"}} {
+		t.Run(strings.Join(command, " "), func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewUnstartedServer(&fakeService{})
+			srv.Listener = &slowHandshakeListener{Listener: srv.Listener, delay: 12 * time.Second}
+			srv.TLS = &tls.Config{Certificates: []tls.Certificate{newTestCA(t).serverCert(t)}}
+			srv.StartTLS()
+			t.Cleanup(srv.Close)
+			otherCA := newTestCA(t)
+			args := append(command, "--endpoint-url", srv.URL, "--api-key", testAPIKey, "--ca-file", otherCA.pemFile)
+
+			stdout, stderr, exit := runFleetctl(t, nil, args...)
+			if exit != 2 {
+				t.Errorf("exit = %d, want 2; stdout: %s stderr: %s", exit, stdout, stderr)
+			}
+			var env errorEnvelope
+			testutil.DecodeOneJSON(t, stdout, &env)
+			if env.Error == nil {
+				t.Fatalf("stdout is not an error envelope: %s", stdout)
+			}
+			if env.Error.ErrorType != "untrusted-certificate" {
+				t.Errorf("error_type = %q, want untrusted-certificate; message: %s", env.Error.ErrorType, env.Error.Message)
+			}
+		})
+	}
+}
+
 func TestAnswerThatIsNotAnEnvelopeOrNotJSONIsTheServicesFault(t *testing.T) {
 	t.Parallel()
 	answers := []struct {
