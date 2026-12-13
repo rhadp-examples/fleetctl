@@ -718,42 +718,50 @@ func (b *Broker) ReplaceCA(t testing.TB) *pki.KeyPair {
 // (CA).
 func (b *Broker) ReissueCertificates(t testing.TB, ca *pki.KeyPair) {
 	t.Helper()
-	now := time.Now()
-	server, err := pki.NewServerCert(ca, now, []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	server, err := pki.NewServerCert(ca, time.Now(), []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
 	if err != nil {
 		t.Fatalf("make the broker's server certificate: %v", err)
 	}
-	client, err := pki.NewClientCert(ca, now, broker.FleetService)
+	replacePair(t, server, b.certFile, b.keyFile)
+	b.ReissueClientCertificate(t, ca)
+	b.CA = ca
+}
+
+// ReissueClientCertificate issues the fleet service's client certificate
+// anew under ca and writes it over the one before, as cert-manager does when
+// it is asked to issue that Certificate alone. The running fleet service
+// reads it at its next connection. The broker's server certificate and CA
+// stay as they are.
+func (b *Broker) ReissueClientCertificate(t testing.TB, ca *pki.KeyPair) {
+	t.Helper()
+	client, err := pki.NewClientCert(ca, time.Now(), broker.FleetService)
 	if err != nil {
 		t.Fatalf("make the fleet service's client certificate: %v", err)
 	}
-	for _, f := range []struct {
-		pair      *pki.KeyPair
-		cert, key string
-	}{
-		{server, b.certFile, b.keyFile},
-		{client, b.ClientCertFile, b.ClientKeyFile},
-	} {
-		keyPEM, err := f.pair.KeyPEM()
-		if err != nil {
-			t.Fatalf("encode the key of %s: %v", f.cert, err)
+	replacePair(t, client, b.ClientCertFile, b.ClientKeyFile)
+}
+
+// replacePair writes the certificate and the key of pair over certFile and
+// keyFile. The key first: a certificate read with the key before it is no
+// pair, and each file is replaced whole.
+func replacePair(t testing.TB, pair *pki.KeyPair, certFile, keyFile string) {
+	t.Helper()
+	keyPEM, err := pair.KeyPEM()
+	if err != nil {
+		t.Fatalf("encode the key of %s: %v", certFile, err)
+	}
+	for _, file := range []struct {
+		path string
+		data []byte
+	}{{keyFile, keyPEM}, {certFile, pair.CertPEM()}} {
+		next := file.path + ".next"
+		if err := os.WriteFile(next, file.data, 0o600); err != nil {
+			t.Fatalf("write %s: %v", next, err)
 		}
-		// The key first: a certificate read with the key before it is no pair,
-		// and each file is replaced whole.
-		for _, file := range []struct {
-			path string
-			data []byte
-		}{{f.key, keyPEM}, {f.cert, f.pair.CertPEM()}} {
-			next := file.path + ".next"
-			if err := os.WriteFile(next, file.data, 0o600); err != nil {
-				t.Fatalf("write %s: %v", next, err)
-			}
-			if err := os.Rename(next, file.path); err != nil {
-				t.Fatalf("replace %s: %v", file.path, err)
-			}
+		if err := os.Rename(next, file.path); err != nil {
+			t.Fatalf("replace %s: %v", file.path, err)
 		}
 	}
-	b.CA = ca
 }
 
 // ClientCert issues a client certificate for commonName under the CA, as a

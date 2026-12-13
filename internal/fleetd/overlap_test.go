@@ -879,6 +879,92 @@ func TestAsksCertManagerToIssueTheBrokersCertificateAndItsOwnAnewWhenTheOverlapE
 	}
 }
 
+// A broker that is started again during an overlap reads the new CA alone
+// from its file and knows the old one from no list yet, so it refuses the
+// fleet service, whose client certificate is under the old CA. The fleet
+// service then has cert-manager issue that one Certificate anew, and with it
+// is admitted and tells the broker both CAs again.
+func TestHasItsClientCertificateIssuedAnewWhenABrokerStartedAgainDuringAnOverlapRefusesIt(t *testing.T) {
+	t.Parallel()
+	const brokers, own = "fleetd-broker", "fleetd-broker-client"
+	b := fleetdtest.StartBroker(t)
+	log := b.FollowLog(t)
+	api := kubetest.NewCertificates(t, "fleet", nil, "fleetd-ca", brokers, own)
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{
+		Broker: b, NoNudges: true, CAPollInterval: caPoll, BrokerRetryCap: time.Second,
+		Kube: &kube.Config{Host: api.Host, ServiceAccountDir: api.Dir},
+	})
+	createDeviceType(t, svc)
+	approve(t, svc, firstApproved)
+	watchList(t, b).expect(t, firstApproved)
+	old := b.CA
+	next := b.ReplaceCA(t)
+	waitForOverlap(t, svc, next)
+	approve(t, svc, secondApproved)
+
+	// While the broker it knows admits it, the fleet service asks nothing.
+	staysFor(t, func() string {
+		if reads, updates := api.Reads(own), api.Updates(own); reads != 0 || len(updates) != 0 {
+			return fmt.Sprintf("before the broker refused the fleet service the Certificate %s was read %d times and its status updated %d times, want neither", own, reads, len(updates))
+		}
+		return ""
+	})
+
+	b.Stop(t)
+	b.Start(t)
+
+	// Refused, it asks for its own certificate as cmctl renew does, under the
+	// new CA, and not for the broker's, which the devices under the old CA
+	// verify the broker by.
+	update := updatesOf(t, api, own, 1)[0]
+	if update.Code != http.StatusOK {
+		t.Fatalf("the status update of %s was answered %d, want accepted", own, update.Code)
+	}
+	asksToIssue(t, api, own, update)
+	asked := log.Wait(t, overlapPatience, map[string]any{"event": "server-certificate-renewal-asked", "certificate": own})
+	if asked["ca"] != fingerprintOf(next.Cert) {
+		t.Errorf("the fleet service logged %v, want the new CA %s the Certificate is to be under", asked, fingerprintOf(next.Cert))
+	}
+
+	// cert-manager writes the certificate, and the fleet service is admitted
+	// with it: the broker admits the devices under either CA again.
+	b.ReissueClientCertificate(t, next)
+	for _, tt := range []struct {
+		name string
+		ca   *pki.KeyPair
+		did  string
+	}{
+		{"the old CA", old, firstApproved},
+		{"the new CA", next, secondApproved},
+	} {
+		cert, err := pki.NewClientCert(tt.ca, time.Now(), tt.did)
+		if err != nil {
+			t.Fatalf("make a certificate under %s: %v", tt.name, err)
+		}
+		waitUntil(t, func() string {
+			// The broker's own certificate is still under the old CA, which
+			// is the one this client verifies it by.
+			reason, err := fleetdtest.ConnackReason(b.Addr, b.ClientTLS(cert), listPatience, "under-"+tt.did)
+			if err != nil || reason != 0 {
+				return fmt.Sprintf("a device with a certificate under %s is answered the CONNACK reason 0x%02X (%v) by the broker that was started again, want admitted", tt.name, reason, err)
+			}
+			return ""
+		})
+	}
+
+	for _, name := range []string{"fleetd-ca", brokers} {
+		if reads, updates := api.Reads(name), api.Updates(name); reads != 0 || len(updates) != 0 {
+			t.Errorf("the Certificate %s was read %d times and its status updated %d times during the overlap, want neither", name, reads, len(updates))
+		}
+	}
+	if updates := api.Updates(own); len(updates) != 1 {
+		t.Errorf("the status of %s was updated %d times, want once", own, len(updates))
+	}
+	if unexpected := api.Unexpected(); len(unexpected) != 0 {
+		t.Errorf("the Kubernetes API got requests other than a read of a Certificate and an update of its status: %v", unexpected)
+	}
+}
+
 func TestAsksForTheCertificatesItIsStartedWithOrItsSettingNamesWhenTheOverlapEnds(t *testing.T) {
 	for _, tt := range []struct {
 		name string

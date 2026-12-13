@@ -157,7 +157,9 @@ package before, the checks run the built `fleetctl`.
   alone, the fleet service's client certificate is under the old one, and
   the fleet service is refused: no list, no device admitted, until
   `fleetd-broker-client` is issued anew. The package does not cover this
-  case; it is tracked as an open item.
+  case;
+  [ADR 24](24-issue-the-fleet-services-client-certificate-anew-when-the-broker-refuses-it-in-an-overlap.md)
+  has the fleet service ask for that.
 - From the file's replacement until the fleet service saw it, issuing a
   certificate has the file looked at at once, and so has answering an
   approved device its enrollment's outcome while the file's first

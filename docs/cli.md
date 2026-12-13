@@ -380,7 +380,10 @@ fleetd local down [--state-dir dir]
   is no duration above 0 stops `serve` at start) runs in which the old CA is
   trusted too, and at its end, with the cert-manager signer, the
   Certificates `FLEETD_SERVER_CERTIFICATES` names (comma-separated, default
-  `fleetd-broker,fleetd-broker-client`) are issued anew
+  `fleetd-broker,fleetd-broker-client`) are issued anew; during an overlap
+  the one `FLEETD_BROKER_CLIENT_CERTIFICATE` names (default
+  `fleetd-broker-client`) is issued anew when the broker refuses the fleet
+  service
   ([enrollment.md](enrollment.md#replacing-the-ca)). Device certificates are issued by the signer
   `FLEETD_SIGNER` names, `local` when unset, or `cert-manager`; any other
   value stops `serve` at start, naming the variable, and so does
