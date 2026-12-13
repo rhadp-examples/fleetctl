@@ -540,6 +540,11 @@ func TestADeviceAsksAgainWithACappedBackOffWhenItsRequestForACertificateIsNotAns
 	d, qm, token := connectedDevice(t, c,
 		"--retry-cap-seconds", "4", "--renewal-limit-seconds", "2", "--inventory-interval-seconds", "2")
 	key, certificate := d.State(t, "device.key"), d.State(t, "device.crt")
+	// The fleet service has answered the request the connection began with.
+	// One it never answers would hold the request a nudge asks for until it
+	// is given up, 5 s later, and a device late under load would miss the
+	// wait for it.
+	qm.Wait(t, reconcileLimit, "desired-state-taken", map[string]any{"did": d.DID, "why": "connected"})
 
 	// From here on the test is the fleet side, and answers nothing at first.
 	fleet := playFleetService(t, c, d.DID)
