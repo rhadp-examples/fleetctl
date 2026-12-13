@@ -532,6 +532,37 @@ func TestStdoutIsOneJSONValueAndStdinIsNeverRead(t *testing.T) {
 	}
 }
 
+func TestStdoutIsOneJSONValueAndStdinIsNeverReadWhenTheHandshakeIsSlow(t *testing.T) {
+	t.Parallel()
+	ca := newTestCA(t)
+	srv := httptest.NewUnstartedServer(&fakeService{})
+	srv.Listener = &slowHandshakeListener{Listener: srv.Listener, delay: 12 * time.Second}
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{ca.serverCert(t)}}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	// stdin never ends: a command that read from it would block until the
+	// run is killed.
+	stdin, keepOpen, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	defer stdin.Close()
+	defer keepOpen.Close()
+
+	env := testutil.FleetctlEnv(t.TempDir())
+	args := append([]string{"ca", "show"}, connFlags(srv, ca)...)
+	stdout, stderr, exit := testutil.Run(t, fleetctlBin, env, stdin, promptTimeout, args...)
+	if exit != 0 {
+		t.Errorf("exit = %d, want 0 once the handshake ends; stdout: %s stderr: %s", exit, stdout, stderr)
+	}
+	var v map[string]any
+	testutil.DecodeOneJSON(t, stdout, &v)
+	if _, ok := v["certificates"]; !ok {
+		t.Errorf("stdout = %s, want the fleet service's CA answer", stdout)
+	}
+}
+
 // promptTimeout bounds a run whose stdin stays open: long enough for any
 // command against a local test server, short of a test that hangs.
 const promptTimeout = 20 * time.Second
