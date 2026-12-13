@@ -2,3 +2,4 @@
 1	0	podman image exists	
 3	0	systemctl is-active pmcd.service	inactive
 3	0	systemctl is-active pmlogger.service	inactive
+0	0	systemctl show --property=LoadState --value pmlogger.service	loaded

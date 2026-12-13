@@ -17,7 +17,10 @@ use qm_agent::desired::{self, DesiredState};
 use qm_agent::host::{self, Reading};
 use qm_agent::{features, inventory, metrics, os};
 use serde_json::{json, Value};
-use testkit::{demo_a_device, digest, event, Device, Program, StandIns, DID};
+use testkit::{
+    bootc_slot, bootc_status, calls, demo_a_device, digest, event, pinned, Device, Program,
+    StandIns, BOOTED_DIGEST, BOOTED_IMAGE, DID, ROLLBACK_DIGEST, ROLLBACK_IMAGE, ROLLBACK_VERSION,
+};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -181,6 +184,51 @@ const ACTIVE_FROM_THE_THIRD_LOOK: &str = r#"if [ "$*" = "is-active pmlogger.serv
 fi
 "#;
 
+/// Lines a stand-in for `systemctl` runs before it answers from its table:
+/// it keeps the state of each unit of Performance Co-Pilot in a file beside
+/// it, active after a start or a restart and inactive after a stop, as
+/// QM's systemd does for a unit that starts at once, and answers
+/// `is-active` from it. While the file `.stop-fails` is beside it, a stop
+/// leaves the unit as it was. Every call is recorded as any other.
+const UNITS_KEEP_THEIR_STATES: &str = r#"dir=$(dirname "$0")
+case "$1" in
+start | restart | stop | is-active)
+    for unit; do :; done
+    case "$unit" in
+    pmcd.service | pmlogger.service)
+        case "$1" in
+        start | restart) touch "$dir/.active-$unit" ;;
+        stop) [ -f "$dir/.stop-fails" ] || rm -f "$dir/.active-$unit" ;;
+        is-active)
+            printf '%s\n' "systemctl $*" >>"$dir/.calls"
+            if [ -f "$dir/.active-$unit" ]; then
+                echo active
+                exit 0
+            fi
+            echo inactive
+            exit 3
+            ;;
+        esac
+        ;;
+    esac
+    ;;
+esac
+"#;
+
+/// Has the stand-in for `systemctl` of `stand_ins` keep the states of the
+/// units of Performance Co-Pilot ([`UNITS_KEEP_THEIR_STATES`]), both of
+/// them active from the start or both inactive.
+fn units_keep_their_states(stand_ins: &StandIns, active: bool) {
+    systemctl_runs_first(stand_ins, UNITS_KEEP_THEIR_STATES);
+    if active {
+        let dir = stand_ins.program("systemctl");
+        let dir = dir.parent().expect("the stand-ins' directory");
+        for unit in [PMCD, PMLOGGER] {
+            std::fs::write(dir.join(format!(".active-{unit}")), "").expect("the unit's state");
+        }
+    }
+}
+
 /// Has the stand-in for `systemctl` of `stand_ins` run `lines` before it
 /// answers from its table.
 fn systemctl_runs_first(stand_ins: &StandIns, lines: &str) {
@@ -263,7 +311,9 @@ impl Collection {
         let (wanted, desired) = watch::channel(None);
         let collector = metrics::Collector::new(collecting);
         let reports = collector.reports();
-        let task = tokio::spawn(metrics::run(collector, desired));
+        // Nothing is known of the host: no host agent answers.
+        let (_, host) = watch::channel(Reading::unreachable());
+        let task = tokio::spawn(metrics::run(collector, desired, host));
         Collection {
             dir,
             stand_ins,
@@ -537,6 +587,12 @@ impl Agent {
     /// rounds with the host agent and between two looks at a logger that
     /// was started.
     fn start(device: &Device) -> Agent {
+        Agent::starting(device, |_| {})
+    }
+
+    /// As [`Agent::start`], with the collection's config as `config` leaves
+    /// it.
+    fn starting(device: &Device, collection: impl FnOnce(&mut metrics::Config)) -> Agent {
         let args: Vec<String> = [
             "--poll-interval-seconds",
             "1",
@@ -567,6 +623,7 @@ impl Agent {
         let mut collecting = metrics::Config::new(&options.state_dir);
         collecting.systemctl = device.stand_ins().program("systemctl");
         collecting.look_interval = Duration::from_secs(1);
+        collection(&mut collecting);
         let collector = metrics::Collector::new(collecting);
         let collection = collector.reports();
         let driver = os::Driver::new();
@@ -594,7 +651,7 @@ impl Agent {
             reading.clone(),
             fleet,
         ));
-        let collecting = tokio::spawn(metrics::run(collector, desired));
+        let collecting = tokio::spawn(metrics::run(collector, desired, reading.clone()));
         Agent {
             wanted,
             reading,
@@ -789,7 +846,7 @@ fn the_agent_stops_active_collection_when_it_starts_without_metrics_in_its_kept_
         if let Some(kept) = &kept {
             keep(&device, kept);
         }
-        set_active(device.stand_ins(), true);
+        units_keep_their_states(device.stand_ins(), true);
         let _host = device.host_agent();
 
         let qm = device.qm_agent();
@@ -1019,4 +1076,472 @@ async fn stops_looking_at_the_logger_once_the_start_limit_has_passed() {
         asked(&collection.stand_ins.calls(), "start", PMLOGGER).len(),
         1
     );
+}
+
+/// The reasons of a collection that is `Failed`.
+const START_FAILED: &str = "metrics-start-failed";
+const STOP_FAILED: &str = "metrics-stop-failed";
+const UNAVAILABLE: &str = "metrics-unavailable";
+
+/// The ways a start of the collection fails, each with what the log of the
+/// failure holds of what went wrong: `systemctl start` exits 1, the logger
+/// is `failed` after its start, it is still `activating` when the start
+/// limit has passed, and the configuration cannot be written.
+const START_FAILS: [(&str, &str); 4] = [
+    ("start-exits-1", "Job for pmlogger.service failed"),
+    ("logger-failed", "failed"),
+    ("logger-activating", "activating"),
+    ("directory-is-a-file", "pmlogger.config"),
+];
+
+/// The environment variable that has the test of the failed start run one
+/// of its ways alone: the agent logs to its process's stderr, so each way
+/// runs in a process of its own, the test's own program again, whose
+/// stderr the test reads.
+const ONE_WAY: &str = "QM_AGENT_METRICS_START_FAILS";
+
+/// The name of the test of the failed start, which its process for one way
+/// runs alone.
+const START_FAILS_TEST: &str =
+    "reports_a_start_that_fails_in_each_of_its_ways_logs_it_and_asks_for_it_again_at_every_reconcile";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_a_start_that_fails_in_each_of_its_ways_logs_it_and_asks_for_it_again_at_every_reconcile(
+) {
+    if let Ok(way) = std::env::var(ONE_WAY) {
+        return start_fails(&way).await;
+    }
+    let runs: Vec<_> = START_FAILS
+        .iter()
+        .map(|(way, _)| {
+            let way = (*way).to_string();
+            std::thread::spawn(move || {
+                let ran = std::process::Command::new(std::env::current_exe().expect("this test"))
+                    .args([START_FAILS_TEST, "--exact", "--nocapture"])
+                    .env(ONE_WAY, &way)
+                    .output()
+                    .expect("the test runs one way");
+                (way, ran)
+            })
+        })
+        .collect();
+    for run in runs {
+        let (way, ran) = run.join().expect("the run of one way");
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&ran.stdout),
+            String::from_utf8_lossy(&ran.stderr),
+        );
+        assert!(ran.status.success(), "{way}:\n{stdout}\n{stderr}");
+        let printed = START_FAILS
+            .iter()
+            .find(|(each, _)| *each == way)
+            .map(|(_, printed)| *printed)
+            .expect("a way");
+        let failed: Vec<Value> = stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|line| line["event"] == "metrics-failed")
+            .collect();
+        // Once for each of the two desired states whose start failed.
+        assert!(failed.len() >= 2, "{way}: {stderr}");
+        for line in failed {
+            assert_eq!(line["level"], "warn", "{way}: {line}");
+            assert_eq!(line["reason"], START_FAILED, "{way}: {line}");
+            assert!(
+                line["output"]
+                    .as_str()
+                    .is_some_and(|output| output.contains(printed)),
+                "{way}: {line}"
+            );
+        }
+    }
+}
+
+/// The test of the failed start for its one way `way`: the entry is
+/// `Failed`, the next reconcile asks for the start again, and once it
+/// succeeds and the logger runs, the entry is `Active`.
+async fn start_fails(way: &str) {
+    let collection = Collection::starting("", |config| {
+        config.look_interval = Duration::from_millis(200);
+        config.start_limit = Duration::from_secs(1);
+    });
+    let stand_ins = &collection.stand_ins;
+    let state_dir = collection.dir.path().join("state");
+    match way {
+        "start-exits-1" => stand_ins.answer(
+            "systemctl start",
+            1,
+            "Job for pmlogger.service failed because the control process exited with error code.",
+        ),
+        "logger-failed" => {
+            stand_ins.answer(&format!("systemctl is-active {PMLOGGER}"), 3, "failed")
+        }
+        "logger-activating" => {
+            stand_ins.answer(&format!("systemctl is-active {PMLOGGER}"), 3, "activating");
+        }
+        "directory-is-a-file" => {
+            std::fs::create_dir_all(&state_dir).expect("the state directory");
+            std::fs::write(state_dir.join("metrics"), "not a directory").expect("a file");
+        }
+        _ => panic!("no way {way}"),
+    }
+    // Each start asks for the collector's first.
+    let starts = || asked(&stand_ins.calls(), "start", PMCD).len();
+    let failed = entry("Failed", None, Some(START_FAILED));
+
+    for change in [1, 2] {
+        collection.take_in(on(change, 5));
+        let inventory = collection
+            .inventory_until(
+                change,
+                SOON,
+                &format!("{way}: the inventory of change {change}"),
+                |inventory| inventory["desired_change"] == change,
+            )
+            .await;
+        assert_eq!(inventory["metrics"]["qm"], failed, "{way}: {inventory:#}");
+    }
+    // The second desired state, a reconcile, asked for the start again.
+    let calls = stand_ins.calls();
+    if way == "directory-is-a-file" {
+        assert_eq!(starts(), 0, "{way}: {calls:?}");
+    } else {
+        assert_eq!(starts(), 2, "{way}: {calls:?}");
+    }
+
+    // The start succeeds, and the logger runs.
+    match way {
+        "start-exits-1" => stand_ins.answer("systemctl start", 0, ""),
+        "directory-is-a-file" => std::fs::remove_file(state_dir.join("metrics")).expect("the file"),
+        _ => set_active(stand_ins, false),
+    }
+    let before = asked(&stand_ins.calls(), "start", PMLOGGER).len();
+    collection.take_in(on(3, 5));
+    collection
+        .until(&format!("{way}: the start is asked for"), |calls| {
+            asked(calls, "start", PMLOGGER).len() > before
+        })
+        .await;
+    set_active(stand_ins, true);
+    let inventory = collection
+        .inventory_until(
+            3,
+            SOON,
+            &format!("{way}: the inventory of change 3"),
+            |inventory| inventory["desired_change"] == 3,
+        )
+        .await;
+    assert_eq!(
+        inventory["metrics"]["qm"],
+        entry("Active", Some(5), None),
+        "{way}: {inventory:#}"
+    );
+}
+
+/// The call that asks QM's systemd whether it has loaded `unit`.
+fn load_state(unit: &str) -> String {
+    format!("systemctl show --property=LoadState --value {unit}")
+}
+
+/// Whether `call` names a unit of Performance Co-Pilot.
+fn names_pcp(call: &str) -> bool {
+    call.contains(PMCD) || call.contains(PMLOGGER)
+}
+
+/// What `bootc status` prints on a device that booted the image of
+/// `digest`, with no image staged.
+fn booted(digest: &str) -> String {
+    let booted = bootc_slot(BOOTED_IMAGE, digest, "3.0");
+    let rollback = bootc_slot(ROLLBACK_IMAGE, ROLLBACK_DIGEST, ROLLBACK_VERSION);
+    bootc_status(&booted, &Value::Null, &rollback).to_string()
+}
+
+impl Agent {
+    /// Waits until the host agent has told the booted OS image's digest
+    /// `digest`.
+    async fn booted(&self, digest: &str) {
+        let began = Instant::now();
+        while self.reading.borrow().os["booted"]["digest"] != digest {
+            assert!(
+                began.elapsed() < SOON,
+                "the host agent never told the booted digest {digest}: {:#}",
+                self.reading.borrow().os
+            );
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Hands the agent `desired` and waits until the inventory names its
+    /// change, and returns it.
+    async fn reconcile(&self, desired: DesiredState) -> Value {
+        let change = desired.change;
+        self.take_in(desired);
+        self.until(&format!("the inventory of change {change}"), |inventory| {
+            inventory["desired_change"] == change
+        })
+        .await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_an_image_without_the_collector_unavailable_and_asks_nothing_of_it_until_another_image_is_booted(
+) {
+    let device = Device::new();
+    let _host = device.host_agent();
+    device
+        .stand_ins()
+        .answer(&load_state(PMLOGGER), 0, "not-found");
+    let agent = Agent::start(&device);
+    agent.booted(BOOTED_DIGEST).await;
+
+    let inventory = agent.reconcile(on(1, 5)).await;
+    let unavailable = entry("Failed", None, Some(UNAVAILABLE));
+    assert_eq!(inventory["metrics"]["qm"], unavailable, "{inventory:#}");
+    let calls = agent.stand_ins.calls();
+    assert!(calls.contains(&load_state(PMLOGGER)), "{calls:?}");
+    for unit in [PMCD, PMLOGGER] {
+        assert!(asked(&calls, "start", unit).is_empty(), "{calls:?}");
+    }
+    agent.stand_ins.forget_calls();
+
+    // Three reconciles, and the device's metrics off and on again.
+    for change in [2, 3, 4] {
+        let inventory = agent.reconcile(on(change, 5)).await;
+        assert_eq!(inventory["metrics"]["qm"], unavailable, "{inventory:#}");
+    }
+    let inventory = agent.reconcile(off(5)).await;
+    assert_eq!(
+        inventory["metrics"]["qm"],
+        entry("Inactive", None, None),
+        "{inventory:#}"
+    );
+    let inventory = agent.reconcile(on(6, 5)).await;
+    assert_eq!(inventory["metrics"]["qm"], unavailable, "{inventory:#}");
+    let calls = agent.stand_ins.calls();
+    let of_pcp: Vec<&String> = calls.iter().filter(|call| names_pcp(call)).collect();
+    assert!(of_pcp.is_empty(), "{calls:?}");
+
+    // The host boots another image, which holds the collector.
+    device
+        .stand_ins()
+        .answer(&load_state(PMLOGGER), 0, "loaded");
+    device
+        .host_stand_ins()
+        .answer("bootc status", 0, &booted(&digest('e')));
+    until_called(&agent.stand_ins, "the start is asked for", |calls| {
+        !asked(calls, "start", PMCD).is_empty() && !asked(calls, "start", PMLOGGER).is_empty()
+    })
+    .await;
+    set_active(&agent.stand_ins, true);
+    agent
+        .until("the collection is active", |inventory| {
+            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_a_stop_that_fails_and_asks_for_it_again_at_the_next_reconcile() {
+    let collection = Collection::starting(UNITS_KEEP_THEIR_STATES, |config| {
+        config.look_interval = Duration::from_millis(200);
+    });
+    collection.take_in(on(1, 5));
+    collection
+        .inventory_until(1, SOON, "the collection is active", |inventory| {
+            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+        })
+        .await;
+    let stop_fails = collection.dir.path().join("bin/.stop-fails");
+    std::fs::write(&stop_fails, "").expect("the stop fails");
+    collection.stand_ins.answer(
+        &format!("systemctl stop {PMLOGGER}"),
+        1,
+        "Failed to stop pmlogger.service: Access denied",
+    );
+    let stops = || asked(&collection.stand_ins.calls(), "stop", PMLOGGER).len();
+    let failed = entry("Failed", None, Some(STOP_FAILED));
+
+    collection.take_in(off(2));
+    let inventory = collection
+        .inventory_until(2, SOON, "the inventory of change 2", |inventory| {
+            inventory["desired_change"] == 2
+        })
+        .await;
+    assert_eq!(inventory["metrics"]["qm"], failed, "{inventory:#}");
+    assert_eq!(stops(), 1);
+
+    // The next reconcile stops it again: the stop exits 0, and the logger
+    // still runs.
+    collection
+        .stand_ins
+        .answer(&format!("systemctl stop {PMLOGGER}"), 0, "");
+    collection.take_in(off(3));
+    let inventory = collection
+        .inventory_until(3, SOON, "the inventory of change 3", |inventory| {
+            inventory["desired_change"] == 3
+        })
+        .await;
+    assert_eq!(inventory["metrics"]["qm"], failed, "{inventory:#}");
+    assert_eq!(stops(), 2);
+
+    // And the one after it stops it.
+    std::fs::remove_file(&stop_fails).expect("the stop works");
+    collection.take_in(off(4));
+    let inventory = collection
+        .inventory_until(4, SOON, "the inventory of change 4", |inventory| {
+            inventory["desired_change"] == 4
+        })
+        .await;
+    assert_eq!(
+        inventory["metrics"]["qm"],
+        entry("Inactive", None, None),
+        "{inventory:#}"
+    );
+    assert_eq!(stops(), 3);
+}
+
+/// Lines a stand-in for `systemctl` runs before it answers from its table:
+/// the start of `pmlogger.service` is recorded and never returns, and the
+/// stand-in's process and the one it started write their ids to `.hung`
+/// beside it.
+const THE_LOGGER_START_HANGS: &str = r#"if [ "$*" = "start --no-block pmlogger.service" ]; then
+    dir=$(dirname "$0")
+    printf '%s\n' "systemctl $*" >>"$dir/.calls"
+    sleep 60 &
+    printf '%s %s\n' "$$" "$!" >"$dir/.hung"
+    wait
+fi
+"#;
+
+/// Whether the process `pid` is gone.
+fn gone(pid: &str) -> bool {
+    !std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("kill runs")
+        .success()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ends_a_call_that_hangs_after_its_limit_reports_the_start_failed_and_brings_the_app_to_its_revision(
+) {
+    let device = demo_a_device();
+    let _state = device.device_state();
+    let _host = device.host_agent();
+    systemctl_runs_first(device.stand_ins(), THE_LOGGER_START_HANGS);
+    let limit = Duration::from_secs(1);
+    let agent = Agent::starting(&device, |config| config.call_limit = limit);
+
+    let asked_on = Instant::now();
+    agent.take_in(desired(1, "automatic", &[extra()], Some((true, 5))));
+    let inventory = agent
+        .until("the app runs and the collection failed", |inventory| {
+            update(inventory)["state"] == "Updated"
+                && inventory["desired_change"] == 1
+                && inventory["metrics"]["qm"]["state"] == "Failed"
+        })
+        .await;
+    assert_eq!(
+        inventory["metrics"]["qm"],
+        entry("Failed", None, Some(START_FAILED)),
+        "{inventory:#}"
+    );
+    assert!(asked_on.elapsed() >= limit);
+
+    // The stand-in that hung, and what it started, are gone.
+    let hung = device
+        .stand_ins()
+        .program("systemctl")
+        .with_file_name(".hung");
+    let hung = std::fs::read_to_string(&hung).expect("the hung stand-in's ids");
+    let began = Instant::now();
+    for pid in hung.split_whitespace() {
+        while !gone(pid) {
+            assert!(
+                began.elapsed() < Duration::from_secs(3),
+                "the process {pid} still runs"
+            );
+            tokio::time::sleep(POLL).await;
+        }
+    }
+}
+
+/// Every call of `systemctl` that names a unit of Performance Co-Pilot.
+const PCP_CALLS: [&str; 5] = [
+    "is-active",
+    "cat",
+    "start --no-block",
+    "restart --no-block",
+    "stop",
+];
+
+/// [`extra`] at the revision `revision` of the image `image`.
+fn extra_at(revision: char, image: char) -> Value {
+    let mut app = extra();
+    app["revision"] = digest(revision).into();
+    app["image"] = format!("quay.io/ns/{EXTRA}@{}", digest(image)).into();
+    app
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn brings_the_app_and_the_os_image_to_the_desired_state_while_every_call_for_the_collection_fails(
+) {
+    let device = demo_a_device();
+    let _state = device.device_state();
+    let _host = device.host_agent();
+    for verb in PCP_CALLS {
+        for unit in [PMCD, PMLOGGER] {
+            device.stand_ins().answer(
+                &format!("systemctl {verb} {unit}"),
+                1,
+                "Failed to connect to bus",
+            );
+        }
+    }
+    let agent = Agent::start(&device);
+    let with = |change: u64, app: Value, os_image: Option<String>| {
+        let mut answer = answer(change, "automatic", &[app], Some((true, 5)));
+        answer["os_image"] = os_image.into();
+        desired::parse(answer.to_string().as_bytes()).expect("a desired state")
+    };
+    agent.take_in(with(1, extra(), None));
+    agent
+        .until("the app runs", |inventory| {
+            update(inventory)["state"] == "Updated" && inventory["desired_change"] == 1
+        })
+        .await;
+
+    // A new revision of the app and a new OS image, with metrics on.
+    agent.take_in(with(2, extra_at('2', 'b'), Some(pinned('b'))));
+    agent
+        .until("the app's new revision runs", |inventory| {
+            update(inventory)["state"] == "Updated" && update(inventory)["revision"] == digest('2')
+        })
+        .await;
+    let began = Instant::now();
+    while calls(&device, "bootc switch").is_empty() {
+        assert!(
+            began.elapsed() < SOON,
+            "the host agent was never asked to stage the image: {:?}",
+            device.host_stand_ins().calls()
+        );
+        tokio::time::sleep(POLL).await;
+    }
+    assert_eq!(
+        calls(&device, "bootc switch"),
+        [format!("bootc switch {}", pinned('b'))]
+    );
+    let inventory = agent
+        .until("the collection failed for change 2", |inventory| {
+            agent.collection.borrow().change == 2
+                && inventory["metrics"]["qm"]["state"] == "Failed"
+                && update(inventory)["state"] == "Updated"
+                && update(inventory)["revision"] == digest('2')
+        })
+        .await;
+    // Nothing but the collection's own entry names it.
+    let mut rest = inventory.clone();
+    rest.as_object_mut().expect("an object").remove("metrics");
+    assert!(!rest.to_string().contains("metrics"), "{inventory:#}");
 }

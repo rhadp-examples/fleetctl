@@ -219,11 +219,12 @@ func collectionEntry(state string, interval any, reason any) map[string]any {
 }
 
 // pcpSwitches returns the calls of calls that start, restart or stop a unit
-// of Performance Co-Pilot.
+// of Performance Co-Pilot, leaving out the looks at one: whether it is
+// active, and whether QM's systemd has loaded it.
 func pcpSwitches(calls []string) []string {
 	var switched []string
 	for _, call := range calls {
-		if strings.HasPrefix(call, "systemctl is-active ") {
+		if strings.HasPrefix(call, "systemctl is-active ") || strings.HasPrefix(call, "systemctl show ") {
 			continue
 		}
 		if strings.HasSuffix(call, " pmcd.service") || strings.HasSuffix(call, " pmlogger.service") {

@@ -319,7 +319,7 @@ pub async fn run(socket: &Path, options: &Options) {
     tokio::join!(
         host::run(socket, options, told, &reading, qm),
         fleet_side(socket, options, status, fleet, reconciler),
-        metrics::run(collector, metrics_wanted),
+        metrics::run(collector, metrics_wanted, reading.subscribe()),
     );
 }
 

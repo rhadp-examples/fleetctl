@@ -357,6 +357,13 @@ pub(crate) mod call {
         args(&["is-active", unit])
     }
 
+    /// Prints whether systemd has loaded the unit: `loaded` when it has
+    /// it, `not-found` when it has none. It asks systemd itself, where
+    /// `cat` would read the unit's files from the caller's own filesystem.
+    pub fn load_state(unit: &str) -> Vec<String> {
+        args(&["show", "--property=LoadState", "--value", unit])
+    }
+
     /// Runs the health check of a container: exits 0 when it is healthy
     /// and 1 when it is not.
     pub fn health_check(container: &str) -> Vec<String> {
@@ -1127,12 +1134,12 @@ fn not_ours(path: &Path) -> String {
 /// What a program that ran left; no exit code when it could not be run, a
 /// signal ended it, or it did not end in its time.
 pub(crate) struct Ran {
-    code: Option<i32>,
+    pub(crate) code: Option<i32>,
     /// What it printed on its output alone, as it printed it.
     pub(crate) stdout: String,
     /// What it printed, on its output and for errors: why it could not be
     /// run when it could not.
-    printed: String,
+    pub(crate) printed: String,
     /// What it printed for errors alone, or why it could not be run.
     reason: String,
     /// Whether it was ended because it had not ended in its time.

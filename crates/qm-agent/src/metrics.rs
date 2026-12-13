@@ -23,8 +23,21 @@
 //! report stays as it was, and the logger is looked at every
 //! [`Config::look_interval`] until it is active, when the entry is
 //! `Active` for the new change, or until [`Config::start_limit`] has passed.
+//!
+//! A collection that cannot be switched is `Failed`, and the event
+//! `metrics-failed` is logged with the reason and what went wrong:
+//! `metrics-start-failed` when the configuration cannot be written, a start
+//! exits non-zero, or the logger is `failed` or still not active at the
+//! start limit; `metrics-stop-failed` when a stop exits non-zero or a unit
+//! is still active after it; `metrics-unavailable` when QM's systemd has no
+//! `pmlogger.service` loaded. A call that has not ended after
+//! [`Config::call_limit`] is killed and fails the step it was made for. A
+//! start or stop that failed is tried again at the next desired state; a
+//! QM without the logger is not asked anything of Performance Co-Pilot
+//! again until the host agent names another booted OS image.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -34,6 +47,7 @@ use tokio::time::Instant;
 
 use crate::apps::{ask, call, execute};
 use crate::desired::{DesiredState, Metrics};
+use crate::host::Reading;
 use crate::inventory::{at, changed};
 use crate::state;
 
@@ -69,8 +83,20 @@ const DIR_MODE: u32 = 0o755;
 /// interval.
 const LOGGED_AT: &str = "log mandatory on every ";
 
-/// What `systemctl is-active` prints for a unit that runs.
+/// What `systemctl is-active` prints for a unit that runs, and for one
+/// whose start failed.
 const ACTIVE: &str = "active";
+const FAILED: &str = "failed";
+
+/// What `systemctl show --property=LoadState` prints for a unit systemd
+/// has.
+const LOADED: &str = "loaded";
+
+/// The reasons of a collection that is `Failed`: its start, or the stop,
+/// failed, or QM has no Performance Co-Pilot.
+const START_FAILED: &str = "metrics-start-failed";
+const STOP_FAILED: &str = "metrics-stop-failed";
+const UNAVAILABLE: &str = "metrics-unavailable";
 
 /// The metrics the logger records, each with all its instances. QM is a
 /// container, so the control group at QM's root is QM as a whole: its CPU,
@@ -221,6 +247,65 @@ pub struct Report {
 pub struct Collector {
     config: Config,
     reports: watch::Sender<Report>,
+    /// Whether QM's systemd had the logger when it was last asked, and on
+    /// which booted OS image: none before the first start.
+    found: Arc<Mutex<Option<Found>>>,
+}
+
+/// Whether QM's systemd has the logger, and the digest of the booted OS
+/// image it was asked on, as far as the host agent had named one.
+#[derive(Clone, Debug)]
+struct Found {
+    booted: Option<String>,
+    there: bool,
+}
+
+/// Whether `booted`, the digest the host agent names now, is another image
+/// than the one of `asked_on`. While the host agent names none, the image
+/// is taken to be the same.
+fn another(asked_on: Option<&str>, booted: Option<&str>) -> bool {
+    booted.is_some_and(|booted| asked_on != Some(booted))
+}
+
+/// The digest of the booted OS image the host agent's `reading` names, if
+/// it names one.
+fn booted_of(reading: &Reading) -> Option<String> {
+    reading.os["booted"]["digest"].as_str().map(str::to_string)
+}
+
+/// The entry of a collection that failed for `reason`, after logging it
+/// with what went wrong, `output`: what the program printed, or why it
+/// could not be run or did not end.
+fn failure(reason: &str, output: &str) -> Entry {
+    hostlink::log(
+        "warn",
+        "metrics-failed",
+        json!({"reason": reason, "output": output.trim()}),
+    );
+    Entry::failed(reason)
+}
+
+/// What QM's systemd says of a unit when it is asked whether it is active.
+enum Unit {
+    /// It runs.
+    Active,
+    /// Its start failed, as it printed.
+    Failed(String),
+    /// It does not run, or not yet, as it printed: `inactive`,
+    /// `activating` and the like.
+    Not(String),
+    /// It gave no answer in its time, or could not be asked: why.
+    Unanswered(String),
+}
+
+/// What a look at the logger after its start found.
+enum Look {
+    /// It records at the interval it was started for.
+    Records,
+    /// It does not, or not yet, as the call printed.
+    Not(String),
+    /// Its start failed, or the look had no answer, as the call printed.
+    Failed(String),
 }
 
 impl Collector {
@@ -230,6 +315,7 @@ impl Collector {
         Collector {
             config,
             reports: watch::Sender::new(Report::default()),
+            found: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -239,34 +325,92 @@ impl Collector {
         self.reports.subscribe()
     }
 
-    /// Brings the collection in line with `wanted`, returns when what it
-    /// asked QM's systemd for was asked, as a start is not waited for, and
-    /// says what came of it. It blocks on the calls it makes.
-    pub fn switch(&self, wanted: Metrics) -> Switched {
+    /// Brings the collection in line with `wanted` on the booted OS image
+    /// of the digest `booted`, as far as the host agent names one, returns
+    /// when what it asked QM's systemd for was asked, as a start is not
+    /// waited for, and says what came of it. It blocks on the calls it
+    /// makes, each of which has [`Config::call_limit`].
+    ///
+    /// On an image whose QM was found without the logger, nothing of
+    /// Performance Co-Pilot is asked for until the host agent names
+    /// another: the collection is `Failed` while `metrics` is on, and
+    /// `Inactive` while it is off.
+    pub fn switch(&self, wanted: Metrics, booted: Option<&str>) -> Switched {
+        if self.unavailable(booted) {
+            return Switched::Stands(if wanted.enabled {
+                Entry::failed(UNAVAILABLE)
+            } else {
+                Entry::inactive()
+            });
+        }
         if wanted.enabled {
-            self.on(wanted.interval_seconds)
+            self.on(wanted.interval_seconds, booted)
         } else {
             self.off()
         }
     }
 
+    /// Whether QM was found without the logger on the booted OS image of
+    /// the digest `booted`.
+    fn unavailable(&self, booted: Option<&str>) -> bool {
+        self.found()
+            .is_some_and(|found| !found.there && !another(found.booted.as_deref(), booted))
+    }
+
+    /// What was last found of the logger.
+    fn found(&self) -> Option<Found> {
+        self.found
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Has the logger record at `interval_seconds`: writes the configuration
     /// when the one on disk is another, and starts both units, or restarts
-    /// the logger alone when it runs.
-    fn on(&self, interval_seconds: u64) -> Switched {
+    /// the logger alone when it runs. Before a start on a booted OS image
+    /// it has not asked on, it asks whether QM's systemd has the logger.
+    fn on(&self, interval_seconds: u64, booted: Option<&str>) -> Switched {
         let wanted = configuration(interval_seconds);
-        let running = self.active(PMLOGGER);
+        let running = match self.unit(PMLOGGER) {
+            Unit::Active => true,
+            Unit::Failed(_) | Unit::Not(_) => false,
+            Unit::Unanswered(why) => return Switched::Stands(failure(START_FAILED, &why)),
+        };
         let written = self.written().as_deref() == Some(wanted.as_str());
         if running && written {
             return Switched::Stands(Entry::active(interval_seconds));
         }
+        let looked_for = self
+            .found()
+            .is_some_and(|found| !another(found.booted.as_deref(), booted));
+        if !running && !looked_for {
+            let ran = ask(
+                &self.config.systemctl,
+                &call::load_state(PMLOGGER),
+                self.config.call_limit,
+            );
+            // A call that fails says nothing of the unit: the start failed,
+            // and the next desired state asks again.
+            if !ran.succeeded() {
+                return Switched::Stands(failure(START_FAILED, &ran.printed));
+            }
+            let there = ran.stdout.trim() == LOADED;
+            *self
+                .found
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Found {
+                booted: booted.map(str::to_string),
+                there,
+            });
+            if !there {
+                return Switched::Stands(failure(UNAVAILABLE, &ran.printed));
+            }
+        }
         if !written {
             let path = self.config.configuration();
-            if let Err(reason) = state::write_whole(&path, wanted.as_bytes(), FILE_MODE, DIR_MODE) {
-                // Nothing is started on a configuration that is not there:
-                // the next desired state tries again.
-                hostlink::log("warn", "metrics-failed", json!({"reason": reason}));
-                return Switched::Untold;
+            if let Err(why) = state::write_whole(&path, wanted.as_bytes(), FILE_MODE, DIR_MODE) {
+                // Nothing is started on a configuration that is not there.
+                return Switched::Stands(failure(START_FAILED, &why));
             }
         }
         let asked = if running {
@@ -274,8 +418,8 @@ impl Collector {
         } else {
             vec![call::start_no_block(PMCD), call::start_no_block(PMLOGGER)]
         };
-        if !self.change(&asked) {
-            return Switched::Untold;
+        if let Err(output) = self.change(&asked) {
+            return Switched::Stands(failure(START_FAILED, &output));
         }
         hostlink::log(
             "info",
@@ -285,15 +429,33 @@ impl Collector {
         Switched::Started
     }
 
-    /// Stops both units when either runs. The recording's files, and the
-    /// configuration, stay where they are.
+    /// Stops both units when either runs, and finds both stopped after it.
+    /// The recording's files, and the configuration, stay where they are.
     fn off(&self) -> Switched {
-        if !self.active(PMLOGGER) && !self.active(PMCD) {
+        let mut running = false;
+        for unit in [PMLOGGER, PMCD] {
+            match self.unit(unit) {
+                Unit::Active => running = true,
+                Unit::Failed(_) | Unit::Not(_) => {}
+                Unit::Unanswered(why) => return Switched::Stands(failure(STOP_FAILED, &why)),
+            }
+        }
+        if !running {
             return Switched::Stands(Entry::inactive());
         }
         let asked = [call::stop(PMLOGGER), call::stop(PMCD)];
-        if !self.change(&asked) {
-            return Switched::Untold;
+        if let Err(output) = self.change(&asked) {
+            return Switched::Stands(failure(STOP_FAILED, &output));
+        }
+        for unit in [PMLOGGER, PMCD] {
+            match self.unit(unit) {
+                Unit::Active => {
+                    let still = format!("{unit} is still active after its stop");
+                    return Switched::Stands(failure(STOP_FAILED, &still));
+                }
+                Unit::Failed(_) | Unit::Not(_) => {}
+                Unit::Unanswered(why) => return Switched::Stands(failure(STOP_FAILED, &why)),
+            }
         }
         let interval = self.written().as_deref().and_then(interval_of);
         hostlink::log(
@@ -304,13 +466,20 @@ impl Collector {
         Switched::Stands(Entry::inactive())
     }
 
-    /// Whether the logger records at `interval_seconds`: it is active, and
-    /// the configuration on disk is the one of that interval. It blocks on
-    /// the call it makes.
-    #[must_use]
-    pub fn records_at(&self, interval_seconds: u64) -> bool {
-        self.active(PMLOGGER)
-            && self.written().as_deref() == Some(configuration(interval_seconds).as_str())
+    /// Looks at the logger after a start for `interval_seconds`: whether it
+    /// is active and the configuration on disk is the one of that
+    /// interval. It blocks on the call it makes.
+    fn look(&self, interval_seconds: u64) -> Look {
+        match self.unit(PMLOGGER) {
+            Unit::Active
+                if self.written().as_deref() == Some(configuration(interval_seconds).as_str()) =>
+            {
+                Look::Records
+            }
+            Unit::Active => Look::Not(format!("{ACTIVE}, with another configuration")),
+            Unit::Not(printed) => Look::Not(printed),
+            Unit::Failed(printed) | Unit::Unanswered(printed) => Look::Failed(printed),
+        }
     }
 
     /// Tells the inventory that the collection stands as `entry` says for
@@ -326,25 +495,38 @@ impl Collector {
         });
     }
 
-    /// Whether QM's systemd says `unit` is active.
-    fn active(&self, unit: &str) -> bool {
+    /// What QM's systemd says of `unit`.
+    fn unit(&self, unit: &str) -> Unit {
         let ran = ask(
             &self.config.systemctl,
             &call::is_active(unit),
             self.config.call_limit,
         );
-        ran.stdout.trim() == ACTIVE
+        let printed = ran.printed.trim().to_string();
+        if ran.code.is_none() {
+            return Unit::Unanswered(printed);
+        }
+        match ran.stdout.trim() {
+            ACTIVE => Unit::Active,
+            FAILED => Unit::Failed(printed),
+            _ => Unit::Not(printed),
+        }
     }
 
-    /// Makes each of the calls `asked` of `systemctl`, in order, and says
-    /// whether every one succeeded. One that fails is logged.
-    fn change(&self, asked: &[Vec<String>]) -> bool {
-        let mut succeeded = true;
+    /// Makes each of the calls `asked` of `systemctl`, in order, until one
+    /// does not succeed: then it says which, with what it printed.
+    fn change(&self, asked: &[Vec<String>]) -> Result<(), String> {
         for args in asked {
             let ran = execute(&self.config.systemctl, args, self.config.call_limit);
-            succeeded &= ran.succeeded();
+            if !ran.succeeded() {
+                return Err(format!(
+                    "systemctl {}: {}",
+                    args.join(" "),
+                    ran.printed.trim()
+                ));
+            }
         }
-        succeeded
+        Ok(())
     }
 
     /// The configuration on disk, if there is one.
@@ -361,9 +543,6 @@ pub enum Switched {
     /// A start or a restart of the logger was asked for, and its outcome is
     /// open.
     Started,
-    /// A step of the switch did not succeed: where the collection stands is
-    /// not told.
-    Untold,
 }
 
 /// A start of the logger whose outcome is open: the change of the desired
@@ -374,6 +553,16 @@ struct Open {
     interval_seconds: u64,
     next: Instant,
     until: Instant,
+}
+
+/// What woke the collection.
+enum Wake {
+    /// A desired state was taken in, or is to be switched to again.
+    TakenIn,
+    /// A logger that was started is to be looked at.
+    Look,
+    /// Nothing that changes the collection.
+    Nothing,
 }
 
 /// Switches the collection with `collector` for as long as the agent runs:
@@ -388,71 +577,105 @@ struct Open {
 /// After each switch the collection's report tells where it stands for that
 /// desired state's change, except while a start's outcome is open: then the
 /// logger is looked at every [`Config::look_interval`], and the report
-/// tells of the change once the logger records at the desired interval.
-/// The looks end then, when [`Config::start_limit`] has passed since the
-/// start, or when the next desired state is taken in.
-pub async fn run(collector: Collector, mut desired: watch::Receiver<Option<DesiredState>>) {
+/// tells of the change once the logger records at the desired interval, or
+/// that the start failed once it is `failed` or [`Config::start_limit`] has
+/// passed since the start. The looks also end when the next desired state
+/// is taken in. A collection that failed is switched again at the next.
+///
+/// `host` is what the host agent tells: on an image whose QM was found
+/// without the logger, the collection is switched again as soon as it
+/// names another booted OS image.
+pub async fn run(
+    collector: Collector,
+    mut desired: watch::Receiver<Option<DesiredState>>,
+    mut host: watch::Receiver<Reading>,
+) {
     let (look_interval, start_limit) =
         (collector.config.look_interval, collector.config.start_limit);
+    let mut booted = booted_of(&host.borrow_and_update());
     let mut open: Option<Open> = None;
-    let mut taken_in = true;
+    let mut wake = Wake::TakenIn;
     loop {
-        if taken_in {
-            let (change, wanted) = desired
-                .borrow_and_update()
-                .as_ref()
-                .map_or((0, Metrics::default()), |desired| {
-                    (desired.change, desired.metrics)
-                });
-            let switching = collector.clone();
-            open = match tokio::task::spawn_blocking(move || switching.switch(wanted)).await {
-                Ok(Switched::Stands(entry)) => {
-                    collector.tell(change, entry);
-                    None
-                }
-                Ok(Switched::Started) => {
-                    let now = Instant::now();
-                    Some(Open {
-                        change,
-                        interval_seconds: wanted.interval_seconds,
-                        next: now + look_interval,
-                        until: now + start_limit,
-                    })
-                }
-                Ok(Switched::Untold) => None,
-                Err(err) => {
-                    hostlink::log(
-                        "error",
-                        "metrics-not-switched",
-                        json!({"reason": err.to_string()}),
-                    );
-                    None
-                }
-            };
-        } else if let Some(start) = open.take() {
-            let looking = collector.clone();
-            let interval = start.interval_seconds;
-            match tokio::task::spawn_blocking(move || looking.records_at(interval)).await {
-                Ok(true) => collector.tell(start.change, Entry::active(interval)),
-                Ok(false) => {
-                    let now = Instant::now();
-                    if now < start.until {
-                        open = Some(Open {
+        match wake {
+            Wake::TakenIn => {
+                let (change, wanted) = desired
+                    .borrow_and_update()
+                    .as_ref()
+                    .map_or((0, Metrics::default()), |desired| {
+                        (desired.change, desired.metrics)
+                    });
+                let (switching, on) = (collector.clone(), booted.clone());
+                let switched =
+                    tokio::task::spawn_blocking(move || switching.switch(wanted, on.as_deref()))
+                        .await;
+                open = match switched {
+                    Ok(Switched::Stands(entry)) => {
+                        collector.tell(change, entry);
+                        None
+                    }
+                    Ok(Switched::Started) => {
+                        let now = Instant::now();
+                        Some(Open {
+                            change,
+                            interval_seconds: wanted.interval_seconds,
                             next: now + look_interval,
-                            ..start
-                        });
+                            until: now + start_limit,
+                        })
+                    }
+                    Err(err) => {
+                        hostlink::log(
+                            "error",
+                            "metrics-not-switched",
+                            json!({"reason": err.to_string()}),
+                        );
+                        None
+                    }
+                };
+            }
+            Wake::Look => {
+                if let Some(start) = open.take() {
+                    let looking = collector.clone();
+                    let interval = start.interval_seconds;
+                    match tokio::task::spawn_blocking(move || looking.look(interval)).await {
+                        Ok(Look::Records) => collector.tell(start.change, Entry::active(interval)),
+                        Ok(Look::Failed(printed)) => {
+                            collector.tell(start.change, failure(START_FAILED, &printed));
+                        }
+                        Ok(Look::Not(printed)) => {
+                            let now = Instant::now();
+                            if now < start.until {
+                                open = Some(Open {
+                                    next: now + look_interval,
+                                    ..start
+                                });
+                            } else {
+                                let seconds = start_limit.as_secs_f64();
+                                let late = format!(
+                                    "{PMLOGGER} not active {seconds} s after its start: {printed}"
+                                );
+                                collector.tell(start.change, failure(START_FAILED, &late));
+                            }
+                        }
+                        Err(err) => hostlink::log(
+                            "error",
+                            "metrics-not-switched",
+                            json!({"reason": err.to_string()}),
+                        ),
                     }
                 }
-                Err(err) => hostlink::log(
-                    "error",
-                    "metrics-not-switched",
-                    json!({"reason": err.to_string()}),
-                ),
             }
+            Wake::Nothing => {}
         }
-        taken_in = tokio::select! {
-            () = changed(&mut desired) => true,
-            () = at(open.as_ref().map(|start| start.next)) => false,
+        wake = tokio::select! {
+            () = changed(&mut desired) => Wake::TakenIn,
+            () = at(open.as_ref().map(|start| start.next)) => Wake::Look,
+            () = changed(&mut host) => {
+                let now = booted_of(&host.borrow_and_update());
+                let again = collector.unavailable(booted.as_deref())
+                    && !collector.unavailable(now.as_deref());
+                booted = now;
+                if again { Wake::TakenIn } else { Wake::Nothing }
+            }
         };
     }
 }
