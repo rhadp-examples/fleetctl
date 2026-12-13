@@ -1370,7 +1370,7 @@ as it is and exits 0, except one that holds nothing, or nothing but the file
 | the local fleet service does not answer `/readyz` | 1 | `devkit: no-fleet-service: ...`, naming `make cloud-up` |
 | devices of an earlier `make vm-up` exist, or another `make vm-up` or `make vm-down` holds `.vms/lock` | 1 | `devkit: devices-exist: ...`, naming `make vm-down` |
 | `.vms/` holds something that is no device's and not the file `lock` | 1 | `devkit: devices-exist: ...`, naming what it holds; `.vms/` is left as it is |
-| one of the ports `2222` to `2221 + N` is taken | 1 | `devkit: port-in-use: ...`, naming the port and `make vm-down` |
+| one of the ports `2222` to `2221 + N` is taken, asked once `.vms/` is the run's | 1 | `devkit: port-in-use: ...`, naming the port and `make vm-down`; `.vms/` is deleted |
 | `fleetctl` created no tokens, as with a credential without `enrollments:write` | 1 | the fleet service's error envelope (`"error_type":"forbidden"`), then `devkit: no-tokens: ...`; `.vms/` is not created |
 | a device's `air` ends within 5 s of the run's last start | 1 | `devkit: start-failed: ...` with the device's index and the end of its serial log; every device of the run is stopped and `.vms/` deleted |
 

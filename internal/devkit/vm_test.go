@@ -1338,6 +1338,52 @@ func TestVMUpAtOnceStartsTheDevicesOfOneRunAndRefusesTheOther(t *testing.T) {
 	checkDevices(t, f, dir, image, airLog, 2)
 }
 
+// What a run sees when another one has claimed the directory and started its
+// first device between this run's look for devices and its look at the
+// ports: the lock is held and the port is taken. The directory is another
+// run's, so that is what the refusal says, not that the port is taken.
+func TestVMUpRefusesADirectoryAnotherRunHoldsWhileItsDevicesTakeThePorts(t *testing.T) {
+	needsTheSSHPorts(t, 1)
+	f := startLocalFleet(t)
+	dir, _ := vmWorkDir(t)
+	lockFile := filepath.Join(dir, ".vms", devkit.LockFile)
+	if err := os.MkdirAll(filepath.Dir(lockFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.OpenFile(lockFile, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("lock %s: %v", lockFile, err)
+	}
+	taken, err := net.Listen("tcp4", "0.0.0.0:2222")
+	if err != nil {
+		t.Fatalf("listen on the first device's SSH port: %v", err)
+	}
+	defer taken.Close()
+	air, airLog := standInAir(t, "")
+	env := vmEnv(t, []string{standInQEMU(t)}, "DEVKIT_AIR="+air, "FLEETCTL_API_KEY="+f.credential(t, "enrollments:write"))
+
+	stdout, stderr, exit := runDevkit(t, dir, env, f.vmUpArgs("1")...)
+	if exit != 1 || !strings.HasPrefix(stderr, "devkit: devices-exist: ") || strings.Count(stderr, "\n") != 1 {
+		t.Errorf("exit %d, want 1 and the one line `devkit: devices-exist: ...`; stderr: %s", exit, stderr)
+	}
+	if stdout != "" {
+		t.Errorf("the refused run printed %q, want nothing", stdout)
+	}
+	if calls := logged(t, airLog); len(calls) != 0 {
+		t.Errorf("air was called: %v", calls)
+	}
+	if states := f.tokenStates(t); len(states) != 0 {
+		t.Errorf("the fleet service holds enrollment tokens: %v", states)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(lockFile)); err != nil || len(entries) != 1 || entries[0].Name() != devkit.LockFile {
+		t.Errorf(".vms/ holds %v (%v), want the lock alone, as the other run left it", entries, err)
+	}
+}
+
 func TestVMUpTakesADirectoryThatHoldsNoDeviceAndLeavesAnotherAsItIs(t *testing.T) {
 	needsTheSSHPorts(t, 1)
 	f := startLocalFleet(t)
