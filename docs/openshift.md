@@ -267,8 +267,17 @@ What an operator has to know
   it is the old one.
 - **A broker that restarts during an overlap** reads the new CA alone from
   its file and refuses the fleet service, whose client certificate is still
-  under the old one, so it gets no list and admits no device. `cmctl renew
-  fleetd-broker-client` ends that.
+  under the old one, so it gets no list and admits no device. The fleet
+  service, refused with Not authorized while an overlap runs, asks
+  cert-manager for the Certificate `fleetd-broker-client`
+  (`FLEETD_BROKER_CLIENT_CERTIFICATE`) anew, as at the overlap's end, logs
+  `server-certificate-renewal-asked` with the `reason` `refused-by-broker`,
+  and asks again at most once a minute while it is still refused and the
+  Certificate was not issued since the new CA. Once the Secret shows the new
+  certificate in its pod, its next attempt is admitted and the broker is
+  told both CAs again. Until then no device is admitted: a minute or two
+  ([ADR 24](adr/24-issue-the-fleet-services-client-certificate-anew-when-the-broker-refuses-it-in-an-overlap.md)).
+  The broker's own certificate is not issued anew before the overlap's end.
 - **A device that missed the overlap** is `Offline` and still shown under
   the old CA; delete it and start it again with a new token and the new CA
   certificate ([enrollment.md](enrollment.md#replacing-the-ca)).

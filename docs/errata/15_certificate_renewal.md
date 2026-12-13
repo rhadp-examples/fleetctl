@@ -37,6 +37,14 @@ package's own non-goals say.
 **The actor of the told renewal.** The criterion names the fleet service;
 it is the QM agent that renews.
 
+**The fleet service's own certificate during an overlap.** The package keeps
+it under the old CA for the whole overlap. It stays there unless the broker
+refuses the fleet service during the overlap, as a broker does that was
+started again and reads the new CA alone from its file: the fleet service
+then asks cert-manager for `fleetd-broker-client` anew
+([ADR 24](../adr/24-issue-the-fleet-services-client-certificate-anew-when-the-broker-refuses-it-in-an-overlap.md)).
+The broker's own certificate stays under the old CA until the end.
+
 **Messages beside a status.** `wrong-device`, `signer-unavailable` and
 `renewal-in-flight` are the payload `{"message": …}` of the response, as
 `not-entitled` is.

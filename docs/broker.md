@@ -128,10 +128,13 @@ not such a list, or whose `cas` is not PEM certificates alone, is refused
 
 The broker keeps the list in memory. After a restart it admits no device
 until the fleet service has connected again and published. During an overlap
-that is a gap: the broker's file then holds the new CA alone, the fleet
-service's client certificate is still under the old one, and the fleet
-service is refused until its certificate is issued anew (`cmctl renew
-fleetd-broker-client`).
+the broker's file then holds the new CA alone, the fleet service's client
+certificate is still under the old one, and the fleet service is refused. A
+fleet service that asks cert-manager then has that certificate issued anew
+and is admitted with it
+([openshift.md](openshift.md#replacing-the-ca),
+[ADR 24](adr/24-issue-the-fleet-services-client-certificate-anew-when-the-broker-refuses-it-in-an-overlap.md));
+without cert-manager nobody replaces the CA.
 
 ## The fleet service's side
 

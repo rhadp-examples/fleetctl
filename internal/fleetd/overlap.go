@@ -38,6 +38,17 @@ const ServerCertificatesEnv = "FLEETD_SERVER_CERTIFICATES"
 // route is no Certificate of the manifests, and is not among them.
 var DefaultServerCertificates = []string{"fleetd-broker", "fleetd-broker-client"}
 
+// BrokerClientCertificateEnv names the environment variable that holds the
+// name of the cert-manager Certificate of the fleet service's own certificate
+// as the broker's client, when Options.BrokerClientCertificate names none.
+const BrokerClientCertificateEnv = "FLEETD_BROKER_CLIENT_CERTIFICATE"
+
+// DefaultBrokerClientCertificate is the cert-manager Certificate that is
+// issued anew when the broker refuses the fleet service during an overlap,
+// unless Options.BrokerClientCertificate or FLEETD_BROKER_CLIENT_CERTIFICATE
+// name another: the one of the manifests in deploy/openshift.
+const DefaultBrokerClientCertificate = "fleetd-broker-client"
+
 // DefaultCAOverlap is how long an overlap lasts when neither
 // Options.CAOverlap nor FLEETD_CA_OVERLAP names another length: for 30 days
 // after the CA was replaced, certificates under the old and the new CA both
@@ -148,6 +159,13 @@ func serverCertificatesOf(opts Options) []string {
 	return found
 }
 
+// brokerClientCertificateOf reads the name of the Certificate of the fleet
+// service's certificate as the broker's client from opts and the environment:
+// DefaultBrokerClientCertificate when neither names one.
+func brokerClientCertificateOf(opts Options) string {
+	return firstOf(strings.TrimSpace(opts.BrokerClientCertificate), strings.TrimSpace(os.Getenv(BrokerClientCertificateEnv)), DefaultBrokerClientCertificate)
+}
+
 // certManagerOf returns the Kubernetes API the fleet service asks
 // cert-manager through when an overlap ends: the one opts names, else the
 // pod's own when cert-manager is the signer of device certificates, which is
@@ -174,6 +192,10 @@ func certManagerOf(opts Options) *kube.Client {
 // (enrollment.Store.EndOverlap), the broker is told the CAs that are left,
 // and, with a Kubernetes API, cert-manager is asked to issue the server
 // certificates anew, every minute until each is.
+//
+// While an overlap runs it asks for one of them alone, and only when the
+// broker refused the fleet service (brokerRefused): the fleet service's own
+// certificate as the broker's client.
 type overlapPass struct {
 	enrollment *enrollment.Store
 	fleets     *fleets.Store
@@ -188,6 +210,13 @@ type overlapPass struct {
 	// Certificates it is asked for.
 	kube         *kube.Client
 	certificates []string
+	// clientCertificate is the name of the Certificate of the fleet service's
+	// certificate as the broker's client, which cert-manager is asked for
+	// when the broker refuses the fleet service during an overlap.
+	clientCertificate string
+	// refused holds one token while a refusal of the broker was not looked
+	// at yet.
+	refused chan struct{}
 	// length is how long an overlap that starts lasts.
 	length   time.Duration
 	interval time.Duration
@@ -213,6 +242,10 @@ type overlapPass struct {
 	// reissueTried is when the server certificates were last looked at, by
 	// the clock; zero before the first look of this process.
 	reissueTried time.Time
+	// clientAsked is when cert-manager was last asked for the client
+	// certificate because the broker refused the fleet service, by the
+	// clock; zero before the first time of this process.
+	clientAsked time.Time
 }
 
 // newOverlapPass returns a pass that repeats every interval,
@@ -220,8 +253,10 @@ type overlapPass struct {
 // DefaultCAOverlap when it is 0. now is the fleet service's clock, time.Now
 // when nil, and broker its connection to the broker, nil without one. With
 // api, at an overlap's end cert-manager is asked through it to issue the
-// Certificates certificates anew; without, nobody is asked.
-func newOverlapPass(enroll *enrollment.Store, fl *fleets.Store, broker *brokerClient, now func() time.Time, length, interval time.Duration, api *kube.Client, certificates []string) *overlapPass {
+// Certificates certificates anew, and to issue clientCertificate among them
+// anew when the broker refuses the fleet service during an overlap; without,
+// nobody is asked.
+func newOverlapPass(enroll *enrollment.Store, fl *fleets.Store, broker *brokerClient, now func() time.Time, length, interval time.Duration, api *kube.Client, certificates []string, clientCertificate string) *overlapPass {
 	if now == nil {
 		now = time.Now
 	}
@@ -230,8 +265,9 @@ func newOverlapPass(enroll *enrollment.Store, fl *fleets.Store, broker *brokerCl
 	}
 	return &overlapPass{
 		enrollment: enroll, fleets: fl, broker: broker, now: now, length: length, interval: interval,
-		kube: api, certificates: certificates,
-		stop: make(chan struct{}), done: make(chan struct{}), told: map[string]time.Time{},
+		kube: api, certificates: certificates, clientCertificate: clientCertificate,
+		refused: make(chan struct{}, 1),
+		stop:    make(chan struct{}), done: make(chan struct{}), told: map[string]time.Time{},
 	}
 }
 
@@ -254,8 +290,13 @@ func (p *overlapPass) run() {
 				case <-p.stop:
 					return
 				case <-ticker.C:
+					p.pass()
+				case <-p.refused:
+					// The broker may know of a CA the fleet service has not
+					// seen in its file yet: the look comes first.
+					p.pass()
+					p.reissueClient()
 				}
-				p.pass()
 			}
 		}()
 	})
@@ -457,6 +498,69 @@ func (p *overlapPass) reissue() {
 		return
 	}
 	p.log(eventServerCertificatesRenewed).WithField("ca", under).Info("every server certificate was issued since the CA was replaced")
+}
+
+// brokerRefused says that the broker answered the fleet service's CONNECT
+// Not authorized. It never blocks; the passes' own routine looks at it
+// (reissueClient).
+func (p *overlapPass) brokerRefused() {
+	select {
+	case p.refused <- struct{}{}:
+	default:
+	}
+}
+
+// reissueClient has cert-manager issue the fleet service's certificate as
+// the broker's client anew when the broker refused the fleet service while
+// an overlap runs. A broker that was started during an overlap trusts the CA
+// of its file alone, the new one, until the fleet service tells it the old
+// one with the list, and the fleet service's certificate is under the old
+// one: without a certificate under the new CA the fleet service is never
+// admitted, the broker gets no list, and no device is admitted either. The
+// broker's own certificate is not asked for: the devices that have not
+// renewed verify the broker under the old CA.
+//
+// Nothing is asked without a Kubernetes API, without an overlap (after its
+// end reissue asks for every server certificate), for a Certificate that was
+// issued since the new CA already, which the fleet service's files will show,
+// and within reissueAgain of the last time by the clock.
+func (p *overlapPass) reissueClient() {
+	if p.kube == nil || p.clientCertificate == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), caReadTimeout)
+	defer cancel()
+	overlap, err := p.enrollment.Overlap(ctx)
+	if err != nil {
+		p.log(eventCANotRead).WithField("error", err.Error()).Warn("whether an overlap runs was not read, and cert-manager was not asked for the certificate the broker refused")
+		return
+	}
+	if overlap == nil {
+		return
+	}
+	now := p.now()
+	p.mu.Lock()
+	wait := !p.clientAsked.IsZero() && now.Sub(p.clientAsked) < reissueAgain
+	if !wait {
+		p.clientAsked = now
+	}
+	p.mu.Unlock()
+	if wait {
+		return
+	}
+	asked, err := p.issueAnew(ctx, p.clientCertificate, overlap.NewCA, now)
+	line := logrus.Fields{"certificate": p.clientCertificate, "ca": pki.Fingerprint(overlap.NewCA)}
+	switch {
+	case err != nil:
+		line["reason"], line["error"] = "not-asked", err.Error()
+		p.log(eventServerCertificatesNotRenewed).WithFields(line).Warn("the broker refused the fleet service, and cert-manager was not asked to issue its certificate anew; asking again when it is refused a minute later")
+	case asked == askedAgain:
+		line["reason"] = "not-issued"
+		p.log(eventServerCertificatesNotRenewed).WithFields(line).Warn("the broker refused the fleet service, and cert-manager has not issued its certificate anew; asked again")
+	case asked == askedFirst:
+		line["reason"] = "refused-by-broker"
+		p.log(eventServerCertificateAsked).WithFields(line).Info("the broker refused the fleet service during an overlap: asked cert-manager to issue its certificate anew")
+	}
 }
 
 // What issueAnew did for a Certificate.

@@ -285,7 +285,10 @@ then on. With cert-manager the fleet service then has its server
 certificates issued anew ([openshift.md](openshift.md#replacing-the-ca)).
 During an overlap they stay under the old CA: nothing is asked while one
 runs, also not what an overlap before it left to ask, and without
-cert-manager nothing is left to ask when an overlap ends.
+cert-manager nothing is left to ask when an overlap ends. The one exception
+is the fleet service's own certificate as the broker's client, which it asks
+for when the broker refuses it during an overlap, as a broker does that was
+started again ([broker.md](broker.md#the-list-of-enrolled-devices)).
 
 A device that missed the overlap, or whose certificate expired, cannot renew:
 the broker refuses it (`refused`, reason `untrusted` or `expired`), it shows

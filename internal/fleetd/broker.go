@@ -71,6 +71,10 @@ const (
 	brokerListPage = 500
 )
 
+// connackNotAuthorized is the reason code of the CONNACK the broker refuses a
+// certificate with.
+const connackNotAuthorized = 0x87
+
 // brokerConfig is a broker the fleet service connects to.
 type brokerConfig struct {
 	url      *url.URL
@@ -257,7 +261,8 @@ type brokerClient struct {
 	renewals *renewals
 	// overlap tells a device under the old CA to renew when its inventory
 	// arrives while an overlap runs, and the Online ones when a connection
-	// is subscribed. It is set before the client is started.
+	// is subscribed, and is told when the broker refuses the fleet service.
+	// It is set before the client is started.
 	overlap *overlapPass
 	// changed holds one token while a list is due.
 	changed chan struct{}
@@ -352,6 +357,13 @@ func (c *brokerClient) start() error {
 		OnConnectError: func(err error) {
 			c.connected.Store(false)
 			c.log(eventBrokerUnreachable).WithField("error", err.Error()).Warn("the broker cannot be reached")
+			// A broker that answers Not authorized refuses the fleet
+			// service's certificate: during an overlap, one that was started
+			// again and trusts the new CA alone.
+			var refused *autopaho.ConnackError
+			if errors.As(err, &refused) && refused.ReasonCode == connackNotAuthorized && c.overlap != nil {
+				c.overlap.brokerRefused()
+			}
 		},
 		ClientConfig: paho.ClientConfig{
 			ClientID: broker.FleetService + "-" + hex.EncodeToString(suffix),
