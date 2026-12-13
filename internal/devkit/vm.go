@@ -132,11 +132,12 @@ type VMUpOptions struct {
 // It refuses, before anything is created, a count that is not 1 to
 // MaxDevices, a watch that is not 1 to MaxWaitSeconds, a machine without
 // QEMU, a device type without an image, a fleet service that does not answer
-// under the state directory's CA, devices of an earlier run, and an SSH port
-// that is taken. The vm directory is then the run's alone until it returns:
-// see claim. When no token is created, a device cannot be started, or one
-// ends within the watch of the run's last start, it stops every device it
-// started and deletes the directory.
+// under the state directory's CA, and devices of an earlier run. The vm
+// directory is then the run's alone until it returns: see claim. Only then
+// does it ask for the SSH ports, which the devices of a run that holds the
+// directory hold too. When a port is taken, no token is created, a device
+// cannot be started, or one ends within the watch of the run's last start, it
+// stops every device it started and deletes the directory.
 func VMUp(opts VMUpOptions) ([]Device, error) {
 	count, err := deviceCount(opts.Count)
 	if err != nil {
@@ -178,9 +179,6 @@ func VMUp(opts VMUpOptions) ([]Device, error) {
 	if err := checkNoDevices(opts.VMDir); err != nil {
 		return nil, err
 	}
-	if err := CheckSSHPorts(count); err != nil {
-		return nil, err
-	}
 
 	lock, err := claim(opts.VMDir)
 	if err != nil {
@@ -198,6 +196,11 @@ func VMUp(opts VMUpOptions) ([]Device, error) {
 			failed.Message += fmt.Sprintf("; and %s was not deleted (%v): delete it with `make vm-down` before the next start", opts.VMDir, err)
 		}
 		return failed
+	}
+	// Asked only once the directory is the run's: the devices of a run that
+	// holds it hold the ports too, and that run is what refuses this one.
+	if taken := sshPortTaken(count); taken != nil {
+		return nil, undo(nil, taken)
 	}
 
 	tokens, noTokens := createTokens(count, localEndpoint(opts.TLSPort), caFile, opts.Stderr)
@@ -365,6 +368,14 @@ func isLockOf(lock *os.File, vmDir string) bool {
 // device goes: on some systems either can be bound while something listens
 // on the other.
 func CheckSSHPorts(count int) error {
+	if taken := sshPortTaken(count); taken != nil {
+		return taken
+	}
+	return nil
+}
+
+// sshPortTaken is the refusal of CheckSSHPorts, nil when every port is free.
+func sshPortTaken(count int) *Error {
 	for i := 0; i < count; i++ {
 		port := firstSSHPort + i
 		for _, address := range [][4]byte{{0, 0, 0, 0}, {127, 0, 0, 1}} {
