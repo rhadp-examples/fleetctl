@@ -3,7 +3,7 @@
   "spec_id": "18",
   "spec_name": "metrics_recordings",
   "schema_version": 3,
-  "updated_at": "2026-12-13T20:08:27Z",
+  "updated_at": "2026-12-13T20:49:57Z",
   "tasks": [
     {
       "id": 1,
@@ -250,7 +250,48 @@
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "no_red": "the path's smoke test was written with task 2 and runs on the finished branch; an integration task's smoke tests need not fail first",
+          "tests": [
+            {
+              "test": "./test/device:TestAnOperatorSeesTheRecordingCutBackToItsLimitWhileOnAndGoneOnceItPassesItsAgeAfterOff",
+              "passed": {
+                "at": "2026-12-13T20:30:23Z",
+                "tree": "44b40bc8886692390e9c111be07ab907a989c470"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "PATH-2",
+          "no_red": "the booted-device check was extended with task 4, failed red there on the image without the exporter, and runs on the finished branch",
+          "tests": [
+            {
+              "test": "./test/e2e:TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM",
+              "passed": {
+                "at": "2026-12-13T20:30:23Z",
+                "tree": "44b40bc8886692390e9c111be07ab907a989c470"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "PATH-3",
+          "no_red": "the OS update check was extended with task 4, failed red there while PCP's housekeeping compressed the archives, and runs on the finished branch",
+          "tests": [
+            {
+              "test": "./test/e2e:TestADeviceUpdatesToAHealthyOSImageReturnsToItsFirstOnRequestAndLeavesOneWhoseAppIsNotHealthy",
+              "passed": {
+                "at": "2026-12-13T20:30:23Z",
+                "tree": "44b40bc8886692390e9c111be07ab907a989c470"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
