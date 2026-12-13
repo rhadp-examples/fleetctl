@@ -67,10 +67,15 @@ func tookTheDesiredStateIn(t *testing.T, after string, actual map[string]any) {
 	}
 }
 
-// appSwitches returns the calls of calls that stop, start or restart an app.
+// appSwitches returns the calls of calls that stop, start or restart an app:
+// those of Performance Co-Pilot's units, which the agent switches for the
+// metrics, are no app's.
 func appSwitches(calls []string) []string {
 	var switched []string
 	for _, call := range calls {
+		if strings.HasSuffix(call, " pmcd.service") || strings.HasSuffix(call, " pmlogger.service") {
+			continue
+		}
 		for _, verb := range []string{"systemctl start ", "systemctl stop ", "systemctl restart ", "podman start ", "podman stop ", "podman restart "} {
 			if strings.HasPrefix(call, verb) {
 				switched = append(switched, call)
