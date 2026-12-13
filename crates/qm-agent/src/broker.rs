@@ -7,6 +7,14 @@
 //! broker by the stored CA certificates and by nothing else, and only when
 //! its certificate names the address the agent connects to.
 //!
+//! [`hold`] is the one owner of the connection, also when the device
+//! replaces its certificate: [`Uplink::switch`] asks it to give the
+//! connection up and to make the next one with the new key, certificate and
+//! CA certificates, which become the stored ones once that connection is
+//! up (see [`crate::renewal`]). A broker that refuses them, or that gives
+//! them no answer while it admits the old ones, leaves the device connected
+//! with what it had.
+//!
 //! What the agent sends the fleet service, and what it hears from it, goes
 //! through an [`Uplink`], which [`hold`] gives the connection of the moment
 //! and takes it from again: neither a sender nor a listener holds a
@@ -35,13 +43,13 @@
 //! [`Connection::retire`].
 
 use std::future::Future;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::json;
 use tokio::runtime::{Builder, Handle, Runtime};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 use up_rust::{UListener, UMessage, UStatus, UTransport, UUri, UUriError};
 use up_transport_mqtt5::{
@@ -50,8 +58,12 @@ use up_transport_mqtt5::{
 
 use crate::enroll::CHECK_AGAIN;
 use crate::reach::{self, BackOff};
+use crate::renewal;
 use crate::seed;
-use crate::state::{sha256_hex, State, BROKER, CA, CERTIFICATE, KEY, TOKEN_HASH};
+use crate::state::{
+    sha256_hex, State, BROKER, CA, CERTIFICATE, KEY, NEXT_CA, NEXT_CERTIFICATE, NEXT_KEY,
+    TOKEN_HASH,
+};
 use crate::Options;
 
 /// The pause between two looks at whether the connection is still up.
@@ -112,7 +124,20 @@ pub enum Unsent {
 pub struct Uplink {
     live: Arc<Mutex<Option<Live>>>,
     connections: watch::Sender<u64>,
+    /// Where [`Uplink::switch`] asks for a connection with the new files of
+    /// a renewal, and where [`hold`] takes those requests, one [`hold`] at a
+    /// time.
+    switches: mpsc::UnboundedSender<Switch>,
+    asked: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Switch>>>,
+    /// Where [`hold`] tells what became of a connection with new files that
+    /// nobody asked it for, and where [`Uplink::taken_up`] hears it.
+    outcomes: mpsc::UnboundedSender<Switched>,
+    left: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Switched>>>,
 }
+
+/// A request for a connection with the new files of a renewal: where what
+/// became of it is told.
+type Switch = oneshot::Sender<Switched>;
 
 /// The connection of the moment: its transport, the runtime the
 /// transport's work runs on, and where [`hold`] is told to give it up.
@@ -143,9 +168,44 @@ impl Undone {
 impl Uplink {
     /// A way to the fleet service that has no connection yet.
     pub fn new() -> Uplink {
+        let (switches, asked) = mpsc::unbounded_channel();
+        let (outcomes, left) = mpsc::unbounded_channel();
         Uplink {
             live: Arc::new(Mutex::new(None)),
             connections: watch::Sender::new(0),
+            switches,
+            asked: Arc::new(tokio::sync::Mutex::new(asked)),
+            outcomes,
+            left: Arc::new(tokio::sync::Mutex::new(left)),
+        }
+    }
+
+    /// Has [`hold`] give up the connection of the moment and make one with
+    /// the new key, certificate and CA certificates of the state directory,
+    /// and returns what became of it: connected, and the new files are the
+    /// device's from then on; or refused by the broker, and the new files
+    /// are gone and the device connects with what it had. A broker that
+    /// gives the new files no answer says nothing of the certificate, and is
+    /// tried with the old files next: when it admits those, the new ones
+    /// are gone and the device is connected with what it had; when it gives
+    /// them no answer either, it is tried with the new and the old in turn
+    /// until it answers.
+    pub async fn switch(&self) -> Switched {
+        let (tell, told) = oneshot::channel();
+        if self.switches.send(tell).is_err() {
+            return Switched::GivenUp;
+        }
+        told.await.unwrap_or(Switched::GivenUp)
+    }
+
+    /// Returns what became of a connection [`hold`] made with new files
+    /// that [`Uplink::switch`] did not ask it for: those an agent before
+    /// this one left whole, which [`hold`] connects with when it starts.
+    pub async fn taken_up(&self) -> Switched {
+        match self.left.lock().await.recv().await {
+            Some(switched) => switched,
+            // Never: the uplink itself holds where they are told.
+            None => std::future::pending().await,
         }
     }
 
@@ -271,6 +331,23 @@ impl Uplink {
     }
 }
 
+/// What became of a connection that was to be made with the new key,
+/// certificate and CA certificates of a renewal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switched {
+    /// The device is connected with them, and they are what it keeps.
+    Connected,
+    /// The broker refused them: they are removed, and the device connects
+    /// with what it had.
+    Refused,
+    /// The broker gave them no answer and admits what the device had: they
+    /// are removed, and the device is connected with what it had.
+    Unreachable,
+    /// Nobody holds a connection for the device any more, or the new files
+    /// are gone: nothing was tried.
+    GivenUp,
+}
+
 /// What the transport says before the client's own error when a connection
 /// could not be made.
 const CONNECT_FAILED: &str = "Failed to connect to MQTT broker: ";
@@ -319,10 +396,39 @@ impl Drop for Own {
     }
 }
 
+/// The files a connection is made with: the CA certificates the broker is
+/// trusted by, and the certificate and the key the device shows.
+struct Files {
+    ca: PathBuf,
+    certificate: PathBuf,
+    key: PathBuf,
+}
+
+impl Files {
+    /// The files the device has.
+    fn kept(state: &State) -> Files {
+        Files {
+            ca: state.path(CA),
+            certificate: state.path(CERTIFICATE),
+            key: state.path(KEY),
+        }
+    }
+
+    /// The files of a renewal, which stand beside them until a connection
+    /// was made with them.
+    fn next(state: &State) -> Files {
+        Files {
+            ca: state.path(NEXT_CA),
+            certificate: state.path(NEXT_CERTIFICATE),
+            key: state.path(NEXT_KEY),
+        }
+    }
+}
+
 impl Connection {
     /// Connects to the broker at `uri` as the device `did`, with the key
-    /// and the certificates of `state_dir`.
-    async fn open(state_dir: &Path, uri: String, did: &str) -> Result<Connection, Failure> {
+    /// and the certificates of `files`.
+    async fn open(files: Files, uri: String, did: &str) -> Result<Connection, Failure> {
         let client = |err: &dyn std::fmt::Display| Failure::Unreachable("client", err.to_string());
         let runtime = Builder::new_multi_thread()
             .worker_threads(1)
@@ -343,9 +449,9 @@ impl Connection {
                     ca_path: None,
                     // With a trust store the client loads no other
                     // certificate, the system's included.
-                    trust_store_path: Some(state_dir.join(CA)),
-                    key_store_path: Some(state_dir.join(CERTIFICATE)),
-                    private_key_path: Some(state_dir.join(KEY)),
+                    trust_store_path: Some(files.ca),
+                    key_store_path: Some(files.certificate),
+                    private_key_path: Some(files.key),
                     private_key_pwd: None,
                     // The client verifies the broker's certificate under
                     // the trust store and compares its names with the
@@ -465,15 +571,260 @@ fn client_uri(address: &str) -> Option<String> {
     })
 }
 
+/// A connection with the new files of a renewal that is to be made.
+struct Switching {
+    /// Who is told what became of it: whoever asked with
+    /// [`Uplink::switch`], or, for the files an agent before this one left,
+    /// whoever listens to [`Uplink::taken_up`].
+    tell: Option<Switch>,
+    /// Whether the broker gave the new files no answer at the last attempt:
+    /// the next one is made with the old files.
+    with_old: bool,
+}
+
+/// What [`hold`] keeps from one attempt to connect to the next.
+struct Holding<'a> {
+    options: &'a Options,
+    did: &'a str,
+    uplink: &'a Uplink,
+    state: State,
+    /// The broker's address as the fleet service gave it.
+    address: String,
+    back_off: BackOff,
+    /// When the seed is looked at next, while the broker refuses the device.
+    look_at_seed: Option<Instant>,
+    /// The connection with the new files of a renewal, while that is the
+    /// connection to make.
+    switching: Option<Switching>,
+}
+
+impl Holding<'_> {
+    /// Takes a request for a connection with the new files of a renewal, if
+    /// the state directory holds them; a request without them is told that
+    /// nothing was tried.
+    fn take(&mut self, tell: Switch) {
+        if self.state.holds(NEXT_CERTIFICATE) {
+            self.switching = Some(Switching {
+                tell: Some(tell),
+                with_old: false,
+            });
+        } else {
+            // Whoever asked may have ended.
+            let _ = tell.send(Switched::GivenUp);
+        }
+    }
+
+    /// Tells what became of the connection with the new files.
+    fn tell(&self, switching: Switching, outcome: Switched) {
+        // Whoever asked, or listens, may have ended.
+        match switching.tell {
+            Some(tell) => {
+                let _ = tell.send(outcome);
+            }
+            None => {
+                let _ = self.uplink.outcomes.send(outcome);
+            }
+        }
+    }
+
+    /// Whether the next attempt is made with the new files of a renewal.
+    fn with_new(&self) -> bool {
+        self.switching
+            .as_ref()
+            .is_some_and(|switching| !switching.with_old)
+    }
+
+    /// After an attempt with the old files that failed while the new ones
+    /// wait: the next one is made with the new files again.
+    fn new_next(&mut self) {
+        if let Some(switching) = &mut self.switching {
+            switching.with_old = false;
+        }
+    }
+
+    /// Tries once to connect: with the new files of a renewal while that is
+    /// the connection to make and they were not just tried, and with the
+    /// files the device has otherwise.
+    async fn attempt(&self) -> Result<Connection, Failure> {
+        let files = if self.with_new() {
+            Files::next(&self.state)
+        } else {
+            // A change of names that the last connection with new files
+            // left unfinished is finished first: the key and the
+            // certificate the device shows are a pair.
+            renewal::mend(&self.state);
+            Files::kept(&self.state)
+        };
+        match client_uri(&self.address) {
+            Some(uri) => Connection::open(files, uri, self.did).await,
+            None => Err(Failure::Unreachable(
+                "invalid-address",
+                self.address.clone(),
+            )),
+        }
+    }
+
+    /// Holds a connection that was made until it is lost, given up or to be
+    /// replaced by one with new files, and returns the wait before the next
+    /// attempt. A connection that was made with the new files of a renewal
+    /// gives them the places of the old ones; one that was made with the
+    /// old files after the broker gave the new ones no answer has the new
+    /// ones removed.
+    async fn connected(
+        &mut self,
+        connection: Connection,
+        asked: &mut mpsc::UnboundedReceiver<Switch>,
+    ) -> Duration {
+        self.back_off.reset();
+        self.look_at_seed = None;
+        let switched = self.switching.take().map(|switching| {
+            let outcome = if switching.with_old {
+                // The broker is there, and admits what the device had: it
+                // is the new files it cannot be reached with.
+                renewal::give_up(&self.state);
+                Switched::Unreachable
+            } else {
+                // The device is connected with the new files: now, and not
+                // before, they take the places of the old ones.
+                if let Err(reason) = renewal::promote(&self.state) {
+                    // Finished before the next attempt to connect.
+                    hostlink::log("error", "renewal-not-kept", json!({"reason": reason}));
+                }
+                Switched::Connected
+            };
+            (switching, outcome)
+        });
+        hostlink::log(
+            "info",
+            "connected",
+            json!({"did": self.did, "broker": self.address}),
+        );
+        let given_up = self.uplink.open(&connection);
+        if let Some((switching, outcome)) = switched {
+            self.tell(switching, outcome);
+        }
+        let reason = loop {
+            tokio::select! {
+                () = connection.lost() => break Some("connection-lost"),
+                () = given_up.notified() => break Some("not-listening"),
+                Some(tell) = asked.recv() => {
+                    self.take(tell);
+                    if self.switching.is_some() {
+                        break None;
+                    }
+                }
+            }
+        };
+        self.uplink.close();
+        connection.retire();
+        match reason {
+            Some(reason) => unreachable(&mut self.back_off, reason, ""),
+            // Given up for the connection with the new files, which is made
+            // at once.
+            None => Duration::ZERO,
+        }
+    }
+
+    /// Takes in an attempt that failed, and returns the wait before the
+    /// next one; `None` when the broker refused the device and the seed
+    /// holds another token than the one the device enrolled with.
+    fn failed(&mut self, failure: Failure) -> Option<Duration> {
+        let with_new = self.with_new();
+        match failure {
+            Failure::Refused if with_new => {
+                // The broker does not take the new certificate. The device
+                // keeps what it had, and connects with it at once.
+                renewal::give_up(&self.state);
+                if let Some(switching) = self.switching.take() {
+                    self.tell(switching, Switched::Refused);
+                }
+                Some(Duration::ZERO)
+            }
+            Failure::Refused => {
+                self.new_next();
+                let wait = self.back_off.wait();
+                hostlink::log(
+                    "warn",
+                    "broker-refused",
+                    json!({"broker": self.address, "retry_seconds": wait.as_secs()}),
+                );
+                if token_changed(self.options, &self.state) {
+                    return None;
+                }
+                self.look_at_seed
+                    .get_or_insert(Instant::now() + CHECK_AGAIN);
+                Some(wait)
+            }
+            Failure::Unreachable(reason, detail) if with_new => {
+                // No answer says nothing of the certificate, and it may be
+                // the new files that keep the device from the broker, as CA
+                // certificates do that its certificate is not under. The
+                // files the device has are tried at once: a device is not
+                // left without a connection that it could have.
+                if let Some(switching) = &mut self.switching {
+                    switching.with_old = true;
+                }
+                said_unreachable(reason, &detail, Duration::ZERO);
+                Some(Duration::ZERO)
+            }
+            Failure::Unreachable(reason, detail) => {
+                // Without an answer for the old files either, the broker is
+                // not there: both are kept, and tried in turn.
+                self.new_next();
+                Some(unreachable(&mut self.back_off, reason, &detail))
+            }
+        }
+    }
+
+    /// Waits `wait` for the next attempt, and looks at the seed meanwhile
+    /// whenever it is time to. Returns whether the device is still enrolled
+    /// with the token of its seed.
+    async fn wait(&mut self, wait: Duration) -> bool {
+        let next_attempt = Instant::now() + wait;
+        while let Some(look) = self.look_at_seed.filter(|look| *look <= next_attempt) {
+            sleep_until(look).await;
+            if token_changed(self.options, &self.state) {
+                return false;
+            }
+            self.look_at_seed = Some(look + CHECK_AGAIN);
+        }
+        sleep_until(next_attempt).await;
+        true
+    }
+}
+
 /// Holds the connection of the enrolled device `did` to the broker the state
 /// directory names. Returns when the broker has refused the device and the
 /// seed holds another token than the one the device enrolled with: the
 /// device has to enroll anew. A device that was told no broker says so and
 /// connects to nothing; it returns when the seed holds another token as well.
 ///
-/// While it holds a connection, `uplink` sends over it.
+/// While it holds a connection, `uplink` sends over it. When
+/// [`Uplink::switch`] asks for it, the connection is given up and the next
+/// one is made with the new files of a renewal: once it is up they take the
+/// places of the old ones, and a broker that refuses them has them removed,
+/// and the device connects with what it had, at once. That refusal says
+/// nothing of the device's enrollment, so the seed is not looked at for it.
+/// A broker that gives the new files no answer is tried with the old ones
+/// at once. When it admits those, the new files are removed and whoever
+/// asked is told [`Switched::Unreachable`]; when it gives them no answer
+/// either, both are kept and tried in turn, with the waits of any broker
+/// that cannot be reached.
+///
+/// New files that an agent before this one left whole are connected with in
+/// the same way when this begins, and [`Uplink::taken_up`] tells what became
+/// of that.
 pub async fn hold(options: &Options, did: &str, uplink: &Uplink) {
     let state = State::new(&options.state_dir);
+    let mut asked = uplink.asked.lock().await;
+    // A request nobody took belongs to an enrollment that is over.
+    while let Ok(tell) = asked.try_recv() {
+        let _ = tell.send(Switched::GivenUp);
+    }
+    let taken_up = renewal::settle(&state, did).then_some(Switching {
+        tell: None,
+        with_old: false,
+    });
     let Some(address) = state.read(BROKER) else {
         hostlink::log("warn", "broker-unknown", json!({"did": did}));
         loop {
@@ -483,55 +834,31 @@ pub async fn hold(options: &Options, did: &str, uplink: &Uplink) {
             }
         }
     };
-    let mut back_off = BackOff::new(options.retry_cap);
-    // When the seed is looked at next, while the broker refuses the device.
-    let mut look_at_seed: Option<Instant> = None;
+    let mut holding = Holding {
+        options,
+        did,
+        uplink,
+        state,
+        address,
+        back_off: BackOff::new(options.retry_cap),
+        look_at_seed: None,
+        switching: taken_up,
+    };
     loop {
-        let attempt = match client_uri(&address) {
-            Some(uri) => Connection::open(&options.state_dir, uri, did).await,
-            None => Err(Failure::Unreachable("invalid-address", address.clone())),
-        };
-        let wait = match attempt {
-            Ok(connection) => {
-                back_off.reset();
-                look_at_seed = None;
-                hostlink::log("info", "connected", json!({"did": did, "broker": address}));
-                let given_up = uplink.open(&connection);
-                let reason = tokio::select! {
-                    () = connection.lost() => "connection-lost",
-                    () = given_up.notified() => "not-listening",
-                };
-                uplink.close();
-                connection.retire();
-                unreachable(&mut back_off, reason, "")
-            }
-            Err(Failure::Refused) => {
-                let wait = back_off.wait();
-                hostlink::log(
-                    "warn",
-                    "broker-refused",
-                    json!({"broker": address, "retry_seconds": wait.as_secs()}),
-                );
-                if token_changed(options, &state) {
-                    return;
-                }
-                look_at_seed.get_or_insert(Instant::now() + CHECK_AGAIN);
-                wait
-            }
-            Err(Failure::Unreachable(reason, detail)) => {
-                unreachable(&mut back_off, reason, &detail)
-            }
+        if let Ok(tell) = asked.try_recv() {
+            holding.take(tell);
+        }
+        let wait = match holding.attempt().await {
+            Ok(connection) => holding.connected(connection, &mut asked).await,
+            Err(failure) => match holding.failed(failure) {
+                Some(wait) => wait,
+                None => return,
+            },
         };
         // Until the next attempt, look at the seed whenever it is time to.
-        let next_attempt = Instant::now() + wait;
-        while let Some(look) = look_at_seed.filter(|look| *look <= next_attempt) {
-            sleep_until(look).await;
-            if token_changed(options, &state) {
-                return;
-            }
-            look_at_seed = Some(look + CHECK_AGAIN);
+        if !holding.wait(wait).await {
+            return;
         }
-        sleep_until(next_attempt).await;
     }
 }
 
@@ -539,12 +866,18 @@ pub async fn hold(options: &Options, did: &str, uplink: &Uplink) {
 /// lost, and returns the wait before the next attempt.
 fn unreachable(back_off: &mut BackOff, reason: &str, detail: &str) -> Duration {
     let wait = back_off.wait();
+    said_unreachable(reason, detail, wait);
+    wait
+}
+
+/// Logs that the broker gave no answer, or that the connection to it was
+/// lost, with the wait before the next attempt.
+fn said_unreachable(reason: &str, detail: &str, wait: Duration) {
     let mut fields = json!({"reason": reason, "retry_seconds": wait.as_secs()});
     if !detail.is_empty() {
         fields["error"] = detail.into();
     }
     hostlink::log("warn", "broker-unreachable", fields);
-    wait
 }
 
 /// Whether the seed holds a token other than the one the device enrolled
@@ -639,6 +972,7 @@ mod tests {
             units_dir: dir.path().join("units"),
             health_timeout: Duration::from_secs(120),
             pull_retry: Duration::from_secs(5),
+            renewal_limit: Duration::from_secs(60),
         };
         std::fs::create_dir(&options.seed_dir).expect("the seed's directory");
         for (name, content) in [

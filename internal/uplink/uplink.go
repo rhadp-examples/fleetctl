@@ -85,6 +85,9 @@ const (
 	// ResourceInventory is the resource of a device its inventory comes
 	// from.
 	ResourceInventory uint16 = 0x8001
+	// ResourceRenew is the resource of the fleet service the notification
+	// comes from that tells a device to renew its certificate.
+	ResourceRenew uint16 = 0x8002
 )
 
 // The methods the two ends ask each other.
@@ -95,6 +98,9 @@ const (
 	// MethodFeature is the method of the fleet service a device asks for a
 	// feature it does not have, when the feature's signal turns on.
 	MethodFeature uint16 = 2
+	// MethodRenewal is the method of the fleet service a device asks for a
+	// new certificate, with a signing request for a new key.
+	MethodRenewal uint16 = 3
 	// MethodReconcile is the method of a device the fleet service nudges:
 	// the device answers at once and asks for its desired state.
 	MethodReconcile uint16 = 1
@@ -112,6 +118,9 @@ const (
 	StatusPermissionDenied = 7
 	// StatusInternal: the request could not be worked on.
 	StatusInternal = 13
+	// StatusUnavailable: what the request needs cannot be had now; the same
+	// request may be granted later.
+	StatusUnavailable = 14
 )
 
 // maxFormat is the highest payload format uProtocol defines.

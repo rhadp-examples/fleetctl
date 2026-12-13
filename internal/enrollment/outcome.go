@@ -12,12 +12,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"time"
 
 	"github.com/labstack/echo/v4"
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
+
+	"github.com/txsvc/fleetctl/internal/pki"
 )
 
 // The headers of a signed request for the outcome of an enrollment request.
@@ -41,8 +42,7 @@ type deviceHandlers struct {
 	// request for the outcome of an unknown DID is verified against, so that
 	// it takes the time a known DID with a wrong signature takes.
 	standIn string
-	// settings name the CA file and the broker's address an approved device
-	// is answered.
+	// settings name the broker's address an approved device is answered.
 	settings Settings
 }
 
@@ -90,10 +90,12 @@ type outcomeAnswer struct {
 // ASN.1 ECDSA signature over the SHA-256 of "GET /enroll/requests/<did>", a
 // line feed and the timestamp, by the key of the DID's stored signing
 // request. It answers 200 with the request's state, its reason when it is
-// Rejected, and its certificate with the CA certificates of the file
-// FLEETD_CA_CERT_FILE names and the value of FLEETD_BROKER_PUBLIC_URL, read
-// for each answer, when it is Approved; 503 unavailable when that file
-// cannot be read. Every refusal, an unknown DID included, is the same
+// Rejected, and its certificate with every CA certificate the fleet service
+// trusts (Store.TrustedCAs) and the value of FLEETD_BROKER_PUBLIC_URL, read
+// for each answer, when it is Approved; 503 unavailable when the CA
+// certificates cannot be read. When the file's CA is another than the one
+// recorded as current, the file is looked at first, so that the answer
+// carries the old CA too. Every refusal, an unknown DID included, is the same
 // 401 unauthenticated.
 func (h *deviceHandlers) outcome(c echo.Context) error {
 	did := c.Param("did")
@@ -149,7 +151,7 @@ func (h *deviceHandlers) outcome(c echo.Context) error {
 	case StateRejected:
 		answer.Reason = req.Reason
 	case StateApproved:
-		bundle, err := caCertificates(h.settings.CACert())
+		trusted, err := h.store.trustedOnceSeen(c.Request().Context())
 		if err != nil {
 			logrus.WithFields(logrus.Fields{
 				"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
@@ -159,44 +161,10 @@ func (h *deviceHandlers) outcome(c echo.Context) error {
 				"the CA certificates cannot be read; try again later", errorTypeUnavailable)
 		}
 		answer.Certificate = req.Certificate
-		answer.CACertificates = bundle
+		answer.CACertificates = string(pki.EncodeCertificates(trusted))
 		answer.BrokerURL = h.settings.brokerURL()
 	}
 	return c.JSON(http.StatusOK, answer)
-}
-
-// caCertificates returns every certificate of the file at path, the file
-// FLEETD_CA_CERT_FILE names unless the fleet service was started with
-// another: the CAs the fleet service trusts, as PEM, read at each call so
-// that a changed file is answered without a restart. Its error names the
-// setting and why it gave none.
-func caCertificates(path string) (string, error) {
-	if path == "" {
-		return "", fmt.Errorf("%s is not set", CACertFileEnv)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", fmt.Errorf("reading the file %s names: %w", CACertFileEnv, err)
-	}
-	var bundle []byte
-	for {
-		var block *pem.Block
-		block, data = pem.Decode(data)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-			return "", fmt.Errorf("the file %s names holds a certificate that cannot be parsed: %w", CACertFileEnv, err)
-		}
-		bundle = append(bundle, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: block.Bytes})...)
-	}
-	if len(bundle) == 0 {
-		return "", fmt.Errorf("the file %s names holds no PEM certificate", CACertFileEnv)
-	}
-	return string(bundle), nil
 }
 
 // csrKey returns the ECDSA key of the PEM signing request text.

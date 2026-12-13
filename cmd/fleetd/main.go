@@ -101,6 +101,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 // with one line naming the setting, before anything listens.
 // FLEETD_BROKER_PUBLIC_URL is the broker's address as approved devices are
 // told it.
+//
+// The first certificate of the file FLEETD_CA_CERT_FILE names is the CA
+// device certificates are issued under. The fleet service reads it once a
+// minute, and when it was replaced runs an overlap in which the old and the
+// new CA both count: for 30 days, or for FLEETD_CA_OVERLAP, a duration such
+// as 720h. A FLEETD_CA_OVERLAP that is none is exit 1 with one line naming
+// it. When the overlap ends the old CA counts no more, and a fleet service
+// whose FLEETD_SIGNER is cert-manager asks cert-manager to issue the
+// Certificates of FLEETD_SERVER_CERTIFICATES anew, names separated by commas,
+// by default fleetd-broker and fleetd-broker-client.
 func serve(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)

@@ -67,6 +67,9 @@ func TestClientSendsJSONRequestsWithTheServiceAccountTokenAndDecodesTheAnswer(t 
 		{http.MethodPost, func(out *object) error {
 			return c.Post(context.Background(), path, map[string]any{"kind": "Secret"}, out)
 		}},
+		{http.MethodPut, func(out *object) error {
+			return c.Put(context.Background(), path+"/one/status", map[string]any{"kind": "Secret"}, out)
+		}},
 		{http.MethodDelete, func(*object) error { return c.Delete(context.Background(), path+"/one") }},
 	} {
 		t.Run(tc.method, func(t *testing.T) {
@@ -81,15 +84,18 @@ func TestClientSendsJSONRequestsWithTheServiceAccountTokenAndDecodesTheAnswer(t 
 			if req.auth != "Bearer "+serviceAccountToken {
 				t.Errorf("Authorization = %q, want the service account's token as bearer", req.auth)
 			}
-			if tc.method == http.MethodPost {
-				if req.path != path {
-					t.Errorf("path = %s, want %s", req.path, path)
-				}
+			if tc.method == http.MethodPut && req.path != path+"/one/status" {
+				t.Errorf("path = %s, want %s/one/status", req.path, path)
+			}
+			if tc.method == http.MethodPost && req.path != path {
+				t.Errorf("path = %s, want %s", req.path, path)
+			}
+			if tc.method == http.MethodPost || tc.method == http.MethodPut {
 				if req.contentType != "application/json" {
 					t.Errorf("Content-Type = %q, want application/json", req.contentType)
 				}
 				if req.body["kind"] != "Secret" {
-					t.Errorf("body = %v, want the object posted", req.body)
+					t.Errorf("body = %v, want the object sent", req.body)
 				}
 			}
 			if tc.method != http.MethodDelete && out.Metadata.Name != "answered" {

@@ -142,20 +142,9 @@ func (b requestBody) check() (string, error) {
 // is stored the same way however it was sent. Its error names the field
 // csr.
 func checkCSR(text, did string) (string, error) {
-	block, rest := pem.Decode([]byte(text))
-	if block == nil || block.Type != "CERTIFICATE REQUEST" {
-		return "", errors.New("invalid csr: not a PEM certificate signing request (CERTIFICATE REQUEST)")
-	}
-	if len(bytes.TrimSpace(rest)) != 0 {
-		return "", errors.New("invalid csr: more than one PEM block")
-	}
-	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	csr, err := readCSR(text)
 	if err != nil {
-		return "", fmt.Errorf("invalid csr: does not parse: %v", err)
-	}
-	key, ok := csr.PublicKey.(*ecdsa.PublicKey)
-	if !ok || key.Curve != elliptic.P256() {
-		return "", errors.New("invalid csr: not for an ECDSA P-256 key")
+		return "", err
 	}
 	if csr.Subject.CommonName != did {
 		return "", fmt.Errorf("invalid csr: common name %q is not the did", csr.Subject.CommonName)
@@ -163,7 +152,54 @@ func checkCSR(text, did string) (string, error) {
 	if err := csr.CheckSignature(); err != nil {
 		return "", errors.New("invalid csr: its signature does not verify with its key")
 	}
-	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: block.Bytes})), nil
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr.Raw})), nil
+}
+
+// readCSR reads text as one PEM certificate signing request, with nothing
+// after it, for an ECDSA P-256 key. It checks neither the request's common
+// name nor its signature. Its error names the field csr; with an error for
+// the key, it returns the request it read beside it.
+func readCSR(text string) (*x509.CertificateRequest, error) {
+	block, rest := pem.Decode([]byte(text))
+	if block == nil || block.Type != "CERTIFICATE REQUEST" {
+		return nil, errors.New("invalid csr: not a PEM certificate signing request (CERTIFICATE REQUEST)")
+	}
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if len(bytes.TrimSpace(rest)) != 0 {
+		// The first request is returned where it can be read, for whoever
+		// says what was asked for.
+		if err != nil {
+			csr = nil
+		}
+		return csr, errors.New("invalid csr: more than one PEM block")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("invalid csr: does not parse: %v", err)
+	}
+	key, ok := csr.PublicKey.(*ecdsa.PublicKey)
+	if !ok || key.Curve != elliptic.P256() {
+		return csr, errors.New("invalid csr: not for an ECDSA P-256 key")
+	}
+	return csr, nil
+}
+
+// ReadRenewalCSR reads text as the certificate signing request of a device
+// that renews its certificate: one PEM certificate signing request, with
+// nothing after it, for an ECDSA P-256 key, whose signature verifies with
+// that key. It does not look at the request's common name: whoever took the
+// request compares it with the DID the request came from. A text that is no
+// such request is an error that says why; where the text's first request
+// can be read all the same, it is returned beside the error, for the log to
+// name the DID that was asked for.
+func ReadRenewalCSR(text string) (*x509.CertificateRequest, error) {
+	csr, err := readCSR(text)
+	if err != nil {
+		return csr, err
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return csr, errors.New("invalid csr: its signature does not verify with its key")
+	}
+	return csr, nil
 }
 
 // tooLarge answers 413 too-large for a body over maxRequestBytes.

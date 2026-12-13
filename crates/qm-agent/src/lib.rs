@@ -8,6 +8,7 @@
 //!          [--retry-cap-seconds <n>] [--inventory-interval-seconds <n>]
 //!          [--reconcile-interval-seconds <n>] [--units-dir <path>]
 //!          [--health-timeout-seconds <n>] [--pull-retry-seconds <n>]
+//!          [--renewal-limit-seconds <n>]
 //! ```
 //!
 //! It connects to the socket shared with the host agent (`--socket`, else
@@ -33,6 +34,16 @@
 //! broker the fleet service named, and connects again, with the same waits,
 //! whenever the broker cannot be reached: see [`broker`]. A device the broker
 //! refuses enrolls anew when its seed holds a new token.
+//!
+//! Over that connection it asks the fleet service for a new certificate,
+//! for a new key, when the one it holds has less than 30 days left and when
+//! the fleet service tells it to, waits `--renewal-limit-seconds` (default
+//! 60) for the answer, and connects with what it is answered; it keeps the
+//! certificate it had when that does not work, and asks again after 1 s,
+//! 2 s, 4 s and so on, up to `--retry-cap-seconds`: see [`renewal`]. A
+//! device whose certificate the broker refuses, because it ran out or its
+//! CA is not trusted any more, cannot ask: it enrolls anew, as every device
+//! the broker refuses, when its seed holds a new token.
 //!
 //! Over that connection it sends the fleet service the device's inventory:
 //! when the connection begins, whenever the inventory's content changes, and
@@ -87,6 +98,7 @@ pub mod host;
 pub mod inventory;
 pub mod os;
 mod reach;
+mod renewal;
 mod seed;
 mod state;
 
@@ -143,18 +155,22 @@ const REJECTED_INTERVAL: Duration = Duration::from_secs(300);
 /// `--retry-cap-seconds` says otherwise.
 const RETRY_CAP: Duration = Duration::from_secs(300);
 
+/// How long the fleet service has to answer a request for a new certificate,
+/// unless `--renewal-limit-seconds` says otherwise.
+const RENEWAL_LIMIT: Duration = Duration::from_secs(60);
+
 /// How the agent is called.
 pub const USAGE: &str = "usage: qm-agent [--socket <path>] [--answer-limit-seconds <n>] \
 [--ask-again-seconds <n>] [--poll-interval-seconds <n>] [--seed-dir <path>] [--state-dir <path>] \
 [--outcome-interval-seconds <n>] [--rejected-interval-seconds <n>] [--retry-cap-seconds <n>] \
 [--inventory-interval-seconds <n>] [--reconcile-interval-seconds <n>] [--units-dir <path>] \
-[--health-timeout-seconds <n>] [--pull-retry-seconds <n>]";
+[--health-timeout-seconds <n>] [--pull-retry-seconds <n>] [--renewal-limit-seconds <n>]";
 
 /// The flags that take a path.
 const PATH_FLAGS: [&str; 4] = ["--socket", "--seed-dir", "--state-dir", "--units-dir"];
 
 /// The flags that take a wait in whole seconds.
-const WAIT_FLAGS: [&str; 10] = [
+const WAIT_FLAGS: [&str; 11] = [
     "--answer-limit-seconds",
     "--ask-again-seconds",
     "--poll-interval-seconds",
@@ -165,6 +181,7 @@ const WAIT_FLAGS: [&str; 10] = [
     "--retry-cap-seconds",
     "--health-timeout-seconds",
     "--pull-retry-seconds",
+    "--renewal-limit-seconds",
 ];
 
 /// What the command line says.
@@ -185,6 +202,7 @@ pub struct Options {
     pub units_dir: PathBuf,
     pub health_timeout: Duration,
     pub pull_retry: Duration,
+    pub renewal_limit: Duration,
 }
 
 /// Reads the command line, without the program's name. Each flag is given
@@ -245,6 +263,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         units_dir: path("--units-dir", apps::UNITS_DIR),
         health_timeout: wait("--health-timeout-seconds", apps::HEALTH_TIMEOUT),
         pull_retry: wait("--pull-retry-seconds", apps::PULL_RETRY),
+        renewal_limit: wait("--renewal-limit-seconds", RENEWAL_LIMIT),
     })
 }
 
@@ -308,7 +327,8 @@ struct Fleet {
 /// Enrolls the device once the host agent's status is known, and then
 /// holds its connection to the broker, over which the inventory goes, with
 /// what the host agent last answered from `host`, and over which the device
-/// asks for its desired state. A device the broker
+/// asks for its desired state and, before its certificate runs out, for a
+/// new one. A device the broker
 /// refuses, whose seed holds a new token, enrolls anew. Beside that it
 /// brings the apps to the desired state it holds, the one it kept until the
 /// fleet service answers the next, with `reconciler`.
@@ -342,6 +362,10 @@ async fn fleet_side(
     // The fleet service as the features ask it, over the same connection.
     let (asker, asks) = desired::asker(&uplink);
     let asker: Arc<dyn features::Fleet> = Arc::new(asker);
+    // The fleet service as the renewal of the certificate asks it, and its
+    // word to renew, both through the listener of the desired state.
+    let (renewer, beside, told) = desired::renewer(&did, &uplink);
+    let renewing = renewal::Config::new(options);
     let connection = async {
         let mut enrollment = Enrollment::new(options, socket.into(), status, platform_apps);
         loop {
@@ -380,9 +404,13 @@ async fn fleet_side(
             &uplink,
             &taken_in,
             &wanted,
-            asks,
+            desired::Asks {
+                features: asks,
+                renewal: beside,
+            },
         ),
         apps::run(reconciler, apps_wanted, host, features::Link::new(asker)),
+        renewal::run(&did, &options.state_dir, &renewing, &renewer, &uplink, told),
     );
 }
 
@@ -410,6 +438,7 @@ mod tests {
             units_dir: "/etc/containers/systemd".into(),
             health_timeout: Duration::from_secs(120),
             pull_retry: Duration::from_secs(5),
+            renewal_limit: Duration::from_secs(60),
         }
     }
 
@@ -462,6 +491,8 @@ mod tests {
             "8",
             "--pull-retry-seconds",
             "9",
+            "--renewal-limit-seconds",
+            "3",
         ]));
         assert_eq!(
             read,
@@ -477,6 +508,7 @@ mod tests {
                 units_dir: "/units".into(),
                 health_timeout: Duration::from_secs(8),
                 pull_retry: Duration::from_secs(9),
+                renewal_limit: Duration::from_secs(3),
                 ..options(None, 5, 10)
             })
         );
@@ -512,6 +544,8 @@ mod tests {
             &["--health-timeout-seconds", "soon"],
             &["--pull-retry-seconds", "0"],
             &["--pull-retry-seconds"],
+            &["--renewal-limit-seconds", "0"],
+            &["--renewal-limit-seconds"],
             &[
                 "--inventory-interval-seconds",
                 "1",

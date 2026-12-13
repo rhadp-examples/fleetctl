@@ -294,7 +294,7 @@ func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time, opts ...O
 	)`); err != nil {
 		return nil, fmt.Errorf("creating device table: %w", err)
 	}
-	if err := addReportColumns(db.SqlDB); err != nil {
+	if err := addDeviceColumns(db.SqlDB); err != nil {
 		return nil, err
 	}
 	s := &Store{db: db, cat: cat, now: now}
@@ -314,10 +314,12 @@ func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time, opts ...O
 	return s, nil
 }
 
-// addReportColumns adds the columns of a device's last report, the report
-// as it came and the time it arrived, to a device table that was made
-// without them. Each is NULL until the device reports.
-func addReportColumns(db *sql.DB) error {
+// addDeviceColumns adds the columns that came to the device table after it:
+// those of a device's last report, the report as it came and the time it
+// arrived, each NULL until the device reports, and those of the certificate
+// last issued to the device, when it expires and the fingerprint of the CA it
+// is under, each NULL until one is recorded.
+func addDeviceColumns(db *sql.DB) error {
 	rows, err := db.Query(`SELECT name FROM pragma_table_info('devices')`)
 	if err != nil {
 		return fmt.Errorf("reading the columns of the device table: %w", err)
@@ -334,7 +336,10 @@ func addReportColumns(db *sql.DB) error {
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("reading the columns of the device table: %w", err)
 	}
-	for _, column := range []struct{ name, kind string }{{"actual", "TEXT"}, {"last_seen_ns", "INTEGER"}} {
+	for _, column := range []struct{ name, kind string }{
+		{"actual", "TEXT"}, {"last_seen_ns", "INTEGER"},
+		{"cert_not_after_ns", "INTEGER"}, {"cert_ca", "TEXT"},
+	} {
 		if has[column.name] {
 			continue
 		}
@@ -685,8 +690,10 @@ var didPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 // none), the conditions that keep its desired state from being worked out,
 // its desired state, and beside it its actual state: the last report the
 // device sent, as it came (nil before the first), and the time that report
-// arrived (nil before the first). Change is the number of the device's last
-// change, its addition or a later one; a report is no change.
+// arrived (nil before the first), and the certificate last issued to it (nil
+// when none was recorded). Change is the number of the device's last
+// change, its addition or a later one; neither a report nor a certificate is
+// a change.
 type Device struct {
 	DID        string            `json:"did"`
 	DeviceType string            `json:"device_type"`
@@ -698,12 +705,24 @@ type Device struct {
 	// Features are the features an operator added to this device, in the
 	// order of their names, empty for none: those added to its fleet are the
 	// fleet's.
-	Features  []AddedFeature  `json:"features"`
-	Desired   Desired         `json:"desired"`
-	Actual    json.RawMessage `json:"actual"`
-	LastSeen  *time.Time      `json:"last_seen"`
-	Change    int64           `json:"change"`
-	CreatedAt time.Time       `json:"created_at"`
+	Features []AddedFeature  `json:"features"`
+	Desired  Desired         `json:"desired"`
+	Actual   json.RawMessage `json:"actual"`
+	LastSeen *time.Time      `json:"last_seen"`
+	// Certificate is what the fleet service recorded of the certificate last
+	// issued to the device, at its enrollment or at a renewal.
+	Certificate *Certificate `json:"certificate"`
+	Change      int64        `json:"change"`
+	CreatedAt   time.Time    `json:"created_at"`
+}
+
+// Certificate is what the fleet service records of the certificate last
+// issued to a device: when it expires, and the CA it is under, as the
+// hexadecimal SHA-256 fingerprint of the CA's certificate, which is "" for a
+// certificate under no CA the fleet service trusted when it recorded it.
+type Certificate struct {
+	NotAfter time.Time `json:"not_after"`
+	CA       string    `json:"ca"`
 }
 
 // Override is the release and the update mode set for one device, each nil
@@ -910,6 +929,129 @@ func FleetExists(ctx context.Context, tx *sql.Tx, name string) (bool, error) {
 	return true, nil
 }
 
+// SetCertificateIn records c as the certificate last issued to the device
+// did, inside tx: an approved enrollment request records its device's
+// certificate in the transaction that adds the device. It is no change of
+// the device. A device that does not exist is ErrUnknownDevice.
+func (s *Store) SetCertificateIn(ctx context.Context, tx *sql.Tx, did string, c Certificate) error {
+	return setCertificate(ctx, tx, did, c)
+}
+
+// SetCertificate records c as the certificate last issued to the device did,
+// in place of the one before, as a renewal does. It is no change of the
+// device: its change number and its desired state stay. A device that does
+// not exist is ErrUnknownDevice, and nothing is recorded.
+func (s *Store) SetCertificate(ctx context.Context, did string, c Certificate) error {
+	return setCertificate(ctx, s.db.SqlDB, did, c)
+}
+
+// setCertificate records c with the device did through db.
+func setCertificate(ctx context.Context, db interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}, did string, c Certificate) error {
+	res, err := db.ExecContext(ctx, `UPDATE devices SET cert_not_after_ns = ?, cert_ca = ? WHERE did = ?`,
+		c.NotAfter.UnixNano(), c.CA, did)
+	if err != nil {
+		return fmt.Errorf("recording the certificate of device %s: %w", did, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("recording the certificate of device %s: %w", did, err)
+	}
+	if n == 0 {
+		return ErrUnknownDevice
+	}
+	return nil
+}
+
+// DeviceCertificate returns what is recorded of the certificate last issued
+// to the device did, nil when nothing is, or ErrUnknownDevice. It reads
+// neither the device's report nor its desired state, and waits for no change
+// that is being written.
+func (s *Store) DeviceCertificate(ctx context.Context, did string) (*Certificate, error) {
+	var (
+		notAfterNS sql.NullInt64
+		ca         sql.NullString
+	)
+	err := s.db.SqlDB.QueryRowContext(ctx, `SELECT cert_not_after_ns, cert_ca FROM devices WHERE did = ?`, did).Scan(&notAfterNS, &ca)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrUnknownDevice
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading the certificate of device %s: %w", did, err)
+	}
+	return certificateOf(notAfterNS, ca), nil
+}
+
+// CountDevicesUnderCA counts the devices whose recorded certificate is under
+// the CA with the fingerprint ca, whether or not they are online. It reads
+// neither a report nor a desired state, and waits for no change that is
+// being written.
+func (s *Store) CountDevicesUnderCA(ctx context.Context, ca string) (int, error) {
+	var n int
+	if err := s.db.SqlDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM devices WHERE cert_ca = ?`, ca).Scan(&n); err != nil {
+		return 0, fmt.Errorf("counting the devices under the CA %s: %w", ca, err)
+	}
+	return n, nil
+}
+
+// OnlineDIDsUnderCA returns the DIDs of the devices that are Online at the
+// clock's time and whose recorded certificate is under the CA with the
+// fingerprint ca, in ascending order. It reads no report and waits for no
+// change that is being written.
+func (s *Store) OnlineDIDsUnderCA(ctx context.Context, ca string) ([]string, error) {
+	rows, err := s.db.SqlDB.QueryContext(ctx,
+		`SELECT did FROM devices WHERE cert_ca = ? AND last_seen_ns > ? ORDER BY did`, ca, onlineSince(s.now()).UnixNano())
+	if err != nil {
+		return nil, fmt.Errorf("listing the online devices under the CA %s: %w", ca, err)
+	}
+	defer rows.Close()
+	dids := []string{}
+	for rows.Next() {
+		var did string
+		if err := rows.Scan(&did); err != nil {
+			return nil, fmt.Errorf("listing the online devices under the CA %s: %w", ca, err)
+		}
+		dids = append(dids, did)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("listing the online devices under the CA %s: %w", ca, err)
+	}
+	return dids, nil
+}
+
+// DIDsWithoutCertificate returns the DIDs of the devices no certificate is
+// recorded for, in ascending order: those of a database that was made before
+// certificates were recorded, and those that were issued none.
+func (s *Store) DIDsWithoutCertificate(ctx context.Context) ([]string, error) {
+	rows, err := s.db.SqlDB.QueryContext(ctx, `SELECT did FROM devices WHERE cert_not_after_ns IS NULL ORDER BY did`)
+	if err != nil {
+		return nil, fmt.Errorf("listing the devices without a certificate: %w", err)
+	}
+	defer rows.Close()
+	dids := []string{}
+	for rows.Next() {
+		var did string
+		if err := rows.Scan(&did); err != nil {
+			return nil, fmt.Errorf("listing the devices without a certificate: %w", err)
+		}
+		dids = append(dids, did)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("listing the devices without a certificate: %w", err)
+	}
+	return dids, nil
+}
+
+// certificateOf is the certificate the two columns of a device hold, nil
+// when they hold none.
+func certificateOf(notAfterNS sql.NullInt64, ca sql.NullString) *Certificate {
+	if !notAfterNS.Valid {
+		return nil
+	}
+	return &Certificate{NotAfter: time.Unix(0, notAfterNS.Int64).UTC(), CA: ca.String}
+}
+
 // KeepReport keeps report, a JSON object, as the last report of the device
 // did, as it is, in place of the one before, with the clock's time as the
 // time it arrived, which it returns. It is no change of the device: its
@@ -1109,12 +1251,12 @@ func (s *Store) changeDevice(ctx context.Context, did string, change func(tx *sq
 }
 
 // deviceColumns are the columns scanDevice reads, in its order.
-const deviceColumns = `did, device_type, labels, fleet, override_release, override_update_mode, conditions, desired, actual, last_seen_ns, last_change, created_ns`
+const deviceColumns = `did, device_type, labels, fleet, override_release, override_update_mode, conditions, desired, actual, last_seen_ns, cert_not_after_ns, cert_ca, last_change, created_ns`
 
 // deviceColumnsWithoutReport are deviceColumns for a reader that does not
 // need the device's last report, which can be large: scanDevice reads the
 // device as one that has none.
-const deviceColumnsWithoutReport = `did, device_type, labels, fleet, override_release, override_update_mode, conditions, desired, NULL, last_seen_ns, last_change, created_ns`
+const deviceColumnsWithoutReport = `did, device_type, labels, fleet, override_release, override_update_mode, conditions, desired, NULL, last_seen_ns, cert_not_after_ns, cert_ca, last_change, created_ns`
 
 // scanDevice reads a device from row, whose columns are deviceColumns, in
 // the state it is in at now.
@@ -1123,12 +1265,14 @@ func scanDevice(row rowScanner, now time.Time) (Device, error) {
 		d                            Device
 		labels, conditions, desired  string
 		fleet, release, mode, actual sql.NullString
-		lastSeenNS                   sql.NullInt64
+		lastSeenNS, certNotAfterNS   sql.NullInt64
+		certCA                       sql.NullString
 		createdNS                    int64
 	)
-	if err := row.Scan(&d.DID, &d.DeviceType, &labels, &fleet, &release, &mode, &conditions, &desired, &actual, &lastSeenNS, &d.Change, &createdNS); err != nil {
+	if err := row.Scan(&d.DID, &d.DeviceType, &labels, &fleet, &release, &mode, &conditions, &desired, &actual, &lastSeenNS, &certNotAfterNS, &certCA, &d.Change, &createdNS); err != nil {
 		return Device{}, err
 	}
+	d.Certificate = certificateOf(certNotAfterNS, certCA)
 	if actual.Valid {
 		d.Actual = json.RawMessage(actual.String)
 	}

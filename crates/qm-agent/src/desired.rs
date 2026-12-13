@@ -37,22 +37,29 @@
 //! fails with the status PERMISSION_DENIED for any other. After a grant the
 //! agent asks for its desired state at once: that is where the feature is
 //! named.
+//!
+//! So is the answer to the request for a new certificate, and the fleet
+//! service's word to renew it, which is a notification and no request:
+//! [`crate::renewal`] sends its request through a [`Renewer`], which waits
+//! for the answer beside the reconciler, for as long as that request is
+//! given, without holding up a nudge or a request of the reconciler's own.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{timeout, timeout_at, Instant};
 use up_rust::{UCode, UListener, UMessage, UMessageBuilder, UPayloadFormat, UUri, UUID};
 
 use crate::approval::Approval;
 use crate::broker::{self, Unsent, Uplink};
 use crate::features;
 use crate::inventory::{self, at, changed};
+use crate::renewal;
 use crate::state::State;
 
 /// The file of the state directory that holds the desired state the device
@@ -383,8 +390,162 @@ impl features::Fleet for Asker {
     }
 }
 
-/// Why a request for the desired state brought none.
-enum Unanswered {
+/// What [`run`] takes requests from, beside the fleet service's own: the
+/// requests for features, and what the listener hears for the renewal of the
+/// device's certificate.
+pub(crate) struct Asks {
+    pub features: mpsc::UnboundedReceiver<Ask>,
+    pub renewal: Arc<Beside>,
+}
+
+/// Where the status and the payload of an answer go.
+type Answered = oneshot::Sender<(UCode, Vec<u8>)>;
+
+/// What the one listener hears that is for the renewal of the device's
+/// certificate (see [`crate::renewal`]): the answer to the request for a
+/// certificate that waits, and the fleet service's word to renew.
+pub(crate) struct Beside {
+    /// The id of the request that waits, and where its answer goes.
+    awaited: Mutex<Option<(UUID, Answered)>>,
+    /// Where the fleet service's word to renew goes.
+    told: mpsc::UnboundedSender<()>,
+    /// Counts the connections that got their listener.
+    listening: watch::Sender<u64>,
+}
+
+/// The fleet side as the renewal of the certificate asks it: over the
+/// agent's connection to the broker, with the answer heard by the listener
+/// of [`run`].
+pub(crate) struct Renewer<W: Way> {
+    did: String,
+    uplink: W,
+    beside: Arc<Beside>,
+}
+
+/// The fleet side over `uplink` for the renewal of the certificate of the
+/// device `did`, what [`run`] needs to hand it what it hears, and where the
+/// fleet service's word to renew is read.
+pub(crate) fn renewer<W: Way>(
+    did: &str,
+    uplink: &W,
+) -> (Renewer<W>, Arc<Beside>, mpsc::UnboundedReceiver<()>) {
+    let (told, tells) = mpsc::unbounded_channel();
+    let beside = Arc::new(Beside {
+        awaited: Mutex::new(None),
+        told,
+        listening: watch::Sender::new(0),
+    });
+    let renewer = Renewer {
+        did: did.into(),
+        uplink: uplink.clone(),
+        beside: beside.clone(),
+    };
+    (renewer, beside, tells)
+}
+
+#[async_trait]
+impl<W: Way> renewal::Fleet for Renewer<W> {
+    fn listening(&self) -> watch::Receiver<u64> {
+        self.beside.listening.subscribe()
+    }
+
+    async fn request(&self, csr: &str, limit: Duration) -> Result<(UCode, Vec<u8>), Unanswered> {
+        let unavailable = |err: &dyn std::fmt::Display| Unanswered::Unavailable(err.to_string());
+        let reply_to = broker::device_uri(&self.did, REPLIES).map_err(|err| unavailable(&err))?;
+        // The request lives as long as the device waits for its answer.
+        let lives = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
+        let request =
+            UMessageBuilder::request(broker::fleet_uri(renewal::RENEWAL), reply_to, lives)
+                .build_with_payload(
+                    json!({"csr": csr}).to_string(),
+                    UPayloadFormat::UPAYLOAD_FORMAT_JSON,
+                )
+                .map_err(|err| unavailable(&err))?;
+        let Some(id) = request.id().cloned() else {
+            return Err(unavailable(&"a request without an id"));
+        };
+        // Awaited before it is sent: the answer may be heard before the
+        // broker's acknowledgement of the request is.
+        let (answer, answered) = oneshot::channel();
+        self.beside.await_answer(id, answer);
+        if let Err(unsent) = self.uplink.send(request).await {
+            self.beside.forget();
+            return Err(unsent.into());
+        }
+        hostlink::log("info", "renewal-requested", json!({"did": self.did}));
+        if let Ok(Ok(answer)) = timeout(limit, answered).await {
+            Ok(answer)
+        } else {
+            // An answer that comes now is nobody's, and is dropped.
+            self.beside.forget();
+            Err(Unanswered::Unavailable("no-answer".into()))
+        }
+    }
+}
+
+impl Beside {
+    /// Notes the request that waits for its answer, and where the answer
+    /// goes.
+    fn await_answer(&self, id: UUID, answer: Answered) {
+        *self.awaited.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, answer));
+    }
+
+    /// Forgets the request that waited.
+    fn forget(&self) {
+        *self.awaited.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Tells the renewal that the connection of now has the listener.
+    fn listens(&self) {
+        self.listening.send_modify(|count| *count += 1);
+    }
+
+    /// Takes a message the fleet service sent the device `did` when it is
+    /// for the renewal: the response to the request that waits goes to
+    /// whoever sent it, and a notification from the fleet service's
+    /// resource [`renewal::RENEW`] that says `{"renew": true}` is passed on
+    /// as the word to renew. Any other message is returned.
+    fn take(&self, did: &str, message: UMessage) -> Option<UMessage> {
+        if message.is_response() {
+            let mut awaited = self.awaited.lock().unwrap_or_else(PoisonError::into_inner);
+            let answer = match awaited.take() {
+                Some((id, answer)) if message.request_id() == Some(&id) => answer,
+                other => {
+                    *awaited = other;
+                    return Some(message);
+                }
+            };
+            let status = message.commstatus().unwrap_or(UCode::OK);
+            let payload = message
+                .payload
+                .map(|payload| payload.to_vec())
+                .unwrap_or_default();
+            // Whoever asked may have given up a moment ago.
+            let _ = answer.send((status, payload));
+            return None;
+        }
+        let renew = broker::fleet_uri(renewal::RENEW);
+        let to = broker::device_uri(did, REPLIES).ok();
+        let said = message
+            .payload
+            .as_ref()
+            .and_then(|payload| serde_json::from_slice::<serde_json::Value>(payload).ok());
+        if message.is_notification()
+            && message.source() == Some(&renew)
+            && message.sink() == to.as_ref()
+            && said == Some(json!({"renew": true}))
+        {
+            // Nobody reads it only while the agent ends.
+            let _ = self.told.send(());
+            return None;
+        }
+        Some(message)
+    }
+}
+
+/// Why a request to the fleet service brought no answer.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Unanswered {
     /// The agent holds no connection: the next one begins with a request.
     NotConnected,
     /// The request failed or was not answered: the reason for the log.
@@ -393,7 +554,7 @@ enum Unanswered {
 
 impl Unanswered {
     /// The reason as a line of the log, or whoever asked, takes it.
-    fn reason(self) -> String {
+    pub(crate) fn reason(self) -> String {
         match self {
             Unanswered::NotConnected => "not-connected".into(),
             Unanswered::Unavailable(reason) => reason,
@@ -466,6 +627,8 @@ struct Reconciler<'a, W: Way> {
     /// The one listener for every connection: a transport that is told of
     /// it twice has it once.
     listener: Arc<dyn UListener>,
+    /// What of it is for the renewal of the certificate.
+    beside: Arc<Beside>,
     connections: watch::Receiver<u64>,
     /// Whether the connection of now has the listener.
     listening: bool,
@@ -491,9 +654,14 @@ pub(crate) async fn run<W: Way>(
     uplink: &W,
     taken_in: &watch::Sender<inventory::Desired>,
     wanted: &watch::Sender<Option<DesiredState>>,
-    mut asks: mpsc::UnboundedReceiver<Ask>,
+    asks: Asks,
 ) {
-    let mut reconciler = Reconciler::new(did, interval, state_dir, uplink, taken_in, wanted);
+    let Asks {
+        features: mut asks,
+        renewal: beside,
+    } = asks;
+    let mut reconciler =
+        Reconciler::new(did, interval, state_dir, uplink, taken_in, wanted, beside);
     loop {
         let (why, ask) = tokio::select! {
             () = changed(&mut reconciler.connections) => {
@@ -532,6 +700,7 @@ impl<'a, W: Way> Reconciler<'a, W> {
         uplink: &'a W,
         taken_in: &'a watch::Sender<inventory::Desired>,
         wanted: &'a watch::Sender<Option<DesiredState>>,
+        beside: Arc<Beside>,
     ) -> Reconciler<'a, W> {
         let (inbox, received) = mpsc::unbounded_channel();
         Reconciler {
@@ -543,6 +712,7 @@ impl<'a, W: Way> Reconciler<'a, W> {
             wanted,
             received,
             listener: Arc::new(Inbox(inbox)),
+            beside,
             connections: uplink.connections(),
             listening: false,
             again: None,
@@ -581,7 +751,10 @@ impl<'a, W: Way> Reconciler<'a, W> {
                 // Before anything is asked: the answer comes where the
                 // listener listens.
                 match self.listen().await {
-                    Ok(()) => self.listening = true,
+                    Ok(()) => {
+                        self.listening = true;
+                        self.beside.listens();
+                    }
                     Err(Unanswered::NotConnected) => {
                         refuse(ask.take(), "not-connected");
                         break None;
@@ -639,10 +812,14 @@ impl<'a, W: Way> Reconciler<'a, W> {
         Ok(self.uplink.listen(from, to, self.listener.clone()).await?)
     }
 
-    /// Looks at a message the fleet service sent while the device waits for
-    /// no answer. A nudge is answered at once, and `true`; anything else is
-    /// dropped.
+    /// Looks at a message the fleet service sent that is no answer the
+    /// reconciler waits for. A nudge is answered at once, and `true`; what
+    /// is for the renewal of the certificate is handed to it; anything else
+    /// is dropped.
     fn nudged(&self, message: UMessage) -> bool {
+        let Some(message) = self.beside.take(self.did, message) else {
+            return false;
+        };
         let to_reconcile = broker::device_uri(self.did, RECONCILE).ok();
         if !message.is_request() || message.sink() != to_reconcile.as_ref() {
             self.drop(&message, "unexpected-message");
@@ -1483,6 +1660,7 @@ mod tests {
                 way,
                 &self.taken_in,
                 &self.wanted,
+                renewer(DID, way).1,
             )
         }
 
@@ -1600,5 +1778,174 @@ mod tests {
         reconciler.round("connected", None).await;
         assert_eq!(way.asked(), [DESIRED_STATE]);
         assert!(bench.taken().is_some(), "no desired state was taken in");
+    }
+
+    /// What the fleet service sends a device to tell it to renew its
+    /// certificate, with `payload`.
+    fn word_to_renew(payload: &Value) -> UMessage {
+        let to = broker::device_uri(DID, REPLIES).expect("the device's resource");
+        UMessageBuilder::notification(broker::fleet_uri(renewal::RENEW), to)
+            .build_with_payload(payload.to_string(), UPayloadFormat::UPAYLOAD_FORMAT_JSON)
+            .expect("a notification")
+    }
+
+    /// The renewal of the certificate has no listener of its own: its
+    /// request goes out beside the reconciler's, the one listener hears the
+    /// answer, and neither waits for the other.
+    #[tokio::test(start_paused = true)]
+    async fn hands_the_renewal_its_answer_and_the_word_to_renew_while_it_goes_on_reconciling() {
+        use renewal::Fleet;
+
+        // The requests for a certificate, as they were sent.
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<UMessage>::new()));
+        // The first is answered with an error, the second with a
+        // certificate, and no later one at all.
+        let way = {
+            let asked = asked.clone();
+            Played::new(move |request| {
+                let method = request.sink().map(|sink| sink.resource_id);
+                if method != Some(u32::from(renewal::RENEWAL)) {
+                    return vec![response(request, UCode::OK, &answered())];
+                }
+                let mut asked = asked.lock().expect("the requests");
+                asked.push(request.clone());
+                match asked.len() {
+                    1 => vec![response(
+                        request,
+                        UCode::UNAVAILABLE,
+                        &json!({"message": "signer-unavailable"}),
+                    )],
+                    2 => vec![response(request, UCode::OK, &json!({"certificate": "c"}))],
+                    _ => Vec::new(),
+                }
+            })
+        };
+        let bench = Bench::new();
+        let (renewer, beside, mut told) = renewer(DID, &way);
+        let (_features, features) = mpsc::unbounded_channel();
+        let asks = Asks {
+            features,
+            renewal: beside,
+        };
+        let hour = Duration::from_secs(3600);
+        let running = run(
+            DID,
+            hour,
+            bench.dir.path(),
+            &way,
+            &bench.taken_in,
+            &bench.wanted,
+            asks,
+        );
+        tokio::pin!(running);
+        let limit = Duration::from_secs(60);
+
+        // It is told when a connection has the listener, and not before.
+        let mut listening = renewer.listening();
+        let _ = tokio::time::timeout(Duration::ZERO, &mut running).await;
+        assert!(!listening.has_changed().expect("the listener's count"));
+        way.connect();
+        tokio::select! {
+            () = &mut running => unreachable!(),
+            () = changed(&mut listening) => {}
+            () = tokio::time::sleep(Duration::from_secs(5)) => {
+                panic!("not told that the connection has its listener")
+            }
+        }
+        assert_eq!(way.listeners(), 1);
+
+        let failed = tokio::select! {
+            () = &mut running => unreachable!(),
+            answer = renewer.request("a request", limit) => answer,
+        };
+        assert_eq!(
+            failed,
+            Ok((
+                UCode::UNAVAILABLE,
+                br#"{"message":"signer-unavailable"}"#.to_vec()
+            ))
+        );
+        let issued = tokio::select! {
+            () = &mut running => unreachable!(),
+            answer = renewer.request("a request", limit) => answer,
+        };
+        assert_eq!(issued, Ok((UCode::OK, br#"{"certificate":"c"}"#.to_vec())));
+        {
+            let asked = asked.lock().expect("the requests");
+            let request = &asked[1];
+            assert_eq!(
+                request.sink(),
+                Some(&broker::fleet_uri(renewal::RENEWAL)),
+                "where the request goes"
+            );
+            assert_eq!(
+                request.source(),
+                broker::device_uri(DID, REPLIES).ok().as_ref(),
+                "where its answer goes"
+            );
+            assert_eq!(request.ttl(), Some(60_000), "how long it lives");
+            let payload = request.payload.clone().expect("a payload");
+            let payload: Value = serde_json::from_slice(&payload).expect("JSON");
+            assert_eq!(payload, json!({"csr": "a request"}));
+        }
+
+        // While a request waits for its answer, the device answers a nudge
+        // and asks for its desired state, and hears the word to renew.
+        let reconciled = way.asked().iter().filter(|m| **m == DESIRED_STATE).count();
+        let listener = way.0.listened.lock().expect("the listeners")[0].clone();
+        let began = Instant::now();
+        let unanswered = tokio::select! {
+            () = &mut running => unreachable!(),
+            answer = renewer.request("a request", limit) => answer,
+            () = async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                listener.on_receive(nudge()).await;
+                listener.on_receive(word_to_renew(&json!({"renew": true}))).await;
+                // What says nothing of the kind is not the word.
+                listener.on_receive(word_to_renew(&json!({"renew": false}))).await;
+                listener.on_receive(word_to_renew(&json!({}))).await;
+                std::future::pending().await
+            } => unreachable!(),
+        };
+        assert_eq!(unanswered, Err(Unanswered::Unavailable("no-answer".into())));
+        assert_eq!(began.elapsed(), limit, "how long it waited");
+        assert_eq!(
+            way.asked().iter().filter(|m| **m == DESIRED_STATE).count(),
+            reconciled + 1,
+            "requests for the desired state after the nudge"
+        );
+        assert_eq!(told.try_recv(), Ok(()), "the word to renew");
+        assert!(told.try_recv().is_err(), "told more than once");
+
+        // Without a connection there is nobody to ask.
+        let (alone, _, _) = super::renewer(DID, &Unconnected);
+        assert_eq!(
+            alone.request("a request", limit).await,
+            Err(Unanswered::NotConnected)
+        );
+    }
+
+    /// A way without a connection.
+    #[derive(Clone)]
+    struct Unconnected;
+
+    #[async_trait]
+    impl Way for Unconnected {
+        fn connections(&self) -> watch::Receiver<u64> {
+            watch::Sender::new(0).subscribe()
+        }
+
+        async fn send(&self, _message: UMessage) -> Result<(), Unsent> {
+            Err(Unsent::NotConnected)
+        }
+
+        async fn listen(
+            &self,
+            _source: UUri,
+            _sink: UUri,
+            _listener: Arc<dyn UListener>,
+        ) -> Result<(), Unsent> {
+            Err(Unsent::NotConnected)
+        }
     }
 }

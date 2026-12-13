@@ -27,8 +27,9 @@ import (
 )
 
 // The settings of the fleet service's connection to the MQTT broker. The
-// broker's server certificate must be under a CA of the file
-// FLEETD_CA_CERT_FILE names, which is read for each connection.
+// broker's server certificate must be under a CA the fleet service trusts,
+// those of the file FLEETD_CA_CERT_FILE names, which is read for each
+// connection.
 const (
 	// BrokerURLEnv names the broker, tls://host:port. Without it the fleet
 	// service runs without a broker.
@@ -76,9 +77,20 @@ type brokerConfig struct {
 	certFile string
 	keyFile  string
 	retryCap time.Duration
-	// settings name the CA file the broker's certificate is verified
-	// against.
-	settings enrollment.Settings
+	// trusted gives the CA certificates the broker's certificate is verified
+	// under, as they are at each connection: every CA the fleet service
+	// trusts (enrollment.Store.TrustedCAs). It is set before the first
+	// connection.
+	trusted func() ([]*x509.Certificate, error)
+	// admitted gives the CA certificates the broker is told with the list of
+	// the devices, as they are at each publication: those the fleet service
+	// trusts, and the CA it has recorded while the file holds a new one it
+	// has not seen yet (enrollment.Store.AdmittedCAs). It is set before the
+	// first connection.
+	admitted func() ([]*x509.Certificate, error)
+	// renewalSignTimeout is how long a device's renewal waits for the
+	// signer.
+	renewalSignTimeout time.Duration
 	// noNudges keeps the fleet service from nudging a device whose desired
 	// state changed; only tests set it.
 	noNudges bool
@@ -88,7 +100,7 @@ type brokerConfig struct {
 // It returns nil when none names a broker. With one, a URL that is not
 // tls://host:port, and a client certificate or key that is not set or cannot
 // be used, is an error naming the setting.
-func newBrokerConfig(opts Options, settings enrollment.Settings) (*brokerConfig, error) {
+func newBrokerConfig(opts Options) (*brokerConfig, error) {
 	raw := firstOf(opts.BrokerURL, os.Getenv(BrokerURLEnv))
 	if raw == "" {
 		return nil, nil
@@ -103,11 +115,15 @@ func newBrokerConfig(opts Options, settings enrollment.Settings) (*brokerConfig,
 		certFile: firstOf(opts.BrokerClientCertFile, os.Getenv(BrokerClientCertFileEnv)),
 		keyFile:  firstOf(opts.BrokerClientKeyFile, os.Getenv(BrokerClientKeyFileEnv)),
 		retryCap: opts.BrokerRetryCap,
-		settings: settings,
 		noNudges: opts.NoNudges,
+
+		renewalSignTimeout: opts.RenewalSignTimeout,
 	}
 	if cfg.retryCap <= 0 {
 		cfg.retryCap = DefaultBrokerRetryCap
+	}
+	if cfg.renewalSignTimeout <= 0 {
+		cfg.renewalSignTimeout = DefaultRenewalSignTimeout
 	}
 	for _, s := range []struct{ env, value string }{
 		{BrokerClientCertFileEnv, cfg.certFile},
@@ -142,8 +158,9 @@ func (cfg *brokerConfig) clientCert() (tls.Certificate, error) {
 }
 
 // tlsConfig is the TLS configuration of a connection to the broker. The
-// client certificate and the CA certificates are read for each connection,
-// so that a renewed certificate and a changed CA file need no restart.
+// client certificate and the trusted CA certificates are read for each
+// connection, so that a renewed certificate and a changed CA file need no
+// restart.
 func (cfg *brokerConfig) tlsConfig() *tls.Config {
 	host := cfg.url.Hostname()
 	return &tls.Config{
@@ -158,27 +175,32 @@ func (cfg *brokerConfig) tlsConfig() *tls.Config {
 		},
 		// The library verifies against roots fixed when the configuration
 		// is made. VerifyConnection below verifies the broker's certificate
-		// and its name in its place, against the CA file as it is now.
+		// and its name in its place, against the trusted CAs as they are now.
 		InsecureSkipVerify: true,
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			return verifyBroker(cs, host, cfg.settings.CACert())
+			return verifyBroker(cs, host, cfg.trusted)
 		},
 	}
 }
 
 // verifyBroker checks that the certificate the broker showed is for host and
-// under a CA of the file at path, which is the file FLEETD_CA_CERT_FILE names
+// under one of the CA certificates trusted gives, which are those the fleet
+// service trusts: the certificates of the file FLEETD_CA_CERT_FILE names
 // unless the fleet service was started with another.
-func verifyBroker(cs tls.ConnectionState, host, path string) error {
+func verifyBroker(cs tls.ConnectionState, host string, trusted func() ([]*x509.Certificate, error)) error {
 	if len(cs.PeerCertificates) == 0 {
 		return errors.New("the broker showed no certificate")
 	}
-	if path == "" {
-		return fmt.Errorf("%s is not set", enrollment.CACertFileEnv)
+	if trusted == nil {
+		return errors.New("the CA certificates the broker is verified under are not set")
 	}
-	roots, err := pki.ReadCAs(path)
+	cas, err := trusted()
 	if err != nil {
-		return fmt.Errorf("%s: %w", enrollment.CACertFileEnv, err)
+		return err
+	}
+	roots := x509.NewCertPool()
+	for _, ca := range cas {
+		roots.AddCert(ca)
 	}
 	intermediates := x509.NewCertPool()
 	for _, cert := range cs.PeerCertificates[1:] {
@@ -209,12 +231,14 @@ func brokerBackoff(limit time.Duration) func(attempt int) time.Duration {
 
 // brokerClient is the fleet service's connection to the broker. It connects
 // in the background, again whenever the connection is lost, and publishes
-// the DIDs of the devices the store holds, retained, each time it connects
-// and each time it is told that the devices changed. On every connection it
+// the DIDs of the devices the store holds with the CA certificates the fleet
+// service trusts, retained, each time it connects and each time it is told
+// that the devices or those CAs changed. On every connection it
 // subscribes to what the devices send the fleet service, and works each
 // message in (receive): it keeps a device's inventory, with the changes the
-// device holds back, and answers a device that asks for its desired state,
-// with the operator's decisions on those changes. It nudges each device
+// device holds back, answers a device that asks for its desired state,
+// with the operator's decisions on those changes, and issues a device that
+// asks for it a new certificate (answerRenewal). It nudges each device
 // whose desired state changed (desiredChanged) or for which a decision was
 // stored (approvalDecided), and whatever it sends the devices goes through
 // its outbox.
@@ -224,8 +248,17 @@ type brokerClient struct {
 	// approvals holds the changes the devices hold back and the operator's
 	// decisions on them.
 	approvals *approvals.Store
-	// audit takes the entry of each change a device reports as forced.
+	// audit takes the entry of each change a device reports as forced, and
+	// of each renewal.
 	audit *auditRecorder
+	// enrollment issues the certificate a device renews its own with.
+	enrollment *enrollment.Store
+	// renewals are the renewals whose certificates the signer is asked for.
+	renewals *renewals
+	// overlap tells a device under the old CA to renew when its inventory
+	// arrives while an overlap runs, and the Online ones when a connection
+	// is subscribed. It is set before the client is started.
+	overlap *overlapPass
 	// changed holds one token while a list is due.
 	changed chan struct{}
 	// up holds one token while a connection that came up is not subscribed
@@ -253,8 +286,11 @@ type brokerClient struct {
 	sent chan struct{}
 }
 
-func newBrokerClient(cfg *brokerConfig, fl *fleets.Store, appr *approvals.Store, recorder *auditRecorder) *brokerClient {
-	c := &brokerClient{cfg: cfg, fleets: fl, approvals: appr, audit: recorder, changed: make(chan struct{}, 1), up: make(chan struct{}, 1), outbox: newOutbox()}
+func newBrokerClient(cfg *brokerConfig, fl *fleets.Store, appr *approvals.Store, recorder *auditRecorder, enroll *enrollment.Store) *brokerClient {
+	c := &brokerClient{
+		cfg: cfg, fleets: fl, approvals: appr, audit: recorder, enrollment: enroll, renewals: newRenewals(),
+		changed: make(chan struct{}, 1), up: make(chan struct{}, 1), outbox: newOutbox(),
+	}
 	c.routes = c.uplinkRoutes()
 	return c
 }
@@ -340,6 +376,7 @@ func (c *brokerClient) start() error {
 		return fmt.Errorf("connecting to the broker: %w", err)
 	}
 	c.cancel, c.conn, c.done, c.sent = cancel, conn, make(chan struct{}), make(chan struct{})
+	c.renewals.start()
 	go c.run(ctx, conn, c.done)
 	go c.sendWaiting(ctx, conn, c.sent)
 	return nil
@@ -358,7 +395,9 @@ func (c *brokerClient) stop() {
 	cancel()
 	c.connected.Store(false)
 	// The store is closed after this returns, so the publishing has to
-	// have ended; the connection is given a moment to say goodbye.
+	// have ended, and so has every renewal that records a certificate; the
+	// connection is given a moment to say goodbye.
+	c.renewals.stop()
 	<-done
 	<-sent
 	select {
@@ -403,6 +442,11 @@ func (c *brokerClient) run(ctx context.Context, conn *autopaho.ConnectionManager
 			case err == nil:
 				subscribeDue = false
 				c.subscribed.Store(true)
+				if c.overlap != nil {
+					// The devices are reached from now on: those an overlap
+					// could not tell to renew before are told.
+					c.overlap.subscribed()
+				}
 			case ctx.Err() != nil:
 				return
 			case errors.Is(err, autopaho.ConnectionDownError):
@@ -456,8 +500,13 @@ func (c *brokerClient) subscribe(ctx context.Context, conn *autopaho.ConnectionM
 }
 
 // publish reads the DIDs of every device of the store, in ascending order,
-// and publishes them retained with QoS 1 as {"devices": [...]}. It returns
-// how many there are.
+// and every CA certificate the broker is to admit certificates under
+// (enrollment.Store.AdmittedCAs), and publishes them
+// retained with QoS 1 as {"devices": [...], "cas": <PEM>}: the broker admits
+// a listed device with a certificate under any of these CAs, so that during
+// an overlap it admits the old CA and the new one. It returns how many
+// devices there are. CA certificates that cannot be read are an error, and
+// nothing is published: the list the broker has stays, with its CAs.
 func (c *brokerClient) publish(ctx context.Context, conn *autopaho.ConnectionManager) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, brokerPublishTimeout)
 	defer cancel()
@@ -474,9 +523,14 @@ func (c *brokerClient) publish(ctx context.Context, conn *autopaho.ConnectionMan
 		}
 		after = page[len(page)-1]
 	}
+	trusted, err := c.cfg.admitted()
+	if err != nil {
+		return 0, fmt.Errorf("reading the CA certificates: %w", err)
+	}
 	payload, err := json.Marshal(struct {
 		Devices []string `json:"devices"`
-	}{dids})
+		CAs     string   `json:"cas"`
+	}{dids, string(pki.EncodeCertificates(trusted))})
 	if err != nil {
 		return 0, fmt.Errorf("encoding the devices: %w", err)
 	}

@@ -39,7 +39,7 @@ func serviceReadActions() []Action {
 	return []Action{
 		{
 			Name:        "ca_show",
-			Description: "Show the CA certificates the fleet service runs under, in PEM form, with when each expires. Any credential may call it.",
+			Description: "Show every CA certificate the fleet service trusts, in PEM form, with when each expires, and whether a CA is being replaced (replacing). While one is, overlap holds when the overlap started and ends, the fingerprints of the old and the new CA and how many devices are still under the old one (devices_under_old_ca); else it is null. Any credential may call it.",
 			Method:      http.MethodGet,
 			Path:        "/ca",
 		},
@@ -145,7 +145,7 @@ func deviceReadActions() []Action {
 		},
 		{
 			Name:        "device_show",
-			Description: "Show a device with its state, labels, override and desired state, and beside it actual, the last inventory the device reported (null before the first), with last_seen, the time that report arrived. Needs devices:read.",
+			Description: "Show a device with its state, labels, override and desired state, and beside it actual, the last inventory the device reported (null before the first), with last_seen, the time that report arrived, and certificate, when the certificate last issued to the device expires (not_after) and the SHA-256 fingerprint of the CA it is under (ca), null when none was recorded. Needs devices:read.",
 			Method:      http.MethodGet,
 			Path:        "/devices/:did",
 			Args:        []Arg{didArg},

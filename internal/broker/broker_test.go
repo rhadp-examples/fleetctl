@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -124,8 +125,11 @@ type testBroker struct {
 	broker *broker.Broker
 	ca     *pki.KeyPair
 	caFile string
-	addr   string
-	log    *logLines
+	// certFile and keyFile hold the broker's server certificate and its key.
+	certFile string
+	keyFile  string
+	addr     string
+	log      *logLines
 }
 
 // newCA makes a CA that is three years old, so that a certificate under it
@@ -170,6 +174,7 @@ func startBrokerWith(t *testing.T, opts broker.Options, names ...string) *testBr
 		t.Fatalf("write the server certificate: %v", err)
 	}
 
+	tb.certFile, tb.keyFile = certFile, keyFile
 	opts.Addr, opts.CertFile, opts.KeyFile, opts.CAFile, opts.Log = "127.0.0.1:0", certFile, keyFile, tb.caFile, tb.log
 	b, err := broker.Start(opts)
 	if err != nil {
@@ -428,8 +433,10 @@ func TestRefusesAConnectionItCannotAdmitAndLogsTheReason(t *testing.T) {
 		list []string
 		// cert makes the client's certificate; nil is a client without one.
 		cert func(t *testing.T, tb *testBroker) *pki.KeyPair
-		// handshake says that the TLS handshake fails; otherwise the
-		// broker answers the CONNECT with Not authorized.
+		// handshake says that the TLS handshake fails, as it does for a
+		// client that shows no certificate; otherwise the broker answers
+		// the CONNECT with Not authorized, which tells a device that
+		// shows a certificate that it was heard and refused.
 		handshake  bool
 		commonName string
 		reason     string
@@ -446,7 +453,6 @@ func TestRefusesAConnectionItCannotAdmitAndLogsTheReason(t *testing.T) {
 			cert: func(t *testing.T, _ *testBroker) *pki.KeyPair {
 				return certFor(t, newCA(t), now, deviceD)
 			},
-			handshake:  true,
 			commonName: deviceD,
 			reason:     "untrusted",
 		},
@@ -456,7 +462,6 @@ func TestRefusesAConnectionItCannotAdmitAndLogsTheReason(t *testing.T) {
 			cert: func(t *testing.T, tb *testBroker) *pki.KeyPair {
 				return certFor(t, tb.ca, now.Add(-2*365*24*time.Hour), deviceD)
 			},
-			handshake:  true,
 			commonName: deviceD,
 			reason:     "expired",
 		},
@@ -514,6 +519,9 @@ func TestRefusesAConnectionItCannotAdmitAndLogsTheReason(t *testing.T) {
 			line := tb.log.expect(t, want)
 			if _, named := line["common_name"]; named && tc.commonName == "" {
 				t.Errorf("the refusal %v names a common name; the client had no certificate", line)
+			}
+			if refused := tb.log.with(t, map[string]any{"event": "refused"}); len(refused) != 1 {
+				t.Errorf("refused lines = %v, want the one refusal", refused)
 			}
 			if connected := tb.log.with(t, map[string]any{"event": "connected"}); len(connected) != 1 {
 				t.Errorf("connected lines = %v, want the watcher's only", connected)
@@ -681,6 +689,205 @@ func TestReadsTheCAFileAnewForEachConnection(t *testing.T) {
 		t.Fatalf("the broker admitted a certificate under the CA the file no longer holds")
 	}
 	tb.log.expect(t, map[string]any{"event": "refused", "common_name": broker.FleetService, "reason": "untrusted"})
+}
+
+// publishListWithCAs publishes the enrolled DIDs with the CA certificates
+// cas, as the fleet service does, and returns the broker's answer.
+func (c *client) publishListWithCAs(cas any, dids ...string) (*paho.PublishResponse, error) {
+	payload, err := json.Marshal(map[string]any{"devices": dids, "cas": cas})
+	if err != nil {
+		return nil, err
+	}
+	return c.publish(broker.ListTopic, string(payload), 1, true)
+}
+
+func TestAdmitsACertificateUnderACAOfTheFleetServicesListBesideTheCAsOfItsFile(t *testing.T) {
+	tb := startBroker(t)
+	fleet := tb.connect(t, broker.FleetService)
+	other, third := newCA(t), newCA(t)
+	under := func(ca *pki.KeyPair) (*client, *paho.Connack, error) {
+		t.Helper()
+		return tb.attempt(t, certFor(t, ca, time.Now(), deviceD), newConnect())
+	}
+	admitted := func(what string, ca *pki.KeyPair) {
+		t.Helper()
+		if c, ack, err := under(ca); err != nil || c == nil {
+			t.Fatalf("a device with a certificate under %s is not admitted: %v (CONNACK %+v)", what, err, ack)
+		}
+	}
+	refused := func(ca *pki.KeyPair) {
+		t.Helper()
+		c, ack, err := under(ca)
+		expectRefused(t, c, ack, err)
+	}
+
+	// A list without CAs: the file's alone count.
+	fleet.publishList(t, deviceD)
+	admitted("the CA of the file", tb.ca)
+	refused(other)
+	tb.log.expect(t, map[string]any{"event": "refused", "common_name": deviceD, "reason": "untrusted"})
+
+	// With a list that names two CAs, a certificate under either of them
+	// or under the file's is admitted, from the next connection on.
+	both := string(other.CertPEM()) + string(third.CertPEM())
+	if resp, err := fleet.publishListWithCAs(both, deviceD); err != nil {
+		t.Fatalf("publish a list with two CA certificates: %v (PUBACK %+v)", err, resp)
+	}
+	tb.log.expect(t, map[string]any{"event": "device-list", "devices": float64(1), "cas": float64(2)})
+	admitted("the first CA of the list", other)
+	admitted("the second CA of the list", third)
+	admitted("the CA of the file", tb.ca)
+	if c, _, err := under(newCA(t)); err == nil || c != nil {
+		t.Fatalf("the broker admitted a certificate under a CA that is neither in its file nor in the list")
+	}
+
+	// A list whose cas are not PEM certificates is refused whole: the list
+	// before it stays, with its CAs.
+	key, err := other.KeyPEM()
+	if err != nil {
+		t.Fatalf("encode a key: %v", err)
+	}
+	for name, cas := range map[string]any{
+		"a text that is no PEM":       "the CA",
+		"a PEM block that is a key":   string(key),
+		"a certificate and more text": string(other.CertPEM()) + "and more",
+		"a certificate cut short":     string(other.CertPEM()[:len(other.CertPEM())/2]),
+		"a number":                    7,
+		"an array":                    []string{string(other.CertPEM())},
+	} {
+		if resp, err := fleet.publishListWithCAs(cas); err == nil {
+			t.Errorf("the broker accepted a list whose cas is %s (PUBACK %+v)", name, resp)
+		}
+	}
+	tb.log.expect(t, map[string]any{"event": "refused", "common_name": broker.FleetService, "topic": broker.ListTopic, "reason": "invalid-device-list"})
+	admitted("a CA of the list before the ones it refused", third)
+
+	// A list without CAs again: the broker trusts its file alone.
+	fleet.publishList(t, deviceD)
+	refused(other)
+	admitted("the CA of the file", tb.ca)
+}
+
+func TestClosesTheConnectionsUnderACAThatLeftTheFleetServicesListAndRefusesThemFromThenOn(t *testing.T) {
+	tb := startBroker(t)
+	fleet := tb.connect(t, broker.FleetService)
+	old := newCA(t)
+	if resp, err := fleet.publishListWithCAs(string(old.CertPEM()), deviceD, deviceE); err != nil {
+		t.Fatalf("publish a list with the old CA: %v (PUBACK %+v)", err, resp)
+	}
+	underOld := func(commonName string) (*client, *paho.Connack, error) {
+		t.Helper()
+		return tb.attempt(t, certFor(t, old, time.Now(), commonName), newConnect())
+	}
+	// A device under the old CA, one under the CA of the file, and a
+	// connection of the fleet service whose certificate is still under the
+	// old CA, as it is until cert-manager has issued it anew.
+	left, ack, err := underOld(deviceD)
+	if err != nil {
+		t.Fatalf("a device under a CA of the list is not admitted: %v (CONNACK %+v)", err, ack)
+	}
+	renewed := tb.connect(t, deviceE)
+	service, ack, err := underOld(broker.FleetService)
+	if err != nil {
+		t.Fatalf("the fleet service under a CA of the list is not admitted: %v (CONNACK %+v)", err, ack)
+	}
+	fleet.mustSubscribe(t, "+/fleet")
+
+	// The next list names the old CA no more: the device under it is cut
+	// off, with a reason of its own.
+	fleet.publishList(t, deviceD, deviceE)
+	left.expectDropped(t, patience)
+	closed := tb.log.expect(t, map[string]any{"event": "disconnected", "did": deviceD, "reason": "untrusted"})
+	if closed["level"] != "warn" {
+		t.Errorf("the closed connection is logged as %v, want a warning", closed)
+	}
+
+	// The device under a CA that still counts stays, and so does the fleet
+	// service's connection: cut off, it could not come back before its
+	// certificate is issued anew, and nobody else tells the broker its list.
+	renewed.mustPublish(t, deviceE+"/fleet", "still here")
+	fleet.expectExactly(t, "the fleet service", message{deviceE + "/fleet", "still here"})
+	service.publishList(t, deviceD, deviceE)
+	for _, name := range []string{deviceE, broker.FleetService} {
+		if lines := tb.log.with(t, map[string]any{"event": "disconnected", "common_name": name}); len(lines) != 0 {
+			t.Errorf("the broker closed a connection of %s: %v", name, lines)
+		}
+	}
+	if lines := tb.log.with(t, map[string]any{"event": "disconnected", "reason": "not-enrolled"}); len(lines) != 0 {
+		t.Errorf("the broker logged a connection closed for its CA as one of a device that is not enrolled: %v", lines)
+	}
+
+	// From then on a certificate under the old CA is refused, the fleet
+	// service's too.
+	c, ack, err := underOld(deviceD)
+	expectRefused(t, c, ack, err)
+	tb.log.expect(t, map[string]any{"event": "refused", "common_name": deviceD, "reason": "untrusted"})
+	c, ack, err = underOld(broker.FleetService)
+	expectRefused(t, c, ack, err)
+
+	// A list that names the same CAs as the one before closes nothing.
+	fleet.publishList(t, deviceD, deviceE)
+	renewed.mustPublish(t, deviceE+"/fleet", "and here")
+	fleet.expectExactly(t, "the fleet service", message{deviceE + "/fleet", "still here"}, message{deviceE + "/fleet", "and here"})
+}
+
+func TestServesTheServerCertificateOfItsFilesAsTheyAreAtEachConnection(t *testing.T) {
+	tb := startBroker(t)
+	// served is the certificate the broker shows a client that trusts ca
+	// alone.
+	served := func(ca *pki.KeyPair) (*x509.Certificate, error) {
+		roots := x509.NewCertPool()
+		roots.AddCert(ca.Cert)
+		shown := certFor(t, tb.ca, time.Now(), deviceD)
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: patience}, "tcp", tb.addr, &tls.Config{
+			RootCAs: roots, ServerName: "127.0.0.1",
+			Certificates: []tls.Certificate{{Certificate: [][]byte{shown.Cert.Raw}, PrivateKey: shown.Key}},
+		})
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Close()
+		return conn.ConnectionState().PeerCertificates[0], nil
+	}
+	first, err := served(tb.ca)
+	if err != nil {
+		t.Fatalf("the broker's certificate does not verify under its CA: %v", err)
+	}
+
+	// cert-manager issues the certificate anew, under another CA: the next
+	// connection is shown that one, without a restart.
+	next := newCA(t)
+	reissued, err := pki.NewServerCert(next, time.Now(), nil, []net.IP{net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatalf("NewServerCert: %v", err)
+	}
+	if err := reissued.Write(tb.certFile, tb.keyFile); err != nil {
+		t.Fatalf("write the certificate issued anew: %v", err)
+	}
+	second, err := served(next)
+	if err != nil {
+		t.Fatalf("after its files were replaced the broker's certificate does not verify under the new CA: %v", err)
+	}
+	if !second.Equal(reissued.Cert) || second.Equal(first) {
+		t.Errorf("the broker shows the certificate with the serial %s, want the one issued anew, %s", second.SerialNumber, reissued.Cert.SerialNumber)
+	}
+
+	// Files that cannot be used leave the certificate the broker last read,
+	// and are logged.
+	if err := os.WriteFile(tb.certFile, []byte("no certificate"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	third, err := served(next)
+	if err != nil {
+		t.Fatalf("with a certificate file that cannot be read the broker takes no connection: %v", err)
+	}
+	if !third.Equal(reissued.Cert) {
+		t.Errorf("with a certificate file that cannot be read the broker shows the certificate with the serial %s, want the one it last read, %s", third.SerialNumber, reissued.Cert.SerialNumber)
+	}
+	line := tb.log.expect(t, map[string]any{"event": "certificate-unreadable"})
+	if line["level"] != "error" || line["error"] == nil {
+		t.Errorf("the unreadable certificate is logged as %v, want an error that says what is wrong", line)
+	}
 }
 
 func TestKeepsClientsWithOneClientIDAndDifferentCertificatesApart(t *testing.T) {
@@ -1079,4 +1286,81 @@ func TestAdmitsADeviceThroughATLSPassthroughHopAndTheFleetServiceDirectly(t *tes
 		t.Errorf("the broker admitted a client without a certificate through the hop (CONNACK %+v)", ack)
 	}
 	tb.log.expect(t, map[string]any{"event": "refused", "reason": "no-certificate"})
+}
+
+func TestEndsAConnectionWithoutACONNACKWhileItsCAFileCannotBeRead(t *testing.T) {
+	tb := startBroker(t)
+	fleet := tb.connect(t, broker.FleetService)
+	fleet.publishList(t, deviceD)
+	file, err := os.ReadFile(tb.caFile)
+	if err != nil {
+		t.Fatalf("read the CA file: %v", err)
+	}
+	if err := os.Remove(tb.caFile); err != nil {
+		t.Fatalf("remove the CA file: %v", err)
+	}
+
+	// The broker cannot tell whether the certificate admits the device. A
+	// CONNACK would tell the device that it is refused, which it is not: the
+	// connection ends as one that failed.
+	c, ack, err := tb.attempt(t, certFor(t, tb.ca, time.Now(), deviceD), newConnect())
+	if err == nil || c != nil {
+		t.Fatalf("the broker admitted a client without a CA file to verify it under (CONNACK %+v)", ack)
+	}
+	if ack != nil {
+		t.Errorf("the broker answered the CONNACK reason 0x%02X, want the connection ended without a CONNACK", ack.ReasonCode)
+	}
+	line := tb.log.expect(t, map[string]any{"event": "ca-unreadable"})
+	if line["level"] != "error" || line["remote"] == nil || line["error"] == nil {
+		t.Errorf("the line %v, want an error with the client's address as remote and what failed as error", line)
+	}
+	if lines := tb.log.with(t, map[string]any{"event": "refused", "common_name": deviceD}); len(lines) != 0 {
+		t.Errorf("the broker logged the device as refused: %v", lines)
+	}
+
+	// With the file back the device is admitted.
+	if err := os.WriteFile(tb.caFile, file, 0o644); err != nil {
+		t.Fatalf("write the CA file back: %v", err)
+	}
+	tb.connect(t, deviceD)
+}
+
+func TestSaysWhenItsCAFileCannotBeReadAsAListArrivesAndVerifiesTheConnectionsAgainAtTheNextList(t *testing.T) {
+	tb := startBroker(t)
+	fleet := tb.connect(t, broker.FleetService)
+	fleet.publishList(t, deviceD)
+	file, err := os.ReadFile(tb.caFile)
+	if err != nil {
+		t.Fatalf("read the CA file: %v", err)
+	}
+	if err := os.Remove(tb.caFile); err != nil {
+		t.Fatalf("remove the CA file: %v", err)
+	}
+
+	// A list that names another CA arrives while the file cannot be read:
+	// nobody is verified, and the broker says so.
+	other := newCA(t)
+	if resp, err := fleet.publishListWithCAs(string(other.CertPEM()), deviceD); err != nil {
+		t.Fatalf("publish a list with another CA: %v (PUBACK %+v)", err, resp)
+	}
+	line := tb.log.expect(t, map[string]any{"event": "ca-unreadable"})
+	if line["level"] != "error" || line["error"] == nil {
+		t.Errorf("the line %v, want an error with what failed as error", line)
+	}
+
+	// With the file back, a device under that CA is admitted.
+	if err := os.WriteFile(tb.caFile, file, 0o644); err != nil {
+		t.Fatalf("write the CA file back: %v", err)
+	}
+	under, ack, err := tb.attempt(t, certFor(t, other, time.Now(), deviceD), newConnect())
+	if err != nil {
+		t.Fatalf("a device under the CA of the list is not admitted: %v (CONNACK %+v)", err, ack)
+	}
+
+	// The next list names that CA no more. Its CAs are those of the last
+	// list the broker verified its connections for, and still it verifies
+	// them now: the one in between verified nobody.
+	fleet.publishList(t, deviceD)
+	under.expectDropped(t, patience)
+	tb.log.expect(t, map[string]any{"event": "disconnected", "did": deviceD, "reason": "untrusted"})
 }

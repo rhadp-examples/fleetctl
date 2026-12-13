@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/pki"
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
@@ -309,7 +310,7 @@ func TestTheBrokerIsPublishedThroughAPassthroughRouteUnderACertificateForItsHost
 	})
 }
 
-func TestTheFleetServiceMayOnlyCreateGetAndDeleteCertificateRequests(t *testing.T) {
+func TestTheFleetServiceMayOnlyAskForDeviceCertificatesAndForItsTwoCertificatesAnew(t *testing.T) {
 	forEachOverlay(t, func(t *testing.T, objs []object) {
 		if bindings := ofKind(objs, "ClusterRoleBinding"); len(bindings) > 0 {
 			t.Errorf("the manifests bind cluster-wide roles: %v", names(bindings))
@@ -321,9 +322,23 @@ func TestTheFleetServiceMayOnlyCreateGetAndDeleteCertificateRequests(t *testing.
 		if fleetdSA == "" || fleetdSA == "default" {
 			t.Fatalf("the fleet service runs as service account %q, want one of its own", fleetdSA)
 		}
-		want := []policyRule{{APIGroups: []string{"cert-manager.io"}, Resources: []string{"certificaterequests"}, Verbs: []string{"create", "delete", "get"}}}
+		// Device certificates are CertificateRequests. Its own two Certificates,
+		// the broker's and its own as the broker's client, it may read and
+		// have issued anew, which is an update of their status, by name: not
+		// the CA's own Certificate, and no other.
+		certManager, own := []string{"cert-manager.io"}, []string{brokerName, brokerClientCertificate}
+		want := []policyRule{
+			{APIGroups: certManager, Resources: []string{"certificaterequests"}, Verbs: []string{"create", "delete", "get"}},
+			{APIGroups: certManager, Resources: []string{"certificates"}, ResourceNames: own, Verbs: []string{"get"}},
+			{APIGroups: certManager, Resources: []string{"certificates/status"}, ResourceNames: own, Verbs: []string{"update"}},
+		}
 		if got := rulesOf(t, objs, fleetdSA, ""); !sameRules(got, want) {
 			t.Errorf("the fleet service's service account may %v, want %v", got, want)
+		}
+		for _, name := range own {
+			if find(objs, "Certificate", name) == nil {
+				t.Errorf("the fleet service may have the Certificate %s issued anew, which the manifests do not hold", name)
+			}
 		}
 
 		jobSA := job.Template.Spec.ServiceAccountName
@@ -869,36 +884,61 @@ func TestTheFleetServiceIsPublishedOnlyThroughItsServiceAndAnEdgeRouteOnTheClust
 	}
 }
 
-func TestTheServiceAccountMayOnlyCreateGetAndDeleteCertificateRequestsOnTheCluster(t *testing.T) {
+func TestTheServiceAccountMayOnlyAskForDeviceCertificatesAndForItsTwoCertificatesAnewOnTheCluster(t *testing.T) {
 	d := onCluster(t)
 	as := "system:serviceaccount:" + d.Namespace + ":" + serviceAccountName
 	other := "default"
 	if d.Namespace == other {
 		other = "openshift"
 	}
+	const certificates = "certificates.cert-manager.io"
 	for _, tt := range []struct {
 		verb, resource, namespace string
-		want                      bool
+		// subresource is the subresource asked about, "" for the resource
+		// itself.
+		subresource string
+		want        bool
 	}{
-		{"create", "certificaterequests.cert-manager.io", d.Namespace, true},
-		{"get", "certificaterequests.cert-manager.io", d.Namespace, true},
-		{"delete", "certificaterequests.cert-manager.io", d.Namespace, true},
-		{"list", "certificaterequests.cert-manager.io", d.Namespace, false},
-		{"update", "certificaterequests.cert-manager.io", d.Namespace, false},
-		{"create", "certificaterequests.cert-manager.io", other, false},
-		{"get", "secrets", d.Namespace, false},
-		{"list", "pods", d.Namespace, false},
-		{"get", "issuers.cert-manager.io", d.Namespace, false},
-		{"create", "certificates.cert-manager.io", d.Namespace, false},
+		{"create", "certificaterequests.cert-manager.io", d.Namespace, "", true},
+		{"get", "certificaterequests.cert-manager.io", d.Namespace, "", true},
+		{"delete", "certificaterequests.cert-manager.io", d.Namespace, "", true},
+		{"list", "certificaterequests.cert-manager.io", d.Namespace, "", false},
+		{"update", "certificaterequests.cert-manager.io", d.Namespace, "", false},
+		{"create", "certificaterequests.cert-manager.io", other, "", false},
+		{"get", "secrets", d.Namespace, "", false},
+		{"list", "pods", d.Namespace, "", false},
+		{"get", "issuers.cert-manager.io", d.Namespace, "", false},
+		{"create", certificates, d.Namespace, "", false},
+		{"list", certificates, d.Namespace, "", false},
+		// Its own two Certificates it may read and have issued anew, which is
+		// an update of their status, and nothing else of any Certificate.
+		{"get", certificates + "/" + brokerName, d.Namespace, "", true},
+		{"get", certificates + "/" + brokerClientCertificate, d.Namespace, "", true},
+		{"update", certificates + "/" + brokerName, d.Namespace, "status", true},
+		{"update", certificates + "/" + brokerClientCertificate, d.Namespace, "status", true},
+		{"update", certificates + "/" + brokerName, d.Namespace, "", false},
+		{"patch", certificates + "/" + brokerName, d.Namespace, "status", false},
+		{"delete", certificates + "/" + brokerName, d.Namespace, "", false},
+		{"get", certificates + "/" + caCertificateName, d.Namespace, "", false},
+		{"update", certificates + "/" + caCertificateName, d.Namespace, "status", false},
+		{"get", certificates + "/" + brokerName, other, "", false},
 	} {
-		t.Run(tt.verb+" "+tt.resource+" in "+tt.namespace, func(t *testing.T) {
-			stdout, stderr, exit := ocRun(t, "", nil, "auth", "can-i", tt.verb, tt.resource, "-n", tt.namespace, "--as", as)
+		what := tt.resource
+		if tt.subresource != "" {
+			what += " " + tt.subresource
+		}
+		t.Run(tt.verb+" "+what+" in "+tt.namespace, func(t *testing.T) {
+			args := []string{"auth", "can-i", tt.verb, tt.resource, "-n", tt.namespace, "--as", as}
+			if tt.subresource != "" {
+				args = append(args, "--subresource="+tt.subresource)
+			}
+			stdout, stderr, exit := ocRun(t, "", nil, args...)
 			got := strings.TrimSpace(stdout) == "yes"
 			if exit != 0 && exit != 1 {
 				t.Fatalf("oc auth can-i exit %d: %s", exit, stderr)
 			}
 			if got != tt.want {
-				t.Errorf("%s may %s %s in %s: %v, want %v", serviceAccountName, tt.verb, tt.resource, tt.namespace, got, tt.want)
+				t.Errorf("%s may %s %s in %s: %v, want %v", serviceAccountName, tt.verb, what, tt.namespace, got, tt.want)
 			}
 		})
 	}
@@ -1097,6 +1137,182 @@ func TestADeletedPodComesBackWithItsStateAndCA(t *testing.T) {
 		t.Errorf("the route's certificate is not under the CA of before the delete: %v", err)
 	} else {
 		_ = conn.Close()
+	}
+}
+
+// TestAfterTheCAIsReplacedAndTheOverlapEndedTheBrokerShowsAndAdmitsTheNewCAAlone
+// replaces the CA on the cluster and waits out an overlap of two minutes. It
+// is the last check on the shared deployment: after it the CA of the
+// deployment is another than the one the checks before it read, and the
+// route still shows a certificate under the old one, which nothing issues
+// anew.
+func TestAfterTheCAIsReplacedAndTheOverlapEndedTheBrokerShowsAndAdmitsTheNewCAAlone(t *testing.T) {
+	d := onCluster(t)
+	const (
+		overlap = 2 * time.Minute
+		// noticed bounds what the fleet service has five minutes for: to see
+		// the new CA, and to have ended the overlap after its end.
+		noticed = 5 * time.Minute
+	)
+	brokerHost := d.Values[brokerRouteHostEnv]
+	eventually := func(limit time.Duration, check func() string) {
+		t.Helper()
+		for deadline := time.Now().Add(limit); ; time.Sleep(5 * time.Second) {
+			what := check()
+			if what == "" {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s within %s", what, limit)
+			}
+		}
+	}
+	// shownCA is what fleetctl ca show prints. The operator's CA file is the
+	// old CA's throughout: the route's certificate stays under it.
+	type shownCA struct {
+		Certificates []struct {
+			PEM string `json:"pem"`
+		} `json:"certificates"`
+		Replacing bool `json:"replacing"`
+		Overlap   *struct {
+			StartedAt time.Time `json:"started_at"`
+			EndsAt    time.Time `json:"ends_at"`
+			OldCA     string    `json:"old_ca"`
+			NewCA     string    `json:"new_ca"`
+		} `json:"overlap"`
+	}
+	caShow := func() shownCA {
+		t.Helper()
+		var shown shownCA
+		testutil.DecodeOneJSON(t, d.mustFleetctl(t, d.AdminToken, "ca", "show"), &shown)
+		return shown
+	}
+	fingerprint := pki.Fingerprint
+	deviceOf := func(did string, key *ecdsa.PrivateKey) (*tls.Certificate, *x509.Certificate) {
+		t.Helper()
+		state, certificate, _ := d.enrollmentOutcome(t, key, did)
+		if state != "Approved" {
+			t.Fatalf("the device's outcome is %q, want Approved", state)
+		}
+		leaf := parseOneCertificate(t, []byte(certificate))
+		return &tls.Certificate{Certificate: [][]byte{leaf.Raw}, PrivateKey: key}, leaf
+	}
+
+	// A device enrolled under the old CA, which never renews.
+	did, key := d.approveNewDevice(t)
+	left, _ := deviceOf(did, key)
+	oldCA := parseOneCertificate(t, d.secretData(t, caSecret, "tls.crt"))
+
+	// The fleet service is started with a short overlap in place of 30 days.
+	started := time.Now()
+	d.oc(t, "set", "env", "deployment/"+deploymentName, "FLEETD_CA_OVERLAP="+overlap.String())
+	t.Cleanup(func() {
+		_, _, _ = ocRun(t, "", nil, "set", "env", "deployment/"+deploymentName, "FLEETD_CA_OVERLAP-", "-n", d.Namespace)
+	})
+	d.oc(t, "rollout", "status", "deployment/"+deploymentName, "--timeout="+readyWithin.String())
+	d.waitReady(t, started, readyWithin)
+
+	// cert-manager replaces the CA: without its Secret it issues the CA's
+	// Certificate anew, with a new key.
+	d.oc(t, "delete", "secret", caSecret)
+	var newCA *x509.Certificate
+	var newCAPEM []byte
+	eventually(noticed, func() string {
+		stdout, _, exit := ocRun(t, "", nil, "get", "secret", caSecret, "-n", d.Namespace, "-o", "jsonpath={.data.tls\\.crt}")
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(stdout))
+		if exit != 0 || err != nil || len(raw) == 0 {
+			return "cert-manager did not write the Secret " + caSecret + " again"
+		}
+		if newCAPEM, newCA = raw, parseOneCertificate(t, raw); newCA.Equal(oldCA) {
+			return "the Secret " + caSecret + " holds the CA it held before"
+		}
+		return ""
+	})
+
+	// Within five minutes the fleet service runs the overlap: both CAs, the
+	// new one current, for as long as it was started with.
+	eventually(noticed, func() string {
+		if shown := caShow(); !shown.Replacing || shown.Overlap == nil {
+			return "fleetctl ca show does not show an overlap after the CA was replaced"
+		}
+		return ""
+	})
+	during := caShow()
+	if during.Overlap.OldCA != fingerprint(oldCA) || during.Overlap.NewCA != fingerprint(newCA) || len(during.Certificates) != 2 {
+		t.Errorf("fleetctl ca show shows the overlap from %s to %s with %d certificates, want from the old CA %s to the new one %s with both",
+			during.Overlap.OldCA, during.Overlap.NewCA, len(during.Certificates), fingerprint(oldCA), fingerprint(newCA))
+	}
+	if got := during.Overlap.EndsAt.Sub(during.Overlap.StartedAt); got != overlap {
+		t.Errorf("the overlap lasts %s, want the %s of FLEETD_CA_OVERLAP", got, overlap)
+	}
+
+	// Within five minutes of its end the overlap is over and the new CA is
+	// the only one.
+	eventually(time.Until(during.Overlap.EndsAt)+noticed, func() string {
+		if shown := caShow(); shown.Replacing || len(shown.Certificates) != 1 ||
+			!parseOneCertificate(t, []byte(shown.Certificates[0].PEM)).Equal(newCA) {
+			return "fleetctl ca show does not show the new CA alone after the overlap's end"
+		}
+		return ""
+	})
+
+	// The fleet service had cert-manager issue the broker's certificate and
+	// its own anew: both are under the new CA.
+	roots := pool(t, newCAPEM)
+	for _, secret := range []string{brokerServerSecret, brokerClientSecret} {
+		eventually(noticed, func() string {
+			leaf := parseOneCertificate(t, d.secretData(t, secret, "tls.crt"))
+			if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); err != nil {
+				return "the certificate of the Secret " + secret + " does not verify under the new CA: " + err.Error()
+			}
+			return ""
+		})
+	}
+	// The broker shows its new certificate without a restart, once its
+	// volume has the Secret, and refuses the device left under the old CA.
+	pods := d.pods(t, brokerPodSelector)
+	var reason byte
+	eventually(noticed, func() string {
+		var err error
+		reason, err = fleetdtest.ConnackReason(net.JoinHostPort(brokerHost, "443"),
+			&tls.Config{RootCAs: roots, ServerName: brokerHost, Certificates: []tls.Certificate{*left}}, httpTimeout, "e2e-"+randomHex(t, 4))
+		if err != nil {
+			return "the broker does not answer a client that trusts the new CA alone: " + err.Error()
+		}
+		return ""
+	})
+	if reason != 0x87 {
+		t.Errorf("the device under the old CA is answered the CONNACK reason 0x%02X after the overlap, want 0x87, Not authorized", reason)
+	}
+	d.waitLogged(t, brokerName, `"reason":"untrusted"`, time.Minute)
+	if now := d.pods(t, brokerPodSelector); len(now) != 1 || len(pods) != 1 || now[0].Metadata.Name != pods[0].Metadata.Name {
+		t.Errorf("the broker runs the pods %v, want the one of before the CA was replaced, %v", names(now), names(pods))
+	}
+
+	// A device enrolled now is under the new CA and is admitted.
+	did, key = d.approveNewDevice(t)
+	enrolled, leaf := deviceOf(did, key)
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+		t.Errorf("the certificate of a device enrolled after the overlap does not verify under the new CA: %v", err)
+	}
+	eventually(readyWithin, func() string {
+		code, err := fleetdtest.ConnackReason(net.JoinHostPort(brokerHost, "443"),
+			&tls.Config{RootCAs: roots, ServerName: brokerHost, Certificates: []tls.Certificate{*enrolled}}, httpTimeout, "e2e-"+randomHex(t, 4))
+		if err != nil || code != 0 {
+			return fmt.Sprintf("the device under the new CA is answered the CONNACK reason 0x%02X (%v)", code, err)
+		}
+		return ""
+	})
+
+	// Nothing issues the route's certificate anew: which CA it is under is
+	// recorded, not asserted.
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: httpTimeout}, "tcp", net.JoinHostPort(d.Host, "443"),
+		&tls.Config{RootCAs: roots, ServerName: d.Host})
+	if err != nil {
+		t.Logf("after the overlap the route's certificate does not verify under the new CA: %v", err)
+	} else {
+		_ = conn.Close()
+		t.Logf("after the overlap the route's certificate verifies under the new CA")
 	}
 }
 

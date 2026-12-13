@@ -2,14 +2,29 @@
 // service.
 //
 // A client is who its TLS client certificate says it is: the certificate
-// must be under a CA of the broker's CA file, and its common name is either
-// FleetService or the DID of a device. The fleet service may publish and
+// must be under a CA of the broker's CA file or under one of the CAs the
+// fleet service last published with its list, and its common name is either
+// FleetService or the DID of a device. A client that shows no certificate
+// gets no TLS session. One whose certificate is under none of these CAs, or
+// is not valid at the time, gets one and is answered Not authorized when it
+// sends its CONNECT, as a device that is not enrolled is: a device is told
+// that the broker heard it and refuses it, which it could not tell from a
+// broker it cannot reach otherwise. The fleet service may publish and
 // subscribe everywhere. A device is admitted only while its DID is in the
 // list the fleet service last published on ListTopic, and may publish on
 // "<did>/fleet" and subscribe to "fleet/<did>" only.
 //
-// The list is kept in memory: a broker that was started again admits no
-// device until the fleet service has published the list again.
+// The list is kept in memory, and so are its CAs: a broker that was started
+// again admits no device until the fleet service has published the list
+// again, and until then trusts the CAs of its file alone.
+//
+// When a list names other CAs than the one before, the broker closes the
+// connection of every device whose certificate is under none of the CAs that
+// are left, logged as disconnected with the reason untrusted: that is how an
+// overlap ends at the broker. A connection of the fleet service is not closed
+// for its CA; its certificate is judged when it connects. The broker's own
+// certificate is read from its files for each connection, so that one issued
+// anew is shown without a restart.
 package broker
 
 import (
@@ -31,8 +46,11 @@ import (
 // FleetService is the common name of the fleet service's certificate.
 const FleetService = "fleet-service"
 
-// ListTopic is where the fleet service publishes the enrolled DIDs, as the
-// JSON object {"devices": ["<did>", ...]}.
+// ListTopic is where the fleet service publishes the enrolled DIDs and the
+// CA certificates it trusts, as the JSON object {"devices": ["<did>", ...],
+// "cas": "<PEM certificates>"}. During an overlap the fleet service names
+// the old and the new CA there, and the broker admits a certificate under
+// either from the next connection on. A list without cas names none.
 const ListTopic = "fleet/broker"
 
 // DefaultAddr is where the broker listens unless Options.Addr says otherwise.
@@ -57,11 +75,13 @@ type Options struct {
 	// DefaultAddr when empty. Port 0 is a free port, which Addr tells.
 	Addr string
 	// CertFile and KeyFile hold the broker's server certificate and its
-	// private key, PEM.
+	// private key, PEM. They must be usable when the broker is started, and
+	// are read anew for each connection.
 	CertFile string
 	KeyFile  string
-	// CAFile holds the CA certificates a client's certificate must be
-	// under, PEM. It is read anew for each connection.
+	// CAFile holds CA certificates a client's certificate may be under,
+	// PEM. It is read anew for each connection. The fleet service's list
+	// names more.
 	CAFile string
 	// MaxClients is how many clients may be connected at once;
 	// DefaultMaxClients when 0. A device that connects beyond it is refused
@@ -133,10 +153,10 @@ func Start(opts Options) (*Broker, error) {
 	if maxClients == 0 {
 		maxClients = DefaultMaxClients
 	}
-	if err := server.AddHook(&hook{server: server, log: log, maxClients: int64(maxClients)}, nil); err != nil {
+	if err := server.AddHook(&hook{server: server, log: log, maxClients: int64(maxClients), caFile: opts.CAFile}, nil); err != nil {
 		return nil, fmt.Errorf("starting the broker: %w", err)
 	}
-	listener := newListener("tls", addr, serverTLS(cert, opts.CAFile, log), func() {
+	listener := newListener("tls", addr, serverTLS(&serverCert{certFile: opts.CertFile, keyFile: opts.KeyFile, last: cert, log: log}, log), func() {
 		for _, cl := range server.Clients.GetAll() {
 			if !cl.Closed() {
 				_ = server.DisconnectClient(cl, packets.ErrServerShuttingDown)
@@ -183,40 +203,68 @@ func loadServerCert(certFile, keyFile string) (tls.Certificate, error) {
 	return cert, err
 }
 
-// serverTLS is the listener's TLS configuration. Every connection gets a
-// configuration of its own, made from the CA file as it is at that moment.
-func serverTLS(cert tls.Certificate, caFile string, log *logger) *tls.Config {
-	certificates := []tls.Certificate{cert}
+// serverCert is the broker's server certificate, read from its files for
+// each connection: a certificate that was issued anew, as cert-manager does
+// after the CA was replaced, is shown from the next connection on, without a
+// restart.
+type serverCert struct {
+	certFile, keyFile string
+	log               *logger
+
+	mu sync.Mutex
+	// last is the certificate of the last read that could be used.
+	last tls.Certificate
+}
+
+// current reads the certificate and its key from their files. When they
+// cannot be used, which they cannot while one of the two is being replaced,
+// it logs that and returns the certificate it last read.
+func (c *serverCert) current() tls.Certificate {
+	cert, err := loadServerCert(c.certFile, c.keyFile)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		c.log.write(entry{Level: levelError, Event: "certificate-unreadable", Error: err.Error()})
+		return c.last
+	}
+	c.last = cert
+	return cert
+}
+
+// serverTLS is the listener's TLS configuration: the broker shows the
+// certificate of its files as they are when a client connects, and a client
+// has to show a certificate, and gets no session without one. Whether the
+// certificate admits the client is decided when it sends its CONNECT, by the
+// hook, which can answer it: a refusal inside the handshake reaches a client
+// as a connection that failed, and says nothing of who refused it.
+func serverTLS(cert *serverCert, log *logger) *tls.Config {
 	return &tls.Config{
-		Certificates: certificates,
+		// Every connection gets the configuration of GetConfigForClient;
+		// this certificate is shown to none.
+		Certificates: []tls.Certificate{cert.last},
 		MinVersion:   tls.VersionTLS12,
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			remote := hello.Conn.RemoteAddr().String()
-			roots, err := pki.ReadCAs(caFile)
-			if err != nil {
-				log.write(entry{Level: levelError, Event: "ca-unreadable", Remote: remote, Error: err.Error()})
-				return nil, err
-			}
 			return &tls.Config{
-				Certificates: certificates,
+				Certificates: []tls.Certificate{cert.current()},
 				MinVersion:   tls.VersionTLS12,
-				// The certificate is asked for and verified below, not by
-				// crypto/tls: a refusal is logged with its reason, which
-				// tls.RequireAndVerifyClientCert cannot tell. No ClientCAs
-				// either: a client that is told the CAs sends no
-				// certificate when it has none under them, and its
-				// refusal would read no-certificate instead of untrusted.
+				// The certificate is asked for here and verified by the
+				// hook, not by crypto/tls: a refusal is logged with its
+				// reason, which tls.RequireAndVerifyClientCert cannot
+				// tell. No ClientCAs either: a client that is told the CAs
+				// sends no certificate when it has none under them, and
+				// its refusal would read no-certificate instead of
+				// untrusted.
 				ClientAuth: tls.RequestClientCert,
-				// A resumed session would be verified again all the same;
+				// A resumed session shows no certificate to verify;
 				// without tickets there is none to resume.
 				SessionTicketsDisabled: true,
 				VerifyConnection: func(cs tls.ConnectionState) error {
-					commonName, reason := verifyClient(cs, roots, time.Now())
-					if reason == "" {
+					if len(cs.PeerCertificates) != 0 {
 						return nil
 					}
-					log.write(entry{Level: levelWarn, Event: "refused", CommonName: commonName, Reason: reason, Remote: remote})
-					return errors.New("broker: client certificate refused: " + reason)
+					log.write(entry{Level: levelWarn, Event: "refused", Reason: reasonNoCertificate, Remote: remote})
+					return errors.New("broker: client certificate refused: " + reasonNoCertificate)
 				},
 			}, nil
 		},

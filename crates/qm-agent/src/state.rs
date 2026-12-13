@@ -3,7 +3,10 @@
 //! certificates the fleet service trusts and the broker's address, with the
 //! SHA-256 of the enrollment token they were made with, or of the one the
 //! fleet service refused, and the desired state the device last took in.
-//! Every file is readable by its owner alone.
+//! While the device replaces its certificate, the new key, certificate and
+//! CA certificates stand beside the ones it has, under names of their own,
+//! until it is connected with them: see [`crate::renewal`]. Every file is
+//! readable by its owner alone.
 
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write;
@@ -43,12 +46,26 @@ pub const REQUEST_TOKEN_HASH: &str = "request.sha256";
 /// The SHA-256 of the enrollment token the fleet service refused.
 pub const REFUSED_TOKEN_HASH: &str = "refused.sha256";
 
+/// A certificate the fleet service issued for [`NEXT_KEY`], which the device
+/// is not connected with yet: written after the key and the CA certificates,
+/// so with it the three are whole.
+pub const NEXT_CERTIFICATE: &str = "device.crt.next";
+
+/// The key of [`NEXT_CERTIFICATE`].
+pub const NEXT_KEY: &str = "device.key.next";
+
+/// The CA certificates the fleet service answered with [`NEXT_CERTIFICATE`].
+pub const NEXT_CA: &str = "ca.crt.next";
+
 /// Every file of the state directory, in the order they are discarded:
 /// what says that others are whole goes first.
-const FILES: [&str; 9] = [
+const FILES: [&str; 12] = [
     REQUEST_TOKEN_HASH,
     TOKEN_HASH,
     REFUSED_TOKEN_HASH,
+    NEXT_CERTIFICATE,
+    NEXT_KEY,
+    NEXT_CA,
     CERTIFICATE,
     CA,
     BROKER,
@@ -97,6 +114,23 @@ impl State {
     /// Removes a file, if it is there.
     pub fn remove(&self, name: &str) {
         let _ = std::fs::remove_file(self.dir.join(name));
+    }
+
+    /// Gives the file `from` the name `to`, in place of the file that has it,
+    /// in one step: under `to` there is the old content or the new.
+    ///
+    /// # Errors
+    ///
+    /// The file's path and why it could not be renamed.
+    pub fn rename(&self, from: &str, to: &str) -> Result<(), String> {
+        let from = self.dir.join(from);
+        std::fs::rename(&from, self.dir.join(to))
+            .map_err(|err| format!("{}: {err}", from.display()))
+    }
+
+    /// Where the file `name` is.
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
     }
 
     /// Removes every file: the key, what an enrollment with it left or a
@@ -190,6 +224,12 @@ impl Key {
             .map_err(|e| e.to_string())
     }
 
+    /// The public key as a certificate for it holds it: the uncompressed
+    /// point, a byte and two coordinates of 32.
+    pub fn public_key(&self) -> &[u8] {
+        self.0.public_key_raw()
+    }
+
     /// The base64 of the ASN.1 ECDSA signature over the SHA-256 of
     /// `message`.
     ///
@@ -255,8 +295,19 @@ mod tests {
         assert_eq!(names, [BROKER], "an unfinished file was left");
 
         state.write(KEY, "k").expect("written");
+        for name in [NEXT_KEY, NEXT_CERTIFICATE, NEXT_CA] {
+            state.write(name, "n").expect("written");
+        }
+        state.rename(NEXT_KEY, KEY).expect("renamed");
+        assert_eq!(state.read(KEY).as_deref(), Some("n"));
+        assert!(!state.holds(NEXT_KEY));
+        assert!(state.rename(NEXT_KEY, KEY).is_err(), "renamed no file");
         state.discard();
-        assert!(!state.holds(BROKER) && !state.holds(KEY));
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .expect("the directory")
+            .map(|e| e.expect("an entry").file_name())
+            .collect();
+        assert!(left.is_empty(), "discard left {left:?}");
     }
 
     #[test]

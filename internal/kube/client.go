@@ -125,6 +125,13 @@ func (c *Client) Post(ctx context.Context, path string, in, out any) error {
 	return c.do(ctx, http.MethodPost, path, in, out)
 }
 
+// Put replaces the object at path with in, sent as JSON, and reads the
+// answer into out; out may be nil. At the path of a subresource, such as
+// .../certificates/<name>/status, the API takes that part of in alone.
+func (c *Client) Put(ctx context.Context, path string, in, out any) error {
+	return c.do(ctx, http.MethodPut, path, in, out)
+}
+
 // Delete deletes the object at path.
 func (c *Client) Delete(ctx context.Context, path string) error {
 	return c.do(ctx, http.MethodDelete, path, nil, nil)

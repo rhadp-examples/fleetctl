@@ -34,8 +34,10 @@ type entry struct {
 	Remote string `json:"remote,omitempty"`
 	// Address is where the broker listens.
 	Address string `json:"address,omitempty"`
-	// Devices is how many DIDs a list holds.
+	// Devices is how many DIDs a list holds, and CAs how many CA
+	// certificates, when it holds any.
 	Devices *int   `json:"devices,omitempty"`
+	CAs     *int   `json:"cas,omitempty"`
 	Error   string `json:"error,omitempty"`
 }
 

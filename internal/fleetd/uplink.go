@@ -83,6 +83,7 @@ func (c *brokerClient) uplinkRoutes() map[uplinkRoute]uplinkHandler {
 		{uplink.ResourceResponse, uplink.Notification}: c.keepInventory,
 		{uplink.MethodDesiredState, uplink.Request}:    c.answerDesired,
 		{uplink.MethodFeature, uplink.Request}:         c.answerFeature,
+		{uplink.MethodRenewal, uplink.Request}:         c.answerRenewal,
 		{uplink.ResourceResponse, uplink.Response}:     c.nudgeAnswered,
 	}
 }
@@ -90,8 +91,8 @@ func (c *brokerClient) uplinkRoutes() map[uplinkRoute]uplinkHandler {
 // receive works in a publication of uplinkFilter: it reads the uProtocol
 // message, checks that it is for the fleet service, and hands it to what
 // takes its type at its resource: an inventory is kept, a request for the
-// desired state or for a feature is answered, and the response to a nudge is
-// told to whoever waits for it. A publication that is no such message is dropped: nothing is
+// desired state, for a feature or for a new certificate is answered, and the
+// response to a nudge is told to whoever waits for it. A publication that is no such message is dropped: nothing is
 // stored, nothing is answered, and one line says why.
 // stopped is done once the fleet service stops. It runs where the
 // connection reads, one publication after the other, so
@@ -155,6 +156,10 @@ func (c *brokerClient) drop(topic, reason string, err error) {
 // app's update or in the OS update, that was not recorded for the device
 // yet is recorded in the audit log, once, as approval.forced on
 // approvals/<did>/<change>: by the device, not by an operator.
+//
+// While an overlap runs, a device whose inventory was kept and whose
+// recorded certificate is under the old CA is told to renew
+// (overlapPass.reported). That is no change and no audit entry either.
 func (c *brokerClient) keepInventory(ctx context.Context, m uplink.Message) (string, error) {
 	did := m.Source.Authority
 	if m.Source != uplink.Device(did, uplink.ResourceInventory) {
@@ -187,6 +192,11 @@ func (c *brokerClient) keepInventory(ctx context.Context, m uplink.Message) (str
 	if err != nil && ctx.Err() == nil {
 		c.log(eventHeldChangesNotKept).WithField("did", did).WithField("error", err.Error()).
 			Warn("the changes a report holds back were not kept")
+	}
+	// An inventory is how the fleet service learns that a device is there:
+	// one that is still under the old CA of an overlap is told to renew.
+	if c.overlap != nil {
+		c.overlap.reported(ctx, did)
 	}
 	return "", nil
 }
