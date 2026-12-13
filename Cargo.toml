@@ -40,6 +40,9 @@ up-transport-zenoh = "0.9.1"
 # certificates of its own: the QM agent gives it rustls on ring and the one
 # CA of the seed.
 ureq = { version = "3.6", default-features = false, features = ["json", "rustls-no-provider"] }
+# Reads when the device's certificate expires, and whom and which key a
+# certificate is for. Zenoh's TLS builds it already.
+x509-parser = "0.18"
 zenoh = "1.10"
 
 # The MQTT transport as published, 0.4.0, with one change: it has the MQTT

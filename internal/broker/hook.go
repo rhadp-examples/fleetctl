@@ -7,9 +7,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	mqtt "github.com/mochi-mqtt/server/v2"
 	"github.com/mochi-mqtt/server/v2/packets"
+
+	"github.com/txsvc/fleetctl/internal/pki"
 )
 
 // reasonNotYourTopic is why a device's publication, subscription or will is
@@ -35,6 +38,9 @@ type hook struct {
 	log    *logger
 	// maxClients is how many clients may be connected at once.
 	maxClients int64
+	// caFile holds the CA certificates a client's certificate must be under,
+	// read anew for each client that connects.
+	caFile string
 
 	mu sync.Mutex
 	// listed says that the fleet service has published a list since the
@@ -54,8 +60,9 @@ func (h *hook) Provides(b byte) bool {
 	return false
 }
 
-// commonName is the common name of the certificate cl connected with. The
-// TLS handshake verified the certificate.
+// commonName is the common name of the certificate cl connected with.
+// OnConnect verified the certificate, before anything else of the client was
+// taken.
 func commonName(cl *mqtt.Client) (string, bool) {
 	conn, ok := cl.Net.Conn.(*tls.Conn)
 	if !ok {
@@ -93,14 +100,39 @@ func (h *hook) refusal(commonName string) string {
 	return ""
 }
 
-// OnConnect admits a client or refuses it. The library answers a refusal of
+// distrust is why the certificate cl showed does not admit it, "" when it
+// does: under no CA of the CA file as it is now, or not valid at this time.
+// The error is the CA file's, when it cannot be read.
+func (h *hook) distrust(cl *mqtt.Client) (string, error) {
+	conn, ok := cl.Net.Conn.(*tls.Conn)
+	if !ok {
+		return reasonNoCertificate, nil
+	}
+	roots, err := pki.ReadCAs(h.caFile)
+	if err != nil {
+		return "", err
+	}
+	_, reason := verifyClient(conn.ConnectionState(), roots, time.Now())
+	return reason, nil
+}
+
+// OnConnect admits a client or refuses it: by its certificate first, then by
+// the list of enrolled devices. The library answers a refusal of
 // OnConnectAuthenticate with "bad user name or password", so the CONNACK
 // that says Not authorized is sent here, and the error ends the connection.
 func (h *hook) OnConnect(cl *mqtt.Client, _ packets.Packet) error {
 	name, ok := commonName(cl)
 	reason := reasonNoCertificate
 	if ok {
-		reason = h.refusal(name)
+		var err error
+		if reason, err = h.distrust(cl); err != nil {
+			h.log.write(entry{Level: levelError, Event: "ca-unreadable", Remote: cl.Net.Remote, Error: err.Error()})
+			_ = h.server.SendConnack(cl, packets.ErrServerUnavailable, false, nil)
+			return packets.ErrServerUnavailable
+		}
+		if reason == "" {
+			reason = h.refusal(name)
+		}
 	}
 	if reason != "" {
 		h.log.write(entry{Level: levelWarn, Event: "refused", CommonName: name, Reason: reason, Remote: cl.Net.Remote})

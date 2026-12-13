@@ -428,8 +428,10 @@ func TestRefusesAConnectionItCannotAdmitAndLogsTheReason(t *testing.T) {
 		list []string
 		// cert makes the client's certificate; nil is a client without one.
 		cert func(t *testing.T, tb *testBroker) *pki.KeyPair
-		// handshake says that the TLS handshake fails; otherwise the
-		// broker answers the CONNECT with Not authorized.
+		// handshake says that the TLS handshake fails, as it does for a
+		// client that shows no certificate; otherwise the broker answers
+		// the CONNECT with Not authorized, which tells a device that
+		// shows a certificate that it was heard and refused.
 		handshake  bool
 		commonName string
 		reason     string
@@ -446,7 +448,6 @@ func TestRefusesAConnectionItCannotAdmitAndLogsTheReason(t *testing.T) {
 			cert: func(t *testing.T, _ *testBroker) *pki.KeyPair {
 				return certFor(t, newCA(t), now, deviceD)
 			},
-			handshake:  true,
 			commonName: deviceD,
 			reason:     "untrusted",
 		},
@@ -456,7 +457,6 @@ func TestRefusesAConnectionItCannotAdmitAndLogsTheReason(t *testing.T) {
 			cert: func(t *testing.T, tb *testBroker) *pki.KeyPair {
 				return certFor(t, tb.ca, now.Add(-2*365*24*time.Hour), deviceD)
 			},
-			handshake:  true,
 			commonName: deviceD,
 			reason:     "expired",
 		},
@@ -514,6 +514,9 @@ func TestRefusesAConnectionItCannotAdmitAndLogsTheReason(t *testing.T) {
 			line := tb.log.expect(t, want)
 			if _, named := line["common_name"]; named && tc.commonName == "" {
 				t.Errorf("the refusal %v names a common name; the client had no certificate", line)
+			}
+			if refused := tb.log.with(t, map[string]any{"event": "refused"}); len(refused) != 1 {
+				t.Errorf("refused lines = %v, want the one refusal", refused)
 			}
 			if connected := tb.log.with(t, map[string]any{"event": "connected"}); len(connected) != 1 {
 				t.Errorf("connected lines = %v, want the watcher's only", connected)

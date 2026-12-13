@@ -2676,6 +2676,7 @@ dependencies = [
  "up-transport-mqtt5",
  "up-transport-zenoh",
  "ureq",
+ "x509-parser",
 ]
 
 [[package]]

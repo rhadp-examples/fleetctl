@@ -50,6 +50,10 @@ type cloud struct {
 	// devices' messages, such as message-dropped: its own lines alone, though
 	// the tests share one process and its log goes nowhere.
 	Log *fleetdtest.Log
+	// Signer is the signer of device certificates the test steers, in a cloud
+	// that startSigningCloud started, and nil in every other, whose fleet
+	// service signs as it does by itself.
+	Signer *fleetdtest.Signer
 
 	addr string
 }
@@ -78,10 +82,23 @@ func newCloud(t *testing.T) *cloud {
 // the broker and the wait newCloud gives every fleet service.
 func newCloudWith(t *testing.T, cfg fleetdtest.Config) *cloud {
 	t.Helper()
+	return newCloudSigning(t, cfg, false)
+}
+
+// newCloudSigning is newCloudWith, and when steered says so its fleet service
+// issues device certificates with a signer the test steers, the cloud's
+// Signer, under the broker's CA.
+func newCloudSigning(t *testing.T, cfg fleetdtest.Config, steered bool) *cloud {
+	t.Helper()
 	build(t)
 	t.Parallel()
 	broker := fleetdtest.StartBroker(t)
 	followed := broker.FollowLog(t)
+	var signer *fleetdtest.Signer
+	if steered {
+		signer = fleetdtest.NewSigner(broker)
+		cfg.Signer = signer
+	}
 	// A fleet service that lost its broker tries again within a second, so
 	// that a test of a broker that comes back does not wait a minute for the
 	// list of devices.
@@ -99,7 +116,7 @@ func newCloudWith(t *testing.T, cfg fleetdtest.Config) *cloud {
 	c := &cloud{
 		Service: service, Broker: broker,
 		Endpoint: "https://" + addr, CAFile: broker.CAFile,
-		Asked: &asked{}, Log: followed, addr: addr,
+		Asked: &asked{}, Log: followed, Signer: signer, addr: addr,
 	}
 	return c
 }
@@ -259,6 +276,12 @@ type shownDevice struct {
 	} `json:"desired"`
 	Actual   map[string]any `json:"actual"`
 	LastSeen *time.Time     `json:"last_seen"`
+	// Certificate is what the fleet service recorded of the certificate it
+	// last issued the device: when it expires and the CA it is under.
+	Certificate *struct {
+		NotAfter time.Time `json:"not_after"`
+		CA       string    `json:"ca"`
+	} `json:"certificate"`
 }
 
 // Show returns a device as `fleetctl device show` prints it.

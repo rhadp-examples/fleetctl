@@ -500,22 +500,51 @@ func (s *Signer) Sign(_ context.Context, csr *x509.CertificateRequest, did strin
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", enrollment.ErrSignerUnavailable, err)
 	}
+	return issue(ca, csr.PublicKey, did, now, validity)
+}
+
+// issue signs a device certificate for the key public with commonName as its
+// common name under ca, valid from 30 s before now for validity after it, and
+// returns it as PEM.
+func issue(ca *pki.KeyPair, public any, commonName string, now time.Time, validity time.Duration) ([]byte, error) {
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
 		return nil, fmt.Errorf("make a serial number: %w", err)
 	}
 	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
 		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: did},
+		Subject:      pkix.Name{CommonName: commonName},
 		NotBefore:    now.Add(-30 * time.Second),
 		NotAfter:     now.Add(validity),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-	}, ca.Cert, csr.PublicKey, ca.Key)
+	}, ca.Cert, public, ca.Key)
 	if err != nil {
-		return nil, fmt.Errorf("sign the certificate of %s: %w", did, err)
+		return nil, fmt.Errorf("sign the certificate of %s: %w", commonName, err)
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), nil
+}
+
+// DeviceCertificate issues a device certificate under ca for the key of csr,
+// a PEM certificate signing request such as a device sends, with commonName
+// as its common name whatever the request names, valid for validity from the
+// machine's time: what a test answers a device with in the fleet service's
+// place, under a CA of its choice. It returns the certificate as PEM.
+func DeviceCertificate(t testing.TB, ca *pki.KeyPair, csr, commonName string, validity time.Duration) string {
+	t.Helper()
+	block, _ := pem.Decode([]byte(csr))
+	if block == nil || block.Type != "CERTIFICATE REQUEST" {
+		t.Fatalf("%q is no PEM certificate signing request", csr)
+	}
+	request, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		t.Fatalf("parse the certificate signing request: %v", err)
+	}
+	issued, err := issue(ca, request.PublicKey, commonName, time.Now(), validity)
+	if err != nil {
+		t.Fatalf("issue a device certificate: %v", err)
+	}
+	return string(issued)
 }
 
 // Broker is an MQTT broker of internal/broker for one test, on a port of
