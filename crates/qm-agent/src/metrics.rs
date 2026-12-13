@@ -35,7 +35,8 @@
 //! exits non-zero, or the logger is `failed` or still not active at the
 //! start limit; `metrics-stop-failed` when a stop exits non-zero or a unit
 //! is still active after it; `metrics-unavailable` when QM's systemd has no
-//! `pmlogger.service` loaded. A call that has not ended after
+//! `pmlogger.service` loaded; `storage-full` when the file system of the
+//! archives has too little free, as below. A call that has not ended after
 //! [`Config::call_limit`] is killed and fails the step it was made for. A
 //! switch or a look that panics fails as a start does while `metrics` is
 //! on and as a stop does while it is off. When a start or a restart exits
@@ -72,6 +73,20 @@
 //! of archives directly in the directory: no other file, no subdirectory
 //! and nothing a link names. The looks go on while collection is off, for
 //! as long as an archive is left, and start nothing.
+//!
+//! The logger gives way to QM's apps when their storage fills up. A look
+//! that finds, after its deletions, less than [`Config::min_free_bytes`]
+//! free on the file system of the archive directory, or of its nearest
+//! ancestor while it does not exist, while the collection is `Active`,
+//! stops `pmlogger.service` alone, and no other unit: the collection is
+//! `Failed` with the reason `storage-full`, logged as `metrics-failed` with
+//! what is free. While too little is free, no start is asked for: a
+//! desired state with `metrics` on that finds the logger not active, the
+//! start before failed or not, is `Failed` with `storage-full` too. Since
+//! a collection that failed is switched again at every desired state, the
+//! first reconcile that finds enough free starts it as usual. A file system
+//! that cannot be asked how much it has free is logged as
+//! `metrics-look-failed` and counts as one with room.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -166,10 +181,12 @@ const FAILED: &str = "failed";
 const LOADED: &str = "loaded";
 
 /// The reasons of a collection that is `Failed`: its start, or the stop,
-/// failed, or QM has no Performance Co-Pilot.
+/// failed, QM has no Performance Co-Pilot, or the file system of the
+/// archives has less than [`Config::min_free_bytes`] free.
 const START_FAILED: &str = "metrics-start-failed";
 const STOP_FAILED: &str = "metrics-stop-failed";
 const UNAVAILABLE: &str = "metrics-unavailable";
+const STORAGE_FULL: &str = "storage-full";
 
 /// The metrics the logger records, each with all its instances. QM is a
 /// container, so the control group at QM's root is QM as a whole: its CPU,
@@ -449,6 +466,38 @@ fn prune(
     kept
 }
 
+/// How many bytes the file system of `dir` has free for a process that is
+/// not root's, or of its nearest ancestor that exists while `dir` does not.
+///
+/// # Errors
+///
+/// Why the file system cannot be asked.
+fn free_bytes(dir: &Path) -> Result<u64, String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let at = dir.ancestors().find(|each| each.exists()).unwrap_or(dir);
+    let path = std::ffi::CString::new(at.as_os_str().as_bytes())
+        .map_err(|err| format!("{}: {err}", at.display()))?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a string ended by NUL that outlives the call, and
+    // statvfs writes one `struct statvfs` to `stat`, which is read only
+    // after it said it did.
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return Err(format!(
+                "{}: {}",
+                at.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        stat.assume_init()
+    };
+    // The fields' types are not the same on every system.
+    #[allow(clippy::useless_conversion)]
+    let free = u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize));
+    Ok(free)
+}
+
 /// The call that has QM's systemd send the logger's own process, the
 /// unit's main one, `SIGUSR2`: the logger ends its archive and re-executes
 /// itself, which begins a new one. Without `--kill-whom=main` every process
@@ -467,6 +516,9 @@ struct Looked {
     held: bool,
     /// The archive the logger was last told to end, with success.
     rolled: Option<String>,
+    /// The entry of the collection the look stopped, or tried to, because
+    /// the file system of the archives had too little free.
+    stopped: Option<Entry>,
 }
 
 /// Where the collection stands, as the inventory names it.
@@ -662,10 +714,36 @@ impl Collector {
             .clone()
     }
 
+    /// Whether the file system of the archives has less than
+    /// [`Config::min_free_bytes`] free, and if so, how much it has. One that
+    /// cannot be asked is logged as `metrics-look-failed` and counts as one
+    /// with room.
+    fn full(&self) -> Option<String> {
+        let floor = self.config.min_free_bytes;
+        if floor == 0 {
+            return None;
+        }
+        let dir = &self.config.archive_dir;
+        match free_bytes(dir) {
+            Ok(free) if free < floor => Some(format!(
+                "{free} bytes free on the file system of {}, less than {floor}",
+                dir.display()
+            )),
+            Ok(_) => None,
+            Err(why) => {
+                hostlink::log("warn", "metrics-look-failed", json!({"reason": why}));
+                None
+            }
+        }
+    }
+
     /// Has the logger record at `interval_seconds`: writes the configuration
     /// when the one on disk is another, and starts both units, or restarts
     /// the logger alone when it runs. Before a start on a booted OS image
     /// it has not asked on, it asks whether QM's systemd has the logger.
+    /// Nothing is started while the file system of the archives has too
+    /// little free (see [`Collector::full`]): the collection is `Failed`
+    /// with `storage-full`, whether the logger's last start failed or not.
     fn on(&self, interval_seconds: u64, booted: Option<&str>) -> Switched {
         let wanted = configuration(interval_seconds);
         let running = match self.unit(PMLOGGER) {
@@ -677,6 +755,13 @@ impl Collector {
         let written = on_disk.as_deref() == Some(wanted.as_str());
         if running && written {
             return Switched::Stands(Entry::active(interval_seconds));
+        }
+        // A logger that is not active is not started on a storage too full
+        // for it, whatever kept it from running.
+        if !running {
+            if let Some(why) = self.full() {
+                return Switched::Stands(failure(STORAGE_FULL, &why));
+            }
         }
         let looked_for = self
             .found()
@@ -859,6 +944,12 @@ impl Collector {
     /// `rolled`, already. It blocks on what it deletes and the call it
     /// makes. Whatever it deletes or fails to, the collection's entry stays
     /// as it is.
+    ///
+    /// When the collection is `Active` and, after the deletions, the file
+    /// system of the archives has less than [`Config::min_free_bytes`]
+    /// free, it stops `pmlogger.service` alone, and nothing else, instead of
+    /// a new archive, and says so with the entry of a collection that failed
+    /// with `storage-full`, which it logs as `metrics-failed`.
     fn look_at_archives(&self, rolled: Option<String>) -> Looked {
         let archives = match archives(&self.config.archive_dir) {
             Ok(archives) => prune(
@@ -870,16 +961,50 @@ impl Collector {
             Err(why) => {
                 hostlink::log("warn", "metrics-look-failed", json!({"reason": why}));
                 // Looked at again, as a directory that holds archives.
-                return Looked { held: true, rolled };
+                return Looked {
+                    held: true,
+                    rolled,
+                    ..Looked::default()
+                };
             }
         };
         let held = !archives.is_empty();
         let active = self.reports.borrow().entry.state == State::Active;
+        if !active {
+            return Looked {
+                held,
+                rolled,
+                ..Looked::default()
+            };
+        }
+        if let Some(why) = self.full() {
+            // A stop that fails leaves the logger running: the collection is
+            // still told failed for want of space, and the next desired
+            // state, which finds the logger active, has the look after it
+            // stop it again.
+            let output = match self.change(&[call::stop(PMLOGGER)]) {
+                Ok(()) => why,
+                Err(output) => format!("{why}; {output}"),
+            };
+            return Looked {
+                held,
+                rolled,
+                stopped: Some(failure(STORAGE_FULL, &output)),
+            };
+        }
         let Some(written) = archives.last() else {
-            return Looked { held, rolled };
+            return Looked {
+                held,
+                rolled,
+                ..Looked::default()
+            };
         };
-        if !active || written.bytes < ROLL_BYTES || rolled.as_deref() == Some(&written.base) {
-            return Looked { held, rolled };
+        if written.bytes < ROLL_BYTES || rolled.as_deref() == Some(&written.base) {
+            return Looked {
+                held,
+                rolled,
+                ..Looked::default()
+            };
         }
         match self.change(&[roll()]) {
             Ok(()) => {
@@ -891,6 +1016,7 @@ impl Collector {
                 Looked {
                     held,
                     rolled: Some(written.base.clone()),
+                    ..Looked::default()
                 }
             }
             Err(output) => {
@@ -899,7 +1025,11 @@ impl Collector {
                     "metrics-roll-failed",
                     json!({"archive": written.base, "output": output}),
                 );
-                Looked { held, rolled }
+                Looked {
+                    held,
+                    rolled,
+                    ..Looked::default()
+                }
             }
         }
     }
@@ -1037,7 +1167,10 @@ enum Wake {
 /// deleted, when it starts and then every [`Config::archive_look`] while
 /// the directory held an archive at the last look or the desired state
 /// taken in last has `metrics` on; when neither, the next look is the one
-/// [`Config::archive_look`] after a desired state turns `metrics` on.
+/// [`Config::archive_look`] after a desired state turns `metrics` on. A
+/// look that stops the logger for want of space tells the collection
+/// failed with `storage-full` for the latest desired state, and ends the
+/// looks of a start that is still open.
 pub async fn run(
     collector: Collector,
     mut desired: watch::Receiver<Option<DesiredState>>,
@@ -1155,6 +1288,16 @@ pub async fn run(
                     {
                         Ok(looked) => {
                             rolled = looked.rolled;
+                            if let Some(entry) = looked.stopped {
+                                // A start still open is over: the logger
+                                // was stopped. The entry tells of the
+                                // latest desired state.
+                                let change = open.take().map_or_else(
+                                    || collector.reports.borrow().change,
+                                    |start| start.change,
+                                );
+                                collector.tell(change, entry);
+                            }
                             looked.held
                         }
                         Err(err) => {
@@ -1223,5 +1366,14 @@ mod tests {
         ] {
             assert_eq!(base_of(name), base, "{name}");
         }
+    }
+
+    #[test]
+    fn reads_the_free_space_of_the_nearest_directory_that_exists() {
+        let dir = std::env::temp_dir();
+        let free = free_bytes(&dir).expect("the free space of the temporary directory");
+        assert!(free > 0);
+        let missing = free_bytes(&dir.join("no/such/directory")).expect("the free space above it");
+        assert!(missing > 0);
     }
 }

@@ -3,7 +3,7 @@
   "spec_id": "18",
   "spec_name": "metrics_recordings",
   "schema_version": 3,
-  "updated_at": "2026-12-13T17:43:38Z",
+  "updated_at": "2026-12-13T17:59:45Z",
   "tasks": [
     {
       "id": 1,
@@ -142,7 +142,57 @@
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:stops_the_logger_alone_and_reports_storage_full_when_a_look_finds_too_little_free_while_collection_is_active",
+              "failed": {
+                "at": "2026-12-13T17:48:09Z",
+                "tree": "f87bd773274224011bc81acdb75d37515c6290a8"
+              },
+              "passed": {
+                "at": "2026-12-13T17:59:38Z",
+                "tree": "45ac72ac41512b45cbe6e78cca05ceb31bda501c"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:asks_for_no_start_while_too_little_is_free_and_starts_the_collection_at_the_first_reconcile_that_finds_enough",
+              "failed": {
+                "at": "2026-12-13T17:48:09Z",
+                "tree": "f87bd773274224011bc81acdb75d37515c6290a8"
+              },
+              "passed": {
+                "at": "2026-12-13T17:59:38Z",
+                "tree": "45ac72ac41512b45cbe6e78cca05ceb31bda501c"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:reports_storage_full_and_asks_for_no_start_when_the_logger_is_not_active_and_too_little_is_free",
+              "failed": {
+                "at": "2026-12-13T17:48:09Z",
+                "tree": "f87bd773274224011bc81acdb75d37515c6290a8"
+              },
+              "passed": {
+                "at": "2026-12-13T17:59:38Z",
+                "tree": "45ac72ac41512b45cbe6e78cca05ceb31bda501c"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,

@@ -326,16 +326,7 @@ impl Collection {
         let dir = tempfile::tempdir().expect("a directory");
         let stand_ins = StandIns::new(&dir.path().join("bin"));
         systemctl_runs_first(&stand_ins, lines);
-        let mut collecting = metrics::Config::new(&dir.path().join("state"));
-        collecting.systemctl = stand_ins.program("systemctl");
-        collecting.archive_dir = archives_below(dir.path());
-        config(&mut collecting);
-        let (wanted, desired) = watch::channel(None);
-        let collector = metrics::Collector::new(collecting);
-        let reports = collector.reports();
-        // Nothing is known of the host: no host agent answers.
-        let (_, host) = watch::channel(Reading::unreachable());
-        let task = tokio::spawn(metrics::run(collector, desired, host));
+        let (wanted, reports, task) = collecting(dir.path(), &stand_ins, None, config);
         Collection {
             dir,
             stand_ins,
@@ -343,6 +334,21 @@ impl Collection {
             reports,
             task,
         }
+    }
+
+    /// Stops the collection and starts it again, as when the agent is
+    /// started again: on the same state directory, stand-ins and archives,
+    /// holding the desired state it was handed last, and with the config as
+    /// `config` leaves it.
+    async fn start_again(&mut self, config: impl FnOnce(&mut metrics::Config)) {
+        self.task.abort();
+        // Cancelled, as it was asked to be.
+        let _ = (&mut self.task).await;
+        let kept = self.wanted.borrow().clone();
+        let (wanted, reports, task) = collecting(self.dir.path(), &self.stand_ins, kept, config);
+        self.wanted = wanted;
+        self.reports = reports;
+        self.task = task;
     }
 
     /// The inventory as the agent makes it now, on a device that took in
@@ -431,6 +437,34 @@ impl Collection {
         set_active(&self.stand_ins, true);
         self.stand_ins.forget_calls();
     }
+}
+
+/// Runs the collection on the state directory and archives below `dir`,
+/// with the stand-in for `systemctl` of `stand_ins`, holding the desired
+/// state `kept` when it starts and with the config as `config` leaves it:
+/// where desired states are handed to it, where its reports are read, and
+/// its task.
+fn collecting(
+    dir: &Path,
+    stand_ins: &StandIns,
+    kept: Option<DesiredState>,
+    config: impl FnOnce(&mut metrics::Config),
+) -> (
+    watch::Sender<Option<DesiredState>>,
+    watch::Receiver<metrics::Report>,
+    JoinHandle<()>,
+) {
+    let mut collecting = metrics::Config::new(&dir.join("state"));
+    collecting.systemctl = stand_ins.program("systemctl");
+    collecting.archive_dir = archives_below(dir);
+    config(&mut collecting);
+    let (wanted, desired) = watch::channel(kept);
+    let collector = metrics::Collector::new(collecting);
+    let reports = collector.reports();
+    // Nothing is known of the host: no host agent answers.
+    let (_, host) = watch::channel(Reading::unreachable());
+    let task = tokio::spawn(metrics::run(collector, desired, host));
+    (wanted, reports, task)
 }
 
 /// Waits until the record of `stand_ins` is one that `met` accepts, for at
@@ -2097,6 +2131,208 @@ async fn reports_a_stop_that_fails_and_asks_for_it_again_at_the_next_reconcile()
         "{inventory:#}"
     );
     assert_eq!(stops(), 3);
+}
+
+/// The reason of a collection stopped, or not started, because the file
+/// system of its archives has too little free.
+const STORAGE_FULL: &str = "storage-full";
+
+/// A floor of free space, in megabytes, that no test's file system meets.
+const BEYOND_ANY_DISK_MEGABYTES: &str = "1000000000000";
+
+/// The calls of `calls` that stop, kill or restart a unit, whichever.
+fn stopping(calls: &[String]) -> Vec<&String> {
+    calls
+        .iter()
+        .filter(|call| {
+            let words: Vec<&str> = call.split(' ').collect();
+            words.first() == Some(&"systemctl")
+                && matches!(words.get(1), Some(&("stop" | "kill" | "restart")))
+        })
+        .collect()
+}
+
+/// A collection that recorded at 5 s while there was room, with an archive
+/// of 1000 bytes beside the logger, which the agent, started again on a
+/// storage that has filled meanwhile, found recording at that interval,
+/// then stopped for want of space: the collection, the archive's base name
+/// and its files, and the record from the start again on.
+async fn stopped_on_a_full_storage() -> (
+    Collection,
+    &'static str,
+    Vec<(PathBuf, Vec<u8>, SystemTime)>,
+) {
+    let fast = |config: &mut metrics::Config| {
+        config.look_interval = Duration::from_millis(200);
+        config.archive_look = Duration::from_secs(1);
+    };
+    let mut collection = Collection::starting(UNITS_KEEP_THEIR_STATES, fast);
+    collection.take_in(on(1, 5));
+    collection
+        .inventory_until(1, SOON, "the collection is active", |inventory| {
+            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+        })
+        .await;
+    let archives = collection.archives();
+    let base = "20261213.10.00";
+    write_archive(&archives, base, 1000);
+    let files = files_of(&archives, base);
+    collection.stand_ins.forget_calls();
+
+    collection
+        .start_again(|config| {
+            fast(config);
+            config.min_free_bytes = u64::MAX / 2;
+        })
+        .await;
+
+    // Two looks, the first at the start, and time to spare.
+    called_within(
+        &collection.stand_ins,
+        Duration::from_secs(3),
+        "the logger is stopped",
+        |calls| !asked(calls, "stop", PMLOGGER).is_empty(),
+    )
+    .await;
+    collection
+        .inventory_until(
+            1,
+            SOON,
+            "the collection failed for want of space",
+            |inventory| inventory["metrics"]["qm"] == entry("Failed", None, Some(STORAGE_FULL)),
+        )
+        .await;
+    (collection, base, files)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stops_the_logger_alone_and_reports_storage_full_when_a_look_finds_too_little_free_while_collection_is_active(
+) {
+    // What the agent logs of it.
+    let device = Device::new();
+    keep(&device, &answer(4, "automatic", &[], Some((true, 5))));
+    // The logger records at 5 s, as the agent left it before it stopped.
+    units_keep_their_states(device.stand_ins(), true);
+    let written = configuration(&device.state_dir());
+    std::fs::create_dir_all(written.parent().expect("its directory")).expect("the directory");
+    std::fs::write(&written, metrics::configuration(5)).expect("the configuration");
+    let _host = device.host_agent();
+    let qm = qm_agent_looking_every_second_with(
+        &device,
+        &["--metrics-min-free-megabytes", BEYOND_ANY_DISK_MEGABYTES],
+    );
+    let failed = logged(&qm, "metrics-failed");
+    assert_eq!(failed["level"], "warn", "{failed}");
+    assert_eq!(failed["reason"], STORAGE_FULL, "{failed}");
+    let calls = device.stand_ins().calls();
+    let stop = format!("systemctl stop {PMLOGGER}");
+    assert_eq!(stopping(&calls), vec![&stop], "{calls:?}");
+    drop(qm);
+
+    // What it makes of the collection, and what it asks of QM's systemd.
+    let (collection, base, files) = stopped_on_a_full_storage().await;
+    // A look more.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let calls = collection.stand_ins.calls();
+    assert_eq!(stopping(&calls), vec![&stop], "{calls:?}");
+    for unit in [PMCD, PMLOGGER] {
+        assert!(asked(&calls, "start", unit).is_empty(), "{calls:?}");
+    }
+    let of_pmcd: Vec<&String> = calls.iter().filter(|call| call.contains(PMCD)).collect();
+    assert!(of_pmcd.is_empty(), "{calls:?}");
+    assert_eq!(
+        collection.inventory(1)["metrics"]["qm"],
+        entry("Failed", None, Some(STORAGE_FULL))
+    );
+    assert_eq!(files_of(&collection.archives(), base), files, "the archive");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_for_no_start_while_too_little_is_free_and_starts_the_collection_at_the_first_reconcile_that_finds_enough(
+) {
+    let (mut collection, _, _) = stopped_on_a_full_storage().await;
+    let storage_full = entry("Failed", None, Some(STORAGE_FULL));
+
+    // Three reconciles, and still too little free.
+    for _ in 0..3 {
+        collection.reconcile(on(1, 5)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(collection.inventory(1)["metrics"]["qm"], storage_full);
+    }
+    let calls = collection.stand_ins.calls();
+    for verb in ["start", "restart"] {
+        for unit in [PMCD, PMLOGGER] {
+            assert!(asked(&calls, verb, unit).is_empty(), "{calls:?}");
+        }
+    }
+    collection.stand_ins.forget_calls();
+
+    // The agent starts again with no floor, which stands for space that was
+    // freed, and its first reconcile, of the desired state it holds, starts
+    // the collection.
+    collection
+        .start_again(|config| {
+            config.look_interval = Duration::from_millis(200);
+            config.archive_look = Duration::from_secs(1);
+            config.min_free_bytes = 0;
+        })
+        .await;
+    let calls = collection
+        .until("the logger is started", |calls| {
+            !asked(calls, "start", PMLOGGER).is_empty()
+        })
+        .await;
+    assert_eq!(asked(&calls, "start", PMLOGGER).len(), 1, "{calls:?}");
+    collection
+        .inventory_until(1, SOON, "the collection is active", |inventory| {
+            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_storage_full_and_asks_for_no_start_when_the_logger_is_not_active_and_too_little_is_free(
+) {
+    // The logger's start failed before, or it does not run.
+    for printed in ["failed", "inactive"] {
+        let collection = Collection::starting("", |config| {
+            config.look_interval = Duration::from_millis(200);
+            config.min_free_bytes = u64::MAX / 2;
+        });
+        collection
+            .stand_ins
+            .answer(&format!("systemctl is-active {PMLOGGER}"), 3, printed);
+
+        collection.take_in(on(1, 5));
+        let inventory = collection
+            .inventory_until(
+                1,
+                SOON,
+                &format!("{printed}: the inventory of change 1"),
+                |inventory| inventory["desired_change"] == 1,
+            )
+            .await;
+        let storage_full = entry("Failed", None, Some(STORAGE_FULL));
+        assert_eq!(
+            inventory["metrics"]["qm"], storage_full,
+            "{printed}: {inventory:#}"
+        );
+        // And at the next reconcile.
+        collection.reconcile(on(1, 5)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            collection.inventory(1)["metrics"]["qm"],
+            storage_full,
+            "{printed}"
+        );
+
+        let calls = collection.stand_ins.calls();
+        for verb in ["start", "restart"] {
+            for unit in [PMCD, PMLOGGER] {
+                assert!(asked(&calls, verb, unit).is_empty(), "{printed}: {calls:?}");
+            }
+        }
+    }
 }
 
 /// Lines a stand-in for `systemctl` runs before it answers from its table:
