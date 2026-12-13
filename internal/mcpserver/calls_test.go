@@ -3,6 +3,8 @@ package mcpserver_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -567,6 +569,41 @@ func TestDeviceShowReturnsTheDevicesLastReportAndWhenItArrivedBesideItsDesiredSt
 	if !bytes.Equal(shown["actual"], rest["actual"]) || !bytes.Equal(shown["last_seen"], rest["last_seen"]) {
 		t.Errorf("device_show returned actual %s seen at %s, want what the REST API answers, %s at %s",
 			shown["actual"], shown["last_seen"], rest["actual"], rest["last_seen"])
+	}
+}
+
+func TestDeviceShowReturnsWhenTheDevicesCertificateExpiresAndTheCAItIsUnder(t *testing.T) {
+	b := fleetdtest.StartBroker(t)
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, NoNudges: true})
+	createDeviceType(t, svc, "demo-a")
+	enrollDevice(t, svc, did(1), "demo-a")
+	session := connect(t, svc, svc.AdminToken)
+
+	raw := resultJSON(t, callTool(t, session, "device_show", map[string]any{"did": did(1)}))
+	var shown map[string]json.RawMessage
+	fleetdtest.Decode(t, raw, &shown)
+	if _, ok := shown["certificate"]; !ok {
+		t.Fatalf("device_show returned no \"certificate\": %s", raw)
+	}
+	var certificate map[string]string
+	if err := json.Unmarshal(shown["certificate"], &certificate); err != nil || len(certificate) != 2 {
+		t.Fatalf("device_show returned the certificate %s (%v), want an object of not_after and ca", shown["certificate"], err)
+	}
+	// The device was approved just now, and its certificate is valid for 365
+	// days, under the CA the fleet service signs with.
+	notAfter, err := time.Parse(time.RFC3339, certificate["not_after"])
+	if want := time.Now().Add(365 * 24 * time.Hour); err != nil || notAfter.Sub(want).Abs() > time.Minute {
+		t.Errorf("device_show returned the certificate's not_after %q (%v), want an RFC 3339 time 365 days from now, about %s",
+			certificate["not_after"], err, want.UTC().Format(time.RFC3339))
+	}
+	fingerprint := sha256.Sum256(b.CA.Cert.Raw)
+	if want := hex.EncodeToString(fingerprint[:]); certificate["ca"] != want {
+		t.Errorf("device_show returned the certificate's ca %q, want the SHA-256 fingerprint of the CA's certificate, %s", certificate["ca"], want)
+	}
+	var rest map[string]json.RawMessage
+	fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/devices/"+did(1), nil, http.StatusOK), &rest)
+	if !bytes.Equal(shown["certificate"], rest["certificate"]) {
+		t.Errorf("device_show returned the certificate %s, want what the REST API answers, %s", shown["certificate"], rest["certificate"])
 	}
 }
 

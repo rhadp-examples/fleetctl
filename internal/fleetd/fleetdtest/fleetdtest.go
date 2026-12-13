@@ -6,10 +6,11 @@
 // service, both under one CA, CaptureLog what the fleet service logs and
 // Broker.FollowLog what it logs about one broker, ConnectMQTT a client of a
 // broker, and Broker.Connect one that publishes as a device does, such as an
-// InventoryPublication, a DesiredStateRequest or a FeatureRequest, reads what
-// the broker sends
+// InventoryPublication, a DesiredStateRequest, a FeatureRequest or a
+// RenewalRequest, reads what the broker sends
 // it, and acknowledges the fleet service's nudges (AnswerNudges,
-// NudgeResponse).
+// NudgeResponse). NewSigner gives the fleet service a signer of device
+// certificates the test steers.
 //
 // A test that starts the fleet service with a broker may run in parallel
 // with others that do: the fleet service is given the CA and the broker's
@@ -34,6 +35,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -156,6 +158,9 @@ type Config struct {
 	// EntitlementPassInterval is how often the fleet service looks for
 	// entitlements that ended; 60 s when 0.
 	EntitlementPassInterval time.Duration
+	// RenewalSignTimeout is how long a device's renewal waits for the signer;
+	// 60 s when 0.
+	RenewalSignTimeout time.Duration
 }
 
 // StartWith starts the fleet service as cfg says on a free loopback port: on
@@ -173,7 +178,7 @@ func StartWith(t testing.TB, cfg Config) *Service {
 	opts := fleetd.Options{
 		DBPath: dbPath, Addr: "127.0.0.1:0", Now: cfg.Now, Signer: cfg.Signer, SignTimeout: cfg.SignTimeout,
 		Extensions: cfg.Extensions, Commands: cfg.Commands, BrokerRetryCap: cfg.BrokerRetryCap, NoNudges: cfg.NoNudges,
-		EntitlementPassInterval: cfg.EntitlementPassInterval,
+		EntitlementPassInterval: cfg.EntitlementPassInterval, RenewalSignTimeout: cfg.RenewalSignTimeout,
 	}
 	if b := cfg.Broker; b != nil {
 		opts.BrokerURL = b.URL
@@ -392,6 +397,125 @@ func (s *Service) RequestEnrollmentWith(t testing.TB, token, did, deviceType str
 	if status != http.StatusAccepted {
 		t.Fatalf("enrollment request of %s: status %d, want 202: %s", did, status, raw)
 	}
+}
+
+// Signer is a stand-in for the signer of device certificates that a test
+// steers while the fleet service runs: it signs under the CA in the broker's
+// CA files as they are at each issue, so that a test that replaces them gets
+// certificates under the new CA, with a validity and by a clock the test
+// sets, counts how often it was asked, and blocks or refuses on demand.
+type Signer struct {
+	certFile, keyFile string
+
+	mu       sync.Mutex
+	validity time.Duration
+	now      func() time.Time
+	calls    int
+	refusal  string
+	blocked  chan struct{}
+}
+
+// NewSigner returns a signer under the CA of b that issues certificates valid
+// for enrollment.DeviceCertValidity from the machine's time, as the fleet
+// service's own signer does; give it to the fleet service as Config.Signer.
+func NewSigner(b *Broker) *Signer {
+	return &Signer{certFile: b.CAFile, keyFile: b.CAKeyFile, validity: enrollment.DeviceCertValidity, now: time.Now}
+}
+
+// SetValidity makes every certificate issued from now on valid for validity
+// from the time it is issued at.
+func (s *Signer) SetValidity(validity time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.validity = validity
+}
+
+// SetClock makes now the clock certificates are issued at, time.Now when
+// nil. The broker and a device read the machine's clock: a certificate issued
+// by a clock that is ahead of it is not valid for them yet.
+func (s *Signer) SetClock(now func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now == nil {
+		now = time.Now
+	}
+	s.now = now
+}
+
+// Calls is how often the signer was asked to sign, whatever became of it.
+func (s *Signer) Calls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+// Refuse makes the signer refuse every request from now on with reason, and
+// sign again when reason is "".
+func (s *Signer) Refuse(reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refusal = reason
+}
+
+// Block makes every request from now on wait, whatever becomes of its
+// context, until release is called; each then goes on as if it had just
+// arrived. release may be called more than once.
+func (s *Signer) Block() (release func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	blocked := make(chan struct{})
+	s.blocked = blocked
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			if s.blocked == blocked {
+				s.blocked = nil
+			}
+			s.mu.Unlock()
+			close(blocked)
+		})
+	}
+}
+
+// Sign issues the certificate for csr's key with did as its common name, as
+// the fleet service's local signer does but for the validity and by the
+// clock the test set; it waits first while the signer is blocked, and
+// refuses while it is told to.
+func (s *Signer) Sign(_ context.Context, csr *x509.CertificateRequest, did string) ([]byte, error) {
+	s.mu.Lock()
+	s.calls++
+	blocked := s.blocked
+	s.mu.Unlock()
+	if blocked != nil {
+		<-blocked
+	}
+	s.mu.Lock()
+	refusal, validity, now := s.refusal, s.validity, s.now()
+	s.mu.Unlock()
+	if refusal != "" {
+		return nil, &enrollment.SignerRefusedError{Reason: refusal}
+	}
+	ca, err := pki.Load(s.certFile, s.keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", enrollment.ErrSignerUnavailable, err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, fmt.Errorf("make a serial number: %w", err)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: did},
+		NotBefore:    now.Add(-30 * time.Second),
+		NotAfter:     now.Add(validity),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}, ca.Cert, csr.PublicKey, ca.Key)
+	if err != nil {
+		return nil, fmt.Errorf("sign the certificate of %s: %w", did, err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), nil
 }
 
 // Broker is an MQTT broker of internal/broker for one test, on a port of
@@ -715,15 +839,49 @@ func FeatureRequest(did, feature string) (*paho.Publish, uuid.UUID) {
 	return request(did, "//fleet/1/1/2", payload)
 }
 
+// RenewalRequest is the publication the QM agent of the device did asks the
+// fleet service for a new certificate with, and the id it carries: a request
+// as DesiredStateRequest writes one, to the method //fleet/1/1/3, that lives
+// 60 s, with the JSON payload {"csr": <csr>}, where csr is a PEM certificate
+// signing request such as SigningRequest makes.
+func RenewalRequest(did, csr string) (*paho.Publish, uuid.UUID) {
+	payload, err := json.Marshal(map[string]string{"csr": csr})
+	if err != nil {
+		panic(fmt.Sprintf("encode a renewal request: %v", err))
+	}
+	return requestFor(did, "//fleet/1/1/3", payload, 60)
+}
+
+// SigningRequest makes a new ECDSA P-256 key and a PEM certificate signing
+// request for it with commonName as its common name, as a device makes one
+// for its DID when it enrolls and when it renews its certificate.
+func SigningRequest(t testing.TB, commonName string) (string, *ecdsa.PrivateKey) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate a device key: %v", err)
+	}
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: commonName}}, key)
+	if err != nil {
+		t.Fatalf("create a signing request for %s: %v", commonName, err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})), key
+}
+
 // request is the publication of a request of the device did to the method
 // sink of the fleet service that lives 5 s, under a new message id, which it
 // returns too. A payload that is not nil is JSON.
 func request(did, sink string, payload []byte) (*paho.Publish, uuid.UUID) {
+	return requestFor(did, sink, payload, 5)
+}
+
+// requestFor is request with the time the request lives, in seconds.
+func requestFor(did, sink string, payload []byte, seconds uint32) (*paho.Publish, uuid.UUID) {
 	id, err := uuid.NewV7()
 	if err != nil {
 		panic(fmt.Sprintf("make a message id: %v", err))
 	}
-	expiry := uint32(5)
+	expiry := seconds
 	props := &paho.PublishProperties{
 		MessageExpiry: &expiry,
 		User: paho.UserProperties{

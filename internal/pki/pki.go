@@ -8,9 +8,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -361,4 +363,68 @@ func ReadCAs(caFile string) (*x509.CertPool, error) {
 		return nil, fmt.Errorf("%s holds no PEM certificate", caFile)
 	}
 	return pool, nil
+}
+
+// ErrNoCertificate is the error of ParseCertificates and ReadCertificates
+// for a text that holds no PEM certificate.
+var ErrNoCertificate = errors.New("no PEM certificate")
+
+// ErrBadCertificate is what errors.Is finds in the error of
+// ParseCertificates and ReadCertificates for a PEM certificate that cannot
+// be parsed.
+var ErrBadCertificate = errors.New("a certificate that cannot be parsed")
+
+// ParseCertificates returns every certificate of the PEM text data, in its
+// order; PEM blocks that are no certificate are passed over. A text without
+// a certificate is ErrNoCertificate, and one that cannot be parsed an error
+// of ErrBadCertificate.
+func ParseCertificates(data []byte) ([]*x509.Certificate, error) {
+	var certs []*x509.Certificate
+	for {
+		var block *pem.Block
+		block, data = pem.Decode(data)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrBadCertificate, err)
+		}
+		certs = append(certs, cert)
+	}
+	if len(certs) == 0 {
+		return nil, ErrNoCertificate
+	}
+	return certs, nil
+}
+
+// ReadCertificates returns every certificate of the PEM file, in its order,
+// as ParseCertificates does. A file that cannot be read is the error of
+// reading it, which errors.Is tells from the two of ParseCertificates.
+func ReadCertificates(file string) ([]*x509.Certificate, error) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCertificates(data)
+}
+
+// EncodeCertificates is certs as PEM, one block after the other in their
+// order.
+func EncodeCertificates(certs []*x509.Certificate) []byte {
+	var bundle []byte
+	for _, cert := range certs {
+		bundle = append(bundle, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})...)
+	}
+	return bundle
+}
+
+// Fingerprint is the SHA-256 of the certificate cert, in lower-case hex: the
+// name the fleet service knows a CA by.
+func Fingerprint(cert *x509.Certificate) string {
+	sum := sha256.Sum256(cert.Raw)
+	return hex.EncodeToString(sum[:])
 }

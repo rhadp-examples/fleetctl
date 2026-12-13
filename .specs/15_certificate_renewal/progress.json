@@ -3,11 +3,110 @@
   "spec_id": "15",
   "spec_name": "certificate_renewal",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-13T08:52:28Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestIssuesARenewalForADevicesOwnSigningRequestAndAnswersItWithEveryTrustedCA",
+              "failed": {
+                "at": "2026-12-13T08:42:34Z",
+                "tree": "c1da5edb01a3f688206d9eb6958d33b7e3c25bc8"
+              },
+              "passed": {
+                "at": "2026-12-13T08:52:21Z",
+                "tree": "718ec7151c38496da6c74f9a8c92bb2bebd2f637"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestRefusesARenewalRequestThatIsNotTheDevicesOwnWellFormedSigningRequestAndIssuesNothing",
+              "failed": {
+                "at": "2026-12-13T08:42:34Z",
+                "tree": "c1da5edb01a3f688206d9eb6958d33b7e3c25bc8"
+              },
+              "passed": {
+                "at": "2026-12-13T08:52:21Z",
+                "tree": "718ec7151c38496da6c74f9a8c92bb2bebd2f637"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestAnswersARenewalRequestUnavailableWhenTheSignerDoesNotIssueInTimeOrRefuses",
+              "failed": {
+                "at": "2026-12-13T08:42:34Z",
+                "tree": "c1da5edb01a3f688206d9eb6958d33b7e3c25bc8"
+              },
+              "passed": {
+                "at": "2026-12-13T08:52:21Z",
+                "tree": "718ec7151c38496da6c74f9a8c92bb2bebd2f637"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestShowsWhenEachDevicesCertificateExpiresAndTheCAItIsUnderFromItsEnrollmentAndAfterEachRenewal",
+              "failed": {
+                "at": "2026-12-13T08:42:34Z",
+                "tree": "c1da5edb01a3f688206d9eb6958d33b7e3c25bc8"
+              },
+              "passed": {
+                "at": "2026-12-13T08:52:21Z",
+                "tree": "718ec7151c38496da6c74f9a8c92bb2bebd2f637"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestShowsADeviceEnrolledBeforeCertificatesWereRecordedWithWhatItsEnrollmentCertificateSays",
+              "failed": {
+                "at": "2026-12-13T08:42:34Z",
+                "tree": "c1da5edb01a3f688206d9eb6958d33b7e3c25bc8"
+              },
+              "passed": {
+                "at": "2026-12-13T08:52:21Z",
+                "tree": "718ec7151c38496da6c74f9a8c92bb2bebd2f637"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestDeviceShowPrintsWhenTheDevicesCertificateExpiresAndTheCAItIsUnder",
+              "failed": {
+                "at": "2026-12-13T08:42:34Z",
+                "tree": "c1da5edb01a3f688206d9eb6958d33b7e3c25bc8"
+              },
+              "passed": {
+                "at": "2026-12-13T08:52:21Z",
+                "tree": "718ec7151c38496da6c74f9a8c92bb2bebd2f637"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestDeviceShowReturnsWhenTheDevicesCertificateExpiresAndTheCAItIsUnder",
+              "failed": {
+                "at": "2026-12-13T08:42:34Z",
+                "tree": "c1da5edb01a3f688206d9eb6958d33b7e3c25bc8"
+              },
+              "passed": {
+                "at": "2026-12-13T08:52:21Z",
+                "tree": "718ec7151c38496da6c74f9a8c92bb2bebd2f637"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,

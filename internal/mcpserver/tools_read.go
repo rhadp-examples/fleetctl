@@ -145,7 +145,7 @@ func deviceReadActions() []Action {
 		},
 		{
 			Name:        "device_show",
-			Description: "Show a device with its state, labels, override and desired state, and beside it actual, the last inventory the device reported (null before the first), with last_seen, the time that report arrived. Needs devices:read.",
+			Description: "Show a device with its state, labels, override and desired state, and beside it actual, the last inventory the device reported (null before the first), with last_seen, the time that report arrived, and certificate, when the certificate last issued to the device expires (not_after) and the SHA-256 fingerprint of the CA it is under (ca), null when none was recorded. Needs devices:read.",
 			Method:      http.MethodGet,
 			Path:        "/devices/:did",
 			Args:        []Arg{didArg},

@@ -86,6 +86,10 @@ type Options struct {
 	// entitlements that ended, by Now, and works the desired state of their
 	// devices out again; DefaultEntitlementPassInterval, 60 s, when 0.
 	EntitlementPassInterval time.Duration
+	// RenewalSignTimeout is how long the renewal of a device's certificate
+	// waits for the signer before the device is answered that it cannot be
+	// issued now; DefaultRenewalSignTimeout, 60 s, when 0.
+	RenewalSignTimeout time.Duration
 	// Extensions are parts of the fleet service beyond its own, each with
 	// its permissions, its routes and the MCP tools of its actions.
 	Extensions []Extension
@@ -160,7 +164,8 @@ type Server struct {
 // started fleet service keeps it told of the devices it holds and keeps the
 // inventory each device sends as the device's last report, with the changes
 // it holds back, answers a device that asks for its desired state, with the
-// operator's decisions on those changes, and nudges a device whose desired
+// operator's decisions on those changes, issues a device that asks for it a
+// new certificate without an operator, and nudges a device whose desired
 // state changed or for which a decision was stored; GET
 // /api/v1/status says whether the broker is connected and counts the devices
 // of each state, and POST /api/v1/devices/<did>/update and POST
@@ -193,7 +198,7 @@ func New(opts Options) (*Server, error) {
 		}
 	}
 
-	brokerCfg, err := newBrokerConfig(opts, settings)
+	brokerCfg, err := newBrokerConfig(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -255,13 +260,20 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	// The changes kept of a device's reports go with the device, in the
 	// transaction that deletes it.
 	fl.OnDeviceDelete(appr.DeviceDeleted)
+	enroll, err := enrollment.NewStore(db, fl, now, signer, signTimeout, settings)
+	if err != nil {
+		return nil, err
+	}
 	var broker *brokerClient
 	// decided is told the device a decision was stored for; without a
 	// broker nothing reaches a device, which finds the decision when it
 	// asks for its desired state.
 	var decided func(did string)
 	if brokerCfg != nil {
-		broker = newBrokerClient(brokerCfg, fl, appr, recorder)
+		// The broker's certificate is verified under the CAs the fleet
+		// service trusts when it connects.
+		brokerCfg.trusted = enroll.TrustedCAs
+		broker = newBrokerClient(brokerCfg, fl, appr, recorder, enroll)
 		decided = broker.approvalDecided
 		// The store tells of a device added or deleted once the change is
 		// committed, so the list published then holds it.
@@ -269,11 +281,6 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 		// Likewise of the devices whose desired state changed, each of which
 		// is nudged.
 		fl.OnDesiredChange(broker.desiredChanged)
-	}
-
-	enroll, err := enrollment.NewStore(db, fl, now, signer, signTimeout)
-	if err != nil {
-		return nil, err
 	}
 
 	api := apikit.NewServer(cfg, check)
@@ -291,7 +298,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 		return nil, fmt.Errorf("mounting handlers: %w", err)
 	}
 	// Routes added after MountHandlers run behind apikit's auth middleware.
-	registerCA(api.APIGroup(), settings)
+	registerCA(api.APIGroup(), enroll)
 	registerStatus(api.APIGroup(), fl, broker)
 	registerUpdates(api.APIGroup(), fl, broker, appr, recorder)
 	registerAudit(api.APIGroup(), store)

@@ -156,6 +156,9 @@ type Store struct {
 	// is how long an approval waits for it.
 	signer      Signer
 	signTimeout time.Duration
+	// settings name the file of the CA certificates the fleet service
+	// trusts.
+	settings Settings
 }
 
 // NewStore returns the enrollment in db, creating its tables when they do not
@@ -163,9 +166,16 @@ type Store struct {
 // its device to; the store registers with it to remove the enrollment
 // request of a device that is deleted, so that the DID can enroll again. now
 // is the clock creation times are taken from and expiries measured against,
-// nil for time.Now. signer issues the certificates of approved requests, and
-// an approval waits signTimeout for it, DefaultSignTimeout when 0.
-func NewStore(db *apikit.DB, fl *fleets.Store, now func() time.Time, signer Signer, signTimeout time.Duration) (*Store, error) {
+// nil for time.Now. signer issues the certificates of approved requests and
+// of renewals, and an approval waits signTimeout for it, DefaultSignTimeout
+// when 0. settings name the file of the CA certificates the fleet service
+// trusts (TrustedCAs).
+//
+// A device no certificate is recorded for, as every device of a database
+// made before certificates were recorded, gets what the certificate of its
+// approved enrollment request says, when it has one and the CA certificates
+// can be read; else it is left as it is, for the next start.
+func NewStore(db *apikit.DB, fl *fleets.Store, now func() time.Time, signer Signer, signTimeout time.Duration, settings Settings) (*Store, error) {
 	if now == nil {
 		now = time.Now
 	}
@@ -206,9 +216,12 @@ func NewStore(db *apikit.DB, fl *fleets.Store, now func() time.Time, signer Sign
 	if _, err := db.SqlDB.Exec(`CREATE INDEX IF NOT EXISTS enrollment_requests_requested ON enrollment_requests (requested_ns, did)`); err != nil {
 		return nil, fmt.Errorf("creating enrollment request index: %w", err)
 	}
-	s := &Store{db: db, fleets: fl, now: now, signer: signer, signTimeout: signTimeout}
+	s := &Store{db: db, fleets: fl, now: now, signer: signer, signTimeout: signTimeout, settings: settings}
 	if fl != nil {
 		fl.OnDeviceDelete(s.deviceDeleted)
+		if err := s.recordEnrollmentCertificates(context.Background()); err != nil {
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -475,6 +488,7 @@ func (s *Store) ListRequests(ctx context.Context, state, after string, limit int
 // Approve approves the Pending enrollment request of did: it has the signer
 // issue the certificate for the request's key, then, in one transaction,
 // adds the device with the request's device type and labels (nil for none),
+// records with it when the certificate expires and the CA it is under,
 // stores the certificate and sets the request Approved at the clock's time.
 // It returns the request as stored.
 //
@@ -506,7 +520,11 @@ func (s *Store) Approve(ctx context.Context, did string, labels map[string]strin
 	if err != nil {
 		return Request{}, fmt.Errorf("reading the signing request of %s: %w", did, err)
 	}
-	cert, err := s.sign(ctx, csr, did)
+	cert, err := s.sign(ctx, csr, did, s.signTimeout, "approval")
+	if err != nil {
+		return Request{}, err
+	}
+	issued, err := s.issued(cert)
 	if err != nil {
 		return Request{}, err
 	}
@@ -517,6 +535,9 @@ func (s *Store) Approve(ctx context.Context, did string, labels map[string]strin
 			return err
 		}
 		if _, err := s.fleets.AddDeviceIn(ctx, tx, fleets.Device{DID: did, DeviceType: r.DeviceType, Labels: labels}); err != nil {
+			return err
+		}
+		if err := s.fleets.SetCertificateIn(ctx, tx, did, issued); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
@@ -625,16 +646,17 @@ func (s *Store) requestIn(ctx context.Context, tx *sql.Tx, did string) (Request,
 }
 
 // sign has the signer issue the certificate of did for csr's key, waiting
-// at most the store's timeout, also for a signer that does not heed its
-// context, and returns it as PEM. A signer that fails, answers no
-// certificate or does not answer in time, and an approval whose ctx ends
-// first, is an error of ErrSignerUnavailable whose message says which.
-func (s *Store) sign(ctx context.Context, csr *x509.CertificateRequest, did string) ([]byte, error) {
+// at most limit, also for a signer that does not heed its context, and
+// returns it as PEM. A signer that fails, answers no certificate or does not
+// answer in time, and a caller whose ctx ends first, is an error of
+// ErrSignerUnavailable whose message says which; what names what the
+// certificate is for, an approval or a renewal.
+func (s *Store) sign(ctx context.Context, csr *x509.CertificateRequest, did string, limit time.Duration, what string) ([]byte, error) {
 	if s.signer == nil {
 		return nil, fmt.Errorf("%w: no signer is configured", ErrSignerUnavailable)
 	}
 	caller := ctx
-	ctx, cancel := context.WithTimeout(ctx, s.signTimeout)
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	type result struct {
 		cert []byte
@@ -648,9 +670,9 @@ func (s *Store) sign(ctx context.Context, csr *x509.CertificateRequest, did stri
 	select {
 	case <-ctx.Done():
 		if err := caller.Err(); err != nil {
-			return nil, fmt.Errorf("%w: the approval was cancelled before the signer answered: %v", ErrSignerUnavailable, err)
+			return nil, fmt.Errorf("%w: the %s was cancelled before the signer answered: %v", ErrSignerUnavailable, what, err)
 		}
-		return nil, fmt.Errorf("%w: no certificate within %s", ErrSignerUnavailable, s.signTimeout)
+		return nil, fmt.Errorf("%w: no certificate within %s", ErrSignerUnavailable, limit)
 	case r := <-done:
 		switch {
 		case errors.Is(r.err, ErrSignerUnavailable):

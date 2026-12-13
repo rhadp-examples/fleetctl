@@ -83,6 +83,7 @@ func (c *brokerClient) uplinkRoutes() map[uplinkRoute]uplinkHandler {
 		{uplink.ResourceResponse, uplink.Notification}: c.keepInventory,
 		{uplink.MethodDesiredState, uplink.Request}:    c.answerDesired,
 		{uplink.MethodFeature, uplink.Request}:         c.answerFeature,
+		{uplink.MethodRenewal, uplink.Request}:         c.answerRenewal,
 		{uplink.ResourceResponse, uplink.Response}:     c.nudgeAnswered,
 	}
 }
@@ -90,8 +91,8 @@ func (c *brokerClient) uplinkRoutes() map[uplinkRoute]uplinkHandler {
 // receive works in a publication of uplinkFilter: it reads the uProtocol
 // message, checks that it is for the fleet service, and hands it to what
 // takes its type at its resource: an inventory is kept, a request for the
-// desired state or for a feature is answered, and the response to a nudge is
-// told to whoever waits for it. A publication that is no such message is dropped: nothing is
+// desired state, for a feature or for a new certificate is answered, and the
+// response to a nudge is told to whoever waits for it. A publication that is no such message is dropped: nothing is
 // stored, nothing is answered, and one line says why.
 // stopped is done once the fleet service stops. It runs where the
 // connection reads, one publication after the other, so

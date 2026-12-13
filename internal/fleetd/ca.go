@@ -2,7 +2,6 @@ package fleetd
 
 import (
 	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,6 +12,7 @@ import (
 	"github.com/txsvc/apikit"
 
 	"github.com/txsvc/fleetctl/internal/enrollment"
+	"github.com/txsvc/fleetctl/internal/pki"
 )
 
 // CACertFileEnv names the environment variable that holds the path of the
@@ -34,55 +34,43 @@ type caAnswer struct {
 
 // registerCA adds GET /ca to the authenticated API group: any valid
 // credential may read the CA certificates.
-func registerCA(api *echo.Group, settings enrollment.Settings) {
-	api.GET("/ca", func(c echo.Context) error { return handleCA(c, settings) })
+func registerCA(api *echo.Group, enroll *enrollment.Store) {
+	api.GET("/ca", func(c echo.Context) error { return handleCA(c, enroll) })
 }
 
-// handleCA answers the certificates of the file FLEETD_CA_CERT_FILE names,
-// or of the file the fleet service was started with, read at each request so
-// a changed file is served without a restart, or 503 when there is none.
-func handleCA(c echo.Context, settings enrollment.Settings) error {
-	certs, err := readCACertificates(settings.CACert())
+// handleCA answers every CA certificate the fleet service trusts
+// (enrollment.Store.TrustedCAs): the certificates of the file
+// FLEETD_CA_CERT_FILE names, or of the file the fleet service was started
+// with, read at each request so a changed file is served without a restart,
+// or 503 when there is none.
+func handleCA(c echo.Context, enroll *enrollment.Store) error {
+	trusted, err := enroll.TrustedCAs()
 	if err != nil {
-		return apikit.WriteAPIErrorWithType(c, http.StatusServiceUnavailable, err.Error(), "unavailable")
+		return apikit.WriteAPIErrorWithType(c, http.StatusServiceUnavailable, noCAMessage(err), "unavailable")
+	}
+	certs := make([]caCertificate, 0, len(trusted))
+	for _, cert := range trusted {
+		certs = append(certs, caCertificate{
+			PEM:      string(pki.EncodeCertificates([]*x509.Certificate{cert})),
+			NotAfter: cert.NotAfter.UTC().Format(time.RFC3339),
+		})
 	}
 	return c.JSON(http.StatusOK, caAnswer{Certificates: certs, Replacing: false})
 }
 
-// readCACertificates reads every PEM certificate of the file at path. The
-// error, for a caller, names FLEETD_CA_CERT_FILE and why it gave none.
-func readCACertificates(path string) ([]caCertificate, error) {
-	if path == "" {
-		return nil, fmt.Errorf("no CA certificate is configured: %s is not set", CACertFileEnv)
+// noCAMessage says, for a caller, why the CA certificates could not be read
+// with err: it names FLEETD_CA_CERT_FILE and what is wrong with it or its
+// file, and nothing of the file's path.
+func noCAMessage(err error) string {
+	switch {
+	case errors.Is(err, enrollment.ErrNoCAFile):
+		return fmt.Sprintf("no CA certificate is configured: %s is not set", CACertFileEnv)
+	case errors.Is(err, os.ErrNotExist):
+		return fmt.Sprintf("no CA certificate: the file %s names does not exist", CACertFileEnv)
+	case errors.Is(err, pki.ErrBadCertificate):
+		return fmt.Sprintf("no CA certificate: the file %s names holds a certificate that cannot be parsed", CACertFileEnv)
+	case errors.Is(err, pki.ErrNoCertificate):
+		return fmt.Sprintf("no CA certificate: the file %s names holds no PEM certificate", CACertFileEnv)
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("no CA certificate: the file %s names does not exist", CACertFileEnv)
-		}
-		return nil, fmt.Errorf("no CA certificate: the file %s names cannot be read", CACertFileEnv)
-	}
-	var certs []caCertificate
-	for {
-		var block *pem.Block
-		block, data = pem.Decode(data)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("no CA certificate: the file %s names holds a certificate that cannot be parsed", CACertFileEnv)
-		}
-		certs = append(certs, caCertificate{
-			PEM:      string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: block.Bytes})),
-			NotAfter: cert.NotAfter.UTC().Format(time.RFC3339),
-		})
-	}
-	if len(certs) == 0 {
-		return nil, fmt.Errorf("no CA certificate: the file %s names holds no PEM certificate", CACertFileEnv)
-	}
-	return certs, nil
+	return fmt.Sprintf("no CA certificate: the file %s names cannot be read", CACertFileEnv)
 }

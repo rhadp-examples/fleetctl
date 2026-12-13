@@ -832,6 +832,37 @@ func TestDeviceShowPrintsTheDevicesLastReportAndWhenItArrivedOrNullForBoth(t *te
 	}
 }
 
+func TestDeviceShowPrintsWhenTheDevicesCertificateExpiresAndTheCAItIsUnder(t *testing.T) {
+	run, svc, _ := startWithReportingDevice(t)
+	stdout := run(0, "device", "show", did1)
+	var shown map[string]json.RawMessage
+	testutil.DecodeOneJSON(t, stdout, &shown)
+	raw, ok := shown["certificate"]
+	if !ok {
+		t.Fatalf("device show printed no \"certificate\": %s", stdout)
+	}
+	var certificate map[string]string
+	if err := json.Unmarshal(raw, &certificate); err != nil || len(certificate) != 2 {
+		t.Fatalf("device show printed the certificate %s (%v), want an object of not_after and ca", raw, err)
+	}
+	// The device was approved just now, and its certificate is valid for 365
+	// days.
+	notAfter, err := time.Parse(time.RFC3339, certificate["not_after"])
+	if want := time.Now().Add(365 * 24 * time.Hour); err != nil || notAfter.Sub(want).Abs() > time.Minute {
+		t.Errorf("device show printed the certificate's not_after %q (%v), want an RFC 3339 time 365 days from now, about %s",
+			certificate["not_after"], err, want.UTC().Format(time.RFC3339))
+	}
+	if ca := certificate["ca"]; len(ca) != 64 || strings.Trim(ca, "0123456789abcdef") != "" {
+		t.Errorf("device show printed the certificate's ca %q, want the 64 hexadecimal characters of a SHA-256 fingerprint", ca)
+	}
+	_, rest := svc.Do(t, http.MethodGet, "/api/v1/devices/"+did1, svc.AdminToken, nil)
+	var answered map[string]json.RawMessage
+	fleetdtest.Decode(t, rest, &answered)
+	if !sameJSON(t, raw, answered["certificate"]) {
+		t.Errorf("device show printed the certificate %s, want what the REST API answers, %s", raw, answered["certificate"])
+	}
+}
+
 func TestStatusPrintsWhetherTheBrokerIsConnectedAndTheDevicesOfEachState(t *testing.T) {
 	run, svc, device := startWithReportingDevice(t)
 	svc.RequestEnrollment(t, did2, "demo-a")
