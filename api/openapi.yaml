@@ -952,6 +952,101 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/UnknownDevice"
+  /api/v1/fleets/{name}/metrics:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: {$ref: "#/components/schemas/Name"}
+    put:
+      summary: Set a fleet's metrics setting
+      description: >-
+        Needs fleets:write. fleetctl fleet metrics enable and disable; the MCP
+        tool metrics_set with fleet. Replaces the whole setting (an
+        interval_seconds left out is 10) under a new change number, also when
+        nothing changes, and works out every member's desired state under it.
+        Audit action fleet.metrics-set.
+      operationId: fleet.metrics-set
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/MetricsBody"}
+      responses:
+        "200":
+          description: The fleet, its metrics the new setting, with the change's number in change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Fleet"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/devices/{did}/metrics:
+    parameters:
+      - $ref: "#/components/parameters/DID"
+    put:
+      summary: Set a device's own metrics setting
+      description: >-
+        Needs devices:write. fleetctl device metrics enable and disable; the
+        MCP tool metrics_set with device. The setting holds in place of the
+        fleet's until it is cleared and is apart from the device's override.
+        Replaces the whole setting (an interval_seconds left out is 10) under
+        a new change number, also when nothing changes. Audit action
+        device.metrics-set.
+      operationId: device.metrics-set
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/MetricsBody"}
+      responses:
+        "200":
+          description: The device, its metrics_override the new setting, with the change's number in change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Device"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    delete:
+      summary: Clear a device's own metrics setting
+      description: >-
+        Needs devices:write. fleetctl device metrics clear; the MCP tool
+        metrics_clear. The device follows its fleet's setting again. Answers
+        200 also when the device had none, under a new change number. Audit
+        action device.metrics-clear.
+      operationId: device.metrics-clear
+      responses:
+        "200":
+          description: The device, metrics_override null, with the change's number in change.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Device"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Unavailable"
   /api/v1/fleets/{name}/features/{feature}:
     parameters:
       - {name: name, in: path, required: true, schema: {$ref: "#/components/schemas/Name"}}
@@ -1764,6 +1859,12 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    NotFound:
+      description: No fleet has the name, or no device has the DID, or the path segment is not a DID (error_type not-found).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     UnknownDevice:
       description: No device has the DID, or the path segment is not a DID (error_type unknown-device).
       content:
@@ -2002,9 +2103,25 @@ components:
         until: {type: [string, "null"], format: date-time, description: When it ends; null for no end}
         granted_by: {type: string, description: The user of the credential; admin-token for the admin token}
         granted_at: {type: string, format: date-time}
+    Metrics:
+      type: object
+      description: Whether resource metrics are recorded in QM, and at which sampling interval (docs/desired-state.md).
+      required: [enabled, interval_seconds]
+      additionalProperties: false
+      properties:
+        enabled: {type: boolean}
+        interval_seconds: {type: integer, minimum: 1, maximum: 10}
+    MetricsBody:
+      type: object
+      description: A metrics setting to set; interval_seconds is 10 when left out, and must be a JSON integer.
+      required: [enabled]
+      additionalProperties: false
+      properties:
+        enabled: {type: boolean}
+        interval_seconds: {type: integer, minimum: 1, maximum: 10}
     Fleet:
       type: object
-      required: [name, device_type, selector, release, update_mode, config_values, features, change, created_at]
+      required: [name, device_type, selector, release, update_mode, config_values, features, metrics, change, created_at]
       properties:
         name: {$ref: "#/components/schemas/Name"}
         device_type: {$ref: "#/components/schemas/Name"}
@@ -2019,11 +2136,15 @@ components:
           type: array
           description: The features added to the fleet, in the order of their names; [] for none.
           items: {$ref: "#/components/schemas/AddedFeature"}
+        metrics:
+          description: The fleet's metrics setting; off at 10 s for a new fleet.
+          allOf:
+            - $ref: "#/components/schemas/Metrics"
         change: {type: integer, format: int64, description: The number of the fleet's last change}
         created_at: {type: string, format: date-time}
     Device:
       type: object
-      required: [did, device_type, labels, state, fleet, override, features, conditions, desired, actual, last_seen, certificate, change, created_at]
+      required: [did, device_type, labels, state, fleet, override, metrics_override, features, conditions, desired, actual, last_seen, certificate, change, created_at]
       properties:
         did: {$ref: "#/components/schemas/DID"}
         features:
@@ -2047,6 +2168,11 @@ components:
                 release: {type: [string, "null"]}
                 update_mode: {type: [string, "null"], enum: [automatic, safe, null]}
             - type: "null"
+        metrics_override:
+          description: The device's own metrics setting, which holds in place of its fleet's, or null.
+          oneOf:
+            - $ref: "#/components/schemas/Metrics"
+            - type: "null"
         conditions:
           type: array
           items:
@@ -2058,7 +2184,7 @@ components:
         desired:
           type: object
           description: What the device should run (docs/desired-state.md).
-          required: [release, update_mode, apps, features, available_features, change]
+          required: [release, update_mode, apps, features, available_features, metrics, change]
           properties:
             release: {type: [string, "null"]}
             update_mode: {$ref: "#/components/schemas/UpdateMode"}
@@ -2084,6 +2210,10 @@ components:
                 properties:
                   name: {type: string}
                   signal: {type: [string, "null"]}
+            metrics:
+              description: The device's own metrics setting, else its fleet's, else off at 10 s.
+              allOf:
+                - $ref: "#/components/schemas/Metrics"
             change: {type: integer, format: int64, description: The number of the change this desired state was worked out by}
         actual:
           description: >-

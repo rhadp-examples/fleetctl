@@ -56,7 +56,10 @@ an HTTP answer with the error envelope, not a JSON-RPC error:
 `tools/list` returns every tool, whatever the caller's permissions; a tool the
 caller may not use is refused when it is called. Each tool is named as the
 `fleetctl` command is, its words joined with `_` (`device-type set` is
-`device_type_set`). Its input schema is an object that names each argument
+`device_type_set`), unless the command names the tool it is offered as:
+`fleet metrics enable|disable` and `device metrics enable|disable` are the
+one tool `metrics_set`, and `device metrics clear` is `metrics_clear`
+([ADR 26](adr/26-offer-several-fleetctl-commands-as-one-mcp-tool.md)). Its input schema is an object that names each argument
 with its type and description, lists the required ones, and allows no other
 argument. Each description ends by saying what the tool does: `It only
 reads.`, `It changes the fleet service's state.` or `It deletes what it
@@ -65,7 +68,7 @@ names.`
 | Annotations | Tools |
 |---|---|
 | `readOnlyHint: true` | every tool whose action is a GET |
-| `readOnlyHint: false`, `destructiveHint: true` | every tool whose action is a DELETE: the four `*_delete` tools, `device_override_clear` and `enrollment_token_revoke` |
+| `readOnlyHint: false`, `destructiveHint: true` | every tool whose action is a DELETE: the four `*_delete` tools, `device_override_clear`, `metrics_clear` and `enrollment_token_revoke` |
 | `readOnlyHint: false`, `destructiveHint: false` | every other tool |
 
 Every tool has `openWorldHint: false`: it acts on the fleet service alone.
@@ -112,12 +115,15 @@ Every tool has `openWorldHint: false`: it acts on the fleet service alone.
 | `entitlement_grant` | `PUT /api/v1/devices/<did>/entitlements/<feature>` | **`did`**, **`feature`**, `until` (string or null) | `entitlements:write` |
 | `entitlement_revoke` | `DELETE /api/v1/devices/<did>/entitlements/<feature>` | **`did`**, **`feature`** | `entitlements:write` |
 | `entitlement_list` | `GET /api/v1/entitlements` | `did`, `limit`, `cursor` | `entitlements:read` |
+| `metrics_set` | `PUT /api/v1/fleets/<fleet>/metrics` or `PUT /api/v1/devices/<device>/metrics` | exactly one of `fleet` and `device`, **`enabled`** (boolean), `interval_seconds` (integer, 1 to 10); `wait_seconds` | `fleets:write` or `devices:write` (and `devices:read`, and `fleets:read` for a fleet, to wait) |
+| `metrics_clear` | `DELETE /api/v1/devices/<did>/metrics` | **`did`**; `wait_seconds` | `devices:write` (and `devices:read` to wait) |
 
 `feature_add` and `feature_remove` are one tool each over two endpoints:
 `fleet` sends the call to the fleet's endpoint and `device` to the device's.
 A call with neither, or with both, is refused with 400 `invalid-request`
-naming the two arguments, and nothing is sent. Neither they nor
-`entitlement_revoke` take `confirm`: they take back a setting, as
+naming the two arguments, and nothing is sent. `metrics_set` is one tool over
+two endpoints the same way. Neither they nor `entitlement_revoke` nor
+`metrics_clear` take `confirm`: they take back a setting, as
 `device_override_clear` does.
 
 A path argument goes into the path, the others into the query of a GET and
@@ -238,6 +244,36 @@ says that the change was accepted and stays.
 Without `wait_seconds`, without `release`, or with the release the fleet has
 already, the result is the fleet and the call does not wait. `fleetctl fleet set --wait` does the same, for up to 3600
 seconds ([cli.md](cli.md#fleets-and-devices)).
+
+## Waiting for metrics
+
+`metrics_set` and `metrics_clear` take an optional integer `wait_seconds`, 1
+to 300 (another value, `0`, `301` or `1.5`, is a tool error `invalid-request`
+naming `wait_seconds`, and nothing changes). It is never sent to the REST
+API. With it, the tool first checks with the caller's credential that it may
+read what it would wait for: the devices (`devices:read`), and for a fleet
+the fleets (`fleets:read`). A refusal is the tool's result, as the REST API
+gives it, and nothing changes. Then it sends the change and, once it is
+accepted, reads the devices it concerns at most once a second: the fleet's
+members (`GET /api/v1/devices?fleet=<fleet>`, every page) or the one device
+(`GET /api/v1/devices/<did>`). It waits until each is done by the rule of
+`fleetctl`'s metrics commands ([cli.md](cli.md#fleets-and-devices)): its
+desired state shows the change's number or a later one, and it is
+`Enrolled` or `Offline`, or its last report names the change of its desired
+state and carries `metrics.qm` with the `state` `Active`, `Inactive` or
+`Failed`. It then returns:
+
+```json
+{"fleet": {…the fleet, as PUT answers it…},
+ "devices": [{"did": "…", "state": "Online", "done": true,
+   "metrics": {"state": "Active", "interval_seconds": 5, "reason": null}}]}
+```
+
+with `"device"` in place of `"fleet"` for a device. When the seconds run out
+first, the result is a tool error with the error type `timeout` and the code
+504, with the devices as last read beside it; the change stays accepted. The
+QM agent of this version does not report `metrics.qm`, so a wait for an
+`Online` device runs out until the package `qm_metrics_collection` lands.
 
 ## Tools of other parts of the fleet service
 

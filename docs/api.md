@@ -373,6 +373,9 @@ out desired states records nothing:
 | `PATCH /api/v1/devices/<did>/labels` | `device.label` | `devices/<did>` |
 | `PUT /api/v1/devices/<did>/override` | `device.override-set` | `devices/<did>` |
 | `DELETE /api/v1/devices/<did>/override` | `device.override-clear` | `devices/<did>` |
+| `PUT /api/v1/fleets/<name>/metrics` | `fleet.metrics-set` | `fleets/<name>` |
+| `PUT /api/v1/devices/<did>/metrics` | `device.metrics-set` | `devices/<did>` |
+| `DELETE /api/v1/devices/<did>/metrics` | `device.metrics-clear` | `devices/<did>` |
 | `DELETE /api/v1/devices/<did>` | `device.delete` | `devices/<did>` |
 | `POST /api/v1/devices/<did>/update` | `device.update` | `devices/<did>` |
 | `POST /api/v1/fleets/<name>/update` | `fleet.update` | `fleets/<name>` |
@@ -392,6 +395,7 @@ numbers](desired-state.md#change-numbers).
   "update_mode": "automatic",
   "config_values": {"interval": "5"},
   "features": [{"feature": "ticker-ondemand", "prestage": true}],
+  "metrics": {"enabled": false, "interval_seconds": 10},
   "change": 7,
   "created_at": "2026-12-11T09:40:00Z"
 }
@@ -427,8 +431,9 @@ change and a delete.
   "state": "Enrolled",
   "fleet": "f1",
   "override": null,
+  "metrics_override": null,
   "conditions": [],
-  "desired": {"release": "r1", "update_mode": "automatic", "apps": [ … ], "features": [ … ], "available_features": [ … ], "change": 7},
+  "desired": {"release": "r1", "update_mode": "automatic", "apps": [ … ], "features": [ … ], "available_features": [ … ], "metrics": {"enabled": false, "interval_seconds": 10}, "change": 7},
   "actual": {"did": "0123456789abcdef0123456789abcdef", "sent_at": "2026-12-11T09:40:00.123Z", "desired_change": 7, … },
   "last_seen": "2026-12-11T09:40:00.2Z",
   "certificate": {"not_after": "2027-12-11T09:35:00Z", "ca": "<hex SHA-256 of the CA's certificate>"},
@@ -455,7 +460,8 @@ enrollment request of its DID, so the device can enroll again with a new
 token. Its DID is 32 lowercase hexadecimal
 characters. `fleet` is
 null for a device in no fleet; `override` is null, or `{"release",
-"update_mode"}` with the part it does not set null. `conditions` and
+"update_mode"}` with the part it does not set null. `metrics_override` is
+the device's own [metrics setting](#metrics), null for none. `conditions` and
 `desired` are described in [desired-state.md](desired-state.md).
 
 `actual` is the device's last inventory, the report of what it runs
@@ -738,6 +744,54 @@ differs gets a new change number and is nudged
 ([desired-state.md](desired-state.md#when-it-is-worked-out)). A deleted
 fleet's adds go with it, and a deleted device's adds and entitlements with
 the device.
+
+## Metrics
+
+A metrics setting says whether resource metrics are recorded in QM on a
+device, and at which sampling interval: `{"enabled": <true or false>,
+"interval_seconds": <1 to 10>}`. A fleet shows its setting as `metrics`,
+`{"enabled": false, "interval_seconds": 10}` for a new fleet and for one
+created before there were metrics settings; a device shows its own as
+`metrics_override`, null for none. The setting a device is given, in its
+desired state as `metrics`, is its own when it has one, else its fleet's,
+else off at 10 s ([desired-state.md](desired-state.md#metrics)). The fleet
+service keeps only the setting; it never receives a metric value.
+
+| Request | Permission | Answer |
+|---|---|---|
+| `PUT /api/v1/fleets/<name>/metrics` | `fleets:write` | 200 with the fleet, its `metrics` the new setting |
+| `PUT /api/v1/devices/<did>/metrics` | `devices:write` | 200 with the device, its `metrics_override` the new setting |
+| `DELETE /api/v1/devices/<did>/metrics` | `devices:write` | 200 with the device, `metrics_override` null, also when it had none |
+
+The body of a `PUT` is `{"enabled": <true or false>}` with, optionally,
+`"interval_seconds"`, a whole number from 1 to 10 written as a JSON integer;
+it replaces the whole setting, so one that names no interval is at 10 s,
+also when the setting before named another. A body with no `enabled`
+(`missing enabled: a metrics setting needs enabled, true or false`), an
+`enabled` that is not `true` or `false` (`invalid enabled: "yes", want true
+or false`), an `interval_seconds` that is not such a number (`invalid
+interval_seconds: 2.5, want a whole number of seconds from 1 to 10`; `0`,
+`11`, `5.0`, `"5"` and `null` alike), another key, or a body that is not a
+JSON object is 400 `invalid-request`, and nothing changes. The device's
+`override` of release and update mode and its metrics setting are apart:
+`DELETE /api/v1/devices/<did>/override` leaves `metrics_override` as it is,
+and the metrics routes leave `override`.
+
+A fleet or a DID that does not exist, or a path segment that is not a DID,
+is 404 `not-found` (`unknown fleet "<name>"`, `unknown device "<did>"`):
+unlike the other fleet and device routes, which answer `unknown-fleet` and
+`unknown-device`. The permission is checked first, then whether the path
+segment is a DID, then the body, and last whether the fleet or the device
+exists.
+
+Every accepted request takes a new change number, also one that changes
+nothing, and works out the desired state of every device it concerns under
+it: the fleet's members for a fleet, the device for a device. The answer's
+`change` is that number; each device concerned shows it, or a later one, as
+`desired.change` and is nudged ([desired-state.md](desired-state.md#when-it-is-worked-out)).
+A wait for the devices to report where their collection stands is
+`fleetctl`'s `--wait` ([cli.md](cli.md#fleets-and-devices)) and the MCP
+tools' `wait_seconds` ([mcp.md](mcp.md#waiting-for-metrics)).
 
 ## Enrollment
 

@@ -27,12 +27,17 @@ way.
 | `fleet show <name>` | `GET /api/v1/fleets/<name>` |
 | `fleet set <name> [--release <r>\|none] [--update-mode automatic\|safe] [--selector k=v …\|--no-selector] [--value k=v …\|--no-values] [--wait <seconds>]` | `PATCH /api/v1/fleets/<name>` with the parts the flags name; with `--wait` and `--release`, waits until every member has taken the change in and rests |
 | `fleet update <name> --now [--force] [--ttl <seconds>] [--wait <seconds>]` | `POST /api/v1/fleets/<name>/update`: nudges every member of the fleet and prints what became of each nudge; with `--force` each also activates the changes it holds back in safe mode |
+| `fleet metrics enable <name> [--interval <seconds>] [--wait <seconds>]` | `PUT /api/v1/fleets/<name>/metrics` with `{"enabled": true}`, and `interval_seconds` when `--interval` is given: records resource metrics in QM on every member |
+| `fleet metrics disable <name> [--wait <seconds>]` | `PUT /api/v1/fleets/<name>/metrics` with `{"enabled": false}` |
 | `fleet delete <name> --confirm` | `DELETE /api/v1/fleets/<name>`; prints `{}` |
 | `device list [--fleet <name>] [--type <device type>] [--label k=v …] [--state <state>] [--limit <n>] [--cursor <c>]` | `GET /api/v1/devices`: a page of devices, in the order of their DIDs, that match every filter given |
 | `device show <did>` | `GET /api/v1/devices/<did>`: the device with its fleet, conditions and desired state, and beside it `actual`, its last inventory, and `last_seen`, when that arrived (both null before its first report) |
 | `device label <did> k=v\|k- …` | `PATCH /api/v1/devices/<did>/labels`: `k=v` sets a label, `k-` removes it (sent as null) |
 | `device override set <did> [--release <r>] [--update-mode automatic\|safe]` | `PUT /api/v1/devices/<did>/override` with the parts given, which replace the override |
 | `device override clear <did>` | `DELETE /api/v1/devices/<did>/override` |
+| `device metrics enable <did> [--interval <seconds>] [--wait <seconds>]` | `PUT /api/v1/devices/<did>/metrics` with `{"enabled": true}`, and `interval_seconds` when `--interval` is given: the device's own setting, whatever its fleet's |
+| `device metrics disable <did> [--wait <seconds>]` | `PUT /api/v1/devices/<did>/metrics` with `{"enabled": false}` |
+| `device metrics clear <did> [--wait <seconds>]` | `DELETE /api/v1/devices/<did>/metrics`: the device follows its fleet's setting again |
 | `device update <did> --now [--force] [--ttl <seconds>] [--wait <seconds>]` | `POST /api/v1/devices/<did>/update`: nudges the device and prints what became of the nudge |
 | `device delete <did> --confirm` | `DELETE /api/v1/devices/<did>`; prints `{}` |
 | `enrollment token create [--count <n>] [--ttl <duration>]` | `POST /api/v1/enrollment-tokens` with the flags given; prints the tokens with their plaintexts, which no later command prints |
@@ -94,8 +99,8 @@ client side carries one of these:
 | `confirm-required` | a `delete` without `--confirm` (`deleting release "r1" needs --confirm; nothing was deleted`); nothing was sent | 2 |
 
 Each request of the fleet service's own commands gives up after 30 s.
-`fleet set --wait <seconds>` that runs out before every member has taken the
-change in and come to rest prints the envelope `{"error": {"code": 1, "message": "…",
+`fleet set --wait <seconds>`, and the `--wait` of a metrics command, that
+runs out before every device it waits for is done prints the envelope `{"error": {"code": 1, "message": "…",
 "error_type": "timeout"}, "devices": [ … ]}` and exits 1 (see [Fleets and
 devices](#fleets-and-devices)).
 
@@ -239,6 +244,56 @@ with a `render-error` keeps its earlier change number, so a wait for it runs
 out. So does a wait for an `Online` device whose reports name no
 `desired_change`, as those of an agent of an earlier version. `device
 override set` has no `--wait`.
+
+**Metrics.** `fleet metrics enable|disable <name>` and `device metrics
+enable|disable|clear <did>` switch the recording of resource metrics in QM
+([api.md](api.md#metrics)):
+
+```
+fleetctl fleet metrics enable f1 --interval 5 --wait 60
+fleetctl device metrics disable 0123456789abcdef0123456789abcdef
+fleetctl device metrics clear 0123456789abcdef0123456789abcdef
+```
+
+Each sends its one request and prints the fleet or the device as the fleet
+service answered it; a refusal is printed as it came with exit 1 (404
+`not-found` for a fleet or a DID that does not exist). Only `enable` takes
+`--interval`, a whole number of seconds from 1 to 10 (10 when left out);
+another value (`invalid --interval 11: want whole seconds from 1 to 10`), an
+`--interval` given to `disable` or `clear` (`fleet metrics disable takes no
+--interval`), and anything but exactly one `<name>` or `<did>` (`device
+metrics enable takes exactly one <did>, got 2 arguments`) is `usage` (exit
+2), and nothing is sent.
+
+With `--wait <seconds>` (a whole number from 1 to 3600, else `usage` naming
+`--wait`, and nothing sent), each reads the change's number from the answer
+and then, once a second, the devices the change concerns: the fleet's
+members (`GET /api/v1/devices?fleet=<name>`, every page), or the one device
+(`GET /api/v1/devices/<did>`). It waits until each is done: its desired
+state shows the change's number or a later one, and its state is `Enrolled`
+or `Offline`, or its last report names the change of its desired state or a
+later one and carries `metrics.qm` ([device.md](device.md#the-inventory))
+with the `state` `Active`, `Inactive` or `Failed`. Apps and the OS image are
+not looked at. It then prints:
+
+```json
+{"fleet": { … }, "devices": [{"did": "…", "state": "Online", "done": true,
+  "metrics": {"state": "Active", "interval_seconds": 5, "reason": null}}]}
+```
+
+with `"device"` in place of `"fleet"` for a device's command. A device's
+`metrics` is the `metrics.qm` of its last report, null when it has none. A
+fleet without members returns at once with `"devices": []`. When the seconds
+run out first, the command prints the timeout envelope with the devices of
+its last complete pass and exits 1; the change stays accepted:
+
+```json
+{"error": {"code": 1, "message": "1 of 2 members of fleet \"f1\", as last listed, had reported where their metrics collection stands under change 9 when 60 s ran out; the change stays accepted", "error_type": "timeout"},
+ "devices": [ … ]}
+```
+
+The QM agent of this version does not report `metrics.qm`, so a wait for an
+`Online` device runs out until the package `qm_metrics_collection` lands.
 
 **Updating now.** A change of a device's desired state reaches a connected
 device by itself. `device update <did> --now` and `fleet update <name> --now`
