@@ -47,7 +47,7 @@ OpenSSL from source.
 
 ```sh
 make build   # bin/fleetd, bin/fleetctl and bin/devkit, and the device programs under target/release/
-make check   # gofmt check, go vet ./..., go test ./... -count=1, then
+make check   # gofmt check and go vet ./..., then go test ./... -count=1 at the same time as
              # cargo fmt --all --check, cargo clippy --workspace --all-targets -- -D warnings, cargo test --workspace
 make images NAMESPACE=<registry namespace>   # build and push the fleet service's image
 make image DEVICE_TYPE=<device type>         # build the device image images/<device type>-<arch>.qcow2

@@ -129,8 +129,20 @@ e2e-device: ## Build the image of DEVICE_TYPE and check devices booted from it (
 	$(MAKE) --no-print-directory build
 	FLEETD_E2E_DEVICE_TYPE="$(DEVICE_TYPE)" go test ./test/e2e/ -count=1 -v -timeout 120m
 
+# `make check` runs the Go tests and the Rust checks at the same time, as two
+# jobs of one more make: the Go tests in one, and in the other the Rust
+# checks, one after the other. Each suite spends most of its time waiting for
+# the programs it started, so together they take as long as the longer one.
+# The lines the two print come mixed. It fails when either job fails.
 .PHONY: check
-check: fmt-check vet test rust-fmt-check rust-clippy rust-test ## Check formatting, lint and run every test, Go then Rust
+check: fmt-check vet ## Check formatting, lint and run every test, the Go tests beside the Rust checks
+	@$(MAKE) --no-print-directory -f $(firstword $(MAKEFILE_LIST)) -j2 test rust-checks
+
+.PHONY: rust-checks
+rust-checks:
+	@$(MAKE) --no-print-directory -f $(firstword $(MAKEFILE_LIST)) rust-fmt-check
+	@$(MAKE) --no-print-directory -f $(firstword $(MAKEFILE_LIST)) rust-clippy
+	@$(MAKE) --no-print-directory -f $(firstword $(MAKEFILE_LIST)) rust-test
 
 .PHONY: fmt-check
 fmt-check: ## Fail when gofmt would change a file
