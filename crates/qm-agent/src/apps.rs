@@ -168,6 +168,7 @@ use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -194,6 +195,10 @@ pub const HEALTH_POLL: Duration = Duration::from_secs(2);
 /// The wait before an image that could not be pulled is pulled again, unless
 /// `--pull-retry-seconds` says otherwise. The wait after that is twice it.
 pub const PULL_RETRY: Duration = Duration::from_secs(5);
+
+/// The pause before the agent starts or stops a feature again whose start or
+/// stop by its signal failed.
+pub const SWITCH_RETRY: Duration = Duration::from_secs(5);
 
 /// How long a call that asks QM something has to answer: whether a unit is
 /// active, a container healthy, an image in the storage, and what an image
@@ -389,6 +394,9 @@ pub struct Config {
     pub change_limit: Duration,
     /// How long one pull of an image has.
     pub pull_limit: Duration,
+    /// The pause before a feature is started or stopped again by its signal
+    /// after a start or a stop that failed.
+    pub switch_retry: Duration,
 }
 
 impl Config {
@@ -405,6 +413,7 @@ impl Config {
             question_limit: QUESTION_LIMIT,
             change_limit: CHANGE_LIMIT,
             pull_limit: PULL_LIMIT,
+            switch_retry: SWITCH_RETRY,
         }
     }
 
@@ -1495,6 +1504,9 @@ pub struct Reconciler {
     /// feature it finds kept as started may not run, as after QM started
     /// again, and is started when its signal is on.
     unswitched: bool,
+    /// Whether the reconcile under way, or the last one, could not start or
+    /// stop a feature as its signal said.
+    switch_failed: AtomicBool,
 }
 
 /// Where a feature's entry comes from when the features are told.
@@ -1507,6 +1519,44 @@ enum Slot {
     /// The feature left the desired state and runs on while its stop is
     /// held: the entry that says so.
     Leaving(features::Entry),
+}
+
+/// What a reconcile removed nothing of, because its removal or its stop is
+/// held: the entries of the apps and of the features, and the changes that
+/// are held, those of the apps first.
+#[derive(Default)]
+struct Left {
+    held: Vec<Entry>,
+    leaving: Vec<features::Entry>,
+    removals: Vec<Change>,
+}
+
+/// What a reconcile tells as it goes, for the desired state of `change`: the
+/// apps' entries, the restart each app of the desired state waits for, if
+/// any, the removals that are held, where each feature's entry comes from,
+/// the entries of the features that are brought to their revisions, and the
+/// restart each of those waits for, if any.
+struct Round {
+    change: u64,
+    entries: Vec<Entry>,
+    waiting: Vec<Option<Change>>,
+    removals: Vec<Change>,
+    slots: Vec<Slot>,
+    listed: Vec<features::Entry>,
+    feature_waiting: Vec<Option<Change>>,
+}
+
+impl Round {
+    /// Tells what the reconcile of `reconciler` stands at to whoever reads
+    /// its reports.
+    fn tell(&self, reconciler: &Reconciler) {
+        reconciler.tell(
+            self.change,
+            &self.entries,
+            &pending(&self.waiting, &self.removals, &self.feature_waiting),
+            &told_features(&self.slots, &self.listed),
+        );
+    }
 }
 
 /// The features' entries as a report lists them: one for each of `slots`,
@@ -1530,6 +1580,7 @@ impl Reconciler {
             config,
             reports: watch::Sender::new(Report::default()),
             unswitched: true,
+            switch_failed: AtomicBool::new(false),
         }
     }
 
@@ -1548,6 +1599,7 @@ impl Reconciler {
             reports: self.reports.clone(),
             // What the lost one switched is not known.
             unswitched: true,
+            switch_failed: AtomicBool::new(false),
         }
     }
 
@@ -1620,41 +1672,14 @@ impl Reconciler {
         // Taken as a feature that is kept as started and may not run, only
         // for the first reconcile that knows the signals.
         let resumed = self.unswitched;
+        self.switch_failed.store(false, Ordering::SeqCst);
         let hold = Hold {
             mode: desired.update_mode,
             decisions: &desired.approvals,
             force: desired.force,
             device,
         };
-        let mut held: Vec<Entry> = Vec::new();
-        let mut removals: Vec<Change> = Vec::new();
-        for name in self.left(desired) {
-            match self.held_removal(&name, &hold) {
-                Some((entry, change)) => {
-                    held.push(entry);
-                    removals.push(change);
-                }
-                None => self.remove(&name),
-            }
-        }
-        // The features that left, after the apps that did. One whose stop
-        // is held keeps its entry, and is known by the signal the desired
-        // state still tells for it, if it does.
-        let mut leaving: Vec<features::Entry> = Vec::new();
-        for name in self.left_features(desired) {
-            let signal = desired
-                .available_features
-                .iter()
-                .find(|available| available.name == name)
-                .and_then(|available| available.signal.as_deref());
-            match self.held_stop(&name, signal, &hold, demand, resumed) {
-                Some((entry, change)) => {
-                    leaving.push(entry);
-                    removals.push(change);
-                }
-                None => self.remove(&name),
-            }
-        }
+        let left = self.remove_left(desired, &hold, demand, resumed);
         let mut apps: Vec<(&App, Class, Kept)> = desired
             .apps
             .iter()
@@ -1669,11 +1694,6 @@ impl Reconciler {
                 entry(app, *class, kept, standing(app, kept, booted_os_version))
             })
             .collect();
-        // After the apps of the desired state, so that an entry's place is
-        // its app's place there.
-        entries.extend(held);
-        // The restart each app of the desired state waits for, if any.
-        let mut waiting: Vec<Option<Change>> = vec![None; apps.len()];
         // An activation that was forced and did not settle is staged
         // again as a forced one, so the state alone says what is to do.
         let staging: Vec<bool> = entries
@@ -1685,12 +1705,91 @@ impl Reconciler {
                     .is_some_and(|update| update.state == UpdateState::Staging)
             })
             .collect();
-        // The features the device is to have something of, each with what
-        // is done for it and what is kept of it, where each stands, and
-        // which of them are to be brought to their revisions now. What is
-        // in place of one is started or stopped as its signal says before
-        // anything else is done. The others have an entry only while they
-        // are called for and wait.
+        // After the apps of the desired state, so that an entry's place is
+        // its app's place there.
+        entries.extend(left.held);
+        let (mut wanted, slots) = self.switch_features(desired, demand, resumed, left.leaving);
+        let mut installing: Vec<bool> = Vec::new();
+        let mut listed: Vec<features::Entry> = Vec::new();
+        for (feature, plan, kept) in &wanted {
+            let manner = Manner::of(feature, *plan, kept);
+            let update = feature_standing(feature, manner, kept, booted_os_version);
+            installing.push(update.state == UpdateState::Staging);
+            listed.push(feature_entry(feature, kept, update));
+        }
+        let mut round = Round {
+            change: desired.change,
+            entries,
+            waiting: vec![None; apps.len()],
+            removals: left.removals,
+            slots,
+            listed,
+            feature_waiting: vec![None; wanted.len()],
+        };
+        self.note_held(&apps, &staging, &wanted, &installing, &hold, &mut round);
+        round.tell(self);
+        self.bring_apps(&mut apps, &staging, &hold, &mut round);
+        self.bring_features(&mut wanted, &installing, &hold, demand, &mut round);
+        if demand.signals != Signals::Unknown {
+            self.unswitched = false;
+        }
+        round.entries
+    }
+
+    /// Removes the apps, and after them the features, that the agent keeps
+    /// something of and `desired` names no more, but those whose removal or
+    /// stop `hold` holds: these keep their entries, and their changes are
+    /// listed. A feature whose stop is held is known by the signal the
+    /// desired state still tells for it, if it does, and switched by it as
+    /// `demand` says ([`held_stop`](Reconciler::held_stop)).
+    fn remove_left(
+        &self,
+        desired: &DesiredState,
+        hold: &Hold,
+        demand: &Demand,
+        resumed: bool,
+    ) -> Left {
+        let mut left = Left::default();
+        for name in self.left(desired) {
+            match self.held_removal(&name, hold) {
+                Some((entry, change)) => {
+                    left.held.push(entry);
+                    left.removals.push(change);
+                }
+                None => self.remove(&name),
+            }
+        }
+        for name in self.left_features(desired) {
+            let signal = desired
+                .available_features
+                .iter()
+                .find(|available| available.name == name)
+                .and_then(|available| available.signal.as_deref());
+            match self.held_stop(&name, signal, hold, demand, resumed) {
+                Some((entry, change)) => {
+                    left.leaving.push(entry);
+                    left.removals.push(change);
+                }
+                None => self.remove(&name),
+            }
+        }
+        left
+    }
+
+    /// The features of `desired` the device is to have something of, each
+    /// with what is done for it and what is kept of it, and where the entry
+    /// of every feature comes from. What is in place of one is started or
+    /// stopped as its signal says in `demand`, before anything else is done
+    /// for a feature. The others, and the features the device could ask
+    /// for, have an entry only while they are called for and wait; those of
+    /// `leaving`, whose stop is held, come last.
+    fn switch_features<'a>(
+        &self,
+        desired: &'a DesiredState,
+        demand: &Demand,
+        resumed: bool,
+        leaving: Vec<features::Entry>,
+    ) -> (Vec<(&'a Feature, Plan, Kept)>, Vec<Slot>) {
         let mut wanted: Vec<(&Feature, Plan, Kept)> = Vec::new();
         let mut slots: Vec<Slot> = Vec::new();
         for feature in &desired.features {
@@ -1733,28 +1832,31 @@ impl Reconciler {
             slots.extend(waiting.map(Slot::Waiting));
         }
         slots.extend(leaving.into_iter().map(Slot::Leaving));
-        let mut installing: Vec<bool> = Vec::new();
-        let mut listed: Vec<features::Entry> = Vec::new();
-        for (feature, plan, kept) in &wanted {
-            let manner = Manner::of(feature, *plan, kept);
-            let update = feature_standing(feature, manner, kept, booted_os_version);
-            installing.push(update.state == UpdateState::Staging);
-            listed.push(feature_entry(feature, kept, update));
-        }
-        // The restart each feature waits for, if any.
-        let mut feature_waiting: Vec<Option<Change>> = vec![None; wanted.len()];
-        // A restart that is staged and still held is told as held from the
-        // first report on, not only when its app's turn comes: until then
-        // the apps before it may take long.
+        (wanted, slots)
+    }
+
+    /// Notes in `round` the restart of every app of `staging` and every
+    /// feature of `installing` that is staged and still held, so that it is
+    /// told as held from the first report on, not only when its turn comes:
+    /// until then the apps before it may take long.
+    fn note_held(
+        &self,
+        apps: &[(&App, Class, Kept)],
+        staging: &[bool],
+        wanted: &[(&Feature, Plan, Kept)],
+        installing: &[bool],
+        hold: &Hold,
+        round: &mut Round,
+    ) {
         for (index, (app, class, kept)) in apps.iter().enumerate() {
             if !staging[index] {
                 continue;
             }
             let manner = Manner::default();
-            if let Some(change) = self.staged_and_held(app, *class, manner, &hold, kept) {
+            if let Some(change) = self.staged_and_held(app, *class, manner, hold, kept) {
                 let update = Update::of(change.state.into(), &app.revision);
-                entries[index] = entry(app, *class, kept, update);
-                waiting[index] = Some(change);
+                round.entries[index] = entry(app, *class, kept, update);
+                round.waiting[index] = Some(change);
             }
         }
         for (index, (feature, plan, kept)) in wanted.iter().enumerate() {
@@ -1763,18 +1865,24 @@ impl Reconciler {
             }
             let (app, manner) = (&feature.app, Manner::of(feature, *plan, kept));
             let class = Class::FeatureOnDemand;
-            if let Some(change) = self.staged_and_held(app, class, manner, &hold, kept) {
+            if let Some(change) = self.staged_and_held(app, class, manner, hold, kept) {
                 let update = Update::of(change.state.into(), &app.revision);
-                listed[index] = feature_entry(feature, kept, update);
-                feature_waiting[index] = Some(change);
+                round.listed[index] = feature_entry(feature, kept, update);
+                round.feature_waiting[index] = Some(change);
             }
         }
-        self.tell(
-            desired.change,
-            &entries,
-            &pending(&waiting, &removals, &feature_waiting),
-            &told_features(&slots, &listed),
-        );
+    }
+
+    /// Brings each of `apps` that `staging` marks to its revision, one after
+    /// the other, and tells what `round` holds as each one's update passes
+    /// its states and when it rests.
+    fn bring_apps(
+        &self,
+        apps: &mut [(&App, Class, Kept)],
+        staging: &[bool],
+        hold: &Hold,
+        round: &mut Round,
+    ) {
         for (index, (app, class, kept)) in apps.iter_mut().enumerate() {
             if !kept.remove_images.is_empty() {
                 self.remove_images(kept);
@@ -1786,27 +1894,22 @@ impl Reconciler {
             // Decided again in the app's turn, with the device's approval
             // as it is then. Nothing is told before that decision of an app
             // that is staged already.
-            waiting[index] = None;
+            round.waiting[index] = None;
             let mut restart = None;
             let manner = Manner::default();
             let update = self.bring(
                 app,
                 *class,
                 manner,
-                &hold,
+                hold,
                 kept,
                 &mut restart,
                 &mut |update| {
-                    entries[index].update = Some(update);
-                    self.tell(
-                        desired.change,
-                        &entries,
-                        &pending(&waiting, &removals, &feature_waiting),
-                        &told_features(&slots, &listed),
-                    );
+                    round.entries[index].update = Some(update);
+                    round.tell(self);
                 },
             );
-            waiting[index] = restart;
+            round.waiting[index] = restart;
             hostlink::log(
                 "info",
                 "app-update",
@@ -1817,14 +1920,23 @@ impl Reconciler {
                     "reason": update.reason,
                 }),
             );
-            entries[index] = entry(app, *class, kept, update);
-            self.tell(
-                desired.change,
-                &entries,
-                &pending(&waiting, &removals, &feature_waiting),
-                &told_features(&slots, &listed),
-            );
+            round.entries[index] = entry(app, *class, kept, update);
+            round.tell(self);
         }
+    }
+
+    /// Brings each feature of `wanted` that `installing` marks to its
+    /// revision, as [`bring_apps`](Reconciler::bring_apps) does the apps,
+    /// and starts what was put in place without a start when its signal is
+    /// on in `demand`.
+    fn bring_features(
+        &self,
+        wanted: &mut [(&Feature, Plan, Kept)],
+        installing: &[bool],
+        hold: &Hold,
+        demand: &Demand,
+        round: &mut Round,
+    ) {
         for (index, (feature, plan, kept)) in wanted.iter_mut().enumerate() {
             let app = &feature.app;
             if !kept.remove_images.is_empty() {
@@ -1835,27 +1947,22 @@ impl Reconciler {
                 continue;
             }
             // Decided again in the feature's turn, as an app's restart is.
-            feature_waiting[index] = None;
+            round.feature_waiting[index] = None;
             let mut restart = None;
             let manner = Manner::of(feature, *plan, kept);
             let update = self.bring(
                 app,
                 Class::FeatureOnDemand,
                 manner,
-                &hold,
+                hold,
                 kept,
                 &mut restart,
                 &mut |update| {
-                    listed[index].passing(update);
-                    self.tell(
-                        desired.change,
-                        &entries,
-                        &pending(&waiting, &removals, &feature_waiting),
-                        &told_features(&slots, &listed),
-                    );
+                    round.listed[index].passing(update);
+                    round.tell(self);
                 },
             );
-            feature_waiting[index] = restart;
+            round.feature_waiting[index] = restart;
             // What was put in place without a start runs when its signal
             // is on.
             self.switch(&app.name, feature.signal.as_deref(), kept, demand, false);
@@ -1869,18 +1976,15 @@ impl Reconciler {
                     "reason": update.reason,
                 }),
             );
-            listed[index] = feature_entry(feature, kept, update);
-            self.tell(
-                desired.change,
-                &entries,
-                &pending(&waiting, &removals, &feature_waiting),
-                &told_features(&slots, &listed),
-            );
+            round.listed[index] = feature_entry(feature, kept, update);
+            round.tell(self);
         }
-        if demand.signals != Signals::Unknown {
-            self.unswitched = false;
-        }
-        entries
+    }
+
+    /// Whether the last reconcile could not start or stop a feature as its
+    /// signal said: whoever runs the reconciles has it tried again.
+    fn owes_a_switch(&self) -> bool {
+        self.switch_failed.load(Ordering::SeqCst)
     }
 
     /// Starts or stops what is in place of the feature `name` as `signal`,
@@ -1890,7 +1994,9 @@ impl Reconciler {
     /// is kept as started is started all the same when the reconciler is
     /// `resumed`: its unit may not run. What is `kept` of the feature says
     /// what was done; a start or a stop that fails leaves the feature as
-    /// not started or as started, and the next reconcile tries again.
+    /// not started or as started and is noted
+    /// ([`owes_a_switch`](Reconciler::owes_a_switch)), so that a reconcile
+    /// soon after tries again.
     ///
     /// Nothing is done for a feature without a signal, while the signals
     /// are unknown, for one of which nothing is in place or whose
@@ -1924,6 +2030,9 @@ impl Reconciler {
             Switch::Off => (self.config.systemctl(&call::stop(&unit)), "feature-stopped"),
         };
         let done = ran.succeeded();
+        if !done {
+            self.switch_failed.store(true, Ordering::SeqCst);
+        }
         // A start that failed leaves nothing running, whatever was kept.
         let stopped = (to == Switch::Off) == done;
         hostlink::log(
@@ -2094,7 +2203,9 @@ impl Reconciler {
     /// a revision of one of which nothing runs is held by nothing, and a
     /// revision that is put in place without a start is neither held
     /// nor restarted nor checked, and kept as stopped. systemd reads its
-    /// unit when that changed, so that it can be told to start it.
+    /// unit when that changed, so that it can be told to start it; when it
+    /// cannot, the activation failed, and what was in place before is put
+    /// back.
     #[allow(clippy::too_many_arguments)]
     fn bring(
         &self,
@@ -2194,8 +2305,19 @@ impl Reconciler {
         if manner.stopped {
             // Nothing of it runs, and nothing is to: systemd learns of the
             // unit, and whoever starts the feature finds it in place.
-            if unit_changes {
-                self.config.systemctl(&call::daemon_reload());
+            // A unit systemd did not read cannot be started: the revision
+            // is not in place, as when its files could not be written.
+            let unread = unit_changes
+                .then(|| self.config.systemctl(&call::daemon_reload()))
+                .filter(|ran| !ran.succeeded());
+            if let Some(ran) = unread {
+                refused("app-not-activated", ran.reason);
+                if !interrupted {
+                    kept.forced = None;
+                    self.keep(&app.name, kept);
+                }
+                self.put_back(&app.name, class, kept, interrupted);
+                return failed("activation-failed");
             }
             kept.stopped = true;
             self.settle(&app.name, kept);
@@ -2923,7 +3045,9 @@ fn booted_version(host: &Reading) -> Option<String> {
 /// when the device's approval ([`Device::read`] of the host's signals) is
 /// no more the one a change that is held was decided with, and again when
 /// the signals the host agent tells switch a feature of the desired state
-/// another way than the last reconcile was told ([`features::switches`]).
+/// another way than the last reconcile was told ([`features::switches`]),
+/// and again [`Config::switch_retry`] after a reconcile that could not
+/// start or stop a feature as its signal said.
 /// No other change of a signal reconciles: a reconcile tries again what
 /// could not be staged. The device's approval is read from `host` each time
 /// a change is ready, and the signals that switch the features when a
@@ -2941,7 +3065,9 @@ fn booted_version(host: &Reading) -> Option<String> {
 /// that it could not be asked, is told to the next reconcile, which this
 /// begins as soon as either is known. A feature whose signal turns off is
 /// asked for no more, and an answer that comes for it then is dropped; a
-/// refusal is forgotten when a desired state of another change is taken in.
+/// refusal is forgotten when a desired state of another change is taken in,
+/// and so is the grant of a feature that desired state does not name among
+/// its features.
 ///
 /// A reconcile that panics is logged as `apps-not-reconciled`, and another
 /// reconciler goes on with the same directories and reports: it reconciles
@@ -2984,7 +3110,7 @@ async fn run_with(
         let wanted = desired.borrow_and_update().clone();
         let change = wanted.as_ref().map_or(0, |wanted| wanted.change);
         match &wanted {
-            Some(_) => asks.taken_in(change),
+            Some(wanted) => asks.taken_in(wanted),
             None => asks.forget(),
         }
         // The signals this reconcile switches the features by, and what the
@@ -2993,34 +3119,16 @@ async fn run_with(
             signals: Signals::read(&host.borrow().signals),
             asked: asks.told(),
         };
-        if let Some(wanted) = wanted.clone() {
-            let version = booted.clone();
-            let successor = reconciler.successor();
-            let signals = host.clone();
-            let demand = demand.clone();
-            let worked = tokio::task::spawn_blocking(move || {
-                let device = || Device::read(&signals.borrow().signals);
-                work(
-                    &mut reconciler,
-                    &wanted,
-                    version.as_deref(),
-                    &device,
-                    &demand,
-                );
+        reconciler = match wanted.clone() {
+            Some(wanted) => {
+                let (version, demand) = (booted.clone(), demand.clone());
+                worked(reconciler, wanted, version, host.clone(), demand, work).await
+            }
+            None => {
+                reconciler.forget();
                 reconciler
-            })
-            .await;
-            reconciler = worked.unwrap_or_else(|err| {
-                hostlink::log(
-                    "error",
-                    "apps-not-reconciled",
-                    json!({"reason": err.to_string()}),
-                );
-                successor
-            });
-        } else {
-            reconciler.forget();
-        }
+            }
+        };
         // Who is called for now that the reconcile has installed what it
         // could, and how each was switched.
         let called = wanted.as_ref().map_or_else(Vec::new, |wanted| {
@@ -3030,6 +3138,11 @@ async fn run_with(
             features::switches(wanted, &demand.signals)
         });
         request(&mut asks, &called, change, &link, &answered);
+        // A start or a stop by signal that failed is tried again, for as
+        // long as the signal still asks for it then.
+        let switch_again = reconciler
+            .owes_a_switch()
+            .then(|| tokio::time::Instant::now() + reconciler.config.switch_retry);
         loop {
             // What a reconcile is not told yet shows in its entries.
             if asks.told() != demand.asked {
@@ -3037,33 +3150,12 @@ async fn run_with(
             }
             tokio::select! {
                 () = changed(&mut desired) => break,
+                () = at(switch_again) => break,
                 () = changed(&mut host) => {
-                    let (now, device, signals) = {
-                        let reading = host.borrow_and_update();
-                        (
-                            booted_version(&reading),
-                            Device::read(&reading.signals),
-                            Signals::read(&reading.signals),
-                        )
-                    };
-                    // A change that was held on another word of the device
-                    // is decided anew, whichever way the word changed.
-                    let decided_otherwise = reports
-                        .borrow()
-                        .pending
-                        .iter()
-                        .any(|change| change.device != device);
-                    // A feature is switched when its signal says another
-                    // thing than before; signals that are unknown say
-                    // nothing.
-                    let switches = wanted.as_ref().map_or_else(Vec::new, |wanted| {
-                        features::switches(wanted, &signals)
-                    });
-                    let switched_otherwise = switches
-                        .iter()
-                        .zip(&switched)
-                        .any(|(now, before)| now.is_some() && now != before);
-                    if now != booted || decided_otherwise || switched_otherwise {
+                    let reading = host.borrow_and_update().clone();
+                    let now = booted_version(&reading);
+                    let held = &reports.borrow().pending;
+                    if now != booted || disturbed(&reading, held, wanted.as_ref(), &switched) {
                         booted = now;
                         break;
                     }
@@ -3087,6 +3179,63 @@ async fn run_with(
             }
         }
     }
+}
+
+/// Has `reconciler` do `work` for `wanted` off the threads that serve the
+/// broker, with the device's approval read from `host` whenever a change is
+/// ready, and returns it. A reconcile that panics is logged, and the
+/// reconciler's successor is returned in its place.
+async fn worked(
+    mut reconciler: Reconciler,
+    wanted: DesiredState,
+    booted_os_version: Option<String>,
+    host: watch::Receiver<Reading>,
+    demand: Demand,
+    work: Work,
+) -> Reconciler {
+    let successor = reconciler.successor();
+    let worked = tokio::task::spawn_blocking(move || {
+        let device = || Device::read(&host.borrow().signals);
+        work(
+            &mut reconciler,
+            &wanted,
+            booted_os_version.as_deref(),
+            &device,
+            &demand,
+        );
+        reconciler
+    })
+    .await;
+    worked.unwrap_or_else(|err| {
+        hostlink::log(
+            "error",
+            "apps-not-reconciled",
+            json!({"reason": err.to_string()}),
+        );
+        successor
+    })
+}
+
+/// Whether the signals of `reading`, what the host agent tells now, ask for
+/// another reconcile of `wanted`: the device's word is another than the one
+/// a change of `held` was decided with, whichever way it changed, or a
+/// feature is switched another way than `switched`, what the last reconcile
+/// was told. Signals that are unknown switch nothing.
+fn disturbed(
+    reading: &Reading,
+    held: &[Change],
+    wanted: Option<&DesiredState>,
+    switched: &[Option<Switch>],
+) -> bool {
+    let device = Device::read(&reading.signals);
+    let decided_otherwise = held.iter().any(|change| change.device != device);
+    let signals = Signals::read(&reading.signals);
+    let switches = wanted.map_or_else(Vec::new, |wanted| features::switches(wanted, &signals));
+    let switched_otherwise = switches
+        .iter()
+        .zip(switched)
+        .any(|(now, before)| now.is_some() && now != before);
+    decided_otherwise || switched_otherwise
 }
 
 /// Sends the requests that are due for the features `called`, each on a

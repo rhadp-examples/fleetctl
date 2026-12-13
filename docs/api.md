@@ -679,7 +679,8 @@ catalog writes names (1 to 63 characters of `a-z`, `0-9`, `.`, `_` and `-`,
 starting with a letter or a digit) and need not be in any release: the
 entitlement takes effect for whichever release of the device lists the
 feature. `granted_by` is the user of the credential, `admin-token` for the
-admin token. An `until` that is not after the fleet service's clock, or is
+admin token. An `until` that is not after the fleet service's clock, is
+after `2261-12-31T23:59:59Z`, the latest end an entitlement can have, or is
 no time and no date, and a feature name that is no such name, are 400
 `invalid-request` naming `until` or the feature; a DID no device has is 404
 `unknown-device`. A revoke of an entitlement that does not exist, or has
@@ -692,9 +693,11 @@ that have ended, in the order of DID and feature, with `did`, `limit` and
 `cursor` as the other [lists](#lists) take them and `next_cursor` beside
 `entitlements` when there is a further page.
 
-An entitlement ends at its `until`. The fleet service looks for ended
-entitlements once a minute, deletes them, and works the desired state of
-their devices out again.
+An entitlement ends at its `until`: from then on it is off the list and
+cannot be revoked. Its feature leaves the desired state at the fleet
+service's first look for ended entitlements after that, which it takes when
+it starts and then once a minute: it deletes them and works the desired
+state of their devices out again, with a nudge.
 
 Every add, remove, grant, revoke and end works out the desired state of the
 devices it concerns before it is answered; a device whose desired state

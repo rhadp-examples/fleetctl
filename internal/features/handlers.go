@@ -47,10 +47,10 @@ const adminTokenUser = "admin-token"
 // is already worked into the desired state of each device it concerns.
 func Register(api *echo.Group, store *Store, fl *fleets.Store, cat *catalog.Store) {
 	h := &handlers{store: store, fleets: fl, catalog: cat}
-	api.PUT("/fleets/:name/features/:feature", h.addToFleet)
-	api.DELETE("/fleets/:name/features/:feature", h.removeFromFleet)
-	api.PUT("/devices/:did/features/:feature", h.addToDevice)
-	api.DELETE("/devices/:did/features/:feature", h.removeFromDevice)
+	api.PUT("/fleets/:name/features/:feature", h.add(aFleet))
+	api.DELETE("/fleets/:name/features/:feature", h.remove(aFleet))
+	api.PUT("/devices/:did/features/:feature", h.add(aDevice))
+	api.DELETE("/devices/:did/features/:feature", h.remove(aDevice))
 	api.PUT("/devices/:did/entitlements/:feature", h.grant)
 	api.DELETE("/devices/:did/entitlements/:feature", h.revoke)
 	api.GET("/entitlements", h.list)
@@ -96,124 +96,122 @@ type page struct {
 	NextCursor   string        `json:"next_cursor,omitempty"`
 }
 
-// addToFleet serves PUT /fleets/:name/features/:feature for credentials
-// with fleets:write: it adds the feature to the fleet, for its members, in
-// place of an earlier add of it, names the audit entry feature.add on
-// fleets/<name>/features/<feature>, and answers the add. The feature must be
-// one the fleet's release lists. The permission is checked before anything
-// is read, so that a refusal tells nothing of the fleets.
-func (h *handlers) addToFleet(c echo.Context) error {
-	if err := apikit.RequirePermission(c, "fleets", "write"); err != nil {
-		return err
-	}
-	prestage, err := readAdd(c)
-	if err != nil {
-		return invalidRequest(c, err)
-	}
-	name, feature := c.Param("name"), c.Param("feature")
-	ctx := c.Request().Context()
-	f, err := h.fleets.Fleet(ctx, name)
-	switch {
-	case errors.Is(err, fleets.ErrUnknownFleet):
-		return unknownFleet(c, name)
-	case err != nil:
-		return failed(c, http.StatusInternalServerError, "fleet read failed", err)
-	}
-	if refusal, err := h.unlisted(c, feature, f.Release, fmt.Sprintf("the fleet %q", name)); refusal || err != nil {
-		return err
-	}
-	// A fleet whose release changes between the check and the add gives its
-	// members a condition that names the feature, as any add does whose
-	// release no longer lists it.
-	err = h.store.AddToFleet(ctx, name, feature, prestage)
-	switch {
-	case errors.Is(err, fleets.ErrUnknownFleet):
-		return unknownFleet(c, name)
-	case err != nil:
-		return failed(c, http.StatusServiceUnavailable, "feature add not stored", err)
-	}
-	audit.Name(c, "feature.add", fleetResource(name, feature))
-	return c.JSON(http.StatusOK, added{Feature: feature, Prestage: prestage})
+// place is where a feature is added, a fleet or a device, as the routes of
+// the two differ: the resource of the permission a caller needs, the
+// parameter of the path that names the one meant, the scope the add is
+// stored under, the release in force for it, how a message names it, the
+// error and the answer of one that does not exist, what a failed read of it
+// is logged as, and the audit resource of a feature of it.
+type place struct {
+	permission string
+	param      string
+	scope      string
+	release    func(h *handlers, c echo.Context, name string) (*string, error)
+	whom       func(name string) string
+	unknownErr error
+	unknown    func(c echo.Context, name string) error
+	readFailed string
+	resource   func(name, feature string) string
 }
 
-// addToDevice serves PUT /devices/:did/features/:feature for credentials
-// with devices:write, as addToFleet does for a fleet: the feature must be
-// one the release of the device's desired state lists, and the audit entry
-// is on devices/<did>/features/<feature>.
-func (h *handlers) addToDevice(c echo.Context) error {
-	if err := apikit.RequirePermission(c, "devices", "write"); err != nil {
-		return err
-	}
-	prestage, err := readAdd(c)
-	if err != nil {
-		return invalidRequest(c, err)
-	}
-	did, feature := c.Param("did"), c.Param("feature")
-	ctx := c.Request().Context()
-	d, err := h.fleets.Device(ctx, did)
-	switch {
-	case errors.Is(err, fleets.ErrUnknownDevice):
-		return unknownDevice(c, did)
-	case err != nil:
-		return failed(c, http.StatusInternalServerError, "device read failed", err)
-	}
-	if refusal, err := h.unlisted(c, feature, d.Desired.Release, "the device "+did); refusal || err != nil {
-		return err
-	}
-	err = h.store.AddToDevice(ctx, did, feature, prestage)
-	switch {
-	case errors.Is(err, fleets.ErrUnknownDevice):
-		return unknownDevice(c, did)
-	case err != nil:
-		return failed(c, http.StatusServiceUnavailable, "feature add not stored", err)
-	}
-	audit.Name(c, "feature.add", deviceResource(did, "features", feature))
-	return c.JSON(http.StatusOK, added{Feature: feature, Prestage: prestage})
+// aFleet is the place of the routes under /fleets/:name: the release in
+// force is the fleet's own.
+var aFleet = place{
+	permission: "fleets", param: "name", scope: scopeFleet,
+	release: func(h *handlers, c echo.Context, name string) (*string, error) {
+		f, err := h.fleets.Fleet(c.Request().Context(), name)
+		return f.Release, err
+	},
+	whom:       func(name string) string { return fmt.Sprintf("the fleet %q", name) },
+	unknownErr: fleets.ErrUnknownFleet, unknown: unknownFleet,
+	readFailed: "fleet read failed",
+	resource:   fleetResource,
 }
 
-// removeFromFleet serves DELETE /fleets/:name/features/:feature for
-// credentials with fleets:write: it takes back the add of the feature to the
-// fleet and answers the feature. A feature that was not added there is
-// answered the same way. Only a remove that removed one is named
-// feature.remove on fleets/<name>/features/<feature> for the audit log; the
-// other is recorded as the request it was, which removed nothing.
-func (h *handlers) removeFromFleet(c echo.Context) error {
-	if err := apikit.RequirePermission(c, "fleets", "write"); err != nil {
-		return err
-	}
-	name, feature := c.Param("name"), c.Param("feature")
-	was, err := h.store.RemoveFromFleet(c.Request().Context(), name, feature)
-	switch {
-	case errors.Is(err, fleets.ErrUnknownFleet):
-		return unknownFleet(c, name)
-	case err != nil:
-		return failed(c, http.StatusServiceUnavailable, "feature remove not stored", err)
-	}
-	if was {
-		audit.Name(c, "feature.remove", fleetResource(name, feature))
-	}
-	return c.JSON(http.StatusOK, removed{Feature: feature})
+// aDevice is the place of the routes under /devices/:did: the release in
+// force is that of the device's desired state.
+var aDevice = place{
+	permission: "devices", param: "did", scope: scopeDevice,
+	release: func(h *handlers, c echo.Context, did string) (*string, error) {
+		d, err := h.fleets.Device(c.Request().Context(), did)
+		return d.Desired.Release, err
+	},
+	whom:       func(did string) string { return "the device " + did },
+	unknownErr: fleets.ErrUnknownDevice, unknown: unknownDevice,
+	readFailed: "device read failed",
+	resource:   func(did, feature string) string { return deviceResource(did, "features", feature) },
 }
 
-// removeFromDevice serves DELETE /devices/:did/features/:feature for
-// credentials with devices:write, as removeFromFleet does for a fleet; the
-// audit entry is on devices/<did>/features/<feature>.
-func (h *handlers) removeFromDevice(c echo.Context) error {
-	if err := apikit.RequirePermission(c, "devices", "write"); err != nil {
-		return err
+// add serves PUT /fleets/:name/features/:feature for credentials with
+// fleets:write, and PUT /devices/:did/features/:feature for credentials with
+// devices:write, as p says: it adds the feature to the fleet, for its
+// members, or to the device, in place of an earlier add of it, names the
+// audit entry feature.add on fleets/<name>/features/<feature> or
+// devices/<did>/features/<feature>, and answers the add. The feature must be
+// one the release in force lists: the fleet's own, or that of the device's
+// desired state. The permission is checked before anything is read, so that
+// a refusal tells nothing of the fleets or the devices.
+func (h *handlers) add(p place) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		if err := apikit.RequirePermission(c, p.permission, "write"); err != nil {
+			return err
+		}
+		prestage, err := readAdd(c)
+		if err != nil {
+			return invalidRequest(c, err)
+		}
+		name, feature := c.Param(p.param), c.Param("feature")
+		release, err := p.release(h, c, name)
+		switch {
+		case errors.Is(err, p.unknownErr):
+			return p.unknown(c, name)
+		case err != nil:
+			return failed(c, http.StatusInternalServerError, p.readFailed, err)
+		}
+		if refusal, err := h.unlisted(c, feature, release, p.whom(name)); refusal || err != nil {
+			return err
+		}
+		// A release that changes between the check and the add gives the
+		// devices a condition that names the feature, as any add does whose
+		// release no longer lists it.
+		err = h.store.add(c.Request().Context(), target{p.scope, name}, feature, prestage)
+		switch {
+		case errors.Is(err, p.unknownErr):
+			return p.unknown(c, name)
+		case err != nil:
+			return failed(c, http.StatusServiceUnavailable, "feature add not stored", err)
+		}
+		audit.Name(c, "feature.add", p.resource(name, feature))
+		return c.JSON(http.StatusOK, added{Feature: feature, Prestage: prestage})
 	}
-	did, feature := c.Param("did"), c.Param("feature")
-	was, err := h.store.RemoveFromDevice(c.Request().Context(), did, feature)
-	switch {
-	case errors.Is(err, fleets.ErrUnknownDevice):
-		return unknownDevice(c, did)
-	case err != nil:
-		return failed(c, http.StatusServiceUnavailable, "feature remove not stored", err)
+}
+
+// remove serves DELETE /fleets/:name/features/:feature for credentials with
+// fleets:write, and DELETE /devices/:did/features/:feature for credentials
+// with devices:write, as p says: it takes back the add of the feature to the
+// fleet or the device and answers the feature. A feature that was not added
+// there is answered the same way. Only a remove that removed one is named
+// feature.remove on fleets/<name>/features/<feature> or
+// devices/<did>/features/<feature> for the audit log; the other is recorded
+// as the request it was, which removed nothing.
+func (h *handlers) remove(p place) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		if err := apikit.RequirePermission(c, p.permission, "write"); err != nil {
+			return err
+		}
+		name, feature := c.Param(p.param), c.Param("feature")
+		was, err := h.store.remove(c.Request().Context(), target{p.scope, name}, feature)
+		switch {
+		case errors.Is(err, p.unknownErr):
+			return p.unknown(c, name)
+		case err != nil:
+			return failed(c, http.StatusServiceUnavailable, "feature remove not stored", err)
+		}
+		if was {
+			audit.Name(c, "feature.remove", p.resource(name, feature))
+		}
+		return c.JSON(http.StatusOK, removed{Feature: feature})
 	}
-	if was {
-		audit.Name(c, "feature.remove", deviceResource(did, "features", feature))
-	}
-	return c.JSON(http.StatusOK, removed{Feature: feature})
 }
 
 // grant serves PUT /devices/:did/entitlements/:feature for credentials with
@@ -357,7 +355,8 @@ func decodeOptional(c echo.Context, v any) error {
 // parseUntil returns the end raw names, the field until of a grant: nil for
 // none, when the body has no until or null; an RFC 3339 time; or a date such
 // as 2030-01-31, which is the last second of that day in UTC. An until that
-// is neither, or that is not after now, is an error naming until.
+// is neither, that is not after now, or that is after LatestEnd, is an error
+// naming until.
 func parseUntil(raw json.RawMessage, now time.Time) (*time.Time, error) {
 	if raw == nil || string(raw) == "null" {
 		return nil, nil
@@ -377,6 +376,10 @@ func parseUntil(raw json.RawMessage, now time.Time) (*time.Time, error) {
 	until = until.UTC()
 	if !until.After(now) {
 		return nil, fmt.Errorf("invalid until: %s is in the past; an entitlement ends after it is granted", until.Format(time.RFC3339))
+	}
+	if until.After(LatestEnd) {
+		return nil, fmt.Errorf("invalid until: %s is after %s, the latest end an entitlement can have; leave until out for one without an end",
+			until.Format(time.RFC3339), LatestEnd.Format(time.RFC3339))
 	}
 	return &until, nil
 }

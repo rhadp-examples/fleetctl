@@ -893,6 +893,7 @@ entries go out with `image_digest` and `image_revision` null, `unit_state`
 | `app-state-unreadable`, `app-state-not-kept` | warn | `state.json` could not be read or written | `app`, `reason` |
 | `apps-not-reconciled` | error | a reconcile ended abnormally; the next desired state, or the next one taken in again, is reconciled anew | `reason` |
 | `apps-not-listed` | error | the apps could not be listed for an inventory | `reason` |
+| `features-not-listed` | error | the features could not be listed for an inventory | `reason` |
 
 ### Features
 
@@ -938,6 +939,12 @@ reads from the host agent (every `--poll-interval-seconds`, 2 s) change:
 - the signals are unknown, because the host agent or the device-state
   service does not answer: nothing is switched.
 
+A `systemctl start` or `stop` by signal that fails leaves the feature as it
+was and is tried again every 5 s, until it is done or the signal asks for it
+no more. A feature put in place without a start whose unit systemd could
+not read (`daemon-reload` failed) is `Failed`, reason `activation-failed`,
+and is tried again at the next reconcile.
+
 An agent that starts issues the start again for every installed feature
 whose signal is on.
 
@@ -960,7 +967,9 @@ PERMISSION_DENIED and the payload `{"message": "not-entitled"}`.
   request, or when the connection is up again, while the signal is still on.
 
 The agent keeps a grant and a refusal in memory only: after a start it asks
-again.
+again. A grant holds while the signal stays on, until the feature is
+installed or a desired state of another change number names the feature in
+its `features` no more; the feature is then asked for again.
 
 **Removing.** A feature the agent has installed that the desired state's
 `features` name no more is removed, first in the reconcile, as an

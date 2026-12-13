@@ -404,3 +404,17 @@ func TestTheFleetServiceDoesNotStartWithAToolWithoutAFleetctlCommand(t *testing.
 		t.Errorf("error %q does not name the tool thing_create", err)
 	}
 }
+
+func TestAnActionOverTwoPathsThatDoNotDifferIsAnErrorAndNoPanic(t *testing.T) {
+	t.Parallel()
+	// An action the registry would refuse: its second path has no segment
+	// the first lacks.
+	same := mcpserver.Action{
+		Name: "thing_put", Description: "Put a thing on a shelf.", Method: http.MethodPut,
+		Path: "/shelves/:shelf/things/:name", OrPath: "/racks/:shelf/things/:name",
+	}
+	chosen, err := mcpserver.Chosen(same, nil)
+	if err == nil || !strings.Contains(err.Error(), "thing_put") {
+		t.Errorf("the action is chosen as %+v (%v), want an error naming thing_put", chosen, err)
+	}
+}

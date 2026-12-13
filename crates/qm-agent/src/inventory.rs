@@ -239,13 +239,20 @@ pub async fn run(
             let observer = observer.clone();
             let entries = inputs.report.apps.clone();
             let list = move |entries: &[Entry]| observer.list(entries);
-            listing(did, entries, list, Listed::unobserved).await
+            listing(did, "apps-not-listed", entries, list, Listed::unobserved).await
         };
         let features = {
             let observer = observer.clone();
             let entries = inputs.report.features.clone();
             let list = move |entries: &[features::Entry]| observer.features(entries);
-            listing(did, entries, list, features::Listed::unobserved).await
+            listing(
+                did,
+                "features-not-listed",
+                entries,
+                list,
+                features::Listed::unobserved,
+            )
+            .await
         };
         let now = content(
             did,
@@ -310,11 +317,12 @@ fn observes(why: &str, sent: Option<&Inputs>, now: &Inputs) -> bool {
 
 /// The apps, or the features, as an inventory lists them: what `list` makes
 /// of `entries`, which runs off the threads that serve the broker. When it
-/// fails, which is logged, each entry is listed as `unobserved` makes it,
+/// fails, which is logged as `event`, each entry is listed as `unobserved` makes it,
 /// with nothing read of QM ([`Listed::unobserved`]): an inventory never
 /// lacks an app or a feature the reconciler reported.
 async fn listing<E, L>(
     did: &str,
+    event: &str,
     entries: Vec<E>,
     list: impl FnOnce(&[E]) -> Vec<L> + Send + 'static,
     unobserved: fn(E) -> L,
@@ -329,7 +337,7 @@ where
         Err(err) => {
             hostlink::log(
                 "error",
-                "apps-not-listed",
+                event,
                 json!({"did": did, "reason": err.to_string()}),
             );
             not_listed.into_iter().map(unobserved).collect()
@@ -759,6 +767,7 @@ mod tests {
 
         let listed = listing(
             DID,
+            "apps-not-listed",
             entries,
             |_| panic!("QM cannot be read"),
             Listed::unobserved,

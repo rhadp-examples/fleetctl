@@ -376,12 +376,22 @@ impl Asks {
             .collect()
     }
 
-    /// Forgets the refusals that were given for another desired state than
-    /// the one of `change`: what the fleet service refused then it may
-    /// grant now.
-    pub(crate) fn taken_in(&mut self, change: u64) {
-        self.asks
-            .retain(|_, ask| ask.asked != Some(Asked::Refused) || ask.change == change);
+    /// Forgets what the fleet service answered for another desired state
+    /// than `desired` and may answer otherwise now: every refusal, and the
+    /// grant of a feature that `desired` does not name among its features.
+    /// The feature was granted because a desired state named it; one that
+    /// names it no more, as after an operator took an add back, has it asked
+    /// for again.
+    pub(crate) fn taken_in(&mut self, desired: &DesiredState) {
+        let named = |name: &str| desired.features.iter().any(|one| one.app.name == name);
+        self.asks.retain(|name, ask| {
+            ask.change == desired.change
+                || match ask.asked {
+                    Some(Asked::Refused) => false,
+                    Some(Asked::Granted) => named(name),
+                    Some(Asked::Offline) | None => true,
+                }
+        });
     }
 
     /// Forgets every request, as when the device holds no desired state.
@@ -728,6 +738,71 @@ mod tests {
             prestage,
             entitled,
         }
+    }
+
+    /// A desired state of the change `change` that names the features of
+    /// `named` among its features and those of `available` among the
+    /// features the device could ask for, each with a signal of its own.
+    fn desired(change: u64, named: &[&str], available: &[&str]) -> DesiredState {
+        let named: Vec<_> = named
+            .iter()
+            .map(|name| {
+                json!({
+                    "name": name, "class": "feature-on-demand", "image": "quay.io/ns/f@sha256:1",
+                    "config_files": [], "activation": "restart", "min_os_version": null,
+                    "signal": format!("{name}=on"), "revision": "sha256:2",
+                    "config_digest": "sha256:3", "prestage": false, "entitled": false,
+                })
+            })
+            .collect();
+        let available: Vec<_> = available
+            .iter()
+            .map(|name| json!({"name": name, "signal": format!("{name}=on")}))
+            .collect();
+        let answer = json!({
+            "change": change, "release": "r", "update_mode": "automatic", "os_image": null,
+            "apps": [], "approvals": [], "features": named, "available_features": available,
+        });
+        crate::desired::parse(answer.to_string().as_bytes()).expect("a desired state")
+    }
+
+    #[test]
+    fn another_desired_state_forgets_a_refusal_and_the_grant_of_a_feature_it_names_no_more() {
+        let called: Vec<String> = ["added", "left", "refused"].map(Into::into).into();
+        let mut asks = Asks::default();
+        let sent = asks.due(&called, true, 1);
+        assert_eq!(sent.len(), 3);
+        let now = Instant::now();
+        for (name, number) in &sent {
+            let answer = match name.as_str() {
+                "refused" => Answer::NotEntitled,
+                _ => Answer::Granted,
+            };
+            asks.answered(name, *number, &Ok(answer), now);
+        }
+        let told = |asks: &Asks| -> Vec<(String, Asked)> { asks.told().into_iter().collect() };
+        let all = [
+            ("added".to_string(), Asked::Granted),
+            ("left".to_string(), Asked::Granted),
+            ("refused".to_string(), Asked::Refused),
+        ];
+        assert_eq!(told(&asks), all);
+
+        // The desired state the answers were given for, taken in again,
+        // forgets nothing, whatever it names.
+        asks.taken_in(&desired(1, &["added"], &["left", "refused"]));
+        assert_eq!(told(&asks), all);
+
+        // Another one keeps the grant of the feature it names alone, and
+        // the others are asked for again.
+        asks.taken_in(&desired(2, &["added"], &["left", "refused"]));
+        assert_eq!(told(&asks), all[..1]);
+        let again: Vec<String> = asks
+            .due(&called, true, 2)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(again, ["left", "refused"]);
     }
 
     /// An update of the feature's revision in `state` for `reason`.

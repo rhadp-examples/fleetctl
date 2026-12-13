@@ -1105,7 +1105,8 @@ paths:
                   description: >-
                     An RFC 3339 time, or a date (2030-01-31) for the end of
                     that day in UTC; null or left out for no end. It must be
-                    after the fleet service's clock.
+                    after the fleet service's clock and not after
+                    2261-12-31T23:59:59Z.
       responses:
         "200":
           description: The entitlement.
@@ -1150,9 +1151,8 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           description: >-
-            No device has the DID (error_type unknown-device), or it holds no
-            entitlement in force for the feature (error_type
-            unknown-entitlement).
+            The device holds no entitlement in force for the feature, or no
+            device has the DID (error_type unknown-entitlement for both).
           content:
             application/json:
               schema:
@@ -2008,9 +2008,13 @@ components:
         created_at: {type: string, format: date-time}
     Device:
       type: object
-      required: [did, device_type, labels, state, fleet, override, conditions, desired, actual, last_seen, change, created_at]
+      required: [did, device_type, labels, state, fleet, override, features, conditions, desired, actual, last_seen, change, created_at]
       properties:
         did: {$ref: "#/components/schemas/DID"}
+        features:
+          type: array
+          description: The features added to the device itself, in the order of their names; [] for none.
+          items: {$ref: "#/components/schemas/AddedFeature"}
         device_type: {$ref: "#/components/schemas/Name"}
         labels: {$ref: "#/components/schemas/Pairs"}
         state: {$ref: "#/components/schemas/DeviceState"}

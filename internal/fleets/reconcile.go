@@ -137,8 +137,9 @@ func (s *Store) defaultReleaseChanged(ctx context.Context, tx *sql.Tx, deviceTyp
 
 // catchUp works in every change that was written and not worked in, as a
 // change of a default release is when the catalog takes it with no fleets
-// store registered to work it out, and an entitlement that ended while the
-// fleet service was stopped.
+// store registered to work it out. An entitlement that ended while the fleet
+// service was stopped is not among them: it ends at the first pass after the
+// start, which tells its device.
 func (s *Store) catchUp(ctx context.Context) error {
 	return s.withTx(ctx, func(tx *sql.Tx) error { return s.workIn(ctx, tx) })
 }
@@ -275,13 +276,13 @@ func readDevices(ctx context.Context, tx *sql.Tx, now time.Time, where string, a
 // readInputs reads, through tx, what working out devices rests on: every
 // device type with its default release, every fleet, the releases of the
 // device types of devices, the only ones a device of those types can run,
-// and, from a store with features, the feature adds and the entitlements in
-// force at the clock's time.
+// and, from a store with features, the feature adds and the entitlements
+// that are stored.
 func (s *Store) readInputs(ctx context.Context, tx *sql.Tx, devices []Device) (Inputs, error) {
 	var in Inputs
 	if s.features != nil {
 		var err error
-		if in.FeatureAdds, in.Entitlements, err = s.features(ctx, tx, s.now()); err != nil {
+		if in.FeatureAdds, in.Entitlements, err = s.features(ctx, tx); err != nil {
 			return Inputs{}, err
 		}
 	}

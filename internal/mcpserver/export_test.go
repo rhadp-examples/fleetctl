@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 )
 
@@ -28,4 +29,10 @@ func Routes() map[string]Route {
 // next only when validate accepts its Authorization header.
 func Authenticated(validate func(ctx context.Context, header string) error, next http.Handler) http.Handler {
 	return &authenticated{validate: validate, next: next}
+}
+
+// Chosen returns the action a as a call with args sends it, without the
+// check of the registry that every registered action has passed.
+func Chosen(a Action, args map[string]json.RawMessage) (Action, error) {
+	return a.chosen(args)
 }

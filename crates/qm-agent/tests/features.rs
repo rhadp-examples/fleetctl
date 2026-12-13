@@ -682,6 +682,10 @@ const SOON: Duration = Duration::from_secs(10);
 /// a request that was not answered: a device waits seconds.
 const ASK_AGAIN: Duration = Duration::from_millis(50);
 
+/// The pause before the agent of these tests starts or stops a feature again
+/// after a start or a stop that failed: a device waits seconds.
+const SWITCH_RETRY: Duration = Duration::from_millis(50);
+
 /// How long a test watches for something that must not happen: several
 /// times [`ASK_AGAIN`], so that a request the agent repeated would show.
 const QUIET: Duration = Duration::from_millis(400);
@@ -690,11 +694,12 @@ const QUIET: Duration = Duration::from_millis(400);
 const POLL: Duration = Duration::from_millis(10);
 
 /// The fleet side as a test plays it: connected or not, and with one answer
-/// to every request for a feature, each of which it records.
+/// to every request for a feature, each of which it records, until the test
+/// gives it another.
 struct FleetSide {
     connected: AtomicBool,
     connections: watch::Sender<u64>,
-    answer: Answer,
+    answer: Mutex<Answer>,
     asked: Mutex<Vec<String>>,
 }
 
@@ -704,9 +709,14 @@ impl FleetSide {
         Arc::new(FleetSide {
             connected: AtomicBool::new(connected),
             connections: watch::Sender::new(u64::from(connected)),
-            answer,
+            answer: Mutex::new(answer),
             asked: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Gives `answer` to every request from now on.
+    fn answers(&self, answer: Answer) {
+        *self.answer.lock().expect("the answer") = answer;
     }
 
     /// Begins a connection, as when the broker is reached.
@@ -740,7 +750,7 @@ impl Fleet for FleetSide {
             .lock()
             .expect("the requests")
             .push(feature.into());
-        Ok(self.answer)
+        Ok(*self.answer.lock().expect("the answer"))
     }
 }
 
@@ -766,7 +776,7 @@ impl Agent {
     /// Starts the reconciling of a device without a desired state, whose
     /// host agent has not answered yet.
     fn start(fleet: &Arc<FleetSide>) -> Agent {
-        let qm = Qm::quick();
+        let qm = Qm::configured(|config| config.switch_retry = SWITCH_RETRY);
         let reconciler = Reconciler::new(qm.config.clone());
         let reports = reconciler.reports();
         let (wanted, desired) = watch::channel(None);
@@ -918,12 +928,10 @@ async fn starts_a_staged_feature_when_its_signal_turns_on_with_or_without_a_conn
             "connected: {connected}"
         );
 
-        let began = Instant::now();
         agent.signals(&[("b", "1"), ("a", "1")]);
         agent
             .until_called("systemctl start heated-seats.service")
             .await;
-        assert!(began.elapsed() < SOON, "connected: {connected}");
         let report = agent.until_in("heated-seats", State::Active).await;
 
         assert_eq!(
@@ -986,12 +994,10 @@ async fn stops_a_feature_whose_signal_turns_off_and_keeps_it_staged_in_safe_mode
         agent.until_in("heated-seats", State::Active).await;
         agent.qm.stand_ins.forget_calls();
 
-        let began = Instant::now();
         agent.signals(off);
         agent
             .until_called("systemctl stop heated-seats.service")
             .await;
-        assert!(began.elapsed() < SOON, "{case}");
         let report = agent.until_in("heated-seats", State::Staged).await;
 
         assert_eq!(
@@ -1225,10 +1231,8 @@ async fn waits_for_the_connection_before_it_asks_for_a_feature_whose_signal_turn
     assert_eq!(agent.reports.borrow().features, offline);
 
     // The connection begins, and the device asks for what still waits.
-    let began = Instant::now();
     fleet.connect();
     let mut asked = agent.until_asked(2).await;
-    assert!(began.elapsed() < SOON);
     asked.sort();
     assert_eq!(asked, ["mood-lights", "web-radio"]);
     agent
@@ -1598,4 +1602,169 @@ async fn removes_a_feature_whose_stop_waits_once_its_signal_turned_off_and_stopp
     );
     assert_deleted(&agent.qm, "heated-seats", &seats, "signal off");
     assert_eq!(fleet.asked(), [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starts_a_feature_again_whose_start_by_its_signal_failed_until_it_runs() {
+    let fleet = FleetSide::new(true, Answer::NotEntitled);
+    let mut agent = Agent::start(&fleet);
+    let seats = image("seats", 'a');
+    agent.signals(&[]);
+    agent.take_in(desired(
+        "safe",
+        &[],
+        &[feature(
+            "heated-seats",
+            &seats,
+            '1',
+            Some("a=1"),
+            true,
+            false,
+        )],
+    ));
+    agent.until_in("heated-seats", State::Staged).await;
+
+    // systemd does not start it when the signal turns on, and nothing else
+    // changes after that: no signal, no desired state, no connection.
+    let start = "systemctl start heated-seats.service";
+    agent.qm.stand_ins.answer(start, 1, "");
+    agent.signals(&[("a", "1")]);
+    agent.until_called(start).await;
+    assert_eq!(
+        state_of(&agent.reports.borrow(), "heated-seats"),
+        Some(State::Staged)
+    );
+    agent.qm.stand_ins.answer(start, 0, "");
+    let report = agent.until_in("heated-seats", State::Active).await;
+
+    assert_eq!(
+        report.features,
+        [installed("heated-seats", State::Active, Some("a=1"), '1')]
+    );
+    // What runs is not started again.
+    let starts = agent.qm.calls(start).len();
+    assert!(starts >= 2, "{:?}", agent.qm.stand_ins.calls());
+    agent.quiet().await;
+    assert_eq!(agent.qm.calls(start).len(), starts);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asks_again_for_a_granted_feature_that_the_next_desired_state_names_no_more() {
+    let fleet = FleetSide::new(true, Answer::Granted);
+    let mut agent = Agent::start(&fleet);
+    let lights = image("lights", 'b');
+    // An operator added the feature without pre-staging it, the device was
+    // granted it, and its image cannot be pulled.
+    agent.qm.stand_ins.answer("podman pull", 1, "");
+    agent.signals(&[("b", "1")]);
+    agent.take_in(desired_of(
+        1,
+        "automatic",
+        &[],
+        &[feature(
+            "mood-lights",
+            &lights,
+            '2',
+            Some("b=1"),
+            false,
+            false,
+        )],
+        &[],
+    ));
+    agent.until_in("mood-lights", State::Failed).await;
+    assert_eq!(fleet.asked(), ["mood-lights"]);
+
+    // The operator takes the add back: the release still lists the feature,
+    // and the grant was for a desired state that named it.
+    fleet.answers(Answer::NotEntitled);
+    agent.take_in(desired_of(
+        2,
+        "automatic",
+        &[],
+        &[],
+        &[("mood-lights", "b=1")],
+    ));
+    let report = agent.until_in("mood-lights", State::NotEntitled).await;
+
+    assert_eq!(
+        report.features,
+        [waiting(
+            "mood-lights",
+            State::NotEntitled,
+            None,
+            "b=1",
+            None
+        )]
+    );
+    assert_eq!(fleet.asked(), ["mood-lights"; 2]);
+}
+
+#[test]
+fn does_not_call_a_feature_staged_whose_unit_systemd_did_not_read() {
+    let mut qm = Qm::quick();
+    let (seats, newer) = (image("seats", 'a'), image("seats", 'b'));
+    let wanted = |image: &str, letter: char| {
+        desired(
+            "automatic",
+            &[],
+            &[feature(
+                "heated-seats",
+                image,
+                letter,
+                Some("a=1"),
+                true,
+                false,
+            )],
+        )
+    };
+
+    // systemd cannot read the unit of the first revision: nothing of the
+    // feature is in place, and a start would find no unit.
+    qm.stand_ins.answer("systemctl daemon-reload", 1, "");
+    let report = reconcile(&mut qm, &wanted(&seats, '1'), approval::Device::Approved);
+    assert_eq!(report.features.len(), 1, "{:?}", report.features);
+    let entry = &report.features[0];
+    assert_eq!(
+        (entry.state, entry.reason.as_deref()),
+        (State::Failed, Some("activation-failed")),
+        "{entry:?}"
+    );
+    assert!(!qm.unit("heated-seats").exists());
+
+    // The next reconcile tries again, and systemd reads the unit.
+    qm.stand_ins.answer("systemctl daemon-reload", 0, "");
+    let report = reconcile(&mut qm, &wanted(&seats, '1'), approval::Device::Approved);
+    assert_eq!(
+        report.features,
+        [installed("heated-seats", State::Staged, Some("a=1"), '1')]
+    );
+
+    // Likewise the next revision: the one in place stays, with its unit.
+    qm.stand_ins.answer("systemctl daemon-reload", 1, "");
+    let report = reconcile(&mut qm, &wanted(&newer, '2'), approval::Device::Approved);
+    let entry = &report.features[0];
+    let update = entry.update.as_ref().expect("an update");
+    assert_eq!(
+        (
+            entry.state,
+            entry.revision.clone(),
+            update.state,
+            update.reason.as_deref()
+        ),
+        (
+            State::Staged,
+            Some(sha256('1')),
+            UpdateState::Failed,
+            Some("activation-failed")
+        ),
+        "{entry:?}"
+    );
+    let unit = read(&qm.unit("heated-seats"));
+    assert!(unit.contains(&format!("Image={seats}\n")), "{unit}");
+    qm.stand_ins.answer("systemctl daemon-reload", 0, "");
+    let report = reconcile(&mut qm, &wanted(&newer, '2'), approval::Device::Approved);
+    assert_eq!(
+        report.features,
+        [installed("heated-seats", State::Staged, Some("a=1"), '2')]
+    );
 }

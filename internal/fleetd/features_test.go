@@ -287,7 +287,11 @@ func TestWorksTheDesiredStateOutAgainAndNudgesWhenAFeatureOrAnEntitlementComesOr
 		t.Errorf("the granted feature is %v, want it entitled", last.Features[0])
 	}
 	clock.Advance(time.Hour - time.Second)
-	time.Sleep(3 * passInterval)
+	// A pass at this time, which is what the fleet service runs every
+	// passInterval, ends nothing.
+	if ended, err := feats.EndEntitlements(ctx); err != nil || ended != 0 {
+		t.Fatalf("a pass a second before the entitlement's end ended %d entitlements (%v), want none", ended, err)
+	}
 	unchanged("a second before the entitlement's end")
 	clock.Advance(2 * time.Second)
 	deadline := time.Now().Add(workOutPatience)
@@ -835,6 +839,8 @@ func TestGrantsRevokesAndListsEntitlements(t *testing.T) {
 			{"an until that is no time", entitlement(low, "parking"), map[string]any{"until": "soon"}, 400, "invalid-request", "until"},
 			{"an until that is a number", entitlement(low, "parking"), map[string]any{"until": 1893456000}, 400, "invalid-request", "until"},
 			{"an until that is a day no month has", entitlement(low, "parking"), map[string]any{"until": "2030-02-30"}, 400, "invalid-request", "until"},
+			{"an until later than can be kept", entitlement(low, "parking"), map[string]any{"until": "9999-12-31"}, 400, "invalid-request", "until"},
+			{"an until a second later than can be kept", entitlement(low, "parking"), map[string]any{"until": "2262-01-01T00:00:00Z"}, 400, "invalid-request", "until"},
 			{"a body with another key", entitlement(low, "parking"), map[string]any{"until": nil, "x": 1}, 400, "invalid-request", "x"},
 			{"a feature that is no name of the catalog", entitlement(low, "Bad%20Name"), map[string]any{}, 400, "invalid-request", "feature"},
 			{"a DID of no device", entitlement(neverEnrolled, "parking"), map[string]any{}, 404, "unknown-device", neverEnrolled},

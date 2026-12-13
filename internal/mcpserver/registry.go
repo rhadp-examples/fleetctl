@@ -313,12 +313,17 @@ func (a Action) ownSegments() (first, second []string) {
 // chosen returns the action as args, checked by checkArguments, send it: an
 // action over one path as it is, and an action over two with the path whose
 // own argument args carry as its only one. Neither or both of the two
-// arguments is an *argumentError naming them.
+// arguments is an *argumentError naming them. An action whose two paths do
+// not each have exactly one segment of their own, which the registry refuses,
+// is an error that is none of the caller's.
 func (a Action) chosen(args map[string]json.RawMessage) (Action, error) {
 	if a.OrPath == "" {
 		return a, nil
 	}
 	first, second := a.ownSegments()
+	if len(first) != 1 || len(second) != 1 {
+		return Action{}, fmt.Errorf("%s: the paths %s and %s do not each have exactly one segment the other lacks", a.Name, a.Path, a.OrPath)
+	}
 	_, hasFirst := args[first[0]]
 	_, hasSecond := args[second[0]]
 	if hasFirst == hasSecond {

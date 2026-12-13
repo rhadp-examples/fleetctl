@@ -2,9 +2,13 @@ package features_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -98,12 +102,118 @@ func TestAnAddOrAGrantForWhatDoesNotExistIsRefusedAndKeepsNothing(t *testing.T) 
 	if err := feats.Revoke(ctx, did, "radio"); !errors.Is(err, features.ErrUnknownEntitlement) {
 		t.Errorf("revoking what was not granted: %v, want ErrUnknownEntitlement", err)
 	}
-	var adds, entitlements int
-	if err := svc.Server.DB().SqlDB.QueryRow(`SELECT (SELECT COUNT(*) FROM feature_adds), (SELECT COUNT(*) FROM entitlements)`).Scan(&adds, &entitlements); err != nil {
-		t.Fatalf("count: %v", err)
+	tooLate := features.LatestEnd.Add(time.Second)
+	if _, err := feats.Grant(ctx, did, "radio", &tooLate, "tester"); !errors.Is(err, features.ErrEndTooLate) {
+		t.Errorf("a grant until a second after the latest end: %v, want ErrEndTooLate", err)
 	}
-	if adds != 0 || entitlements != 0 {
-		t.Errorf("%d adds and %d entitlements are kept after the refusals, want none", adds, entitlements)
+
+	// Nothing of it is kept: no entitlement is listed, and neither the fleet
+	// nor the device shows or is to have a feature.
+	if listed, err := feats.List(ctx, "", "", "", 10); err != nil || len(listed) != 0 {
+		t.Errorf("after the refusals the entitlements are %+v (%v), want none", listed, err)
+	}
+	if fleet, err := svc.Server.Fleets().Fleet(ctx, "all"); err != nil || len(fleet.Features) != 0 {
+		t.Errorf("after the refusals the fleet shows the features %+v (%v), want none", fleet.Features, err)
+	}
+	if device, err := svc.Server.Fleets().Device(ctx, did); err != nil || len(device.Features) != 0 {
+		t.Errorf("after the refusals the device shows the features %+v (%v), want none", device.Features, err)
+	}
+	if got := featuresOf(t, svc); got != "" {
+		t.Errorf("after the refusals the device is to have the features %q, want none", got)
+	}
+}
+
+func TestAFleetAndADeviceAreReadWhileAChangeIsBeingWritten(t *testing.T) {
+	t.Parallel()
+	svc := start(t, nil)
+	ctx := context.Background()
+	feats, fl := svc.Server.Features(), svc.Server.Fleets()
+	if err := feats.AddToFleet(ctx, "all", "radio", true); err != nil {
+		t.Fatalf("add radio to the fleet: %v", err)
+	}
+	if err := feats.AddToDevice(ctx, did, "parking", false); err != nil {
+		t.Fatalf("add parking to the device: %v", err)
+	}
+	if _, err := fl.AddDevice(ctx, fleets.Device{DID: strings.Repeat("f", 32), DeviceType: "demo-a"}); err != nil {
+		t.Fatalf("add a second device: %v", err)
+	}
+
+	// A read does not wait for the change that is being written: each one
+	// here runs while the transaction of a change is open, and would wait
+	// for its end, which comes only after the reads.
+	err := fl.WorkIn(ctx, func(*sql.Tx) error {
+		reading, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		fleet, err := fl.Fleet(reading, "all")
+		if err != nil {
+			return fmt.Errorf("read the fleet: %w", err)
+		}
+		device, err := fl.Device(reading, did)
+		if err != nil {
+			return fmt.Errorf("read the device: %w", err)
+		}
+		listedFleets, err := fl.ListFleets(reading, "", 10)
+		if err != nil {
+			return fmt.Errorf("list the fleets: %w", err)
+		}
+		listedDevices, err := fl.ListDevices(reading, fleets.DeviceFilter{}, "", 10)
+		if err != nil {
+			return fmt.Errorf("list the devices: %w", err)
+		}
+		radio, parking := []fleets.AddedFeature{{Feature: "radio", Prestage: true}}, []fleets.AddedFeature{{Feature: "parking"}}
+		if !reflect.DeepEqual(fleet.Features, radio) || len(listedFleets) != 1 || !reflect.DeepEqual(listedFleets[0].Features, radio) {
+			t.Errorf("the fleet shows the features %+v and the list %+v, want radio pre-staged in both", fleet.Features, listedFleets)
+		}
+		if !reflect.DeepEqual(device.Features, parking) || len(listedDevices) != 2 ||
+			!reflect.DeepEqual(listedDevices[0].Features, parking) || len(listedDevices[1].Features) != 0 {
+			t.Errorf("the device shows the features %+v and the list %+v, want parking for the first device alone", device.Features, listedDevices)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("reading while a change is written: %v", err)
+	}
+}
+
+func TestAnEntitlementThatEndedWhileTheServiceWasStoppedEndsAtThePassAndIsTold(t *testing.T) {
+	t.Parallel()
+	var passed atomic.Int64
+	at := time.Date(2030, 1, 31, 12, 0, 0, 0, time.UTC)
+	now := func() time.Time { return at.Add(time.Duration(passed.Load())) }
+	svc := start(t, now)
+	ctx := context.Background()
+	end := at.Add(time.Minute)
+	if _, err := svc.Server.Features().Grant(ctx, did, "parking", &end, "tester"); err != nil {
+		t.Fatalf("grant parking: %v", err)
+	}
+	if got := featuresOf(t, svc); got != "parking*" {
+		t.Fatalf("after the grant the features are %q, want parking*", got)
+	}
+
+	// The entitlement ends while nothing looks, and the stores are made
+	// again on the database, as a start of the fleet service makes them.
+	passed.Store(int64(2 * time.Minute))
+	feats, err := features.NewStore(svc.Server.DB(), now)
+	if err != nil {
+		t.Fatalf("make the features store again: %v", err)
+	}
+	fl, err := fleets.NewStore(svc.Server.DB(), svc.Server.Catalog(), now, fleets.WithFeatures(feats.Read, feats.Added))
+	if err != nil {
+		t.Fatalf("make the fleets store again: %v", err)
+	}
+	feats.Attach(fl)
+	var told [][]string
+	fl.OnDesiredChange(func(dids []string) { told = append(told, dids) })
+
+	if ended, err := feats.EndEntitlements(ctx); err != nil || ended != 1 {
+		t.Fatalf("the first pass after the start ended %d entitlements (%v), want 1", ended, err)
+	}
+	if !reflect.DeepEqual(told, [][]string{{did}}) {
+		t.Errorf("the pass told of the devices %v, want the one device whose entitlement ended, once", told)
+	}
+	d, err := fl.Device(ctx, did)
+	if err != nil || len(d.Desired.Features) != 0 {
+		t.Errorf("after the pass the device is to have the features %+v (%v), want none", d.Desired.Features, err)
 	}
 }
 
@@ -144,20 +254,27 @@ func TestAnAddIsReplacedByTheNextAndAGrantIsAnsweredAsStored(t *testing.T) {
 	if got := featuresOf(t, svc); got != "parking* radio+" {
 		t.Errorf("after the grant the features are %q, want parking* radio+", got)
 	}
-	// An entitlement whose end has passed is none: it cannot be revoked,
-	// and a pass removes it.
+	// An entitlement whose end has passed is not listed and cannot be
+	// revoked; its feature leaves the desired state with the pass that
+	// removes it.
 	past := at.Add(-time.Second)
 	if _, err := feats.Grant(ctx, did, "parking", &past, "ops@example.invalid"); err != nil {
 		t.Fatalf("grant parking until a time that has passed: %v", err)
 	}
-	if got := featuresOf(t, svc); got != "radio+" {
-		t.Errorf("with an entitlement that has ended the features are %q, want radio+", got)
+	if listed, err := feats.List(ctx, "", "", "", 10); err != nil || len(listed) != 0 {
+		t.Errorf("with an entitlement that has ended the list holds %+v (%v), want none", listed, err)
 	}
 	if err := feats.Revoke(ctx, did, "parking"); !errors.Is(err, features.ErrUnknownEntitlement) {
 		t.Errorf("revoking an entitlement that has ended: %v, want ErrUnknownEntitlement", err)
 	}
+	if got := featuresOf(t, svc); got != "parking* radio+" {
+		t.Errorf("before the pass the features are %q, want parking* radio+", got)
+	}
 	if ended, err := feats.EndEntitlements(ctx); err != nil || ended != 1 {
 		t.Errorf("the pass ended %d entitlements (%v), want 1", ended, err)
+	}
+	if got := featuresOf(t, svc); got != "radio+" {
+		t.Errorf("after the pass the features are %q, want radio+", got)
 	}
 	if ended, err := feats.EndEntitlements(ctx); err != nil || ended != 0 {
 		t.Errorf("the next pass ended %d entitlements (%v), want none", ended, err)

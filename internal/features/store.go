@@ -12,6 +12,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/txsvc/apikit"
@@ -21,6 +22,14 @@ import (
 // ErrUnknownEntitlement is the error of Revoke for a feature the device
 // holds no entitlement for, or one that has ended.
 var ErrUnknownEntitlement = errors.New("unknown entitlement")
+
+// ErrEndTooLate is the error of Grant for an end after LatestEnd.
+var ErrEndTooLate = errors.New("the entitlement's end is later than can be kept")
+
+// LatestEnd is the latest end an entitlement can have. An end is kept as
+// nanoseconds since 1970, which reach into April 2262; the last second of the
+// last whole year before that is the bound, so that it is one to remember.
+var LatestEnd = time.Date(2261, 12, 31, 23, 59, 59, 0, time.UTC)
 
 // The scopes of an add: the fleet or the device a feature was added to.
 const (
@@ -79,38 +88,17 @@ func NewStore(db *apikit.DB, now func() time.Time) (*Store, error) {
 }
 
 // Read reads, through tx, every feature added to a fleet or to a device and
-// every entitlement in force at now: one whose end is at now or before it is
-// not. It is the fleets.FeatureReader of this store, given to
-// fleets.NewStore with fleets.WithFeatures.
-func (s *Store) Read(ctx context.Context, tx *sql.Tx, now time.Time) ([]fleets.FeatureAdd, []fleets.FeatureEntitlement, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT scope, target, feature, prestage FROM feature_adds ORDER BY scope, target, feature`)
+// every entitlement that is stored. One whose end has passed is among them
+// until the pass removes it (EndEntitlements): the pass is the one place an
+// entitlement ends, so that the devices it ends for are told. It is the
+// fleets.FeatureReader of this store, given to fleets.NewStore with
+// fleets.WithFeatures.
+func (s *Store) Read(ctx context.Context, tx *sql.Tx) ([]fleets.FeatureAdd, []fleets.FeatureEntitlement, error) {
+	adds, err := readAdds(ctx, tx, `SELECT scope, target, feature, prestage FROM feature_adds ORDER BY scope, target, feature`)
 	if err != nil {
-		return nil, nil, fmt.Errorf("reading feature adds: %w", err)
+		return nil, nil, err
 	}
-	var adds []fleets.FeatureAdd
-	for rows.Next() {
-		var (
-			scope, target string
-			add           fleets.FeatureAdd
-		)
-		if err := rows.Scan(&scope, &target, &add.Feature, &add.Prestage); err != nil {
-			rows.Close()
-			return nil, nil, fmt.Errorf("reading feature adds: %w", err)
-		}
-		if scope == scopeFleet {
-			add.Fleet = target
-		} else {
-			add.DID = target
-		}
-		adds = append(adds, add)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, nil, fmt.Errorf("reading feature adds: %w", err)
-	}
-
-	rows, err = tx.QueryContext(ctx,
-		`SELECT did, feature FROM entitlements WHERE until_ns IS NULL OR until_ns > ? ORDER BY did, feature`, now.UnixNano())
+	rows, err := tx.QueryContext(ctx, `SELECT did, feature FROM entitlements ORDER BY did, feature`)
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading entitlements: %w", err)
 	}
@@ -127,6 +115,63 @@ func (s *Store) Read(ctx context.Context, tx *sql.Tx, now time.Time) ([]fleets.F
 		return nil, nil, fmt.Errorf("reading entitlements: %w", err)
 	}
 	return adds, entitlements, nil
+}
+
+// Added reads, through q, the features added to the fleets named fleetNames
+// and to the devices with the DIDs dids, and no others. It is the
+// fleets.AddedReader of this store, given to fleets.NewStore with
+// fleets.WithFeatures.
+func (s *Store) Added(ctx context.Context, q fleets.Querier, fleetNames, dids []string) ([]fleets.FeatureAdd, error) {
+	var adds []fleets.FeatureAdd
+	for _, of := range []struct {
+		scope   string
+		targets []string
+	}{{scopeFleet, fleetNames}, {scopeDevice, dids}} {
+		if len(of.targets) == 0 {
+			continue
+		}
+		args := []any{of.scope}
+		for _, target := range of.targets {
+			args = append(args, target)
+		}
+		found, err := readAdds(ctx, q,
+			`SELECT scope, target, feature, prestage FROM feature_adds WHERE scope = ? AND target IN (?`+
+				strings.Repeat(", ?", len(of.targets)-1)+`) ORDER BY target, feature`, args...)
+		if err != nil {
+			return nil, err
+		}
+		adds = append(adds, found...)
+	}
+	return adds, nil
+}
+
+// readAdds reads the feature adds query chooses with args, through q.
+func readAdds(ctx context.Context, q fleets.Querier, query string, args ...any) ([]fleets.FeatureAdd, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("reading feature adds: %w", err)
+	}
+	defer rows.Close()
+	var adds []fleets.FeatureAdd
+	for rows.Next() {
+		var (
+			scope, target string
+			add           fleets.FeatureAdd
+		)
+		if err := rows.Scan(&scope, &target, &add.Feature, &add.Prestage); err != nil {
+			return nil, fmt.Errorf("reading feature adds: %w", err)
+		}
+		if scope == scopeFleet {
+			add.Fleet = target
+		} else {
+			add.DID = target
+		}
+		adds = append(adds, add)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("reading feature adds: %w", err)
+	}
+	return adds, nil
 }
 
 // Attach gives the store the fleets store fl, which was made with this
@@ -153,6 +198,21 @@ func (s *Store) Attach(fl *fleets.Store) {
 	})
 }
 
+// target is what a feature is added to: the fleet or the device, as scope
+// says, that name names, a fleet's name or a device's DID.
+type target struct {
+	scope, name string
+}
+
+// exists returns nil when the target exists, read through tx, and else
+// fleets.ErrUnknownFleet or fleets.ErrUnknownDevice.
+func (t target) exists(ctx context.Context, tx *sql.Tx) error {
+	if t.scope == scopeFleet {
+		return fleetExists(ctx, tx, t.name)
+	}
+	return deviceExists(ctx, tx, t.name)
+}
+
 // AddToFleet adds feature to the fleet named fleet, for every member of it,
 // and works the change into their desired states. prestage asks for a
 // feature with a signal to be installed before its signal turns on; an add
@@ -161,49 +221,63 @@ func (s *Store) Attach(fl *fleets.Store) {
 // release lists the feature is not checked here: a device whose release
 // does not gets a condition instead of the feature.
 func (s *Store) AddToFleet(ctx context.Context, fleet, feature string, prestage bool) error {
-	return s.fleets.WorkIn(ctx, func(tx *sql.Tx) error {
-		if err := fleetExists(ctx, tx, fleet); err != nil {
-			return err
-		}
-		return add(ctx, tx, scopeFleet, fleet, feature, prestage)
-	})
+	return s.add(ctx, target{scopeFleet, fleet}, feature, prestage)
 }
 
 // AddToDevice adds feature to the device did, as AddToFleet does to a fleet.
 // A device that does not exist is fleets.ErrUnknownDevice.
 func (s *Store) AddToDevice(ctx context.Context, did, feature string, prestage bool) error {
-	return s.fleets.WorkIn(ctx, func(tx *sql.Tx) error {
-		if err := deviceExists(ctx, tx, did); err != nil {
-			return err
-		}
-		return add(ctx, tx, scopeDevice, did, feature, prestage)
-	})
+	return s.add(ctx, target{scopeDevice, did}, feature, prestage)
 }
 
 // RemoveFromFleet takes back the add of feature to the fleet named fleet and
 // works the change into its members' desired states; removed says whether
 // there was one. A fleet that does not exist is fleets.ErrUnknownFleet.
 func (s *Store) RemoveFromFleet(ctx context.Context, fleet, feature string) (removed bool, err error) {
-	err = s.fleets.WorkIn(ctx, func(tx *sql.Tx) error {
-		if err := fleetExists(ctx, tx, fleet); err != nil {
-			return err
-		}
-		removed, err = remove(ctx, tx, scopeFleet, fleet, feature)
-		return err
-	})
-	return removed && err == nil, err
+	return s.remove(ctx, target{scopeFleet, fleet}, feature)
 }
 
 // RemoveFromDevice takes back the add of feature to the device did, as
 // RemoveFromFleet does that to a fleet. A device that does not exist is
 // fleets.ErrUnknownDevice.
 func (s *Store) RemoveFromDevice(ctx context.Context, did, feature string) (removed bool, err error) {
-	err = s.fleets.WorkIn(ctx, func(tx *sql.Tx) error {
-		if err := deviceExists(ctx, tx, did); err != nil {
+	return s.remove(ctx, target{scopeDevice, did}, feature)
+}
+
+// add adds feature to the target to, which must exist, in place of an add of
+// it there is already, and works the change in.
+func (s *Store) add(ctx context.Context, to target, feature string, prestage bool) error {
+	return s.fleets.WorkIn(ctx, func(tx *sql.Tx) error {
+		if err := to.exists(ctx, tx); err != nil {
 			return err
 		}
-		removed, err = remove(ctx, tx, scopeDevice, did, feature)
-		return err
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO feature_adds (scope, target, feature, prestage) VALUES (?, ?, ?, ?)
+			 ON CONFLICT (scope, target, feature) DO UPDATE SET prestage = excluded.prestage`,
+			to.scope, to.name, feature, prestage); err != nil {
+			return fmt.Errorf("adding the feature %q to the %s %s: %w", feature, to.scope, to.name, err)
+		}
+		return nil
+	})
+}
+
+// remove deletes the add of feature to the target from, which must exist,
+// works the change in, and reports whether there was one.
+func (s *Store) remove(ctx context.Context, from target, feature string) (removed bool, err error) {
+	err = s.fleets.WorkIn(ctx, func(tx *sql.Tx) error {
+		if err := from.exists(ctx, tx); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM feature_adds WHERE scope = ? AND target = ? AND feature = ?`, from.scope, from.name, feature)
+		if err != nil {
+			return fmt.Errorf("removing the feature %q from the %s %s: %w", feature, from.scope, from.name, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("removing the feature %q from the %s %s: %w", feature, from.scope, from.name, err)
+		}
+		removed = n > 0
+		return nil
 	})
 	return removed && err == nil, err
 }
@@ -212,14 +286,18 @@ func (s *Store) RemoveFromDevice(ctx context.Context, did, feature string) (remo
 // for good when until is nil, as granted by the user by at the clock's time,
 // works it into the device's desired state, and returns it as stored. An
 // entitlement the device holds for the feature already is replaced. A device
-// that does not exist is fleets.ErrUnknownDevice. Neither the feature nor
-// until is checked here: an entitlement may come before the release that
-// lists its feature, and one whose end has passed is not in force.
+// that does not exist is fleets.ErrUnknownDevice, and an end after LatestEnd
+// is ErrEndTooLate; neither stores anything. The feature is not checked here,
+// nor whether until has passed: an entitlement may come before the release
+// that lists its feature, and one whose end has passed ends at the next pass.
 func (s *Store) Grant(ctx context.Context, did, feature string, until *time.Time, by string) (Entitlement, error) {
 	e := Entitlement{DID: did, Feature: feature, GrantedBy: by, GrantedAt: s.now().UTC()}
 	var untilNS sql.NullInt64
 	if until != nil {
 		end := until.UTC()
+		if end.After(LatestEnd) {
+			return Entitlement{}, fmt.Errorf("granting device %s the feature %q until %s: %w", did, feature, end.Format(time.RFC3339), ErrEndTooLate)
+		}
 		e.Until = &end
 		untilNS = sql.NullInt64{Int64: end.UnixNano(), Valid: true}
 	}
@@ -307,8 +385,11 @@ func (s *Store) List(ctx context.Context, did, afterDID, afterFeature string, li
 
 // EndEntitlements removes every entitlement whose end is at the clock's
 // time or before it, works the desired state of the devices that held one
-// out again, and returns how many ended. When none did, it reads one number
-// and changes nothing. The fleet service runs it once a minute.
+// out again, and returns how many ended. It is the one place an entitlement
+// ends: until it ran, the feature of one whose end has passed stays in its
+// device's desired state, and the devices it ends for are told as those of
+// any change are. When none ended, it reads one number and changes nothing.
+// The fleet service runs it when it starts and once a minute after.
 func (s *Store) EndEntitlements(ctx context.Context) (int, error) {
 	now := s.now().UnixNano()
 	var ended int
@@ -334,32 +415,6 @@ func (s *Store) EndEntitlements(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	return ended, nil
-}
-
-// add writes the add of feature to target, a fleet or a device as scope
-// says, in place of one there is already.
-func add(ctx context.Context, tx *sql.Tx, scope, target, feature string, prestage bool) error {
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO feature_adds (scope, target, feature, prestage) VALUES (?, ?, ?, ?)
-		 ON CONFLICT (scope, target, feature) DO UPDATE SET prestage = excluded.prestage`,
-		scope, target, feature, prestage); err != nil {
-		return fmt.Errorf("adding the feature %q to the %s %s: %w", feature, scope, target, err)
-	}
-	return nil
-}
-
-// remove deletes the add of feature to target, a fleet or a device as scope
-// says, and reports whether there was one.
-func remove(ctx context.Context, tx *sql.Tx, scope, target, feature string) (bool, error) {
-	res, err := tx.ExecContext(ctx, `DELETE FROM feature_adds WHERE scope = ? AND target = ? AND feature = ?`, scope, target, feature)
-	if err != nil {
-		return false, fmt.Errorf("removing the feature %q from the %s %s: %w", feature, scope, target, err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("removing the feature %q from the %s %s: %w", feature, scope, target, err)
-	}
-	return n > 0, nil
 }
 
 // fleetExists returns nil when the fleet name exists, else

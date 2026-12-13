@@ -152,8 +152,8 @@ type FeatureAdd struct {
 }
 
 // FeatureEntitlement is the right of the device DID to the feature Feature,
-// in force when the device is worked out: one that ended is not among a
-// working-out's inputs.
+// in force when the device is worked out: whoever keeps the entitlements
+// takes one that ended out of a working-out's inputs.
 type FeatureEntitlement struct {
 	DID     string
 	Feature string

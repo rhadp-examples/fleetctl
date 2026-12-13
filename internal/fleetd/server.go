@@ -243,7 +243,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	if err != nil {
 		return nil, err
 	}
-	fl, err := fleets.NewStore(db, cat, now, fleets.WithFeatures(feat.Read))
+	fl, err := fleets.NewStore(db, cat, now, fleets.WithFeatures(feat.Read, feat.Added))
 	if err != nil {
 		return nil, err
 	}

@@ -410,10 +410,52 @@ impl From<Unsent> for Unanswered {
     }
 }
 
+/// The way to the fleet service as the desired state needs it: the agent's
+/// connection to the broker, and in a test whatever stands in for it.
+#[async_trait]
+pub(crate) trait Way: Clone + Send + Sync + 'static {
+    /// A number that changes whenever a connection begins.
+    fn connections(&self) -> watch::Receiver<u64>;
+
+    /// Sends a message over the connection of the moment.
+    async fn send(&self, message: UMessage) -> Result<(), Unsent>;
+
+    /// Registers `listener` on the connection of the moment for the
+    /// messages from `source` to `sink`.
+    async fn listen(
+        &self,
+        source: UUri,
+        sink: UUri,
+        listener: Arc<dyn UListener>,
+    ) -> Result<(), Unsent>;
+}
+
+#[async_trait]
+impl Way for Uplink {
+    fn connections(&self) -> watch::Receiver<u64> {
+        Uplink::connections(self)
+    }
+
+    async fn send(&self, message: UMessage) -> Result<(), Unsent> {
+        Uplink::send(self, message).await
+    }
+
+    async fn listen(
+        &self,
+        source: UUri,
+        sink: UUri,
+        listener: Arc<dyn UListener>,
+    ) -> Result<(), Unsent> {
+        Uplink::listen(self, source, sink, listener).await
+    }
+}
+
 /// The agent's side of the desired state.
-struct Reconciler<'a> {
+struct Reconciler<'a, W: Way> {
     did: &'a str,
-    uplink: &'a Uplink,
+    uplink: &'a W,
+    /// How long the device waits before it asks without being told to.
+    interval: Duration,
     state: State,
     /// Where the inventory reads what the device took in.
     taken_in: &'a watch::Sender<inventory::Desired>,
@@ -421,6 +463,17 @@ struct Reconciler<'a> {
     wanted: &'a watch::Sender<Option<DesiredState>>,
     /// What the fleet service sent the device and nothing has looked at.
     received: mpsc::UnboundedReceiver<UMessage>,
+    /// The one listener for every connection: a transport that is told of
+    /// it twice has it once.
+    listener: Arc<dyn UListener>,
+    connections: watch::Receiver<u64>,
+    /// Whether the connection of now has the listener.
+    listening: bool,
+    /// When the device asks next without being told to: never while it has
+    /// no connection.
+    again: Option<Instant>,
+    /// Why the device asks at `again` when that is a try it still owes.
+    owed: Option<&'static str>,
 }
 
 /// Keeps the desired state of the device `did` for as long as the agent
@@ -431,38 +484,20 @@ struct Reconciler<'a> {
 /// `taken_in` and, whole, `wanted`. It sends the requests for features that
 /// `asks` hands it, one after the other, tells each what the fleet service
 /// answered, and asks for the desired state after one that was granted.
-pub(crate) async fn run(
+pub(crate) async fn run<W: Way>(
     did: &str,
     interval: Duration,
     state_dir: &Path,
-    uplink: &Uplink,
+    uplink: &W,
     taken_in: &watch::Sender<inventory::Desired>,
     wanted: &watch::Sender<Option<DesiredState>>,
     mut asks: mpsc::UnboundedReceiver<Ask>,
 ) {
-    let (inbox, received) = mpsc::unbounded_channel();
-    // One listener for every connection: a transport that is told of it
-    // twice has it once.
-    let listener: Arc<dyn UListener> = Arc::new(Inbox(inbox));
-    let mut reconciler = Reconciler {
-        did,
-        uplink,
-        state: State::new(state_dir),
-        taken_in,
-        wanted,
-        received,
-    };
-    let mut connections = uplink.connections();
-    // Whether the connection of now has the listener, and when the device
-    // asks next without being told to: never while it has no connection.
-    let mut listening = false;
-    let mut again: Option<Instant> = None;
-    // Why the device asks at `again` when that is a try it still owes.
-    let mut owed: Option<&'static str> = None;
+    let mut reconciler = Reconciler::new(did, interval, state_dir, uplink, taken_in, wanted);
     loop {
-        let (why, mut ask) = tokio::select! {
-            () = changed(&mut connections) => {
-                listening = false;
+        let (why, ask) = tokio::select! {
+            () = changed(&mut reconciler.connections) => {
+                reconciler.listening = false;
                 ("connected", None)
             }
             Some(message) = reconciler.received.recv() => {
@@ -472,52 +507,102 @@ pub(crate) async fn run(
                 ("nudge", None)
             }
             Some(ask) = asks.recv() => ("feature-request", Some(ask)),
-            () = at(again) => (owed.unwrap_or("interval"), None),
+            () = at(reconciler.again) => (reconciler.owed.unwrap_or("interval"), None),
         };
+        reconciler.round(why, ask).await;
+    }
+}
+
+/// Tells whoever asked for a feature, if `ask` is such a request, that it
+/// was not sent, for `reason`.
+fn refuse(ask: Option<Ask>, reason: &str) {
+    if let Some(ask) = ask {
+        // Whoever asked may have ended.
+        let _ = ask.answer.send(Err(reason.into()));
+    }
+}
+
+impl<'a, W: Way> Reconciler<'a, W> {
+    /// The agent's side of the desired state of the device `did`, which has
+    /// asked for nothing yet and listens on no connection.
+    fn new(
+        did: &'a str,
+        interval: Duration,
+        state_dir: &Path,
+        uplink: &'a W,
+        taken_in: &'a watch::Sender<inventory::Desired>,
+        wanted: &'a watch::Sender<Option<DesiredState>>,
+    ) -> Reconciler<'a, W> {
+        let (inbox, received) = mpsc::unbounded_channel();
+        Reconciler {
+            did,
+            uplink,
+            interval,
+            state: State::new(state_dir),
+            taken_in,
+            wanted,
+            received,
+            listener: Arc::new(Inbox(inbox)),
+            connections: uplink.connections(),
+            listening: false,
+            again: None,
+            owed: None,
+        }
+    }
+
+    /// Does what the device was woken for, `why`: sends the request for a
+    /// feature, if `ask` is one, and tells whoever asked what the fleet
+    /// service answered, and asks for the desired state, for every reason
+    /// but a request for a feature that neither was granted, nor had a nudge
+    /// arrive while it waited, nor was the first to use a connection. It
+    /// registers the listener first on a connection that has none; when
+    /// that cannot be done nothing is asked, and a request for a feature is
+    /// answered with the reason.
+    async fn round(&mut self, why: &'static str, mut ask: Option<Ask>) {
         // A request for a feature leaves the next try for the desired state
         // where it was.
-        let unasked = again;
+        let unasked = self.again;
         if ask.is_none() {
-            owed = None;
+            self.owed = None;
         }
         let mut why = why;
         // Whether this round is the first to see a connection that began.
         let mut began = false;
-        again = loop {
+        self.again = loop {
             // A connection that began while the agent was busy has no
             // listener either, whatever it is that asks now: the wait for
             // an answer outlasts the connection it began on.
-            if connections.has_changed().unwrap_or(false) {
-                connections.borrow_and_update();
-                listening = false;
+            if self.connections.has_changed().unwrap_or(false) {
+                self.connections.borrow_and_update();
+                self.listening = false;
                 began = true;
             }
-            if !listening {
+            if !self.listening {
                 // Before anything is asked: the answer comes where the
                 // listener listens.
-                match reconciler.listen(&listener).await {
-                    Ok(()) => listening = true,
+                match self.listen().await {
+                    Ok(()) => self.listening = true,
                     Err(Unanswered::NotConnected) => {
                         refuse(ask.take(), "not-connected");
                         break None;
                     }
                     Err(Unanswered::Unavailable(reason)) => {
-                        reconciler.unavailable(why, &reason);
+                        self.unavailable(why, &reason);
                         // A request for a feature owes no try for the
                         // desired state, but the connection it found does.
                         if ask.is_none() {
-                            owed = Some(why);
+                            self.owed = Some(why);
                         } else if began {
-                            owed = Some("connected");
+                            self.owed = Some("connected");
                         }
                         refuse(ask.take(), &reason);
-                        break Some(Instant::now() + LISTEN_AGAIN.min(interval));
+                        break Some(Instant::now() + LISTEN_AGAIN.min(self.interval));
                     }
                 }
             }
             if let Some(Ask { feature, answer }) = ask.take() {
                 let mut nudged = false;
-                let answered = reconciler.request(&feature, &mut nudged).await;
+                let answered = self.request(&feature, &mut nudged).await;
                 let granted = matches!(answered, Ok(features::Answer::Granted));
                 // Whoever asked may have ended.
                 let _ = answer.send(answered.map_err(Unanswered::reason));
@@ -536,33 +621,22 @@ pub(crate) async fn run(
             }
             // A nudge that arrives while the device waits for an answer may
             // be for a change the answer does not hold yet: another round.
-            if !reconciler.reconcile(why).await {
-                break Some(Instant::now() + interval);
+            if !self.reconcile(why).await {
+                break Some(Instant::now() + self.interval);
             }
             why = "nudge";
         };
     }
-}
 
-/// Tells whoever asked for a feature, if `ask` is such a request, that it
-/// was not sent, for `reason`.
-fn refuse(ask: Option<Ask>, reason: &str) {
-    if let Some(ask) = ask {
-        // Whoever asked may have ended.
-        let _ = ask.answer.send(Err(reason.into()));
-    }
-}
-
-impl Reconciler<'_> {
     /// Registers the listener for everything the fleet service sends this
     /// device, on the connection of now.
-    async fn listen(&self, listener: &Arc<dyn UListener>) -> Result<(), Unanswered> {
+    async fn listen(&self) -> Result<(), Unanswered> {
         let unavailable = |err: &dyn std::fmt::Display| Unanswered::Unavailable(err.to_string());
         let from = UUri::try_from_parts(broker::FLEET_AUTHORITY, 0xFFFF_FFFF, 0xFF, 0xFFFF)
             .map_err(|err| unavailable(&err))?;
         let to = UUri::try_from_parts(self.did, 0xFFFF_FFFF, 0xFF, 0xFFFF)
             .map_err(|err| unavailable(&err))?;
-        Ok(self.uplink.listen(from, to, listener.clone()).await?)
+        Ok(self.uplink.listen(from, to, self.listener.clone()).await?)
     }
 
     /// Looks at a message the fleet service sent while the device waits for
@@ -1217,5 +1291,314 @@ mod tests {
         assert!(parse(b"").is_err(), "took an empty payload");
         assert!(parse(b"{\"change\": 1").is_err(), "took half an object");
         assert!(parse(&[0xff, 0xfe]).is_err(), "took what is no text");
+    }
+
+    /// The device of the tests of the rounds.
+    const DID: &str = "0123456789abcdef0123456789abcdef";
+
+    /// What the fleet service sends when it is sent a request: the messages
+    /// the device receives then, in their order.
+    type Script = Box<dyn FnMut(&UMessage) -> Vec<UMessage> + Send>;
+
+    /// The way to the fleet service as a test plays it: it records what the
+    /// device sends, has the fleet service's script answer each request,
+    /// and takes or refuses the listener as the test says.
+    #[derive(Clone)]
+    struct Played(Arc<Play>);
+
+    struct Play {
+        connections: watch::Sender<u64>,
+        /// Why no listener can be registered, if none can.
+        deaf: std::sync::Mutex<Option<fn() -> Unsent>>,
+        listened: std::sync::Mutex<Vec<Arc<dyn UListener>>>,
+        sent: std::sync::Mutex<Vec<UMessage>>,
+        script: std::sync::Mutex<Script>,
+    }
+
+    impl Played {
+        /// A way on which the fleet service answers as `script` says.
+        fn new(script: impl FnMut(&UMessage) -> Vec<UMessage> + Send + 'static) -> Played {
+            Played(Arc::new(Play {
+                connections: watch::Sender::new(0),
+                deaf: std::sync::Mutex::new(None),
+                listened: std::sync::Mutex::new(Vec::new()),
+                sent: std::sync::Mutex::new(Vec::new()),
+                script: std::sync::Mutex::new(Box::new(script)),
+            }))
+        }
+
+        /// Begins a connection.
+        fn connect(&self) {
+            self.0.connections.send_modify(|count| *count += 1);
+        }
+
+        /// Has every registration of a listener fail with what `why` makes,
+        /// or succeed again for `None`.
+        fn deafen(&self, why: Option<fn() -> Unsent>) {
+            *self.0.deaf.lock().expect("the refusal") = why;
+        }
+
+        /// How often a listener was registered.
+        fn listeners(&self) -> usize {
+            self.0.listened.lock().expect("the listeners").len()
+        }
+
+        /// The methods of the fleet service the device sent requests to, in
+        /// the order of the requests.
+        fn asked(&self) -> Vec<u16> {
+            let sent = self.0.sent.lock().expect("what was sent");
+            sent.iter()
+                .filter(|message| message.is_request())
+                .filter_map(|message| u16::try_from(message.sink()?.resource_id).ok())
+                .collect()
+        }
+    }
+
+    #[async_trait]
+    impl Way for Played {
+        fn connections(&self) -> watch::Receiver<u64> {
+            self.0.connections.subscribe()
+        }
+
+        async fn send(&self, message: UMessage) -> Result<(), Unsent> {
+            let answers = if message.is_request() {
+                (self.0.script.lock().expect("the script"))(&message)
+            } else {
+                Vec::new()
+            };
+            self.0.sent.lock().expect("what was sent").push(message);
+            let listener = self
+                .0
+                .listened
+                .lock()
+                .expect("the listeners")
+                .last()
+                .cloned();
+            for answer in answers {
+                listener
+                    .as_ref()
+                    .expect("a listener before a request")
+                    .on_receive(answer)
+                    .await;
+            }
+            Ok(())
+        }
+
+        async fn listen(
+            &self,
+            _source: UUri,
+            _sink: UUri,
+            listener: Arc<dyn UListener>,
+        ) -> Result<(), Unsent> {
+            if let Some(why) = *self.0.deaf.lock().expect("the refusal") {
+                return Err(why());
+            }
+            self.0
+                .listened
+                .lock()
+                .expect("the listeners")
+                .push(listener);
+            Ok(())
+        }
+    }
+
+    /// The fleet service's response to `request` with the status `code` and
+    /// the JSON `payload`.
+    fn response(request: &UMessage, code: UCode, payload: &Value) -> UMessage {
+        UMessageBuilder::response_for_request(request.attributes().expect("attributes"))
+            .with_comm_status(code)
+            .build_with_payload(payload.to_string(), UPayloadFormat::UPAYLOAD_FORMAT_JSON)
+            .expect("a response")
+    }
+
+    /// A nudge of the fleet service for the device.
+    fn nudge() -> UMessage {
+        let to = broker::device_uri(DID, RECONCILE).expect("the device's method");
+        UMessageBuilder::request(to, broker::fleet_uri(0), 1000)
+            .build()
+            .expect("a nudge")
+    }
+
+    /// A fleet service that answers the desired state of [`answered`], and a
+    /// request for a feature with what `feature` makes of it.
+    fn fleet_service(
+        mut feature: impl FnMut(&UMessage) -> Vec<UMessage> + Send + 'static,
+    ) -> Played {
+        Played::new(move |request| {
+            let method = request.sink().map(|sink| sink.resource_id);
+            if method == Some(u32::from(FEATURE)) {
+                feature(request)
+            } else {
+                vec![response(request, UCode::OK, &answered())]
+            }
+        })
+    }
+
+    /// The refusal of a request for a feature.
+    fn not_entitled(request: &UMessage) -> UMessage {
+        response(
+            request,
+            UCode::PERMISSION_DENIED,
+            &json!({"message": "not-entitled"}),
+        )
+    }
+
+    /// A request for the feature `radio`, and where its answer is read.
+    fn ask() -> (
+        Option<Ask>,
+        oneshot::Receiver<Result<features::Answer, String>>,
+    ) {
+        let (answer, answered) = oneshot::channel();
+        let ask = Ask {
+            feature: "radio".into(),
+            answer,
+        };
+        (Some(ask), answered)
+    }
+
+    /// What a round is run on: a state directory, and where the desired
+    /// state that was taken in is told.
+    struct Bench {
+        dir: tempfile::TempDir,
+        taken_in: watch::Sender<inventory::Desired>,
+        wanted: watch::Sender<Option<DesiredState>>,
+    }
+
+    impl Bench {
+        fn new() -> Bench {
+            Bench {
+                dir: tempfile::tempdir().expect("a directory"),
+                taken_in: watch::Sender::new(inventory::Desired::default()),
+                wanted: watch::Sender::new(None),
+            }
+        }
+
+        /// The device's side on `way`, asking every hour unasked.
+        fn reconciler<'a>(&'a self, way: &'a Played) -> Reconciler<'a, Played> {
+            let hour = Duration::from_secs(3600);
+            Reconciler::new(
+                DID,
+                hour,
+                self.dir.path(),
+                way,
+                &self.taken_in,
+                &self.wanted,
+            )
+        }
+
+        /// The change of the desired state that was taken in, if one was.
+        fn taken(&self) -> Option<u64> {
+            self.wanted.borrow().as_ref().map(|state| state.change)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_feature_request_that_is_the_first_on_a_connection_asks_for_the_desired_state_too() {
+        let way = fleet_service(|request| vec![not_entitled(request)]);
+        let bench = Bench::new();
+        let mut reconciler = bench.reconciler(&way);
+        way.connect();
+
+        let (first, answered) = ask();
+        reconciler.round("feature-request", first).await;
+
+        assert_eq!(answered.await, Ok(Ok(features::Answer::NotEntitled)));
+        assert_eq!(way.listeners(), 1);
+        assert_eq!(way.asked(), [FEATURE, DESIRED_STATE]);
+        assert!(bench.taken().is_some(), "no desired state was taken in");
+        let next = reconciler.again;
+        assert!(next.is_some(), "the device asks no more unasked");
+
+        // A refused request on a connection that was used before asks for
+        // nothing else, and leaves the next try where it was.
+        let (second, answered) = ask();
+        reconciler.round("feature-request", second).await;
+
+        assert_eq!(answered.await, Ok(Ok(features::Answer::NotEntitled)));
+        assert_eq!(way.listeners(), 1);
+        assert_eq!(way.asked(), [FEATURE, DESIRED_STATE, FEATURE]);
+        assert_eq!(reconciler.again, next);
+    }
+
+    #[tokio::test]
+    async fn a_granted_feature_and_a_nudge_while_a_request_waits_ask_for_the_desired_state() {
+        for (case, granted) in [("granted", true), ("nudged", false)] {
+            let way = fleet_service(move |request| {
+                if granted {
+                    vec![response(request, UCode::OK, &json!({"state": "granted"}))]
+                } else {
+                    // The nudge arrives before the refusal.
+                    vec![nudge(), not_entitled(request)]
+                }
+            });
+            let bench = Bench::new();
+            let mut reconciler = bench.reconciler(&way);
+            way.connect();
+            reconciler.round("connected", None).await;
+            assert_eq!(way.asked(), [DESIRED_STATE], "{case}");
+            bench.wanted.send_replace(None);
+
+            let (ask, answered) = ask();
+            reconciler.round("feature-request", ask).await;
+
+            let want = if granted {
+                features::Answer::Granted
+            } else {
+                features::Answer::NotEntitled
+            };
+            assert_eq!(answered.await, Ok(Ok(want)), "{case}");
+            assert_eq!(
+                way.asked(),
+                [DESIRED_STATE, FEATURE, DESIRED_STATE],
+                "{case}"
+            );
+            assert!(
+                bench.taken().is_some(),
+                "{case}: no desired state was taken in"
+            );
+            assert_eq!(way.listeners(), 1, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_feature_request_is_refused_when_the_listener_cannot_be_registered() {
+        let way = fleet_service(|request| vec![not_entitled(request)]);
+        let bench = Bench::new();
+        let mut reconciler = bench.reconciler(&way);
+
+        // Without a connection there is nobody to ask, and no try is owed:
+        // the next connection begins with one.
+        way.deafen(Some(|| Unsent::NotConnected));
+        let (first, answered) = ask();
+        reconciler.round("feature-request", first).await;
+        assert_eq!(answered.await, Ok(Err("not-connected".into())));
+        assert_eq!((reconciler.again, reconciler.owed), (None, None));
+
+        // A broker that does not take the listener on a connection the
+        // request was the first to use: the request is refused with the
+        // reason, and the connection's try for the desired state is owed.
+        way.deafen(Some(|| Unsent::Failed("subscription refused".into())));
+        way.connect();
+        let (second, answered) = ask();
+        reconciler.round("feature-request", second).await;
+        assert_eq!(answered.await, Ok(Err("subscription refused".into())));
+        assert!(reconciler.again.is_some(), "the device does not try again");
+        assert_eq!(reconciler.owed, Some("connected"));
+
+        // On a connection that is not new, a request owes no try of its own
+        // and takes none away.
+        reconciler.owed = None;
+        let (third, answered) = ask();
+        reconciler.round("feature-request", third).await;
+        assert_eq!(answered.await, Ok(Err("subscription refused".into())));
+        assert_eq!(reconciler.owed, None);
+        assert_eq!(way.asked(), [0u16; 0]);
+        assert_eq!(bench.taken(), None);
+
+        // The try that is owed registers the listener and asks.
+        way.deafen(None);
+        reconciler.round("connected", None).await;
+        assert_eq!(way.asked(), [DESIRED_STATE]);
+        assert!(bench.taken().is_some(), "no desired state was taken in");
     }
 }

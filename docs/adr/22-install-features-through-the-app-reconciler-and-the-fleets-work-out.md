@@ -20,9 +20,18 @@ every device's features away at each start. A write of the features store
 runs in a fleets transaction (`fleets.Store.WorkIn`), which then works out
 every device and gives one new change number to those that come out
 different, and none when none does. `WorkOut` still rests on no clock: it is
-given the entitlements in force at the store's time. A deleted fleet's adds
-and a deleted device's adds and entitlements go in the transaction of the
-deletion (`OnFleetDelete`, `OnDeviceDelete`).
+given the entitlements that are stored. A deleted fleet's adds and a deleted
+device's adds and entitlements go in the transaction of the deletion
+(`OnFleetDelete`, `OnDeviceDelete`).
+
+**A fleet and a device are shown without a transaction.** The fleets store
+is given a second reader (`fleets.AddedReader`, `features.Store.Added`) that
+reads the features added to the fleets or the devices it is asked for, and
+no others, through the database or through the transaction of a change.
+apikit opens SQLite with `_txlock=immediate`, so every `WithTx` takes the
+write lock: `Fleet`, `Device`, `ListFleets` and `ListDevices` read through
+the database itself, the row and then its features, and wait for no change
+that is being written.
 
 **The stored desired state holds `features` and `available_features`.**
 `GET /api/v1/devices/<did>` shows the stored desired state, so an entry of
@@ -44,10 +53,22 @@ agent of before refuses as unknown keys, as it did `approvals`
 ([ADR 21](21-hold-disruptive-changes-on-the-devices-word-and-the-operators-stored-decision.md)).
 
 **An entitlement ends by a pass, on an interval that is an option.** The
-fleet service looks every `Options.EntitlementPassInterval` (60 s) for
-entitlements whose `until` is past by `Options.Now`, deletes them and works
-their devices in. An entitlement that ended and was not passed over yet is
-not in force: the list and the work-out leave it out.
+fleet service looks when it starts and every
+`Options.EntitlementPassInterval` (60 s) after for entitlements whose
+`until` is past by `Options.Now`, deletes them and works their devices in.
+The pass is the one place an entitlement ends. An entitlement that ended and
+was not passed over yet is left out of the list and cannot be revoked, but
+the work-out counts every entitlement that is stored: its feature leaves the
+desired state at the first pass after `until`, which is within the interval,
+and the device is nudged then. Were the work-out to leave it out by the
+clock, an entitlement that ended while the fleet service was stopped would
+end in the catch-up of the start, before anybody is registered to be told.
+
+**An `until` is at most 2261-12-31T23:59:59Z.** An end is kept as
+nanoseconds since 1970, which reach into April 2262; a later one would be
+kept as a time long past. A grant with a later `until` is 400
+`invalid-request` naming `until`, and the store refuses it too
+(`features.ErrEndTooLate`, `features.LatestEnd`).
 
 **An entitlement's feature is a name of the catalog; an app's name may be
 wider.** `catalog.ValidateName` holds for a grant, as the package says. A
@@ -154,7 +175,13 @@ answers as a `features::Demand`.
 `systemctl start` exited 0, and the inventory's `unit_state` and `health`
 beside it say what systemd and Podman answer when the inventory is made. A
 start, or a stop, that fails leaves the feature as it was kept, `Staged` or
-`Active`, is logged, and is tried again by the next reconcile. A feature that
+`Active`, is logged, and is tried again: `apps::run` reconciles again 5 s
+after a reconcile in which one failed (`apps::SWITCH_RETRY`,
+`Config::switch_retry`), until it is done or the signal asks for it no more.
+A feature that is put in place without a start whose unit systemd could not
+read (`daemon-reload` failed) is not in place: its revision is `Failed` for
+`activation-failed`, what was there before is put back, and the next
+reconcile tries again. A feature that
 is installed because its signal turned on is put in place without a start, as
 a pre-staged one is, and then started the same way: nothing but
 `systemctl start` starts a unit without `[Install]`.
@@ -170,11 +197,15 @@ feature is called for while its signal is on and nothing of it is installed:
 one of `features` that is neither pre-staged nor entitled, or one of
 `available_features`. `apps::run` asks for each after a reconcile, through
 `features::Fleet`, and tells the next reconcile what came of it. A grant holds
-while the signal stays on, across desired states, until the feature is
-installed, and is what lets the reconciler install a feature of `features`
-that is neither pre-staged nor entitled; a feature that was only available is
-installed once a desired state names it. A refusal holds while the signal
-stays on and the desired state keeps its change number. Neither is kept in the
+while the signal stays on, across the desired states that name the feature
+among their `features`, until the feature is installed, and is what lets the
+reconciler install a feature of `features` that is neither pre-staged nor
+entitled; a feature that was only available is installed once a desired state
+names it. A desired state of another change number that does not name the
+feature among its `features` ends the grant, as after an operator took the add
+back before the feature was installed, and the feature is asked for again. A
+refusal holds while the signal stays on and the desired state keeps its change
+number. Neither is kept in the
 state directory: an agent that starts asks again. While the first request for
 a feature is under way it has no entry.
 
@@ -189,7 +220,9 @@ the device knows only its name and its signal.
 **The feature request travels through the listener of the desired state.** The
 agent has one listener per connection, read in `desired::run`, so that is
 where the request to `//fleet/1/1/2` is sent and its response matched by the
-request's id; `features` reaches it through `desired::Asker`, which is the
+request's id. What a wake-up of it does is one round
+(`desired::Reconciler::round`) over `desired::Way`, the three things it needs
+of the connection, which `broker::Uplink` is and a test stands in for; `features` reaches it through `desired::Asker`, which is the
 agent's `features::Fleet`. After a grant the agent asks for its desired state
 at once (`why`: `feature-granted`). The agent takes the status
 PERMISSION_DENIED for the refusal whatever the payload says, and any other
