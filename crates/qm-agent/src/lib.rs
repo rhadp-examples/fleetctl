@@ -75,6 +75,13 @@
 //! connection, and asks the fleet service over the connection for a feature
 //! whose signal turns on and that is not installed: see [`features`].
 //!
+//! It records resource metrics in QM with Performance Co-Pilot while the
+//! desired state has `metrics` on, at the interval it names, and stops
+//! when it has them off or when the agent holds no desired state, also
+//! without a connection: see [`metrics`]. It disturbs no app for it, and
+//! holds nothing of it back in the update mode `safe`. The inventory names
+//! where the collection stands as `metrics.qm`.
+//!
 //! In the update mode `safe` it holds back what would disturb the device, a
 //! restart or the removal of an app that runs and the reboot into an OS
 //! image, until the operator, whose decisions the desired state carries,
@@ -96,6 +103,7 @@ pub mod features;
 mod fleet;
 pub mod host;
 pub mod inventory;
+pub mod metrics;
 pub mod os;
 mod reach;
 mod renewal;
@@ -267,16 +275,22 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     })
 }
 
-/// The agent's two jobs side by side, each of which ends only with the
+/// The agent's three jobs side by side, each of which ends only with the
 /// process: the link to the host agent, over which it also asks for the OS
-/// image of the desired state it holds, and the device's way into the
-/// fleet, which starts when the host agent has said what the device is.
+/// image of the desired state it holds, the device's way into the fleet,
+/// which starts when the host agent has said what the device is, and the
+/// collection of metrics in QM, which follows the desired state it holds
+/// from the start, whatever the host agent and the fleet service answer.
 pub async fn run(socket: &Path, options: &Options) {
     let (told, status) = oneshot::channel();
     let (reading, host) = watch::channel(Reading::unreachable());
     // The desired state the device holds, the one it kept until the fleet
-    // service answers the next: for the apps and for the OS image.
+    // service answers the next: for the apps, for the OS image and for the
+    // collection of metrics.
     let (wanted, apps_wanted) = watch::channel(desired::kept(&options.state_dir));
+    let collector = metrics::Collector::new(metrics::Config::new(&options.state_dir));
+    let collection = collector.reports();
+    let metrics_wanted = apps_wanted.clone();
     let config = apps::Config {
         health_timeout: options.health_timeout,
         pull_retry: options.pull_retry,
@@ -292,6 +306,7 @@ pub async fn run(socket: &Path, options: &Options) {
         apps_wanted: apps_wanted.clone(),
         observer: observer.clone(),
         os: driver.reports(),
+        collection,
         platform_apps,
     };
     let qm = host::Qm {
@@ -304,6 +319,7 @@ pub async fn run(socket: &Path, options: &Options) {
     tokio::join!(
         host::run(socket, options, told, &reading, qm),
         fleet_side(socket, options, status, fleet, reconciler),
+        metrics::run(collector, metrics_wanted, reading.subscribe()),
     );
 }
 
@@ -320,6 +336,8 @@ struct Fleet {
     observer: apps::Observer,
     /// Where the update to the desired OS image stands.
     os: watch::Receiver<os::Report>,
+    /// Where the collection of metrics in QM stands.
+    collection: watch::Receiver<metrics::Report>,
     /// The platform-bound apps as the host agent was last told them.
     platform_apps: watch::Receiver<Vec<PlatformApp>>,
 }
@@ -355,6 +373,7 @@ async fn fleet_side(
         apps_wanted,
         observer,
         os,
+        collection,
         platform_apps,
     } = fleet;
     // Where each of the apps stands.
@@ -394,6 +413,7 @@ async fn fleet_side(
                 desired: held,
                 apps: reports,
                 os,
+                metrics: collection,
             },
             observer,
         ),

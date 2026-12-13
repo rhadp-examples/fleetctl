@@ -271,9 +271,7 @@ state and carries `metrics.qm` with the `state` `Active`, `Inactive` or
 
 with `"device"` in place of `"fleet"` for a device. When the seconds run out
 first, the result is a tool error with the error type `timeout` and the code
-504, with the devices as last read beside it; the change stays accepted. The
-QM agent of this version does not report `metrics.qm`, so a wait for an
-`Online` device runs out until the package `qm_metrics_collection` lands.
+504, with the devices as last read beside it; the change stays accepted.
 
 ## Tools of other parts of the fleet service
 

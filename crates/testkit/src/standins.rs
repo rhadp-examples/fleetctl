@@ -25,8 +25,9 @@ const ANSWERS: &str = ".answers";
 const SCRIPT: &str = include_str!("standin.sh");
 
 /// The table of a new directory of stand-ins, in rows as the stand-in reads
-/// them: everything succeeds, a unit is active, and no image is in the
-/// storage yet. The file is read by the Go tests of the devices too.
+/// them: everything succeeds, a unit is active but those of Performance
+/// Co-Pilot, which are not, and no image is in the storage yet. The file is
+/// read by the Go tests of the devices too.
 const DEFAULTS: &str = include_str!("standin-defaults.tsv");
 
 /// A directory of stand-ins, for `podman` and `systemctl` unless it was made
@@ -39,7 +40,8 @@ pub struct StandIns {
 impl StandIns {
     /// Makes `dir` a directory of stand-ins: `podman` and `systemctl`, an
     /// empty record, and a table in which every call exits 0 and prints
-    /// nothing, but `systemctl is-active`, which prints `active`, and
+    /// nothing, but `systemctl is-active`, which prints `active`, or exits 3
+    /// and prints `inactive` for `pmcd.service` and `pmlogger.service`, and
     /// `podman image exists`, which exits 1.
     ///
     /// # Panics

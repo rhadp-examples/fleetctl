@@ -2029,8 +2029,19 @@ fn the_agent_brings_the_apps_to_the_desired_state_it_kept_when_it_starts() {
     assert_eq!(update["app"], "ticker-extra");
     assert_eq!(update["state"], "Updated");
     assert_eq!(update["revision"], sha256('1'));
+    // Beside the apps, the agent asks whether Performance Co-Pilot runs,
+    // which the collection of metrics does apart from them.
+    let calls: Vec<String> = device
+        .stand_ins()
+        .calls()
+        .into_iter()
+        .filter(|call| {
+            call != "systemctl is-active pmcd.service"
+                && call != "systemctl is-active pmlogger.service"
+        })
+        .collect();
     assert_eq!(
-        device.stand_ins().calls(),
+        calls,
         [
             format!("podman image exists {extra}"),
             format!("podman pull {extra}"),

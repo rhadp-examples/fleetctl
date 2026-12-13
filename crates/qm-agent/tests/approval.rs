@@ -1,22 +1,21 @@
 //! What a device in the update mode `safe` holds back, and when it lets go:
-//! the agent's rounds with the host agent and its app reconciler run as in
-//! the agent, on a host agent and a device-state service of the test's
-//! device, with stand-ins for QM's `podman` and `systemctl` and for the
-//! host's `bootc`, `systemctl` and `skopeo`. The test hands the agent its
-//! desired state where the fleet service's answer would, and reads what an
-//! inventory made at that moment says.
+//! the agent's rounds with the host agent, its app reconciler and its
+//! collection of metrics run as in the agent ([`common::Agent`]), on a host
+//! agent and a device-state service of the test's device, with stand-ins
+//! for QM's `podman` and `systemctl` and for the host's `bootc`,
+//! `systemctl` and `skopeo`. The test hands the agent its desired state
+//! where the fleet service's answer would, and reads what an inventory made
+//! at that moment says.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use qm_agent::apps::{self, Observer, Reconciler};
 use qm_agent::desired::{self, DesiredState};
-use qm_agent::host::{self, Reading};
-use qm_agent::{features, inventory, os};
+use qm_agent::inventory;
 use serde_json::{json, Value};
-use testkit::{calls, demo_a_device, digest, pinned, Device, Program, StandIns, DID};
-use tokio::sync::{oneshot, watch};
-use tokio::task::JoinHandle;
+use testkit::{calls, demo_a_device, digest, pinned, Device, Program, DID};
+
+mod common;
+use common::{update, Agent, CONFIG_PATH, EXTRA};
 
 /// How often a wait looks again.
 const POLL: Duration = Duration::from_millis(100);
@@ -24,127 +23,26 @@ const POLL: Duration = Duration::from_millis(100);
 /// How long the second approval may take to disturb the device.
 const SOON: Duration = Duration::from_secs(10);
 
-/// The app the tests change.
-const EXTRA: &str = "ticker-extra";
-
 /// A second app, which the tests of a forced desired state bring in.
 const MORE: &str = "ticker-more";
 
 /// What restarts [`EXTRA`].
 const RESTART: &str = "systemctl restart ticker-extra.service";
 
-/// The config file of the demo workload, as the app reads it.
-const CONFIG_PATH: &str = "/etc/ticker/config.toml";
-
-/// The agent without its way into the fleet: its rounds with the host agent
-/// of a device, which drive the OS image, and its app reconciler, both on
-/// the desired state the test hands them.
-struct Agent {
-    wanted: watch::Sender<Option<DesiredState>>,
-    reading: watch::Receiver<Reading>,
-    apps: watch::Receiver<apps::Report>,
-    os: watch::Receiver<os::Report>,
-    observer: Observer,
-    stand_ins: StandIns,
-    tasks: Vec<JoinHandle<()>>,
-}
-
-impl Drop for Agent {
-    fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
-    }
-}
-
 impl Agent {
-    /// Starts the agent's two loops on `device`, with a second between two
-    /// rounds, and before the next try to reach a silent host agent.
-    fn start(device: &Device) -> Agent {
-        let args: Vec<String> = [
-            "--poll-interval-seconds",
-            "1",
-            "--answer-limit-seconds",
-            "1",
-            "--ask-again-seconds",
-            "1",
-            "--health-timeout-seconds",
-            "2",
-            "--pull-retry-seconds",
-            "1",
-            "--state-dir",
-            device.state_dir().to_str().expect("a path"),
-            "--units-dir",
-            device.units_dir().to_str().expect("a path"),
-        ]
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-        let options = qm_agent::parse_args(&args).expect("the agent's options");
-        let mut config = apps::Config::new(&options.state_dir, &options.units_dir);
-        config.programs.podman = device.stand_ins().program("podman");
-        config.programs.systemctl = device.stand_ins().program("systemctl");
-        config.health_timeout = options.health_timeout;
-        config.pull_retry = options.pull_retry;
-        let observer = Observer::new(config.clone());
-        let reconciler = Reconciler::new(config);
-        let driver = os::Driver::new();
-        let (wanted, desired) = watch::channel(None);
-        let (kept, reading) = watch::channel(Reading::unreachable());
-        let (apps, os) = (reconciler.reports(), driver.reports());
-        let qm = host::Qm {
-            driver,
-            desired: desired.clone(),
-            apps: apps.clone(),
-            observer: observer.clone(),
-            told_apps: watch::Sender::new(Vec::new()),
-        };
-        let socket = device.socket();
-        let rounds = tokio::spawn(async move {
-            // Nobody enrolls the device: the first status goes nowhere.
-            let (told, _status) = oneshot::channel();
-            host::run(&socket, &options, told, &kept, qm).await;
-        });
-        // Nothing here asks the fleet service for a feature.
-        let fleet = features::Link::new(Arc::new(features::NoFleet));
-        let reconciling = tokio::spawn(apps::run(reconciler, desired, reading.clone(), fleet));
-        Agent {
-            wanted,
-            reading,
-            apps,
-            os,
-            observer,
-            stand_ins: device.stand_ins().clone(),
-            tasks: vec![rounds, reconciling],
-        }
-    }
-
-    /// Hands the agent a desired state, as when it takes one in.
-    fn take_in(&self, desired: DesiredState) {
-        self.wanted.send_replace(Some(desired));
-    }
-
     /// The inventory as the agent would make it now, without the time.
     fn inventory(&self) -> Value {
         let (apps, os) = (self.apps.borrow().clone(), self.os.borrow().clone());
-        let desired = inventory::Desired {
-            change: apps.change.min(os.change),
-            update_mode: self
-                .wanted
-                .borrow()
-                .as_ref()
-                .map_or("automatic", |desired| desired.update_mode.name())
-                .into(),
-            invalid: false,
-        };
+        let collection = self.collection.borrow().clone();
         inventory::content(
             DID,
-            &desired,
+            &self.desired(&apps, &os, &collection),
             &self.reading.borrow().clone(),
             os.os_update.as_ref(),
             &self.observer.list(&apps.apps),
             &self.observer.features(&apps.features),
             &inventory::pending(&apps, &os),
+            &collection.entry,
         )
     }
 
@@ -300,14 +198,6 @@ fn restart_of(letter: char) -> String {
 /// The id of the change that reboots into the OS image `letter`.
 fn reboot_into(letter: char) -> String {
     format!("os-{}", short(letter))
-}
-
-/// What the inventory says of the update of [`EXTRA`].
-fn update(inventory: &Value) -> &Value {
-    inventory["apps"]
-        .as_array()
-        .and_then(|apps| apps.iter().find(|app| app["name"] == EXTRA))
-        .map_or(&Value::Null, |app| &app["update"])
 }
 
 /// What the inventory says of the update of the app `name`.

@@ -288,7 +288,7 @@ const NO_HEALTH_CHECK: [&str; 3] = [
 ];
 
 /// The command lines of `podman` and `systemctl`, without the program.
-mod call {
+pub(crate) mod call {
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(ToString::to_string).collect()
     }
@@ -335,6 +335,18 @@ mod call {
         args(&["start", unit])
     }
 
+    /// Asks for the start of a unit that does not run, and returns without
+    /// waiting for the start to end.
+    pub fn start_no_block(unit: &str) -> Vec<String> {
+        args(&["start", "--no-block", unit])
+    }
+
+    /// Asks for the restart of a unit, and returns without waiting for the
+    /// start to end.
+    pub fn restart_no_block(unit: &str) -> Vec<String> {
+        args(&["restart", "--no-block", unit])
+    }
+
     /// Stops a unit.
     pub fn stop(unit: &str) -> Vec<String> {
         args(&["stop", unit])
@@ -343,6 +355,19 @@ mod call {
     /// Prints the unit's state, `active` for one that runs.
     pub fn is_active(unit: &str) -> Vec<String> {
         args(&["is-active", unit])
+    }
+
+    /// Prints whether systemd has loaded the unit: `loaded` when it has
+    /// it, `not-found` when it has none. It asks systemd itself, where
+    /// `cat` would read the unit's files from the caller's own filesystem.
+    pub fn load_state(unit: &str) -> Vec<String> {
+        args(&["show", "--property=LoadState", "--value", unit])
+    }
+
+    /// Prints the id systemd gave the unit's current run, a new one at each
+    /// start and restart, and nothing for a unit it never ran.
+    pub fn invocation(unit: &str) -> Vec<String> {
+        args(&["show", "--property=InvocationID", "--value", unit])
     }
 
     /// Runs the health check of a container: exits 0 when it is healthy
@@ -1114,13 +1139,13 @@ fn not_ours(path: &Path) -> String {
 
 /// What a program that ran left; no exit code when it could not be run, a
 /// signal ended it, or it did not end in its time.
-struct Ran {
-    code: Option<i32>,
+pub(crate) struct Ran {
+    pub(crate) code: Option<i32>,
     /// What it printed on its output alone, as it printed it.
-    stdout: String,
+    pub(crate) stdout: String,
     /// What it printed, on its output and for errors: why it could not be
     /// run when it could not.
-    printed: String,
+    pub(crate) printed: String,
     /// What it printed for errors alone, or why it could not be run.
     reason: String,
     /// Whether it was ended because it had not ended in its time.
@@ -1128,7 +1153,7 @@ struct Ran {
 }
 
 impl Ran {
-    fn succeeded(&self) -> bool {
+    pub(crate) fn succeeded(&self) -> bool {
         self.code == Some(0)
     }
 
@@ -1179,7 +1204,7 @@ fn end(child: &mut Child) {
 /// question whose answer may be no. A program that has not ended after
 /// `limit` is killed with whatever it started, which is logged, and counts
 /// as one that failed.
-fn ask(program: &Path, args: &[String], limit: Duration) -> Ran {
+pub(crate) fn ask(program: &Path, args: &[String], limit: Duration) -> Ran {
     let started = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -1232,7 +1257,7 @@ fn ask(program: &Path, args: &[String], limit: Duration) -> Ran {
 
 /// Runs a program to its end, as [`ask`] does. One that does not exit 0 is
 /// logged, once.
-fn execute(program: &Path, args: &[String], limit: Duration) -> Ran {
+pub(crate) fn execute(program: &Path, args: &[String], limit: Duration) -> Ran {
     let ran = ask(program, args, limit);
     if !ran.succeeded() && !ran.timed_out {
         hostlink::log(

@@ -1,22 +1,33 @@
-//! What the tests of the app reconciler share: QM as one test has it, a
-//! state directory and a units directory with stand-ins for `podman` and
-//! `systemctl` and a reconciler on them, and how the tests name images,
-//! revisions and the stand-ins' calls.
+//! What the tests of the agent share: QM as one test of the app reconciler
+//! has it, a state directory and a units directory with stand-ins for
+//! `podman` and `systemctl` and a reconciler on them; the agent's loops on
+//! a device, without its way into the fleet; and how the tests name
+//! images, revisions, the stand-ins' calls and an app's update, and keep a
+//! desired state.
 
 // Each test program uses the part of this it needs.
 #![allow(dead_code)]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use qm_agent::approval;
-use qm_agent::apps::{Config, Entry, Reconciler};
+use qm_agent::apps::{self, Config, Entry, Observer, Reconciler};
 use qm_agent::desired::DesiredState;
-use testkit::StandIns;
+use qm_agent::host::{self, Reading};
+use qm_agent::{features, inventory, metrics, os};
+use serde_json::Value;
+use testkit::{Device, StandIns};
+use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
 
 /// The config file of the demo workload, as the app reads it.
 pub const CONFIG_PATH: &str = "/etc/ticker/config.toml";
+
+/// The app the tests of the agent's loops change.
+pub const EXTRA: &str = "ticker-extra";
 
 /// The version of the OS image the device has booted.
 pub const BOOTED: &str = "2.0";
@@ -226,4 +237,150 @@ pub fn health_check(name: &str) -> String {
 /// The index of the first call that begins with `call`.
 pub fn first(calls: &[String], call: &str) -> Option<usize> {
     calls.iter().position(|made| made.starts_with(call))
+}
+
+/// What the inventory says of the update of [`EXTRA`].
+pub fn update(inventory: &Value) -> &Value {
+    inventory["apps"]
+        .as_array()
+        .and_then(|apps| apps.iter().find(|app| app["name"] == EXTRA))
+        .map_or(&Value::Null, |app| &app["update"])
+}
+
+/// Writes `kept` as the desired state the agent of `device` kept.
+pub fn keep(device: &Device, kept: &Value) {
+    std::fs::create_dir_all(device.state_dir()).expect("the state directory");
+    std::fs::write(device.state_dir().join("desired.json"), kept.to_string())
+        .expect("the kept desired state");
+}
+
+/// The agent without its way into the fleet: its rounds with the host agent
+/// of a device, which drive the OS image, its app reconciler and its
+/// collection of metrics, all on the desired state the test hands them.
+pub struct Agent {
+    pub wanted: watch::Sender<Option<DesiredState>>,
+    pub reading: watch::Receiver<Reading>,
+    pub apps: watch::Receiver<apps::Report>,
+    pub os: watch::Receiver<os::Report>,
+    pub collection: watch::Receiver<metrics::Report>,
+    pub observer: Observer,
+    pub stand_ins: StandIns,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+impl Agent {
+    /// Starts the agent's loops on `device`, with a second between two
+    /// rounds with the host agent, before the next try to reach a silent
+    /// host agent, and between two looks at a logger that was started.
+    pub fn start(device: &Device) -> Agent {
+        Agent::starting(device, |_| {})
+    }
+
+    /// As [`Agent::start`], with the collection's config as `config` leaves
+    /// it.
+    pub fn starting(device: &Device, config: impl FnOnce(&mut metrics::Config)) -> Agent {
+        let args: Vec<String> = [
+            "--poll-interval-seconds",
+            "1",
+            "--answer-limit-seconds",
+            "1",
+            "--ask-again-seconds",
+            "1",
+            "--health-timeout-seconds",
+            "2",
+            "--pull-retry-seconds",
+            "1",
+            "--state-dir",
+            device.state_dir().to_str().expect("a path"),
+            "--units-dir",
+            device.units_dir().to_str().expect("a path"),
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let options = qm_agent::parse_args(&args).expect("the agent's options");
+        let mut apps_config = Config::new(&options.state_dir, &options.units_dir);
+        apps_config.programs.podman = device.stand_ins().program("podman");
+        apps_config.programs.systemctl = device.stand_ins().program("systemctl");
+        apps_config.health_timeout = options.health_timeout;
+        apps_config.pull_retry = options.pull_retry;
+        let observer = Observer::new(apps_config.clone());
+        let reconciler = Reconciler::new(apps_config);
+        let mut collecting = metrics::Config::new(&options.state_dir);
+        collecting.systemctl = device.stand_ins().program("systemctl");
+        collecting.look_interval = Duration::from_secs(1);
+        config(&mut collecting);
+        let collector = metrics::Collector::new(collecting);
+        let collection = collector.reports();
+        let driver = os::Driver::new();
+        let (wanted, desired) = watch::channel(None);
+        let (kept, reading) = watch::channel(Reading::unreachable());
+        let (apps, os) = (reconciler.reports(), driver.reports());
+        let qm = host::Qm {
+            driver,
+            desired: desired.clone(),
+            apps: apps.clone(),
+            observer: observer.clone(),
+            told_apps: watch::Sender::new(Vec::new()),
+        };
+        let socket = device.socket();
+        let rounds = tokio::spawn(async move {
+            // Nobody enrolls the device: the first status goes nowhere.
+            let (told, _status) = oneshot::channel();
+            host::run(&socket, &options, told, &kept, qm).await;
+        });
+        // Nothing here asks the fleet service for a feature.
+        let fleet = features::Link::new(Arc::new(features::NoFleet));
+        let reconciling = tokio::spawn(apps::run(
+            reconciler,
+            desired.clone(),
+            reading.clone(),
+            fleet,
+        ));
+        let collecting = tokio::spawn(metrics::run(collector, desired, reading.clone()));
+        Agent {
+            wanted,
+            reading,
+            apps,
+            os,
+            collection,
+            observer,
+            stand_ins: device.stand_ins().clone(),
+            tasks: vec![rounds, reconciling, collecting],
+        }
+    }
+
+    /// Hands the agent a desired state, as when it takes one in.
+    pub fn take_in(&self, desired: DesiredState) {
+        self.wanted.send_replace(Some(desired));
+    }
+
+    /// What the agent's inventory says of the desired state it took in when
+    /// it lists `apps`, `os` and `collection`, as the agent's inventory
+    /// works it out.
+    pub fn desired(
+        &self,
+        apps: &apps::Report,
+        os: &os::Report,
+        collection: &metrics::Report,
+    ) -> inventory::Desired {
+        let taken =
+            self.wanted
+                .borrow()
+                .as_ref()
+                .map_or_else(inventory::Desired::default, |desired| inventory::Desired {
+                    change: desired.change,
+                    update_mode: desired.update_mode.name().into(),
+                    invalid: false,
+                });
+        taken.reached_by(apps, os, collection)
+    }
 }

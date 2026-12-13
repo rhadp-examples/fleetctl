@@ -294,9 +294,6 @@ its last complete pass and exits 1; the change stays accepted:
  "devices": [ … ]}
 ```
 
-The QM agent of this version does not report `metrics.qm`, so a wait for an
-`Online` device runs out until the package `qm_metrics_collection` lands.
-
 **Updating now.** A change of a device's desired state reaches a connected
 device by itself. `device update <did> --now` and `fleet update <name> --now`
 tell the device, or every member of the fleet, to fetch its desired state at

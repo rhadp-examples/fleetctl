@@ -54,7 +54,8 @@ type (
 			ExistOK bool   `yaml:"exist_ok"`
 		} `yaml:"make_dirs"`
 		Systemd struct {
-			EnabledServices []string `yaml:"enabled_services"`
+			EnabledServices  []string `yaml:"enabled_services"`
+			DisabledServices []string `yaml:"disabled_services"`
 		} `yaml:"systemd"`
 	}
 	containerImage struct {
