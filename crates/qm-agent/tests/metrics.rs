@@ -1639,7 +1639,8 @@ fn the_agent_stops_active_collection_when_it_starts_without_metrics_in_its_kept_
 async fn the_inventory_names_the_collection_inactive_while_off_and_active_at_its_interval_while_the_logger_runs(
 ) {
     let collection = Collection::start();
-    let inactive = json!({"qm": entry("Inactive", None, None)});
+    // No host agent answers these inventories: the host's entry is unknown.
+    let inactive = json!({"qm": entry("Inactive", None, None), "host": host_entry("Unknown")});
     // Before any desired state nothing records.
     assert_eq!(collection.inventory(0)["metrics"], inactive);
 
@@ -1666,7 +1667,7 @@ async fn the_inventory_names_the_collection_inactive_while_off_and_active_at_its
     // The collection's entry and nothing else: no metric's value.
     assert_eq!(
         on["metrics"],
-        json!({"qm": entry("Active", Some(5), None)}),
+        json!({"qm": entry("Active", Some(5), None), "host": host_entry("Unknown")}),
         "{on:#}"
     );
 }
@@ -2174,6 +2175,7 @@ fn booting(digest: &str) -> Reading {
         os: json!({"booted": {"digest": digest}}),
         qm: "Running",
         signals: json!({"state": "Known", "values": {}}),
+        metrics: json!({"state": "Inactive"}),
     }
 }
 
@@ -2709,4 +2711,94 @@ async fn brings_the_app_and_the_os_image_to_the_desired_state_while_every_call_f
     let mut rest = inventory.clone();
     rest.as_object_mut().expect("an object").remove("metrics");
     assert!(!rest.to_string().contains("metrics"), "{inventory:#}");
+}
+
+/// What the inventory says of the host's metrics in each of its states.
+fn host_entry(state: &str) -> Value {
+    if state == "Unknown" {
+        json!({"state": "Unknown", "reason": "host-agent-unreachable"})
+    } else {
+        json!({"state": state})
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_inventory_names_the_hosts_metrics_as_the_host_agent_answers_beside_the_collection_in_qm(
+) {
+    // An image built with host metrics, whose logger runs.
+    let device = Device::new();
+    device.set_host_metrics("on");
+    device
+        .host_stand_ins()
+        .answer("systemctl is-active pmlogger.service", 0, "active");
+    let mut host = device.host_agent();
+    let agent = Agent::start(&device);
+    let qm = entry("Inactive", None, None);
+
+    let active = agent
+        .until("the host's metrics are active", |inventory| {
+            inventory["metrics"]["host"] == host_entry("Active")
+        })
+        .await;
+    assert_eq!(
+        active["metrics"],
+        json!({"qm": qm, "host": host_entry("Active")}),
+        "{active:#}"
+    );
+
+    // The logger stops: the next inventory says so within 5 s.
+    device
+        .host_stand_ins()
+        .answer("systemctl is-active pmlogger.service", 3, "inactive");
+    let changed = Instant::now();
+    let inactive = agent
+        .until("the host's metrics are inactive", |inventory| {
+            inventory["metrics"]["host"] == host_entry("Inactive")
+        })
+        .await;
+    assert!(
+        changed.elapsed() < Duration::from_secs(5),
+        "after {:?}",
+        changed.elapsed()
+    );
+    assert_eq!(
+        inactive["metrics"],
+        json!({"qm": qm, "host": host_entry("Inactive")}),
+        "{inactive:#}"
+    );
+
+    // The host agent is silent: nothing of the host is known.
+    host.signal(testkit::SIGTERM);
+    assert_eq!(host.exit_code(Duration::from_secs(5)), Some(0));
+    let silent = agent
+        .until("the host's metrics are unknown", |inventory| {
+            inventory["metrics"]["host"] == host_entry("Unknown")
+        })
+        .await;
+    assert_eq!(
+        silent["metrics"],
+        json!({"qm": qm, "host": host_entry("Unknown")}),
+        "{silent:#}"
+    );
+
+    // A host agent from before answers without the key: the host does not
+    // record.
+    let old: hostlink::Status =
+        serde_json::from_value(json!({"did": DID, "architecture": "aarch64", "qm": "Running"}))
+            .expect("a status");
+    let inventory = inventory::content(
+        DID,
+        &inventory::Desired::default(),
+        &Reading::answered(&old, None),
+        None,
+        &[],
+        &[],
+        &[],
+        &metrics::Entry::inactive(),
+    );
+    assert_eq!(
+        inventory["metrics"],
+        json!({"qm": qm, "host": host_entry("Inactive")}),
+        "{inventory:#}"
+    );
 }

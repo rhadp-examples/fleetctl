@@ -51,6 +51,9 @@ pub struct Reading {
     /// The signals: `state` `Known` with `values`, or `state` and `reason`
     /// when they are unknown.
     pub signals: Value,
+    /// Whether the host records metrics: `state` `Active` or `Inactive`, or
+    /// `Unknown` with a `reason`.
+    pub metrics: Value,
 }
 
 impl Reading {
@@ -60,7 +63,8 @@ impl Reading {
         Reading {
             os: unknown.clone(),
             qm: UNKNOWN,
-            signals: unknown,
+            signals: unknown.clone(),
+            metrics: unknown,
         }
     }
 
@@ -74,6 +78,7 @@ impl Reading {
                 Some(told) => json!({"state": KNOWN, "values": told.signals}),
                 None => json!({"state": UNKNOWN, "reason": DEVICE_STATE_UNAVAILABLE}),
             },
+            metrics: serde_json::to_value(status.metrics).unwrap_or(Value::Null),
         }
     }
 }
@@ -106,6 +111,7 @@ impl Said {
                     "qm": status.qm,
                     "os_update": status.os_update,
                     "rolled_back_digest": status.rolled_back_digest,
+                    "metrics": status.metrics,
                 }),
             );
             self.status = Some(status.clone());

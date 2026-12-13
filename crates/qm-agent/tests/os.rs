@@ -231,6 +231,7 @@ impl RecordingHost {
                 qm: Qm::Running,
                 os_update: None,
                 rolled_back_digest: None,
+                metrics: hostlink::Metrics::INACTIVE,
             },
             stage: None,
             activate: None,

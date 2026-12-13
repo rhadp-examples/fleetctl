@@ -14,11 +14,13 @@
 //! `features`, which holds an entry for each feature of the desired state
 //! that is installed, is being installed or failed, and for each feature
 //! whose signal is on while the fleet service could not be asked for it or
-//! refused it (see [`features::Listed`]), and `metrics`, whose one key `qm`
+//! refused it (see [`features::Listed`]), and `metrics`, whose key `qm`
 //! says where the collection of metrics in QM stands: `Active` with the
 //! interval it records at, `Inactive`, or `Failed` with a reason, and never
-//! a metric's value (see [`metrics::Entry`]). A feature is never among
-//! `apps`.
+//! a metric's value (see [`metrics::Entry`]), and whose key `host` says
+//! whether the host records, as the host agent last answered: `Active` or
+//! `Inactive`, or `Unknown` while the host agent is silent (see
+//! [`Reading`]). A feature is never among `apps`.
 //!
 //! `desired_change` never runs ahead of `apps`, `os_update` and `metrics`:
 //! it is the change of the desired state the device took in only once the
@@ -144,7 +146,7 @@ pub fn content(
         "apps": apps,
         "changes": changes(desired, pending),
         "features": features,
-        "metrics": {"qm": metrics},
+        "metrics": {"qm": metrics, "host": host.metrics},
     })
 }
 
@@ -478,6 +480,7 @@ mod tests {
             qm: Qm::Running,
             os_update: None,
             rolled_back_digest: None,
+            metrics: hostlink::Metrics::INACTIVE,
         }
     }
 
@@ -566,10 +569,13 @@ mod tests {
         }
         // A device that was asked for no OS image has no OS update.
         assert_eq!(inventory["os_update"], Value::Null);
-        // Nor does it record metrics.
+        // Nor does it record metrics, in QM or on the host.
         assert_eq!(
             inventory["metrics"],
-            json!({"qm": {"state": "Inactive", "interval_seconds": null, "reason": null}})
+            json!({
+                "qm": {"state": "Inactive", "interval_seconds": null, "reason": null},
+                "host": {"state": "Inactive"},
+            })
         );
 
         // Whatever the signals are called and however many there are, the
@@ -1129,9 +1135,10 @@ mod tests {
                 );
                 assert_eq!(
                     first["metrics"].as_object().map(|keys| keys.len()),
-                    Some(1),
+                    Some(2),
                     "{first:#}"
                 );
+                assert_eq!(first["metrics"]["host"], json!({"state": "Inactive"}));
 
                 let changed = Instant::now();
                 collection.send_replace(metrics::Report {
@@ -1180,6 +1187,83 @@ mod tests {
                         8 => assert_eq!(state, "Failed", "{inventory:#}"),
                         _ => panic!("an inventory names the change {change}: {inventory:#}"),
                     }
+                }
+            } => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn an_inventory_is_sent_within_5_s_of_the_hosts_metrics_changing() {
+        let way = Collecting {
+            connections: watch::Sender::new(0),
+            sent: Vec::new().into(),
+        };
+        let told = |metrics: hostlink::Metrics| {
+            Reading::answered(
+                &Status {
+                    metrics,
+                    ..status()
+                },
+                None,
+            )
+        };
+        let (host_now, host) = watch::channel(told(hostlink::Metrics::ACTIVE));
+        let (_desired, desired) = watch::channel(Desired::default());
+        let (_apps, apps) = watch::channel(Report::default());
+        let (_os, os) = watch::channel(os::Report::default());
+        let (_collection, metrics) = watch::channel(metrics::Report {
+            change: 0,
+            entry: metrics::Entry::inactive(),
+        });
+        let sources = Sources {
+            host,
+            desired,
+            apps,
+            os,
+            metrics,
+        };
+        let nowhere = std::path::Path::new("/nonexistent");
+        let observer = Observer::new(crate::apps::Config::new(nowhere, nowhere));
+        let qm = json!({"state": "Inactive", "interval_seconds": null, "reason": null});
+
+        tokio::select! {
+            () = over(DID, Duration::from_secs(60), &way, sources, observer) => {}
+            () = async {
+                tokio::task::yield_now().await;
+                way.connections.send_replace(1);
+                let (_, first) = way.until("the first inventory", |_| true).await;
+                assert_eq!(
+                    first["metrics"],
+                    json!({"qm": qm, "host": {"state": "Active"}}),
+                    "{first:#}"
+                );
+
+                for (now, want) in [
+                    (told(hostlink::Metrics::INACTIVE), json!({"state": "Inactive"})),
+                    (
+                        Reading::unreachable(),
+                        json!({"state": "Unknown", "reason": "host-agent-unreachable"}),
+                    ),
+                    (told(hostlink::Metrics::ACTIVE), json!({"state": "Active"})),
+                ] {
+                    let before = way.sent.lock().expect("the sends").len();
+                    let changed = Instant::now();
+                    host_now.send_replace(now);
+                    // The first inventory sent since the change.
+                    let (at, inventory) = loop {
+                        let next = way.sent.lock().expect("the sends").get(before).cloned();
+                        if let Some(next) = next {
+                            break next;
+                        }
+                        assert!(
+                            changed.elapsed() < Duration::from_secs(10),
+                            "no inventory after the host's metrics changed to {want}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    };
+                    assert!(at - changed < Duration::from_secs(5), "{:?}", at - changed);
+                    assert_eq!(inventory["metrics"]["host"], want, "{inventory:#}");
+                    assert_eq!(inventory["metrics"]["qm"], qm, "{inventory:#}");
                 }
             } => {}
         }

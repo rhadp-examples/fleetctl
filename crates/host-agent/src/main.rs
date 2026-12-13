@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>]
-//!            [--device-type-file <path>] [--bootc <program>] [--systemctl <program>]
+//!            [--device-type-file <path>] [--host-metrics-file <path>]
+//!            [--bootc <program>] [--systemctl <program>]
 //!            [--skopeo <program>] [--state-dir <path>] [--boot-id-file <path>]
 //!            [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]
 //! ```
@@ -19,6 +20,16 @@
 //! the file `--device-type-file` names (default `/usr/lib/fleet/device-type`);
 //! a host without that file has none to tell, and a file that holds anything
 //! but one name of the catalog ends the start.
+//!
+//! With every status it tells too whether the host records metrics: the file
+//! `--host-metrics-file` names (default `/usr/lib/fleet/host-metrics`), read
+//! once at the start, says whether the image was built with them. When it
+//! holds `on`, each status asks `systemctl is-active pmlogger.service`, and
+//! the host records (`Active`) only when that prints `active` within the
+//! limit of a status's questions; else, and on a host whose file holds
+//! anything else or that has none, it does not (`Inactive`), and nothing is
+//! asked. The host agent never starts, stops or changes Performance
+//! Co-Pilot, and the check after an OS update's reboot does not look at it.
 //!
 //! Asked to stage an OS image, it takes only one that is pinned by digest
 //! and whose label `device.type`, which `skopeo inspect` reads from the
@@ -75,6 +86,10 @@ const MACHINE_ID_FILE: &str = "/etc/machine-id";
 /// another: the image holds it.
 const DEVICE_TYPE_FILE: &str = "/usr/lib/fleet/device-type";
 
+/// The file that says whether the image was built with host metrics unless
+/// `--host-metrics-file` names another: the image holds it.
+const HOST_METRICS_FILE: &str = "/usr/lib/fleet/host-metrics";
+
 /// The program that tells the OS images unless `--bootc` names another.
 const BOOTC: &str = "bootc";
 
@@ -103,8 +118,8 @@ const PULL_RETRY_SECONDS: u64 = 5;
 const POST_BOOT_TIMEOUT_SECONDS: u64 = 300;
 
 const USAGE: &str = "usage: host-agent [--socket <path>] [--device-state-socket <path>] \
-[--machine-id-file <path>] [--device-type-file <path>] [--bootc <program>] \
-[--systemctl <program>] [--skopeo <program>] [--state-dir <path>] \
+[--machine-id-file <path>] [--device-type-file <path>] [--host-metrics-file <path>] \
+[--bootc <program>] [--systemctl <program>] [--skopeo <program>] [--state-dir <path>] \
 [--boot-id-file <path>] [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]";
 
 /// What the command line names.
@@ -114,6 +129,7 @@ struct Call {
     device_state_socket: Option<String>,
     machine_id_file: Option<String>,
     device_type_file: Option<String>,
+    host_metrics_file: Option<String>,
     bootc: Option<String>,
     systemctl: Option<String>,
     skopeo: Option<String>,
@@ -171,6 +187,7 @@ fn parse_args(args: &[String]) -> Result<Call, String> {
             "--device-state-socket" => &mut call.device_state_socket,
             "--machine-id-file" => &mut call.machine_id_file,
             "--device-type-file" => &mut call.device_type_file,
+            "--host-metrics-file" => &mut call.host_metrics_file,
             "--bootc" => &mut call.bootc,
             "--systemctl" => &mut call.systemctl,
             "--skopeo" => &mut call.skopeo,
@@ -227,6 +244,13 @@ fn read_device_type(file: &Path) -> Result<Option<String>, String> {
     }
 }
 
+/// Whether the image was built with host metrics: its file holds `on` on
+/// one line, with or without the trailing newline. A host without the file,
+/// or whose file holds anything else or cannot be read, does not record.
+fn read_host_metrics(file: &Path) -> bool {
+    std::fs::read_to_string(file).is_ok_and(|text| text.strip_suffix('\n').unwrap_or(&text) == "on")
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -263,9 +287,15 @@ async fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let host_metrics = read_host_metrics(Path::new(
+        call.host_metrics_file
+            .as_deref()
+            .unwrap_or(HOST_METRICS_FILE),
+    ));
     let host = Arc::new(os::Host::new(
         PathBuf::from(call.bootc.as_deref().unwrap_or(BOOTC)),
         PathBuf::from(call.systemctl.as_deref().unwrap_or(SYSTEMCTL)),
+        host_metrics,
     ));
     let state_dir = PathBuf::from(call.state_dir.as_deref().unwrap_or(STATE_DIR));
     let updates = update::Updates::new(
@@ -379,6 +409,8 @@ mod tests {
             "/d",
             "--device-type-file",
             "/t",
+            "--host-metrics-file",
+            "/h",
             "--bootc",
             "/b",
             "--systemctl",
@@ -394,7 +426,7 @@ mod tests {
             "--post-boot-timeout-seconds",
             "9",
         ]))
-        .expect("six paths, three programs, a wait and a time");
+        .expect("seven paths, three programs, a wait and a time");
         assert_eq!(call.post_boot_timeout(), Ok(Duration::from_secs(9)));
         assert_eq!(
             Call::default().post_boot_timeout(),
@@ -414,6 +446,7 @@ mod tests {
         assert_eq!(call.bootc.as_deref(), Some("/b"));
         assert_eq!(call.systemctl.as_deref(), Some("/c"));
         assert_eq!(call.device_type_file.as_deref(), Some("/t"));
+        assert_eq!(call.host_metrics_file.as_deref(), Some("/h"));
         assert_eq!(call.socket.as_deref(), Some("/s"));
         assert_eq!(call.device_state_socket.as_deref(), Some("/d"));
         assert_eq!(call.machine_id_file.as_deref(), Some("/m"));
@@ -422,6 +455,7 @@ mod tests {
             &["serve"],
             &["--verbose", "x"],
             &["--bootc"],
+            &["--host-metrics-file"],
             &["--skopeo"],
             &["--boot-id-file"],
             &["--pull-retry-seconds"],
