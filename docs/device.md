@@ -2,7 +2,7 @@
 
 Everything that runs on a device is written in Rust and lives in one Cargo
 workspace: `Cargo.toml` at the repository's root, one crate per directory
-under `crates/`. This page describes the four programs the workspace builds
+under `crates/`. This page describes the five programs the workspace builds
 and how they talk to each other. Nothing in them names a vehicle: signals
 are `name=value` data, and `ticker` stands for any workload.
 
@@ -20,6 +20,7 @@ where they are built, started by hand or by a test.
 | `crates/hostlink` | the link between the two agents: names, operations, payloads, the socket, the Zenoh configuration, and the asking side (`Link`) |
 | `crates/host-agent` | the program `host-agent` |
 | `crates/qm-agent` | the program `qm-agent` |
+| `crates/metrics-keeper` | the program `metrics-keeper`, which keeps the host's recording of metrics within its limits, and as a library the look at a recording's archives that it and the QM agent share ([The host's metrics](#the-hosts-metrics)) |
 | `crates/logline` | the log of the programs: one JSON object per line on stderr |
 | `crates/testkit` | what the tests of the programs share: a device in a temporary directory, starting a program, reading its lines, signals |
 
@@ -38,9 +39,10 @@ clean environment, names the installation with `RUSTUP_HOME` and
 `CARGO_HOME`.
 
 Every program exits 2 for a mistake in how it was called or configured, 1
-for a failure, and 0 when SIGTERM or SIGINT ends it, within 2 s. `ticker`
-writes its lines to stdout; the other three log one JSON object per line on
-stderr, with `level`, `event` and the event's fields.
+for a failure, and 0 when SIGTERM or SIGINT ends it, within 2 s
+(`metrics-keeper` within 5 s: it finishes the archive it is deleting).
+`ticker` writes its lines to stdout; the others log one JSON object per
+line on stderr, with `level`, `event` and the event's fields.
 
 ## ticker
 
@@ -142,6 +144,7 @@ link.
 
 ```sh
 host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>] [--device-type-file <path>]
+           [--host-metrics-file <path>]
            [--bootc <program>] [--systemctl <program>] [--skopeo <program>] [--state-dir <path>]
            [--boot-id-file <path>] [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]
 ```
@@ -151,7 +154,7 @@ and nothing else. Answers carry JSON.
 
 | Resource | Operation | Answer |
 |---|---|---|
-| 1 | read status | `{"did":"<machine id>","architecture":"aarch64","device_type":"demo-a","os":{...},"qm":"Running","os_update":null,"rolled_back_digest":null}` (or `x86_64`; `device_type` is `null` without a device-type file; `os` and `qm` are described below, `os_update` and `rolled_back_digest` under [The OS update](#the-os-update)) |
+| 1 | read status | `{"did":"<machine id>","architecture":"aarch64","device_type":"demo-a","os":{...},"qm":"Running","os_update":null,"rolled_back_digest":null,"metrics":{"state":"Inactive"}}` (or `x86_64`; `device_type` is `null` without a device-type file; `os`, `qm` and `metrics` are described below, `os_update` and `rolled_back_digest` under [The OS update](#the-os-update)) |
 | 2 | stage, with `{"image":"<repository>@sha256:<64 hex>"}` | the update, `{"state":"Staging","digest":"sha256:…"}` |
 | 3 | activate, with `{"digest":"sha256:…"}` | the update, `{"state":"Activating","digest":"sha256:…"}` |
 | 4 | roll back | the update to the rollback image, `{"state":"ReadyToActivate","digest":"sha256:…"}` |
@@ -183,13 +186,20 @@ Read signals asks the device-state service (`--device-state-socket`, else
 within 2 s, the answer is the status `UNAVAILABLE` with the message
 `device-state-unavailable`, and the other operations keep working.
 
-For every read status the host agent runs two programs of the host, side by
-side, with these arguments and no others, and gives each 3 s:
+Whether the image was built with host metrics is the host-metrics file
+(`--host-metrics-file`, default `/usr/lib/fleet/host-metrics`, which the
+device image holds with `on` or `off`), read once at the start. Only a file
+that holds the one line `on` counts as on; `off`, a missing or unreadable
+file and anything else count as off and do not stop the agent.
+
+For every read status the host agent runs these programs of the host, side
+by side, with these arguments and no others, and gives each 3 s:
 
 | Program | Flag (default) | Answer |
 |---|---|---|
 | `bootc status --json` | `--bootc` (`bootc`) | `os` |
 | `systemctl is-active qm.service` | `--systemctl` (`systemctl`) | `qm` |
+| `systemctl is-active pmlogger.service`, only on an image built with host metrics | `--systemctl` (`systemctl`) | `metrics` |
 
 `os` holds the image of each of the host's three slots, as bootc's
 `status.booted`, `status.staged` and `status.rollback` name them: the
@@ -213,6 +223,16 @@ begins and `bootc-available` when it ends, not with every status.
 
 `qm` is `Running` when `systemctl` prints `active`, and `Stopped` for
 anything else, a `systemctl` that cannot be run included.
+
+`metrics` is `{"state":"Active"}` when the image was built with host
+metrics and `systemctl` prints `active` for `pmlogger.service`, and
+`{"state":"Inactive"}` otherwise: on an image built without them (no call
+names the logger), and for anything else `systemctl` prints, a non-zero exit
+or a call that did not end in 3 s. An answer without the key, as from a host
+agent of before, reads as `Inactive`. The host agent never starts, stops,
+restarts, enables or configures Performance Co-Pilot, and no check after an
+OS update's boot looks at it: a logger that did not start costs the update
+nothing ([The host's metrics](#the-hosts-metrics)).
 
 At its end the host agent removes the socket file.
 
@@ -448,7 +468,7 @@ as it runs, keeps the last answers for the inventory, and logs an answer
 when it differs from the one it logged last:
 
 ```json
-{"architecture":"aarch64","device_type":"demo-a","did":"0123456789abcdef0123456789abcdef","event":"host-status","level":"info","os":{"booted":{...},"staged":null,"rollback":null},"qm":"Running"}
+{"architecture":"aarch64","device_type":"demo-a","did":"0123456789abcdef0123456789abcdef","event":"host-status","level":"info","os":{"booted":{...},"staged":null,"rollback":null},"qm":"Running","os_update":null,"rolled_back_digest":null,"metrics":{"state":"Inactive"}}
 {"event":"signals","level":"info","signals":{"accessory":"connected","safe-to-update":"true"}}
 ```
 
@@ -706,7 +726,8 @@ keeps the last one whole and shows it as the device's `actual`
                "signal": "accessory=connected", "revision": "sha256:3e…",
                "update": {"state": "Updated", "reason": null, "revision": "sha256:3e…", "failed_revision": null},
                "unit_state": "inactive", "health": "none"}],
- "metrics": {"qm": {"state": "Active", "interval_seconds": 5, "reason": null}}}
+ "metrics": {"qm": {"state": "Active", "interval_seconds": 5, "reason": null},
+             "host": {"state": "Active"}}}
 ```
 
 | Key | Content |
@@ -721,9 +742,9 @@ keeps the last one whole and shows it as the device's `actual`
 | `changes` | the entry `{"kind":"desired-state","state":"Failed","reason":"invalid-desired-state"}` while the fleet service's last answer was no desired state the device could take in, then one entry for each change the device holds back in update mode `safe`, the apps' before the OS image's: see [Approvals](#approvals) |
 | `apps` | one entry for each app of class platform-bound or independent that the desired state names, whose removal waits in update mode `safe`, or that QM runs from a unit of the OS image: see [The apps](#the-apps) |
 | `features` | one entry for each feature of the desired state that is installed, asked for or refused, and for one whose stop waits in update mode `safe`: see [Features](#features) |
-| `metrics` | where the recording of resource metrics stands, read by the waits of the metrics commands and tools ([cli.md](cli.md#fleets-and-devices), [mcp.md](mcp.md#waiting-for-metrics)): `metrics.qm` is `{"state": "Active", "Inactive" or "Failed", "interval_seconds": <n or null>, "reason": <a string or null>}`, and never a metric's value: see [Metrics](#metrics) |
+| `metrics` | where the recording of resource metrics stands, read by the waits of the metrics commands and tools ([cli.md](cli.md#fleets-and-devices), [mcp.md](mcp.md#waiting-for-metrics)): `metrics.qm` is `{"state": "Active", "Inactive" or "Failed", "interval_seconds": <n or null>, "reason": <a string or null>}` (see [Metrics](#metrics)), and `metrics.host` the host agent's `metrics`, `{"state": "Active"}` or `{"state": "Inactive"}` (see [The host's metrics](#the-hosts-metrics)); never a metric's value |
 
-While the host agent is silent, `os` and `signals` are
+While the host agent is silent, `os`, `signals` and `metrics.host` are
 `{"state":"Unknown","reason":"host-agent-unreachable"}` and `qm` is
 `Unknown`: nothing of the host is told as known from an earlier answer. The
 agent names signals as it holds them and knows none from another.
@@ -1383,6 +1404,97 @@ marked, and a forced removal leaves no entry to mark.
 To try it by hand, set the signal with the device-state service
 ([above](#the-device-state-service)): `device-state set safe-to-update=true`.
 
+## The host's metrics
+
+An image built with `HOST_METRICS=on` ([The device image](#the-device-image))
+records resource metrics on the host with Performance Co-Pilot from boot, at
+a fixed 10 s, with nothing to switch: not the host agent, not the fleet
+service, not the desired state. Only another OS image changes it; an image
+built without the option holds no Performance Co-Pilot on the host at all.
+
+What the host records (`/etc/pcp/pmlogger/fleet.config`,
+`device/units/host-pcp-pmlogger.config`), every 10 s, into
+`/var/log/pcp/pmlogger/fleet` on the host:
+
+| Metric | What |
+|---|---|
+| `kernel.all.cpu` | the host's CPU time, by state |
+| `mem.util` | the host's memory use |
+| `disk.all` | the host's disk reads and writes |
+| `network.interface.in.bytes`, `network.interface.out.bytes` | the bytes of every network interface, QM's `qm-veth` among them |
+| `cgroup.cpu.stat.usage`, `cgroup.memory.current` | the CPU time and the memory of every control group, one instance each: `/system.slice/host-agent.service`, `/qm.service` (QM's unit is not in `system.slice`) and QM's own groups below it |
+
+`pmcd.service` and `pmlogger.service` are enabled; the control file
+`/etc/pcp/pmlogger/control.d/local` (`device/units/host-pcp-pmlogger-control`)
+has one logger, the primary one, read that configuration, and keeps PCP's
+compression and culling off, and `/etc/sysconfig/pmlogger_timers` has
+`pmlogger_daily` neither merge nor rename the archives, as in QM. The label
+`/etc/pcp/labels/partition.json` is `{"partition":"host"}`. The archives
+are kept across reboots and OS updates; the first archive of a boot is
+named by the clock the image was built with, until chrony sets the time
+([ADR 29](adr/29-build-the-host-metrics-image-from-a-manifest-devkit-writes.md)).
+
+`metrics-keeper.service` keeps the recording within 24 h and 50 MB with the
+same look the QM agent applies to QM's ([Keeping the recording within 24 h
+and 50 MB](#keeping-the-recording-within-24-h-and-50-mb)), from the library
+of `crates/metrics-keeper`, without the free-space rule: on the host the two
+limits alone bound the recording, and nothing stops the logger. It is
+started at boot and again whenever it ends (`Restart=always`).
+
+```sh
+metrics-keeper [--dir <path>] [--look-seconds <n>] [--max-megabytes <n>]
+               [--max-age-seconds <n>] [--systemctl <program>]
+```
+
+| Option | Default | What |
+|---|---|---|
+| `--dir` | `/var/log/pcp/pmlogger/fleet` | the archive directory |
+| `--look-seconds` | 30 | the time between two looks, at least 1; it also looks at its start |
+| `--max-megabytes` | 50 | the size limit, in megabytes of 1 000 000 bytes; a look deletes the oldest archives until 10 MB less are left |
+| `--max-age-seconds` | 86400 | an archive last written longer ago is deleted |
+| `--systemctl` | `systemctl` | the program it asks `kill --kill-whom=main --signal=SIGUSR2 pmlogger.service` once the archive being written has reached 5 MB, so that the logger begins a new one; once per archive, again at the next look when the call failed |
+
+A wrong option, or `--look-seconds 0`, exits 2 with one line
+`metrics-keeper: <error>; usage: ...`. SIGTERM or SIGINT ends it with exit
+code 0: a look under way finishes the archive it is deleting and begins no
+other, so no archive is left with some of its files deleted.
+
+| Event | Level | When | Fields |
+|---|---|---|---|
+| `started` | info | it started | `dir`, `look_seconds`, `max_megabytes`, `max_age_seconds` |
+| `metrics-pruned` | info | a look deleted archives, once per rule | `archives`, `why` (`age` or `size`) |
+| `metrics-prune-failed` | warn | a file of an archive could not be deleted; tried again at the next look | `file`, `error` |
+| `metrics-rolled` | info | the logger was told to begin a new archive | `archive`, `bytes` |
+| `metrics-roll-failed` | warn | that call failed; asked again at the next look | `archive`, `output` |
+| `metrics-look-failed` | warn | the directory is not there, is no directory or cannot be read; it looks again at the next interval and runs on | `path`, `error` |
+| `stopped` | info | a signal ended it | |
+
+The host converts its recording as QM does
+([Converting a recording to OpenTelemetry](#converting-a-recording-to-opentelemetry)):
+the image's host holds the exporter, `python3-requests` and
+`/usr/bin/fleet-pcp2opentelemetry`, and on the host
+
+```sh
+fleet-pcp2opentelemetry -a /var/log/pcp/pmlogger/fleet/<base> -r cgroup network > recording.json
+```
+
+prints the same objects, with `partition` `host`.
+
+The host agent tells whether the host records as `metrics` of read status,
+and the QM agent sends it as the inventory's `metrics.host`
+(`fleetctl device show <did>` shows it as `actual.metrics.host`):
+`{"state": "Active"}` while `pmlogger.service` is active on an image built
+with the option, `{"state": "Inactive"}` otherwise, and
+`{"state": "Unknown", "reason": "host-agent-unreachable"}` while the host
+agent is silent. A logger that did not start or stopped costs the device
+nothing: no unit requires it, the boot, the host agent and QM go on, no
+check after an OS update looks at it, and the entry is `Inactive`.
+
+`test/device/metrics_test.go` shows the entry for two devices, one whose
+host-metrics file says on and one off, against the host's `systemctl`
+stand-in; `test/e2e/metrics_test.go` boots devices from an image built with
+and without the option (see [Checks on booted devices](#checks-on-booted-devices)).
+
 ## Running the three programs by hand
 
 ```sh
@@ -1413,7 +1525,8 @@ other identifier is a Go test, `<package>:<Test>[/<subtest>]`.
 ## The device image
 
 ```sh
-make image DEVICE_TYPE=demo-a     # writes images/demo-a-<arch>.qcow2
+make image DEVICE_TYPE=demo-a                   # writes images/demo-a-<arch>.qcow2
+make image DEVICE_TYPE=demo-a HOST_METRICS=on   # the same, its host recording metrics from boot
 ```
 
 `make image` builds the device image of one device type: a minimal AutoSD
@@ -1429,6 +1542,8 @@ under `device/units/`:
 |---|---|
 | host | `device-state.service` (`device-state serve`, socket `/run/device-state/device-state.sock`) and `host-agent.service` (socket `/run/hostlink/hostlink.sock`), enabled at boot |
 | host | `/usr/lib/fleet/device-type`: one line, the device type the image was built for |
+| host | `/usr/lib/fleet/host-metrics`: one line, `on` or `off`, as the image was built ([The host's metrics](#the-hosts-metrics)) |
+| host, only with `HOST_METRICS=on` | Performance Co-Pilot (`pcp`, `pcp-export-pcp2opentelemetry`, `python3-requests`) with `pmcd.service` and `pmlogger.service` enabled and its other units and timers disabled, the logger's control file and configuration (10 s), `/usr/lib/tmpfiles.d/pcp-fleet-archives.conf`, `/etc/sysconfig/pmlogger_timers`, the label `{"partition":"host"}`, `/usr/bin/fleet-pcp2opentelemetry`, and `/usr/bin/metrics-keeper` with `metrics-keeper.service` enabled ([The host's metrics](#the-hosts-metrics)) |
 | host | `fleet-device-id.service`: at every boot it writes `fleet-device did=<machine id>` to every console of the kernel, so to the serial console |
 | host | `fleet-seed.service`: copies the device's seed to `/var/lib/fleet/seed`, once (see [Devices in QEMU](#devices-in-qemu)) |
 | host | `sshd` with root login, and `chronyd`: a QEMU device has no clock the kernel reads, and without the time of day it trusts no certificate |
@@ -1439,7 +1554,8 @@ under `device/units/`:
 
 The image ships no `/etc/machine-id`: every copy of the disk gets one of its
 own at its first boot, and that is the device's DID. Nothing but the device
-type differs between the images of two device types. The bootc container
+type differs between the images of two device types built with the same
+`HOST_METRICS`. The bootc container
 image the disk is made from stays in Podman's storage as
 `localhost/fleet-device-<type>:latest`, with the label `device.type=<type>`.
 
@@ -1447,6 +1563,17 @@ The image runs SELinux in permissive mode: QM's policy would deny the QM
 agent the host agent's socket and QM the seed
 ([ADR 10](adr/10-build-the-device-image-as-aib-builds-a-bootc-image.md)).
 Run a command in QM with `qmc exec -- <command>`.
+
+`HOST_METRICS` is `on` or `off`, `off` when not given; `make image` and
+`make device-images` pass it to `devkit` as `--host-metrics` only when it
+was given. A bootc manifest of the builder cannot read a variable, so with
+`off` the builder is given `device/manifests/device.aib.yml` exactly as
+without the option, and with `on` `devkit` writes
+`device/build/device.aib.yml`: that manifest with the lists of
+`device/manifests/host-metrics.aib.yml` added to the host's content
+([ADR 29](adr/29-build-the-host-metrics-image-from-a-manifest-devkit-writes.md)).
+An image built with the option is written to the same path as one built
+without, and replaces it.
 
 The build needs Podman and nothing else installed: the device programs are
 built for Linux in a container (`device/Containerfile`), and the image by
@@ -1473,6 +1600,7 @@ code>`, after `devkit`'s.
 |---|---|---|
 | `DEVICE_TYPE` missing or not a name of the catalog (1 to 63 of `a-z`, `0-9`, `.`, `_`, `-`, starting with a letter or digit) | 2 | `devkit: invalid-device-type: ...` |
 | `DEVICE_TYPE` is a name of the catalog that the name of a container image cannot hold: it ends with `.`, `_` or `-`, or separates letters and digits by anything but one `.`, one or two `_`, or `-` (`a..b`, `a.-b`, `a___b`) | 2 | `devkit: invalid-device-type: ...` |
+| `HOST_METRICS` (`--host-metrics`) given as anything but `on` or `off`, an empty value included; nothing is built or written, an earlier image stays | 2 | `devkit: invalid-host-metrics: HOST_METRICS (--host-metrics) is "<value>": it is on or off, and off when not given` |
 | `podman` is not on `PATH` | 1 | `devkit: missing-tool: ...` |
 | Podman works through a machine that does not run or is not rootful | 1 | `devkit: no-rootful-podman: ...` |
 | run inside a container | 1 | `devkit: inside-container: ...` |
@@ -1490,8 +1618,12 @@ at commit 77bc8fd, where they are `bin/auto-image-builder.sh` and `bin/air`.
 ## The images a release names
 
 ```sh
-make device-images DEVICE_TYPE=demo-a VERSION=1 NAMESPACE=<ns>   # REGISTRY=quay.io unless set
+make device-images DEVICE_TYPE=demo-a VERSION=1 NAMESPACE=<ns>   # REGISTRY=quay.io unless set; HOST_METRICS=on|off
 ```
+
+The OS image is built as `make image` builds it, with `HOST_METRICS` by the
+same rules: a release's OS image records on the host exactly when it was
+built with `on`. What the command prints does not change with it.
 
 It builds the OS image of the device type as a bootc container image
 `<registry>/<ns>/<type>-os:<version>` with the labels `device.type=<type>`
@@ -1619,8 +1751,17 @@ new certificate, under the same CA, at the next `make cloud-up`.
 boots two devices (`test/e2e/device_test.go`), the check of the apps on
 booted devices (`test/e2e/apps_test.go`) and the two checks of the OS image,
 one of images that boot and one of an image that does not
-(`test/e2e/os_test.go`), and the check of the metrics collection
-(`test/e2e/metrics_test.go`) run with that variable. The
+(`test/e2e/os_test.go`), and the checks of the metrics collection and of
+the host's metrics (`test/e2e/metrics_test.go`) run with that variable.
+`make e2e-device DEVICE_TYPE=<type> HOST_METRICS=on` also sets
+`FLEETD_E2E_HOST_METRICS=on`, and every image of the run, those of a release
+included, is built with `HOST_METRICS=on`; the check of the host's metrics
+then boots two devices and asserts that the host records from boot (the
+units, samples 10 s apart of the host and of `qm.service` and
+`host-agent.service`, the conversion, the archives kept across a reboot,
+`metrics.host` `Active`). Without the variable the same check asserts that
+the host holds no Performance Co-Pilot (`rpm -q pcp`, no `/var/log/pcp`,
+`metrics.host` `Inactive`) and that QM still holds it disabled. The
 OpenShift checks of the same directory that need a cluster read
 `FLEETD_E2E_NAMESPACE` and are skipped without it
 ([docs/openshift.md](openshift.md)); the tests there that need neither run
