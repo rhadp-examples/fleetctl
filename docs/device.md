@@ -423,6 +423,7 @@ that passed its check tells no update.
 qm-agent [--socket <path>] [--answer-limit-seconds <n>] [--ask-again-seconds <n>] [--poll-interval-seconds <n>]
          [--seed-dir <path>] [--state-dir <path>]
          [--outcome-interval-seconds <n>] [--rejected-interval-seconds <n>] [--retry-cap-seconds <n>]
+         [--renewal-limit-seconds <n>]
          [--inventory-interval-seconds <n>] [--reconcile-interval-seconds <n>]
          [--units-dir <path>] [--health-timeout-seconds <n>] [--pull-retry-seconds <n>]
 ```
@@ -546,7 +547,8 @@ mode 0700), each file with mode 0600:
 | `device.csr` | the certificate request for the key, PEM, as it is sent; written before the request is sent |
 | `request.sha256` | the SHA-256 of the token the certificate request is sent with, 64 hexadecimal characters; written before the request is sent |
 | `device.crt` | the device's certificate, PEM; its common name is the DID |
-| `ca.crt` | the CA certificates of the approved outcome, PEM |
+| `ca.crt` | the CA certificates of the approved outcome, or of the last renewal's answer, PEM |
+| `device.key.next`, `device.crt.next`, `ca.crt.next` | a new key, certificate and CA certificates the agent is not connected with yet ([below](#renewing-the-certificate)) |
 | `broker` | the broker's address as the fleet service gave it, `tls://host:port` |
 | `token.sha256` | the SHA-256 of the token the request was sent with, 64 hexadecimal characters; written when the fleet service has taken the request |
 | `refused.sha256` | the SHA-256 of the token the fleet service refused, 64 hexadecimal characters |
@@ -594,6 +596,54 @@ Two things differ from what one might expect
 every refusal of the broker is `broker-refused`, since the MQTT client does
 not tell the reason; and a loss the transport repairs by itself within
 250 ms is not logged.
+
+### Renewing the certificate
+
+The agent replaces its certificate by itself, without an enrollment. It
+looks at the stored `device.crt` whenever a connection has its listener and
+once an hour after, and renews when less than 30 days are left of it, or at
+once when the fleet service tells it to: a notification from
+`//fleet/1/1/8002` to the device's resource 0 with the payload exactly
+`{"renew": true}`. A renewal:
+
+1. makes a new ECDSA P-256 key and sends a request to the method
+   `//fleet/1/1/3` with `{"csr": "<PEM>"}`, a certificate request for that
+   key with the DID as common name, and waits `--renewal-limit-seconds`
+   (default 60, also the request's time to live) for the answer
+   ([enrollment.md](enrollment.md#renewing-a-certificate));
+2. takes only an answer that is exactly `{"certificate", "ca_certificates"}`
+   with one certificate for the DID and the new key and at least one CA
+   certificate, and writes the three beside what it has, as
+   `device.key.next`, `ca.crt.next` and `device.crt.next`;
+3. closes its connection and connects with the new files; once the broker
+   admitted it, renames them over `ca.crt`, `device.key` and `device.crt`.
+   From then on it trusts exactly the CAs of the answer.
+
+Whatever fails leaves the agent with the key and certificate it had: no
+answer in time, an answer with an error status, an answer it cannot take, or
+a broker that refuses the new certificate, after which it removes the new
+files and connects with the old ones. It then asks again after 1 s, 2 s, 4 s
+and so on up to `--retry-cap-seconds`, with a new key each time, and goes on
+reporting and reconciling meanwhile. A broker that cannot be reached during
+the switch says nothing about the certificate and is tried again with the
+new files. Being told to renew while a renewal is under way or waits out a
+back-off starts no second one. When the agent starts, new files it never
+connected with are removed and a rename that had begun is finished, so that
+`device.key` and `device.crt` are always a pair.
+
+| Event | Level | When | Fields |
+|---|---|---|---|
+| `renewal-requested` | info | the broker took the request for a new certificate | `did` |
+| `certificate-renewed` | info | the agent is connected with the new certificate and keeps it | `did`, `not_after` (RFC 3339, UTC) |
+| `renewal-failed` | warn | a renewal did not end with a new certificate | `did`, `reason` (`no-answer`, `status-<CODE>` such as `status-UNAVAILABLE`, `invalid-answer`, `wrong-certificate`, `broker-refused`, `connection-given-up`, `not-kept`, `no-key`), `retry_seconds` |
+| `certificate-unreadable` | warn | the stored certificate cannot be read; logged once, and the agent renews only when told | `did`, `reason` |
+| `renewal-not-kept` | error | the new files could not be written or renamed | `reason` |
+
+A device whose certificate expired, or is under a CA the broker no longer
+trusts, cannot renew: the broker refuses it, the agent logs `broker-refused`
+and behaves as any refused device, and only a new token in its seed, after
+the operator deleted the device, brings it back
+([enrollment.md](enrollment.md#replacing-the-ca)).
 
 ### The inventory
 

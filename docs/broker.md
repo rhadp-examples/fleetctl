@@ -12,7 +12,8 @@ is sent over it yet.
 
 A client is who its TLS client certificate says it is. The certificate must
 be valid under a CA of the file `FLEETD_CA_CERT_FILE` names, which the broker
-reads anew for each connection, and its common name is the client's name:
+reads anew for each connection, or under a CA the fleet service named in its
+last list (`cas`, below), and its common name is the client's name:
 
 - `fleet-service` is the fleet service. It may publish and subscribe
   everywhere.
@@ -26,14 +27,25 @@ refused in one of two ways, and logged with its reason:
 | Reason | The client | What the client sees |
 |---|---|---|
 | `no-certificate` | showed no certificate | the TLS session fails |
-| `untrusted` | showed a certificate that is not under the CA | the TLS session fails |
-| `expired` | showed a certificate under the CA that is not valid now | the TLS session fails |
+| `untrusted` | showed a certificate that is under none of the CAs | CONNACK with the reason Not authorized (0x87) |
+| `expired` | showed a certificate under one of the CAs that is not valid now | CONNACK with the reason Not authorized (0x87) |
 | `no-device-list` | is a device, and the fleet service has published no list yet | CONNACK with the reason Not authorized (0x87) |
 | `not-enrolled` | is a device whose DID is not in the list | CONNACK with the reason Not authorized (0x87) |
 | `too-many-clients` | is a device, and 10 000 clients are connected | CONNACK with the reason Server busy (0x89) |
 
 With TLS 1.3 a client learns of a failed session at its first read, not
-from the handshake.
+from the handshake. A certificate is verified at the CONNECT, not in the TLS
+handshake, so that a device learns that it was refused and not merely that
+the connection failed
+([ADR 23](adr/23-renew-over-the-one-connection-and-refuse-certificates-at-the-connect.md)):
+whoever shows some certificate completes the handshake and is refused at its
+first packet. When the CA file cannot be read at a CONNECT, the client is
+answered Server unavailable (0x88) and `ca-unreadable` is logged.
+
+The broker reads its server certificate and key from their files for each
+connection: a certificate issued anew is shown without a restart. Files
+that cannot be used leave the certificate last read, logged
+`certificate-unreadable`.
 
 ## Topics
 
@@ -73,14 +85,27 @@ broker hold has an end:
 
 ## The list of enrolled devices
 
-The fleet service publishes the DIDs of all devices it holds on
-`fleet/broker`, retained, with QoS 1:
+The fleet service publishes the DIDs of all devices it holds, and the CA
+certificates clients are admitted under, on `fleet/broker`, retained, with
+QoS 1:
 
 ```json
-{"devices": ["0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"]}
+{"devices": ["0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"],
+ "cas": "-----BEGIN CERTIFICATE-----\n…-----END CERTIFICATE-----\n"}
 ```
 
-in ascending order: exactly the devices `fleetctl device list` prints. The
+The DIDs are in ascending order: exactly the devices `fleetctl device list`
+prints. `cas` is PEM: every CA the fleet service trusts, which during an
+overlap is the new CA and the old one
+([enrollment.md](enrollment.md#replacing-the-ca)), and the CA it recorded as
+current until it has seen that its file holds another. The broker admits a
+certificate under a CA of its file or of `cas`; a list without `cas`, or
+with an empty one, leaves the file alone. When the CAs of a list differ from
+those of the list before, the broker verifies every connected device again
+and closes the connection of each whose certificate is under none that are
+left (`disconnected`, reason `untrusted` or `expired`); such a device is
+refused from then on, and keeps its session, since it is enrolled still. The
+fleet service's own connection is not closed for its CA. The
 broker takes the list from the fleet service only, admits the devices it
 names, and disconnects a connected device that is no longer in it, with the
 reason Not authorized, within 2 s. That is how a deleted device loses its
@@ -89,20 +114,26 @@ fleet service publishes the list without it, and the broker drops it and
 refuses it from then on. With its place in the list a device loses what it
 had at the broker: its sessions, with their subscriptions and the messages
 kept for them, and the message retained on `<did>/fleet`. A payload that is
-not such a list is refused (reason `invalid-device-list`) and the list
-before it stays.
+not such a list, or whose `cas` is not PEM certificates alone, is refused
+(reason `invalid-device-list`) and the list before it stays.
 
 The broker keeps the list in memory. After a restart it admits no device
-until the fleet service has connected again and published.
+until the fleet service has connected again and published. During an overlap
+that is a gap: the broker's file then holds the new CA alone, the fleet
+service's client certificate is still under the old one, and the fleet
+service is refused until its certificate is issued anew (`cmctl renew
+fleetd-broker-client`).
 
 ## The fleet service's side
 
 `fleetd serve` connects to the broker when `FLEETD_BROKER_URL` names it
 (`tls://host:port`), with the client certificate of
 `FLEETD_BROKER_CLIENT_CERT_FILE` and `FLEETD_BROKER_CLIENT_KEY_FILE`, and
-verifies the broker under the CAs of `FLEETD_CA_CERT_FILE`. It publishes the
-list whenever it connects and within 5 s of an approval or a deletion; a
-change made while it is not connected is in the list of the next connection.
+verifies the broker under every CA it trusts: those of `FLEETD_CA_CERT_FILE`
+and, during an overlap, the old one. It publishes the list whenever it
+connects, within 5 s of an approval or a deletion, and when the CAs it
+trusts change; a change made while it is not connected is in the list of the
+next connection.
 
 On every connection it subscribes to `+/fleet`, before it publishes the
 list (until it has, the status says `unreachable` and no nudge is sent), and takes the uProtocol messages the devices send there: a device's
@@ -154,9 +185,10 @@ request, as `broker_url` ([enrollment.md](enrollment.md)).
 
 The QM agent connects with the certificate it was issued, once it has one
 ([device.md](device.md#the-connection-to-the-broker)). It publishes its
-inventory, its requests for the desired state and its responses to nudges on
-`<did>/fleet`, and subscribes to `fleet/<did>` for the fleet service's
-answers and nudges.
+inventory, its requests for the desired state, for a feature and for a new
+certificate, and its responses to nudges on `<did>/fleet`, and subscribes to
+`fleet/<did>` for the fleet service's answers, its nudges and its word to
+renew.
 
 ## The log
 
@@ -168,7 +200,8 @@ The broker writes one JSON object per line to stderr, each with `time`,
 | `listening` | `address` | the broker accepts connections |
 | `connected` | `common_name`, `remote`, and `did` for a device | a client was admitted |
 | `refused` | `common_name` where there is one, `reason`; for a topic also `did`, `action` (`publish`, `subscribe` or `will`) and `topic` | a connection, a publication, a subscription or a list was refused |
-| `disconnected` | `common_name`, `remote`, `did` for a device, and a `reason` when the broker ended the connection: `not-enrolled` or `packet-too-large` | a client's connection ended; with `not-enrolled`, a device was dropped because it left the list |
-| `device-list` | `devices` | a list arrived from the fleet service |
+| `disconnected` | `common_name`, `remote`, `did` for a device, and a `reason` when the broker ended the connection: `not-enrolled`, `untrusted`, `expired` or `packet-too-large` | a client's connection ended; with `not-enrolled`, a device was dropped because it left the list; with `untrusted` or `expired`, because its certificate is under no CA that is left |
+| `device-list` | `devices`, `cas` | a list arrived from the fleet service, with so many devices and CA certificates |
 | `ca-unreadable` | | the CA file could not be read for a connection |
+| `certificate-unreadable` | `error` | the server certificate's files could not be used for a connection; the one last read is shown |
 | `stopped` | | the broker ended |

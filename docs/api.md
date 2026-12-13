@@ -79,12 +79,28 @@ user: 403 `forbidden`, and nothing changes.
 
 ## `GET /api/v1/ca`
 
-Any valid credential. Answers the CA certificates the fleet service trusts,
-read on each request from the file `FLEETD_CA_CERT_FILE` names:
+Any valid credential. Answers every CA certificate the fleet service
+trusts: the certificates of the file `FLEETD_CA_CERT_FILE` names, read on
+each request, and, while a CA is being replaced, the old CA's:
 
 ```json
-{"certificates": [{"pem": "-----BEGIN CERTIFICATE-----\n…", "not_after": "2036-12-11T09:00:00Z"}], "replacing": false}
+{"certificates": [{"pem": "-----BEGIN CERTIFICATE-----\n…", "not_after": "2036-12-11T09:00:00Z"}], "replacing": false, "overlap": null}
 ```
+
+While an overlap runs ([enrollment.md](enrollment.md#replacing-the-ca)),
+`replacing` is true and `overlap` says how far it is:
+
+```json
+{"certificates": [{"pem": "…", "not_after": "…"}, {"pem": "…", "not_after": "…"}], "replacing": true,
+ "overlap": {"started_at": "2026-12-11T09:00:00Z", "ends_at": "2027-01-10T09:00:00Z",
+             "old_ca": "<hex SHA-256 of the old CA's certificate>", "new_ca": "<hex SHA-256 of the new CA's certificate>",
+             "devices_under_old_ca": 2}}
+```
+
+`started_at` and `ends_at` are RFC 3339 in whole seconds. `old_ca` and
+`new_ca` name a CA as a device's `certificate.ca` does.
+`devices_under_old_ca` counts the devices whose last issued certificate is
+under the old CA, online or not.
 
 When `FLEETD_CA_CERT_FILE` is unset, the file does not exist or cannot be
 read, or it holds no PEM certificate, the answer is 503 `unavailable` with a
@@ -122,7 +138,11 @@ not recorded, nor are the requests to `/mcp` themselves. An entry:
   request's path below `/api/v1`.
 - `request_id`: the answer's `X-Request-ID` header.
 
-Two kinds of entry are written beside these. A forced update on demand
+Three kinds of entry are written beside these. A certificate issued to a
+device that asked for a new one over the broker writes one
+`device.certificate.renew` on `devices/<did>`, with the user `device`, the
+credential `{"kind": "device", "id": "<did>"}` and no request id
+([enrollment.md](enrollment.md#renewing-a-certificate)). A forced update on demand
 writes one `approval.force` for each device it tells, with the request's
 user, credential and request id, and a device's report that shows a change
 as forced writes one `approval.forced`, with the user `device`, the
@@ -411,10 +431,19 @@ change and a delete.
   "desired": {"release": "r1", "update_mode": "automatic", "apps": [ … ], "features": [ … ], "available_features": [ … ], "change": 7},
   "actual": {"did": "0123456789abcdef0123456789abcdef", "sent_at": "2026-12-11T09:40:00.123Z", "desired_change": 7, … },
   "last_seen": "2026-12-11T09:40:00.2Z",
+  "certificate": {"not_after": "2027-12-11T09:35:00Z", "ca": "<hex SHA-256 of the CA's certificate>"},
   "change": 3,
   "created_at": "2026-12-11T09:35:00Z"
 }
 ```
+
+`certificate` is what the fleet service recorded of the certificate it last
+issued the device, at its approval and at every renewal: when it expires and
+the CA it is under, as the hexadecimal SHA-256 of that CA's certificate
+(`""` when it is under no CA the fleet service trusted when it recorded it).
+A device enrolled before certificates were recorded shows what its stored
+enrollment certificate says, filled in when the fleet service starts; one
+with nothing recorded shows `null`.
 
 A device is added when its enrollment is approved ([Enrollment](#enrollment));
 no other request of this API adds one. Deleting a device also removes the

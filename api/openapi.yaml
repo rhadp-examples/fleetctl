@@ -63,8 +63,9 @@ paths:
     get:
       summary: The CA certificates the fleet service trusts
       description: >-
-        Any valid credential. Read on each request from the file
-        FLEETD_CA_CERT_FILE names. fleetctl ca show.
+        Any valid credential. Every CA certificate the fleet service trusts:
+        those of the file FLEETD_CA_CERT_FILE names, read on each request,
+        and the old CA's while a CA is being replaced. fleetctl ca show.
       operationId: ca.show
       responses:
         "200":
@@ -73,7 +74,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [certificates, replacing]
+                required: [certificates, replacing, overlap]
                 properties:
                   certificates:
                     type: array
@@ -85,7 +86,21 @@ paths:
                         not_after: {type: string, format: date-time}
                   replacing:
                     type: boolean
-                    description: Whether a CA is being replaced; false in this version.
+                    description: Whether a CA is being replaced, that is whether an overlap runs.
+                  overlap:
+                    description: The overlap in which the old and the new CA are both trusted, or null.
+                    oneOf:
+                      - type: object
+                        required: [started_at, ends_at, old_ca, new_ca, devices_under_old_ca]
+                        properties:
+                          started_at: {type: string, format: date-time}
+                          ends_at: {type: string, format: date-time}
+                          old_ca: {type: string, description: The hexadecimal SHA-256 of the old CA's certificate}
+                          new_ca: {type: string, description: The hexadecimal SHA-256 of the new CA's certificate}
+                          devices_under_old_ca:
+                            type: integer
+                            description: The devices whose last issued certificate is under the old CA, online or not.
+                      - type: "null"
         "401":
           $ref: "#/components/responses/Unauthenticated"
         "503":
@@ -1629,7 +1644,7 @@ paths:
                   state: {$ref: "#/components/schemas/EnrollmentState"}
                   reason: {type: string}
                   certificate: {type: string, description: PEM}
-                  ca_certificates: {type: string, description: PEM, every certificate of FLEETD_CA_CERT_FILE}
+                  ca_certificates: {type: string, description: "PEM, every CA certificate the fleet service trusts: those of FLEETD_CA_CERT_FILE and, during an overlap, the old CA's"}
                   broker_url:
                     type: string
                     description: >-
@@ -2008,7 +2023,7 @@ components:
         created_at: {type: string, format: date-time}
     Device:
       type: object
-      required: [did, device_type, labels, state, fleet, override, features, conditions, desired, actual, last_seen, change, created_at]
+      required: [did, device_type, labels, state, fleet, override, features, conditions, desired, actual, last_seen, certificate, change, created_at]
       properties:
         did: {$ref: "#/components/schemas/DID"}
         features:
@@ -2083,6 +2098,15 @@ components:
           description: When the last inventory arrived, or null.
           oneOf:
             - {type: string, format: date-time}
+            - type: "null"
+        certificate:
+          description: The certificate last issued to the device, at its approval or a renewal, or null when none is recorded.
+          oneOf:
+            - type: object
+              required: [not_after, ca]
+              properties:
+                not_after: {type: string, format: date-time}
+                ca: {type: string, description: The hexadecimal SHA-256 of the certificate of the CA it is under, or "" when under none the fleet service trusted}
             - type: "null"
         change: {type: integer, format: int64, description: The number of the device's last change}
         created_at: {type: string, format: date-time}

@@ -105,9 +105,10 @@ The answer is 200 with one of:
 request, and is left out when that is not set; only an `Approved` answer
 carries it.
 
-`ca_certificates` is every certificate of the file `FLEETD_CA_CERT_FILE`
-names, read at each request; when it cannot be read the answer is 503
-`unavailable`. A missing header, a timestamp that is not RFC 3339 or is more
+`ca_certificates` is every CA certificate the fleet service trusts: the
+certificates of the file `FLEETD_CA_CERT_FILE` names, read at each request,
+and during an overlap the old CA's ([below](#replacing-the-ca)); when the
+file cannot be read the answer is 503 `unavailable`. A missing header, a timestamp that is not RFC 3339 or is more
 than 300 s off, a signature that does not verify with the stored key, and a
 DID with no enrollment request are all answered with one and the same 401
 `unauthenticated` body, which does not name the DID. An unknown DID is checked
@@ -186,3 +187,83 @@ A certificate not issued within the approval's 30 s, a Kubernetes API that
 cannot be reached or refuses the credential, and service account files that
 cannot be read are 503 `unavailable` with the message above. Every refusal
 leaves the request `Pending`.
+
+## Renewing a certificate
+
+A device replaces its certificate by itself, over its connection to the
+broker ([device.md](device.md#renewing-the-certificate)): it sends a request
+to the method `//fleet/1/1/3` with the payload `{"csr": "<PEM>"}`, a
+certificate request for a new ECDSA P-256 key whose common name is its DID.
+The broker ties the topic the request arrives on to the certificate the
+device connected with, so the request's source is the DID the broker
+admitted. No operator approves a renewal.
+
+| The request | The answer |
+|---|---|
+| a certificate request for the DID it came from | `{"certificate": "<PEM>", "ca_certificates": "<PEM>"}`: a certificate issued through the signer as an enrollment's is, valid for 365 days, and every CA certificate the fleet service trusts |
+| a payload that is not `{"csr"}` alone with one PEM certificate request, or a request whose signature does not verify | status INVALID_ARGUMENT (3) |
+| a certificate request whose common name is another DID | status PERMISSION_DENIED (7) with `{"message": "wrong-device"}` |
+| from a DID no device has | status NOT_FOUND (5) |
+| the signer refuses, or does not issue within 60 s | status UNAVAILABLE (14) with `{"message": "signer-unavailable"}` |
+| a second request while the signer is asked for the first | status UNAVAILABLE (14) with `{"message": "renewal-in-flight"}` |
+
+A refused request issues nothing and is logged `renewal-refused` with `did`
+(the connection's), `asked_for` (the certificate request's common name),
+`reason` (`no-csr` or `wrong-device`) and `error`. An issued certificate is
+logged `renewal-issued`, recorded as the device's `certificate`
+([api.md](api.md#devices)) and written to the audit log as
+`device.certificate.renew`; one that was not issued is logged
+`renewal-not-issued` and leaves the record as it was. The signer is asked
+beside the reading of other devices' messages, at most once per device at a
+time.
+
+## Replacing the CA
+
+The fleet service records the first certificate of `FLEETD_CA_CERT_FILE` as
+the current CA when it starts (`ca-recorded`) and reads the file once a
+minute. When the file's first certificate is another, an **overlap** starts
+(`ca-overlap-started`): the former CA is kept, with its certificate, as the
+old one, the file's is the current one, and the overlap ends 30 days later
+(`FLEETD_CA_OVERLAP`, a duration such as `720h`; a value that is no duration
+above 0 stops `fleetd serve` at start). The overlap is kept in the database
+and survives a restart. A further replacement during an overlap makes the
+newest CA the current one, leaves the old CA and the end as they are, and is
+logged `ca-replaced-during-overlap`: devices under the CA in between are
+trusted no longer. Locally nothing replaces the CA
+([ADR 04](adr/04-renew-the-local-server-certificate-under-the-same-ca.md)),
+so no overlap starts by itself.
+
+While an overlap runs:
+
+- every device certificate, an enrollment's or a renewal's, is issued under
+  the new CA, and every answer that carries CA certificates carries both;
+- the broker is told both CAs with the list of devices
+  ([broker.md](broker.md#the-list-of-enrolled-devices)) and admits
+  certificates under either;
+- every device whose recorded certificate is under the old CA is told to
+  renew, with a notification from `//fleet/1/1/8002` to the device with the
+  payload `{"renew": true}`: when the overlap starts if it reported within
+  the last 180 s, and with each of its inventories unless it was told within
+  the last 60 s;
+- `GET /api/v1/ca` and `fleetctl ca show` show the overlap and how many
+  devices are still under the old CA ([api.md](api.md#get-apiv1ca)).
+
+When the overlap's end is reached (`ca-overlap-ended`), within a minute, the
+old CA is trusted nowhere: `GET /api/v1/ca`, renewals and enrollments answer
+the new CA alone, the broker is told the new CA alone, closes the connection
+of every device whose certificate is under the old one and refuses it from
+then on. With cert-manager the fleet service then has its server
+certificates issued anew ([openshift.md](openshift.md#replacing-the-ca)).
+
+A device that missed the overlap, or whose certificate expired, cannot renew:
+the broker refuses it (`refused`, reason `untrusted` or `expired`), it shows
+`Offline` once 180 s passed since its last report, with its `certificate.ca`
+still the old CA's. An operator brings it back as a deleted device:
+`fleetctl device delete <did> --confirm`, then a new enrollment token and
+the new CA certificate in the device's seed.
+
+Two moments in which a newly issued certificate does not work at once: from
+the file's replacement until the fleet service has seen it (up to a minute),
+and from the overlap's end until the broker's certificate was issued anew, a
+device that enrolls or renews is answered the new CA alone and cannot verify
+a broker whose certificate is still under the old one. It retries.

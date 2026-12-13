@@ -10,7 +10,7 @@ way.
 | Command | What it does |
 |---|---|
 | `login`, `user`, `keys`, `tokens`, `admin`, `version` | apikit's commands, unchanged (`admin users create`, `admin tokens create <user> --name <n> --permissions <list> [--expires 0\|30\|60\|90]`, …) |
-| `ca show` | `GET /api/v1/ca`: the CA certificates the fleet service trusts |
+| `ca show` | `GET /api/v1/ca`: the CA certificates the fleet service trusts and, while a CA is being replaced, the overlap, its end and how many devices are still under the old CA |
 | `status` | `GET /api/v1/status`: whether the fleet service is connected to the broker, and how many devices are `Online`, `Offline` and `Enrolled` |
 | `audit list [--since <time>] [--user <id>] [--resource <kind>/<name>] [--limit <n>] [--cursor <c>]` | `GET /api/v1/audit`: audit entries, newest first, with the filters given |
 | `device-type create <file>` | `POST /api/v1/device-types` with the JSON object of the file, or of stdin for `-` |
@@ -375,7 +375,13 @@ fleetd local down [--state-dir dir]
   never started, it does apikit's first start: it writes the admin token to
   `admin_token` beside `config.toml`, names that file on stderr and exits 0
   without serving. `FLEETD_CA_CERT_FILE` names the CA certificate
-  `GET /api/v1/ca` serves. Device certificates are issued by the signer
+  `GET /api/v1/ca` serves; when its first certificate is replaced, an
+  overlap of `FLEETD_CA_OVERLAP` (a duration, default `720h`; anything that
+  is no duration above 0 stops `serve` at start) runs in which the old CA is
+  trusted too, and at its end, with the cert-manager signer, the
+  Certificates `FLEETD_SERVER_CERTIFICATES` names (comma-separated, default
+  `fleetd-broker,fleetd-broker-client`) are issued anew
+  ([enrollment.md](enrollment.md#replacing-the-ca)). Device certificates are issued by the signer
   `FLEETD_SIGNER` names, `local` when unset, or `cert-manager`; any other
   value stops `serve` at start, naming the variable, and so does
   `cert-manager` without `FLEETD_SIGNER_ISSUER`. The local signer signs with
@@ -386,8 +392,8 @@ fleetd local down [--state-dir dir]
   With `FLEETD_BROKER_URL` (`tls://host:port`) it holds a connection to the
   MQTT broker, with the client certificate and key of
   `FLEETD_BROKER_CLIENT_CERT_FILE` and `FLEETD_BROKER_CLIENT_KEY_FILE`,
-  trusting the CAs of `FLEETD_CA_CERT_FILE`, and publishes the list of
-  enrolled devices there ([broker.md](broker.md#the-fleet-services-side)).
+  trusting the CAs of `FLEETD_CA_CERT_FILE` and, during an overlap, the old
+  CA, and publishes the list of enrolled devices and the CAs it trusts there ([broker.md](broker.md#the-fleet-services-side)).
   When the URL is set and it is not `tls://host:port`, or one of the two
   files is not set or cannot be read, `serve` exits 1 naming the setting and
   listens on nothing. A broker that cannot be reached stops nothing: the REST
@@ -409,9 +415,10 @@ fleetd local down [--state-dir dir]
 - `broker` runs the MQTT 5 broker between the devices and the fleet service
   until SIGTERM or SIGINT, which end it with exit 0. It listens on
   `FLEETD_BROKER_ADDR` (default `:8883`) with the server certificate and key
-  of `FLEETD_BROKER_CERT_FILE` and `FLEETD_BROKER_KEY_FILE`, and admits only
-  clients with a certificate under a CA of the file `FLEETD_CA_CERT_FILE`
-  names, read anew for each connection. Without one of the three files it
+  of `FLEETD_BROKER_CERT_FILE` and `FLEETD_BROKER_KEY_FILE`, read anew for
+  each connection, and admits only clients with a certificate under a CA of
+  the file `FLEETD_CA_CERT_FILE` names, read anew for each connection, or
+  under a CA the fleet service named in its list. Without one of the three files it
   exits 2 naming the setting; with a file that is not PEM, or an address it
   cannot listen on, it exits 1 with one line on stderr. It logs one JSON
   object per line on stderr ([broker.md](broker.md)).

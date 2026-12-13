@@ -139,7 +139,7 @@ the route (no `NodePort`, `LoadBalancer` or `hostPort`).
 
 | Service account | Rights, in its own namespace |
 |---|---|
-| `fleetd` (the fleet service) | `create`, `get` and `delete` on `certificaterequests.cert-manager.io`, and nothing else. |
+| `fleetd` (the fleet service) | `create`, `get` and `delete` on `certificaterequests.cert-manager.io`; `get` on the Certificates `fleetd-broker` and `fleetd-broker-client` and `update` on their `status`; nothing else, and not the CA's own Certificate. |
 | `fleetd-bootstrap` (the Job) | `create` on `secrets`, and `get` on the Secret `fleetd-admin-token`. |
 
 The fleet service never holds the CA's private key.
@@ -189,7 +189,8 @@ fleetctl ca show --endpoint-url https://<route host> --api-key "$(cat admin-toke
 ```
 
 `fleetctl ca show` prints the CA certificate of `FLEETD_CA_CERT_FILE`, the
-`ca.crt` cert-manager keeps in its Secret.
+`ca.crt` cert-manager keeps in its Secret, and while the CA is being
+replaced the old one and the overlap.
 
 ## Applying again
 
@@ -219,6 +220,51 @@ with the device's signing request, `duration: 8760h`, the usages
 once a second until it is issued, denied or failed, at most 30 s; and deletes
 it in every case. See [enrollment.md](enrollment.md#approval-and-the-signer).
 
+## Replacing the CA
+
+cert-manager replaces the CA on its own schedule: the Certificate
+`fleetd-ca` runs 87600 h and is renewed 1440 h before its end, with a new
+key by default since cert-manager 1.18, into the same Secret. Nothing in the
+fleet service starts a replacement. The fleet service notices the new
+`ca.crt` of the mounted Secret within a minute and runs the overlap
+[enrollment.md](enrollment.md#replacing-the-ca) describes: 30 days in which
+device certificates are issued under the new CA, both CAs are admitted at
+the broker, and every device is told to renew. The fleet service's and the
+broker's own certificates stay under the old CA meanwhile; cert-manager does
+not issue a certificate anew because its CA's was.
+
+At the overlap's end the fleet service asks cert-manager to issue the
+Certificates `fleetd-broker` and `fleetd-broker-client`
+(`FLEETD_SERVER_CERTIFICATES`) anew, as `cmctl renew` does: it reads each
+and updates its status with the condition `Issuing`, status `True`, reason
+`ManuallyTriggered`. It asks again every minute while one of them cannot be
+asked or was not issued since the new CA (its `status.notBefore` is before
+the new CA's own), logging `server-certificates-not-renewed` with
+`certificate`, `ca` and `reason` (`not-asked` or `not-issued`); each ask is
+logged `server-certificate-renewal-asked`, and the end
+`server-certificates-renewed`. What is left to ask is kept in the database.
+The overlap ends at the broker whether or not cert-manager answers. The
+broker shows a certificate issued anew at its next connection, without a
+restart.
+
+What an operator has to know
+([ADR 23](adr/23-renew-over-the-one-connection-and-refuse-certificates-at-the-connect.md)):
+
+- **The route's certificate is not issued anew by the fleet service.** It is
+  no Certificate of the manifests: cert-manager's openshift-routes
+  controller writes it from the Route's annotations. After the overlap,
+  check which CA the route shows and have that controller issue it again if
+  it is the old one.
+- **A broker that restarts during an overlap** reads the new CA alone from
+  its file and refuses the fleet service, whose client certificate is still
+  under the old one, so it gets no list and admits no device. `cmctl renew
+  fleetd-broker-client` ends that.
+- **A device that missed the overlap** is `Offline` and still shown under
+  the old CA; delete it and start it again with a new token and the new CA
+  certificate ([enrollment.md](enrollment.md#replacing-the-ca)).
+- None of this has run on a cluster yet; the check below is written and
+  waits for one.
+
 ## Checks on a cluster
 
 ```sh
@@ -238,3 +284,7 @@ domain>`), `FLEETD_E2E_BROKER_ROUTE_HOST` (default
 cert-manager for the check of that case. `make check` skips the cluster
 checks; it renders the overlays offline and checks their structure wherever
 `oc` or `kubectl` is on `PATH`.
+
+The check of a replaced CA sets `FLEETD_CA_OVERLAP=2m` on the fleet service,
+replaces the CA by deleting the Secret `fleetd-ca`, and after the overlap
+expects the broker to show and admit the new CA alone.
