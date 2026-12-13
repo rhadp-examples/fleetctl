@@ -77,19 +77,86 @@ func (s *Store) AdmittedCAs() ([]*x509.Certificate, error) {
 // in the file's order, and what is recorded of the CA, nil when nothing is,
 // in one read. Its errors are those TrustedCAs names.
 func (s *Store) fileAndRecordedCAs(ctx context.Context) ([]*x509.Certificate, *recordedCA, error) {
-	path := s.settings.CACert()
-	if path == "" {
-		return nil, nil, fmt.Errorf("%w: %s is not set", ErrNoCAFile, CACertFileEnv)
-	}
-	certs, err := pki.ReadCertificates(path)
+	certs, err := s.fileCAs()
 	if err != nil {
-		return nil, nil, fmt.Errorf("the file %s names: %w", CACertFileEnv, err)
+		return nil, nil, err
 	}
 	recorded, err := readRecordedCA(ctx, s.db.SqlDB)
 	if err != nil {
 		return nil, nil, err
 	}
 	return certs, recorded, nil
+}
+
+// fileCAs reads the certificates of the file of CA certificates, in the
+// file's order: at least one. Its errors are those TrustedCAs names for the
+// file.
+func (s *Store) fileCAs() ([]*x509.Certificate, error) {
+	path := s.settings.CACert()
+	if path == "" {
+		return nil, fmt.Errorf("%w: %s is not set", ErrNoCAFile, CACertFileEnv)
+	}
+	certs, err := pki.ReadCertificates(path)
+	if err != nil {
+		return nil, fmt.Errorf("the file %s names: %w", CACertFileEnv, err)
+	}
+	return certs, nil
+}
+
+// OnUnseenCA has look called when a certificate was issued that tells of a
+// CA the fleet service has not seen in its file: one under none of the CAs
+// it trusts, or one issued while the file's first certificate is another
+// than the CA recorded as current. look is the look at the file that WatchCA
+// is part of, with whatever its caller does with what it finds; when it
+// returns, the certificate is held against the trusted CAs once more. It is
+// set before the store issues anything, and nil for none.
+func (s *Store) OnUnseenCA(look func()) { s.lookAtCA = look }
+
+// errCAsNotRead is what errors.Is finds in the error of underTrusted when the
+// trusted CA certificates could not be read.
+var errCAsNotRead = errors.New("the CA certificates cannot be read")
+
+// underTrusted is what the fleet service records of the device certificate
+// cert, PEM, that the signer just issued, when it expires and the CA it is
+// under, with every CA certificate the fleet service trusts then.
+//
+// The CA certificates are read once the certificate is there: it is under
+// the CA the signer had when it signed. A signer may sign under a new CA
+// before the fleet service has seen it in its file. So when the certificate
+// is under none of the trusted CAs, or the file's CA is another than the one
+// recorded as current, the file is looked at at once (OnUnseenCA), which
+// starts the overlap when the file holds the new CA, and the certificate is
+// held against what is trusted after that.
+//
+// A certificate that is under none of them still is nobody's to have: the
+// device would be answered CA certificates that do not include its own, and
+// the fleet service would record it under no CA, never tell it to renew and
+// never count it. That is an error of ErrSignerUnavailable, as a certificate
+// that cannot be read is; CA certificates that cannot be read are one of
+// errCAsNotRead.
+func (s *Store) underTrusted(ctx context.Context, cert []byte) (fleets.Certificate, []*x509.Certificate, error) {
+	for looked := false; ; looked = true {
+		trusted, recorded, err := s.fileAndRecordedCAs(ctx)
+		if err != nil {
+			return fleets.Certificate{}, nil, fmt.Errorf("%w: %w", errCAsNotRead, err)
+		}
+		seen := recorded == nil || recorded.current.Equal(trusted[0])
+		if recorded != nil && recorded.old != nil && !slices.ContainsFunc(trusted, recorded.old.Equal) {
+			trusted = append(trusted, recorded.old)
+		}
+		record, err := certificateRecord(cert, trusted)
+		if err != nil {
+			return fleets.Certificate{}, nil, fmt.Errorf("%w: the signer answered %v", ErrSignerUnavailable, err)
+		}
+		if (record.CA == "" || !seen) && !looked && s.lookAtCA != nil {
+			s.lookAtCA()
+			continue
+		}
+		if record.CA == "" {
+			return fleets.Certificate{}, nil, fmt.Errorf("%w: the signer answered a certificate under no CA the fleet service trusts", ErrSignerUnavailable)
+		}
+		return record, trusted, nil
+	}
 }
 
 // Renewal is what a device that renewed its certificate is answered: the new
@@ -111,9 +178,12 @@ type Renewal struct {
 //
 // A DID no device has is fleets.ErrUnknownDevice, and the signer is not
 // asked. A signer that cannot issue, refuses or does not answer within
-// limit, and CA certificates that cannot be read, are an error of
-// ErrSignerUnavailable. Each leaves what is recorded for the device as it
-// was.
+// limit, a certificate that is under no CA the fleet service trusts, also
+// after it looked at its CA file for it (OnUnseenCA), and CA certificates
+// that cannot be read, are an error of ErrSignerUnavailable. A ctx that ends
+// before the certificate is recorded, as the ctx of a request whose time to
+// live has passed does, is one too: a certificate nobody waits for is not
+// recorded. Each leaves what is recorded for the device as it was.
 func (s *Store) Renew(ctx context.Context, did string, csr *x509.CertificateRequest, limit time.Duration) (Renewal, error) {
 	if _, err := s.fleets.DeviceCertificate(ctx, did); err != nil {
 		return Renewal{}, err
@@ -122,15 +192,16 @@ func (s *Store) Renew(ctx context.Context, did string, csr *x509.CertificateRequ
 	if err != nil {
 		return Renewal{}, err
 	}
-	// The CA certificates are read once the certificate is there: it is
-	// under the CA the signer had when it signed.
-	trusted, err := s.TrustedCAs()
-	if err != nil {
-		return Renewal{}, fmt.Errorf("%w: the CA certificates cannot be read: %v", ErrSignerUnavailable, err)
+	issued, trusted, err := s.underTrusted(ctx, cert)
+	if errors.Is(err, errCAsNotRead) {
+		return Renewal{}, fmt.Errorf("%w: %v", ErrSignerUnavailable, err)
 	}
-	issued, err := certificateRecord(cert, trusted)
 	if err != nil {
-		return Renewal{}, fmt.Errorf("%w: the signer answered %v", ErrSignerUnavailable, err)
+		return Renewal{}, err
+	}
+	// The signer may have answered at the very moment the wait for it ended.
+	if err := ctx.Err(); err != nil {
+		return Renewal{}, fmt.Errorf("%w: the renewal was cancelled before the certificate was recorded: %v", ErrSignerUnavailable, err)
 	}
 	if err := s.fleets.SetCertificate(ctx, did, issued); err != nil {
 		return Renewal{}, err
@@ -139,19 +210,22 @@ func (s *Store) Renew(ctx context.Context, did string, csr *x509.CertificateRequ
 }
 
 // issued is what the fleet service records of the device certificate cert,
-// PEM, that the signer just issued: when it expires, and the CA it is under
-// among those the fleet service trusts now, "" when they cannot be read or
-// it is under none of them. A certificate that cannot be read is an error
-// of ErrSignerUnavailable.
-func (s *Store) issued(cert []byte) (fleets.Certificate, error) {
-	// An approval does not fail for the CA certificates: the device's
-	// certificate is issued, and the device is answered them when it asks.
-	trusted, _ := s.TrustedCAs()
-	record, err := certificateRecord(cert, trusted)
-	if err != nil {
-		return fleets.Certificate{}, fmt.Errorf("%w: the signer answered %v", ErrSignerUnavailable, err)
+// PEM, that the signer just issued for an approval: when it expires, and the
+// CA it is under among those the fleet service trusts (underTrusted), "" when
+// they cannot be read. A certificate that cannot be read, or that is under
+// none of the CAs that were read, is an error of ErrSignerUnavailable.
+func (s *Store) issued(ctx context.Context, cert []byte) (fleets.Certificate, error) {
+	record, _, err := s.underTrusted(ctx, cert)
+	if errors.Is(err, errCAsNotRead) {
+		// An approval does not fail for CA certificates that cannot be read:
+		// the device's certificate is issued, and the device is answered
+		// them when it asks.
+		if record, err = certificateRecord(cert, nil); err != nil {
+			return fleets.Certificate{}, fmt.Errorf("%w: the signer answered %v", ErrSignerUnavailable, err)
+		}
+		return record, nil
 	}
-	return record, nil
+	return record, err
 }
 
 // certificateRecord reads the first certificate of the PEM text cert and

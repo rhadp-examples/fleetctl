@@ -2,6 +2,7 @@ package fleetd_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/fleets"
 	"github.com/txsvc/fleetctl/internal/kube"
 	"github.com/txsvc/fleetctl/internal/kube/kubetest"
 	"github.com/txsvc/fleetctl/internal/pki"
@@ -771,8 +773,12 @@ func TestHasTheBrokerAdmitTheCAItRecordedUntilItHasSeenThatItsFileHoldsAnother(t
 	// The file holds a new CA, and a list is published before the fleet
 	// service has seen that and started the overlap: it names the CA every
 	// device is under beside the file's, and the broker closes no connection.
+	// The list is due for a device that was issued no certificate: issuing
+	// one would have the fleet service look at its file.
 	next := b.ReplaceCA(t)
-	approve(t, svc, secondApproved)
+	if _, err := svc.Server.Fleets().AddDevice(context.Background(), fleets.Device{DID: secondApproved, DeviceType: "demo-a"}); err != nil {
+		t.Fatalf("add a device without a certificate: %v", err)
+	}
 	lists.expect(t, secondApproved, firstApproved)
 	if !sameCertificates(lists.cas, next.Cert, old.Cert) {
 		t.Fatalf("before the fleet service saw the new CA the list holds %d CA certificates as cas, want the file's and the one it recorded", len(lists.cas))
@@ -1049,5 +1055,166 @@ func TestAsksCertManagerAgainEveryMinuteWhileACertificateIsNotIssuedSinceTheNewC
 		if updates := api.Updates(name); len(updates) != 3 {
 			t.Errorf("the status of %s was updated %d times, want three: none after cert-manager issued", name, len(updates))
 		}
+	}
+}
+
+func TestLooksAtItsCAFileAtOnceWhenItIssuesAfterTheFileWasReplacedAndAnswersBothCAs(t *testing.T) {
+	t.Parallel()
+	b := fleetdtest.StartBroker(t)
+	log := b.FollowLog(t)
+	// The fleet service reads its CA file at its start and not again for an
+	// hour: what it sees of the file in between, it sees because it issued.
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, NoNudges: true, CAPollInterval: time.Hour})
+	createDeviceType(t, svc)
+	approve(t, svc, firstApproved)
+	device := b.Connect(t, firstApproved)
+	device.Subscribe(t, "fleet/"+firstApproved)
+
+	next := b.ReplaceCA(t)
+	csr, _ := fleetdtest.SigningRequest(t, firstApproved)
+	status, payload := askRenewal(t, device, firstApproved, csr)
+	if status != "" {
+		t.Fatalf("the renewal request is answered with the status %s and the payload %s, want a certificate", status, payload)
+	}
+	var answer renewalAnswer
+	fleetdtest.Decode(t, []byte(payload), &answer)
+	if issued := certificatesIn(t, answer.Certificate); len(issued) != 1 || !verifiesUnder(issued[0], next) {
+		t.Errorf("the certificate of the renewal does not verify under the new CA: %s", answer.Certificate)
+	}
+	// The broker's own certificate is under the old CA still: a device that
+	// was answered the new one alone could not connect.
+	if trusted := certificatesIn(t, answer.CACertificates); !sameCertificates(trusted, next.Cert, b.CA.Cert) {
+		t.Errorf("ca_certificates holds %d certificates, want the new CA and the old one: %s", len(trusted), answer.CACertificates)
+	}
+	shown := showCA(t, svc)
+	if shown.Overlap == nil || shown.Overlap.OldCA != fingerprintOf(b.CA.Cert) || shown.Overlap.NewCA != fingerprintOf(next.Cert) {
+		t.Errorf("once the renewal is answered GET /api/v1/ca shows the overlap %s, want one from %s to %s", shown.overlap, fingerprintOf(b.CA.Cert), fingerprintOf(next.Cert))
+	}
+	if got := certificateOf(t, svc, firstApproved); got.CA != fingerprintOf(next.Cert) {
+		t.Errorf("the renewed device is shown under the CA %q, want the new one, %s", got.CA, fingerprintOf(next.Cert))
+	}
+	if lines := log.With(map[string]any{"event": "ca-overlap-started"}); len(lines) != 1 {
+		t.Errorf("the fleet service logged %d lines ca-overlap-started, want one: %v", len(lines), lines)
+	}
+
+	// An approval finds a replaced file in the same way.
+	svc.Stop(t)
+	b2 := fleetdtest.StartBroker(t)
+	svc = fleetdtest.StartWith(t, fleetdtest.Config{Broker: b2, NoNudges: true, CAPollInterval: time.Hour})
+	createDeviceType(t, svc)
+	next = b2.ReplaceCA(t)
+	approve(t, svc, secondApproved)
+	shown = showCA(t, svc)
+	if shown.Overlap == nil || shown.Overlap.OldCA != fingerprintOf(b2.CA.Cert) || shown.Overlap.NewCA != fingerprintOf(next.Cert) {
+		t.Errorf("once the approval is answered GET /api/v1/ca shows the overlap %s, want one from %s to %s", shown.overlap, fingerprintOf(b2.CA.Cert), fingerprintOf(next.Cert))
+	}
+	if got := certificateOf(t, svc, secondApproved); got.CA != fingerprintOf(next.Cert) {
+		t.Errorf("the approved device is shown under the CA %q, want the new one, %s", got.CA, fingerprintOf(next.Cert))
+	}
+}
+
+func TestTellsTheDevicesUnderTheOldCAToRenewWhenItConnectsToTheBrokerWhileAnOverlapRuns(t *testing.T) {
+	t.Parallel()
+	clock := newStepClock()
+	b := fleetdtest.StartBroker(t)
+	cfg := fleetdtest.Config{Broker: b, Now: clock.Now, NoNudges: true, CAPollInterval: caPoll}
+	svc := fleetdtest.StartWith(t, cfg)
+	createDeviceType(t, svc)
+	approve(t, svc, firstApproved)
+	device := b.Connect(t, firstApproved)
+	device.Subscribe(t, "fleet/"+firstApproved)
+	reportsNow(t, svc, device, "before the overlap")
+
+	// The CA is replaced while no fleet service runs: the one that starts
+	// finds the overlap with its first look at the file, before it is
+	// connected to the broker. The device stays connected and sends nothing.
+	svc.Stop(t)
+	next := b.ReplaceCA(t)
+	cfg.Dir, cfg.AdminToken = svc.Dir, svc.AdminToken
+	svc = fleetdtest.StartWith(t, cfg)
+	waitForOverlap(t, svc, next)
+	toldToRenew(t, device, "once the fleet service that found the overlap at its start is connected,")
+	notToldToRenew(t, device, "a moment after it was told")
+}
+
+func TestAsksCertManagerForNothingWhileAnOverlapRunsWhateverTheOneBeforeLeftToIssue(t *testing.T) {
+	t.Parallel()
+	clock := newStepClock()
+	b := fleetdtest.StartBroker(t)
+	api, reach := certManager(t, clock, serverCertificates...)
+	// cert-manager takes the request and issues nothing: the certificates of
+	// the first overlap are still to be issued when the CA is replaced again.
+	api.Hold(true)
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, Now: clock.Now, NoNudges: true, CAPollInterval: caPoll, Kube: reach})
+	replaceCAUntilASecondBeforeTheEnd(t, svc, b, clock)
+	clock.Advance(2 * time.Second)
+	waitForNoOverlap(t, svc)
+	for _, name := range serverCertificates {
+		updatesOf(t, api, name, 1)
+	}
+
+	// During the next overlap the server certificates stay as they are.
+	next := b.ReplaceCA(t)
+	end := waitForOverlap(t, svc, next).Overlap.EndsAt
+	asked := map[string][2]int{}
+	for _, name := range serverCertificates {
+		asked[name] = [2]int{api.Reads(name), len(api.Updates(name))}
+	}
+	clock.Advance(2 * askAgain)
+	staysFor(t, func() string {
+		for _, name := range serverCertificates {
+			if got := [2]int{api.Reads(name), len(api.Updates(name))}; got != asked[name] {
+				return fmt.Sprintf("while an overlap runs the Certificate %s was read %d times and updated %d times, want %d and %d as at its start", name, got[0], got[1], asked[name][0], asked[name][1])
+			}
+		}
+		return ""
+	})
+
+	// At its end they are asked for again.
+	clock.Advance(end.Sub(clock.Now()) + time.Second)
+	waitForNoOverlap(t, svc)
+	for _, name := range serverCertificates {
+		updatesOf(t, api, name, 2)
+	}
+}
+
+func TestLeavesNothingToAskOfCertManagerWhenAnOverlapEndsWithoutOne(t *testing.T) {
+	t.Parallel()
+	clock := newStepClock()
+	b := fleetdtest.StartBroker(t)
+	cfg := fleetdtest.Config{Broker: b, Now: clock.Now, NoNudges: true, CAPollInterval: caPoll}
+	svc := fleetdtest.StartWith(t, cfg)
+	replaceCAUntilASecondBeforeTheEnd(t, svc, b, clock)
+	clock.Advance(2 * time.Second)
+	waitForNoOverlap(t, svc)
+	svc.Stop(t)
+
+	// A fleet service that is started with cert-manager later finds nothing
+	// left over from an overlap that ended where nobody could be asked.
+	api, reach := certManager(t, clock, serverCertificates...)
+	cfg.Dir, cfg.AdminToken, cfg.Kube = svc.Dir, svc.AdminToken, reach
+	fleetdtest.StartWith(t, cfg)
+	clock.Advance(2 * askAgain)
+	staysFor(t, func() string {
+		for _, name := range serverCertificates {
+			if reads, updates := api.Reads(name), len(api.Updates(name)); reads != 0 || updates != 0 {
+				return fmt.Sprintf("the Certificate %s was read %d times and updated %d times for an overlap that ended without cert-manager, want neither", name, reads, updates)
+			}
+		}
+		return ""
+	})
+}
+
+func TestSaysWhenTheCAsTheBrokerIsToAdmitCertificatesUnderCannotBeRead(t *testing.T) {
+	t.Parallel()
+	b := fleetdtest.StartBroker(t)
+	log := b.FollowLog(t)
+	fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, NoNudges: true, CAPollInterval: caPoll})
+	if err := os.Remove(b.CAFile); err != nil {
+		t.Fatalf("remove the CA file: %v", err)
+	}
+	line := log.Wait(t, overlapPatience, map[string]any{"event": "ca-not-read", "msg": "the CAs the broker is to admit certificates under were not read"})
+	if line["level"] != "warning" || line["error"] == nil {
+		t.Errorf("the line %v, want a warning with what failed as error", line)
 	}
 }

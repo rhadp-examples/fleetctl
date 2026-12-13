@@ -151,8 +151,10 @@ The device certificate is for the key of the signing request, with the DID
 as common name, a random 128-bit serial number, valid from 30 s before the
 approval for 365 days, with the key usage digital signature and the extended
 key usage client authentication alone. An approval waits at most 30 s for
-the signer; a key or certificate file that is not set or cannot be read, or a
-signer that does not answer in time, is 503 `unavailable`, with the message
+the signer; a key or certificate file that is not set or cannot be read, a
+signer that does not answer in time, or a certificate that is under none of
+the CAs the fleet service trusts
+([below](#renewing-a-certificate)), is 503 `unavailable`, with the message
 `the device certificate could not be issued: the signer is not configured, cannot read the CA or did not answer in time; the request stays Pending, try again later`.
 
 ### The cert-manager signer
@@ -204,7 +206,8 @@ admitted. No operator approves a renewal.
 | a payload that is not `{"csr"}` alone with one PEM certificate request, or a request whose signature does not verify | status INVALID_ARGUMENT (3) |
 | a certificate request whose common name is another DID | status PERMISSION_DENIED (7) with `{"message": "wrong-device"}` |
 | from a DID no device has | status NOT_FOUND (5) |
-| the signer refuses, or does not issue within 60 s | status UNAVAILABLE (14) with `{"message": "signer-unavailable"}` |
+| the signer refuses, does not issue within 60 s, or issues a certificate under no CA the fleet service trusts | status UNAVAILABLE (14) with `{"message": "signer-unavailable"}` |
+| the signer issues after the request's time to live has passed | nothing |
 | a second request while the signer is asked for the first | status UNAVAILABLE (14) with `{"message": "renewal-in-flight"}` |
 
 A refused request issues nothing and is logged `renewal-refused` with `did`
@@ -217,12 +220,33 @@ logged `renewal-issued`, recorded as the device's `certificate`
 beside the reading of other devices' messages, at most once per device at a
 time.
 
+A request lives its time to live, which the device sets to how long it waits
+for the answer (60 s), from when the fleet service read it. The wait for the
+signer ends with it, and what the signer issues later is neither recorded
+nor written to the audit log nor answered: the device has given the request
+up and made a new key for its next one. That is logged `renewal-not-issued`
+with the `reason` `request-expired`.
+
+A signer may sign under a new CA before the file the fleet service reads
+shows it, as cert-manager does while the mounted Secret lags. When a
+certificate was issued, for a renewal or an approval, that is under none of
+the trusted CAs, or while the file's first certificate is another than the
+CA recorded as current, the fleet service looks at its CA file at once, as
+it does once a minute ([below](#replacing-the-ca)): a file that holds the
+new CA starts the overlap then, and the device is answered both CAs. A
+certificate that is under none of the trusted CAs after that look is given
+to nobody: the renewal is answered UNAVAILABLE with `signer-unavailable`,
+the record stays as it was and the device asks again with its back-off; an
+approval is answered 503 `unavailable` and the request stays `Pending`. A
+device is so never recorded under a CA the fleet service does not know.
+
 ## Replacing the CA
 
 The fleet service records the first certificate of `FLEETD_CA_CERT_FILE` as
 the current CA when it starts (`ca-recorded`) and reads the file once a
-minute. When the file's first certificate is another, an **overlap** starts
-(`ca-overlap-started`): the former CA is kept, with its certificate, as the
+minute, and at once when it issued a certificate that tells of a CA it has
+not seen in the file ([above](#renewing-a-certificate)). When the file's
+first certificate is another, an **overlap** starts (`ca-overlap-started`): the former CA is kept, with its certificate, as the
 old one, the file's is the current one, and the overlap ends 30 days later
 (`FLEETD_CA_OVERLAP`, a duration such as `720h`; a value that is no duration
 above 0 stops `fleetd serve` at start). The overlap is kept in the database
@@ -242,9 +266,12 @@ While an overlap runs:
   certificates under either;
 - every device whose recorded certificate is under the old CA is told to
   renew, with a notification from `//fleet/1/1/8002` to the device with the
-  payload `{"renew": true}`: when the overlap starts if it reported within
-  the last 180 s, and with each of its inventories unless it was told within
-  the last 60 s;
+  payload `{"renew": true}`: when the overlap starts and whenever the fleet
+  service's connection to the broker is subscribed while it runs, if the
+  device reported within the last 180 s, and with each of its inventories;
+  in each case unless it was told within the last 60 s. A fleet service that
+  finds the overlap as it starts, before it reaches the devices, so tells
+  them once it is connected;
 - `GET /api/v1/ca` and `fleetctl ca show` show the overlap and how many
   devices are still under the old CA ([api.md](api.md#get-apiv1ca)).
 
@@ -254,6 +281,9 @@ the new CA alone, the broker is told the new CA alone, closes the connection
 of every device whose certificate is under the old one and refuses it from
 then on. With cert-manager the fleet service then has its server
 certificates issued anew ([openshift.md](openshift.md#replacing-the-ca)).
+During an overlap they stay under the old CA: nothing is asked while one
+runs, also not what an overlap before it left to ask, and without
+cert-manager nothing is left to ask when an overlap ends.
 
 A device that missed the overlap, or whose certificate expired, cannot renew:
 the broker refuses it (`refused`, reason `untrusted` or `expired`), it shows
@@ -262,8 +292,19 @@ still the old CA's. An operator brings it back as a deleted device:
 `fleetctl device delete <did> --confirm`, then a new enrollment token and
 the new CA certificate in the device's seed.
 
-Two moments in which a newly issued certificate does not work at once: from
-the file's replacement until the fleet service has seen it (up to a minute),
-and from the overlap's end until the broker's certificate was issued anew, a
-device that enrolls or renews is answered the new CA alone and cannot verify
-a broker whose certificate is still under the old one. It retries.
+Two moments in which a newly issued certificate may not work at once:
+
+- From the file's replacement until the fleet service has seen it. Issuing a
+  certificate makes the fleet service look at the file, so a device that
+  renews, or is approved, in that time is answered both CAs. What is left is
+  a device approved before the replacement that asks for its enrollment's
+  outcome after it and before the next look, up to a minute later: it is
+  answered the file's CA alone and cannot verify a broker whose certificate
+  is still under the old one.
+- From the overlap's end until the broker's certificate was issued anew: a
+  device that enrolls or renews is answered the new CA alone and cannot
+  verify the broker yet. A device that renews falls back to the key and
+  certificate it had, which the broker still admits when they are under the
+  new CA, and asks again with its back-off
+  ([device.md](device.md#renewing-the-certificate)); a device that enrolls
+  tries the broker again until its certificate verifies.

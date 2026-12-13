@@ -1,7 +1,8 @@
 //! The device's certificate, replaced before it runs out.
 //!
 //! Whenever a connection to the broker has its listener, and once an hour
-//! after that, the agent looks at when the stored certificate expires. With
+//! after that, the agent looks at when the stored certificate expires (but
+//! see below for the hour after a renewal). With
 //! less than 30 days left, or when the fleet service tells the device to
 //! renew, it makes a new ECDSA P-256 key and asks the fleet service's method
 //! [`RENEWAL`] for a certificate for it, with `{"csr": <PEM>}`, a
@@ -27,16 +28,32 @@
 //! files are removed, and the agent connects as before.
 //!
 //! Three files cannot change their names in one step. They change them in a
-//! fixed order, and an agent that starts finishes what an agent before it
-//! began, or removes what never came to a connection: see [`settle`]. So the
-//! key and the certificate the device connects with are always a pair.
+//! fixed order, and before every connection a change that had begun is
+//! finished: see [`mend`]. So the key and the certificate the device
+//! connects with are always a pair. An agent that starts with the three new
+//! files whole, a key with a certificate for it and for the device, was
+//! stopped before it connected with them: it connects with them now, as the
+//! agent before it would have, and removes new files that are anything else
+//! (see [`settle`]).
+//!
+//! A broker that gives the new files no answer, as it does when the CA
+//! certificates of the answer do not verify its certificate, is tried with
+//! the old ones next. When it admits those, the new files are of no use:
+//! they are removed, and the device stays connected as before.
 //!
 //! A request that is not answered in time, or with an error, an answer that
-//! holds no certificate for this device and this key, and a certificate the
-//! broker refuses are each logged as `renewal-failed`, and the device asks
-//! again after 1 s, 2 s, 4 s and so on, up to `--retry-cap-seconds`, with a
-//! new key each time. A renewal that worked is logged as
-//! `certificate-renewed`.
+//! holds no certificate for this device and this key, new files that could
+//! not be written, a certificate the broker refuses and new files the
+//! broker cannot be reached with are each logged as `renewal-failed`, and
+//! the device asks again after 1 s, 2 s, 4 s and so on, up to
+//! `--retry-cap-seconds`, with a new key each time. A renewal that worked is
+//! logged as `certificate-renewed`.
+//!
+//! After a renewal the certificate is looked at next an hour later, not at
+//! the next connection: a new certificate that is due already, because the
+//! signer issues short ones or the device's clock is ahead, would otherwise
+//! be replaced at the connection that was made with it, and so without end.
+//! The fleet service's word to renew is followed at once all the same.
 //!
 //! A device whose certificate the broker refuses has no connection to ask
 //! over: it is a device the broker refuses, and enrolls anew when its seed
@@ -126,6 +143,11 @@ pub(crate) trait Link: Send + Sync {
     /// Has the connection made with the new key, certificate and CA
     /// certificates, and returns what became of it.
     async fn switch(&self) -> Switched;
+
+    /// Returns what became of a connection with new files that nobody of
+    /// this agent asked for: the ones an agent before it left whole, which
+    /// are tried when the agent starts (see [`settle`]).
+    async fn taken_up(&self) -> Switched;
 }
 
 /// What the fleet service issued: a certificate for the device and its new
@@ -216,25 +238,39 @@ pub(crate) fn due(not_after: i64, now: i64, ahead: Duration) -> bool {
 /// "ca_certificates"}` with PEM certificates in both, and
 /// `wrong-certificate` for a certificate that is not for `did` and `key`.
 pub(crate) fn issued(payload: &[u8], did: &str, key: &Key) -> Result<Issued, &'static str> {
-    const INVALID: &str = "invalid-answer";
     let answer: Answer = serde_json::from_slice(payload).map_err(|_| INVALID)?;
-    let own = certificates(&answer.certificate).map_err(|_| INVALID)?;
+    let not_after = fits(&answer.certificate, &answer.ca_certificates, did, key)?;
+    Ok(Issued {
+        not_after,
+        certificate: answer.certificate,
+        cas: answer.ca_certificates,
+    })
+}
+
+/// Why an answer is none: see [`issued`].
+const INVALID: &str = "invalid-answer";
+
+/// Whether `certificate` is one PEM certificate for the device `did` and
+/// for `key`, and `cas` PEM certificates, at least one: when the certificate
+/// expires, in seconds since 1970.
+///
+/// # Errors
+///
+/// `invalid-answer` for texts that are not that, and `wrong-certificate` for
+/// a certificate that is not for `did` and `key`.
+fn fits(certificate: &str, cas: &str, did: &str, key: &Key) -> Result<i64, &'static str> {
+    let own = certificates(certificate).map_err(|_| INVALID)?;
     let [certificate] = own.as_slice() else {
         return Err(INVALID);
     };
-    let cas = certificates(&answer.ca_certificates).map_err(|_| INVALID)?;
-    if cas.is_empty() {
+    if certificates(cas).map_err(|_| INVALID)?.is_empty() {
         return Err(INVALID);
     }
     if certificate.common_name.as_deref() != Some(did) || certificate.public_key != key.public_key()
     {
         return Err("wrong-certificate");
     }
-    Ok(Issued {
-        not_after: certificate.not_after,
-        certificate: answer.certificate,
-        cas: answer.ca_certificates,
-    })
+    Ok(certificate.not_after)
 }
 
 /// Writes the new key and what the fleet service issued for it beside what
@@ -257,7 +293,7 @@ pub(crate) fn keep(state: &State, key: &Key, issued: &Issued) -> Result<(), Stri
 /// # Errors
 ///
 /// The path of the file that could not be renamed, and why. What was
-/// renamed before it stays, and [`settle`] finishes the rest.
+/// renamed before it stays, and [`mend`] finishes the rest.
 pub(crate) fn promote(state: &State) -> Result<(), String> {
     // The CA certificates first: while they are the only file with its new
     // name, the device has the pair it had and the pair it got, both whole.
@@ -277,14 +313,13 @@ pub(crate) fn give_up(state: &State) {
     }
 }
 
-/// Brings the state directory of an agent that starts to one key and one
-/// certificate that are a pair. New files that never came to a connection,
-/// or that are not whole, are removed; a change of names that had begun, and
-/// so followed a connection, is finished.
-pub(crate) fn settle(state: &State) {
+/// Finishes a change of names that had begun: the new certificate is there
+/// and the new CA certificates are not, which only [`promote`] leaves, after
+/// a connection with them. From then on the key and the certificate are a
+/// pair again. Anything else is left as it is.
+pub(crate) fn mend(state: &State) {
     let begun = state.holds(NEXT_CERTIFICATE) && !state.holds(NEXT_CA);
     if !begun {
-        give_up(state);
         return;
     }
     let finished = if state.holds(NEXT_KEY) {
@@ -298,6 +333,40 @@ pub(crate) fn settle(state: &State) {
     }
 }
 
+/// Whether the state directory holds the new files of a renewal whole: a
+/// key, a certificate for that key and the device `did`, and CA
+/// certificates.
+fn whole(state: &State, did: &str) -> bool {
+    let (Some(key), Some(certificate), Some(cas)) = (
+        state.read(NEXT_KEY),
+        state.read(NEXT_CERTIFICATE),
+        state.read(NEXT_CA),
+    ) else {
+        return false;
+    };
+    Key::from_pem(&key).is_ok_and(|key| fits(&certificate, &cas, did, &key).is_ok())
+}
+
+/// Brings the state directory of the device `did` to one key and one
+/// certificate that are a pair, when an agent starts to hold its connection,
+/// and says whether the new files of a renewal are there to connect with.
+///
+/// A change of names that had begun, and so followed a connection, is
+/// finished ([`mend`]). New files that are whole are what an agent left that
+/// was stopped between the answer to its request and the connection with
+/// it: the fleet service has recorded that certificate as the device's, so
+/// the connection is made with them now, as it would have been. New files
+/// that are not whole, or not a key with its certificate for this device,
+/// are removed.
+pub(crate) fn settle(state: &State, did: &str) -> bool {
+    mend(state);
+    if whole(state, did) {
+        return true;
+    }
+    give_up(state);
+    false
+}
+
 /// What became of one try to renew the certificate.
 enum Outcome {
     /// The device is connected with a certificate that expires at this
@@ -305,8 +374,27 @@ enum Outcome {
     Renewed(i64),
     /// There was no connection to ask over.
     NotConnected,
-    /// It did not work: why.
-    Failed(String),
+    /// It did not work: why, as the log's `reason`, and what failed, where
+    /// something said so, as its `error`.
+    Failed(String, Option<String>),
+}
+
+impl Outcome {
+    /// A try that did not work for `reason`.
+    fn failed(reason: &str) -> Outcome {
+        Outcome::Failed(reason.to_string(), None)
+    }
+
+    /// What became of a try whose connection with the new files ended as
+    /// `switched`, for a certificate that expires at `not_after`.
+    fn of(switched: Switched, not_after: i64) -> Outcome {
+        match switched {
+            Switched::Connected => Outcome::Renewed(not_after),
+            Switched::Refused => Outcome::failed("broker-refused"),
+            Switched::Unreachable => Outcome::failed("broker-unreachable-with-new"),
+            Switched::GivenUp => Outcome::failed("connection-given-up"),
+        }
+    }
 }
 
 /// The renewal of one device's certificate.
@@ -347,7 +435,7 @@ impl<F: Fleet, L: Link> Renewal<'_, F, L> {
 
     /// Asks once for a certificate for a new key, and connects with it.
     async fn renew(&self) -> Outcome {
-        let failed = |reason: &str| Outcome::Failed(reason.to_string());
+        let failed = Outcome::failed;
         let made = Key::generate().and_then(|key| {
             let request = key.certificate_request(self.did)?;
             Ok((key, request))
@@ -357,24 +445,37 @@ impl<F: Fleet, L: Link> Renewal<'_, F, L> {
         };
         let payload = match self.fleet.request(&request, self.config.limit).await {
             Ok((UCode::OK, payload)) => payload,
-            Ok((code, _)) => return Outcome::Failed(format!("status-{code:?}")),
+            Ok((code, _)) => return failed(&format!("status-{code:?}")),
             Err(Unanswered::NotConnected) => return Outcome::NotConnected,
-            Err(unanswered) => return Outcome::Failed(unanswered.reason()),
+            Err(unanswered) => return failed(&unanswered.reason()),
         };
         let issued = match issued(&payload, self.did, &key) {
             Ok(issued) => issued,
             Err(reason) => return failed(reason),
         };
-        if keep(&self.state, &key, &issued).is_err() {
+        if let Err(error) = keep(&self.state, &key, &issued) {
             give_up(&self.state);
-            return failed("not-kept");
+            return Outcome::Failed("not-kept".into(), Some(error));
         }
-        match self.link.switch().await {
-            Switched::Connected => Outcome::Renewed(issued.not_after),
-            Switched::Refused => failed("broker-refused"),
-            Switched::GivenUp => failed("connection-given-up"),
-        }
+        Outcome::of(self.link.switch().await, issued.not_after)
     }
+
+    /// What became of the connection with the new files an agent before
+    /// this one left, which ended as `switched`: the certificate the device
+    /// is connected with then is the stored one.
+    fn taken_up(&self, switched: Switched) -> Outcome {
+        let stored = self.state.read(CERTIFICATE).unwrap_or_default();
+        Outcome::of(switched, expiry(&stored).unwrap_or_default())
+    }
+}
+
+/// What makes [`run`] go on.
+enum Event {
+    /// A moment at which a certificate may be asked for, and whether it is.
+    Look(bool),
+    /// The connection with the new files an agent before this one left
+    /// ended so.
+    TakenUp(Switched),
 }
 
 /// A time in seconds since 1970 as the log names it, in UTC.
@@ -390,7 +491,8 @@ fn named(time: i64) -> String {
 /// `config.check_every` after, while less than `config.ahead` is left of the
 /// stored one, and whenever `told` says the fleet service asked for it; has
 /// `link` connect with what it is answered; and asks again, with a back-off,
-/// after whatever did not work.
+/// after whatever did not work. After a renewal the stored certificate is
+/// looked at next `config.check_every` later, whatever connects meanwhile.
 pub(crate) async fn run<F: Fleet, L: Link>(
     did: &str,
     state_dir: &Path,
@@ -417,29 +519,44 @@ pub(crate) async fn run<F: Fleet, L: Link>(
     // When the certificate is looked at next: an hour after the last look
     // on a connection, and never before the first connection.
     let mut look: Option<Instant> = None;
+    // Whether the certificate was renewed since it was last looked at: the
+    // connections until the next hourly look do not look at it.
+    let mut renewed = false;
     loop {
-        let try_now = tokio::select! {
+        let event = tokio::select! {
             () = changed(&mut listening) => {
-                look = Some(Instant::now() + config.check_every);
-                again.is_none() && (owed || renewal.expiring())
+                if renewed {
+                    Event::Look(again.is_none() && owed)
+                } else {
+                    look = Some(Instant::now() + config.check_every);
+                    Event::Look(again.is_none() && (owed || renewal.expiring()))
+                }
             }
             Some(()) = told.recv() => {
                 owed = true;
-                again.is_none()
+                Event::Look(again.is_none())
             }
-            () = at(again) => true,
+            () = at(again) => Event::Look(true),
             () = at(look) => {
+                renewed = false;
                 look = Some(Instant::now() + config.check_every);
-                again.is_none() && renewal.expiring()
+                Event::Look(again.is_none() && renewal.expiring())
             }
+            switched = link.taken_up() => Event::TakenUp(switched),
         };
-        if !try_now {
-            continue;
-        }
-        again = None;
-        match renewal.renew().await {
+        let outcome = match event {
+            Event::Look(false) => continue,
+            Event::Look(true) => {
+                again = None;
+                renewal.renew().await
+            }
+            Event::TakenUp(switched) => renewal.taken_up(switched),
+        };
+        match outcome {
             Outcome::Renewed(not_after) => {
                 owed = false;
+                renewed = true;
+                look = Some(Instant::now() + config.check_every);
                 back_off.reset();
                 hostlink::log(
                     "info",
@@ -449,14 +566,15 @@ pub(crate) async fn run<F: Fleet, L: Link>(
             }
             // The next connection that listens asks.
             Outcome::NotConnected => owed = true,
-            Outcome::Failed(reason) => {
+            Outcome::Failed(reason, error) => {
                 owed = true;
                 let wait = back_off.wait();
-                hostlink::log(
-                    "warn",
-                    "renewal-failed",
-                    json!({"did": did, "reason": reason, "retry_seconds": wait.as_secs()}),
-                );
+                let mut fields =
+                    json!({"did": did, "reason": reason, "retry_seconds": wait.as_secs()});
+                if let Some(error) = error {
+                    fields["error"] = error.into();
+                }
+                hostlink::log("warn", "renewal-failed", fields);
                 again = Some(Instant::now() + wait);
             }
         }
@@ -469,6 +587,10 @@ pub(crate) async fn run<F: Fleet, L: Link>(
 impl Link for Uplink {
     async fn switch(&self) -> Switched {
         Uplink::switch(self).await
+    }
+
+    async fn taken_up(&self) -> Switched {
+        Uplink::taken_up(self).await
     }
 }
 
@@ -715,14 +837,13 @@ mod tests {
         // many of them had the name of an old one, which they get only once
         // the device is connected with them, in the order they get it.
         let names = [(NEXT_CA, CA), (NEXT_KEY, KEY)];
-        let cases: [(&str, &[&str], usize); 5] = [
+        let cases: [(&str, &[&str], usize); 4] = [
             ("the key alone was written", &[NEXT_CA, NEXT_CERTIFICATE], 0),
             (
                 "the certificate was not written yet",
                 &[NEXT_CERTIFICATE],
                 0,
             ),
-            ("the connection was not made yet", &[], 0),
             ("the CA certificates had their name", &[], 1),
             ("the key had its name", &[], 2),
         ];
@@ -739,7 +860,7 @@ mod tests {
             }
             let connected = renamed > 0;
 
-            settle(&state);
+            assert!(!settle(&state, DID), "{what}: new files to connect with");
 
             let want = if connected { &new } else { &old };
             assert_eq!(&held(dir.path()), want, "{what}");
@@ -753,8 +874,100 @@ mod tests {
         // A directory with nothing of a switch stays as it is.
         let dir = tempfile::tempdir().expect("a directory");
         let old = enrolled(dir.path(), now() + 20 * DAY);
-        settle(&State::new(dir.path()));
+        assert!(!settle(&State::new(dir.path()), DID));
         assert_eq!(held(dir.path()), old);
+    }
+
+    /// A change of names may fail half way while the agent runs, and the
+    /// agent goes on: what it connects with next must be a pair as well.
+    #[test]
+    fn finishes_a_change_of_names_that_had_begun_before_the_next_connection() {
+        let (key, issued) = renewal();
+        let names = [(NEXT_CA, CA), (NEXT_KEY, KEY)];
+        for renamed in 1..=names.len() {
+            let dir = tempfile::tempdir().expect("a directory");
+            let state = State::new(dir.path());
+            enrolled(dir.path(), now() + 20 * DAY);
+            keep(&state, &key, &issued).expect("kept");
+            for (from, to) in &names[..renamed] {
+                state.rename(from, to).expect("renamed");
+            }
+
+            mend(&state);
+
+            assert_eq!(
+                held(dir.path()),
+                renewed(&key, &issued),
+                "{renamed} renamed"
+            );
+            assert!(next(dir.path()).is_empty(), "{:?}", next(dir.path()));
+        }
+    }
+
+    /// The fleet service records a certificate when it issues it. An agent
+    /// that is stopped after it wrote the answer and before it connected
+    /// with it must not throw away what the fleet service takes for the
+    /// device's certificate.
+    #[test]
+    fn keeps_new_files_that_are_whole_to_connect_with_them_and_removes_any_others() {
+        let (key, issued) = renewal();
+        let all = [NEXT_KEY, NEXT_CERTIFICATE, NEXT_CA];
+
+        // The connection was not made yet: it is made by who starts next.
+        let dir = tempfile::tempdir().expect("a directory");
+        let state = State::new(dir.path());
+        let old = enrolled(dir.path(), now() + 20 * DAY);
+        keep(&state, &key, &issued).expect("kept");
+        assert!(settle(&state, DID), "whole new files were not kept");
+        assert_eq!(held(dir.path()), old, "the old files changed");
+        assert_eq!(next(dir.path()), all, "the new files");
+        assert_eq!(
+            all.map(|name| state.read(name).unwrap_or_default()),
+            renewed(&key, &issued)
+        );
+        // Before a later connection they are left alone as well.
+        mend(&state);
+        assert_eq!(held(dir.path()), old, "the old files changed");
+        assert_eq!(next(dir.path()), all, "the new files");
+
+        // New files that are no key with its certificate for the device.
+        let (other, for_other) = renewal();
+        let wrong: [(&str, &str, String); 5] = [
+            (
+                "a certificate for another key",
+                NEXT_CERTIFICATE,
+                for_other.certificate.clone(),
+            ),
+            ("the key of another certificate", NEXT_KEY, other.pem()),
+            ("a key that is none", NEXT_KEY, "no key".into()),
+            ("CA certificates that are none", NEXT_CA, "no CA".into()),
+            (
+                "two certificates",
+                NEXT_CERTIFICATE,
+                format!("{}\n{}", issued.certificate, issued.certificate),
+            ),
+        ];
+        for (what, name, content) in wrong {
+            let dir = tempfile::tempdir().expect("a directory");
+            let state = State::new(dir.path());
+            let old = enrolled(dir.path(), now() + 20 * DAY);
+            keep(&state, &key, &issued).expect("kept");
+            state.write(name, &content).expect("written");
+            assert!(!settle(&state, DID), "{what}: kept to connect with");
+            assert_eq!(held(dir.path()), old, "{what}");
+            assert!(
+                next(dir.path()).is_empty(),
+                "{what}: {:?}",
+                next(dir.path())
+            );
+        }
+        // Whole, and for another device.
+        let dir = tempfile::tempdir().expect("a directory");
+        let state = State::new(dir.path());
+        enrolled(dir.path(), now() + 20 * DAY);
+        keep(&state, &key, &issued).expect("kept");
+        assert!(!settle(&state, "fedcba9876543210fedcba9876543210"));
+        assert!(next(dir.path()).is_empty(), "{:?}", next(dir.path()));
     }
 
     /// What the fleet service does with a request for a certificate.
@@ -763,7 +976,7 @@ mod tests {
         Silence,
         /// It fails the request with a status.
         Status(UCode),
-        /// It issues the certificate, for a year.
+        /// It issues the certificate, for as long as it issues them.
         Certificate,
         /// It issues a certificate for another key.
         ForAnotherKey,
@@ -780,6 +993,9 @@ mod tests {
         issuer: Mutex<Issuer<'static, KeyPair>>,
         cas: String,
         clock: Clock,
+        /// How long the certificates it issues run, in seconds: a year
+        /// unless a test says otherwise.
+        valid_for: i64,
     }
 
     impl Played {
@@ -793,7 +1009,14 @@ mod tests {
                 issuer: Mutex::new(issuer),
                 cas,
                 clock: clock.clone(),
+                valid_for: 365 * DAY,
             }
+        }
+
+        /// The same, issuing certificates that run `seconds`.
+        fn issuing_for(mut self, seconds: i64) -> Played {
+            self.valid_for = seconds;
+            self
         }
 
         /// A connection has its listener.
@@ -831,10 +1054,10 @@ mod tests {
                 .expect("the requests")
                 .push(Instant::now());
             let reply = self.replies.lock().expect("the replies").pop_front();
-            let year = (self.clock)() + 365 * DAY;
+            let not_after = (self.clock)() + self.valid_for;
             let issue = |csr: &str| {
                 let issuer = self.issuer.lock().expect("the CA");
-                answer(&certificate_for(&issuer, csr, None, year), &self.cas)
+                answer(&certificate_for(&issuer, csr, None, not_after), &self.cas)
             };
             match reply.unwrap_or(Reply::Silence) {
                 Reply::Silence => {
@@ -862,14 +1085,21 @@ mod tests {
         /// For each switch, the old files and the new ones the directory
         /// held.
         found: Mutex<Vec<([String; 3], Vec<&'static str>)>>,
+        /// Where a test says what became of a connection with new files
+        /// that an agent before this one left.
+        left: tokio::sync::Mutex<mpsc::UnboundedReceiver<Switched>>,
+        leave: mpsc::UnboundedSender<Switched>,
     }
 
     impl Switches {
         fn new(dir: &Path, outcomes: impl IntoIterator<Item = Switched>) -> Switches {
+            let (leave, left) = mpsc::unbounded_channel();
             Switches {
                 dir: dir.into(),
                 outcomes: Mutex::new(outcomes.into_iter().collect()),
                 found: Mutex::new(Vec::new()),
+                left: tokio::sync::Mutex::new(left),
+                leave,
             }
         }
 
@@ -890,9 +1120,16 @@ mod tests {
             let state = State::new(&self.dir);
             match outcome {
                 Switched::Connected => promote(&state).expect("promoted"),
-                Switched::Refused | Switched::GivenUp => give_up(&state),
+                Switched::Refused | Switched::Unreachable | Switched::GivenUp => give_up(&state),
             }
             outcome
+        }
+
+        async fn taken_up(&self) -> Switched {
+            match self.left.lock().await.recv().await {
+                Some(switched) => switched,
+                None => std::future::pending().await,
+            }
         }
     }
 
@@ -961,6 +1198,50 @@ mod tests {
         fleet.listen();
         let _ = timeout(Duration::from_secs(3 * 3600), &mut running).await;
         assert_eq!(fleet.asked(began), [10], "asked again with a year left");
+    }
+
+    /// A signer may issue certificates that run less than the 30 days a
+    /// device renews ahead of, and a device's clock may be ahead: the new
+    /// certificate is then due the moment the device has it. The connection
+    /// made with it must not be what asks for the next one, or the device
+    /// renews without end.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_renewal_the_expiry_is_looked_at_next_at_the_hour_and_not_at_a_connection() {
+        let dir = tempfile::tempdir().expect("a directory");
+        enrolled(dir.path(), now() + 20 * DAY);
+        let clock = clock();
+        let replies = std::iter::repeat_with(|| Reply::Certificate).take(8);
+        let fleet = Played::new(&clock, replies).issuing_for(10 * DAY);
+        let link = Switches::new(dir.path(), []);
+        let (tell, told) = mpsc::unbounded_channel();
+        let config = config(&clock);
+        let running = run(DID, dir.path(), &config, &fleet, &link, told);
+        tokio::pin!(running);
+        let _ = timeout(Duration::ZERO, &mut running).await;
+        let began = Instant::now();
+
+        fleet.listen();
+        let _ = timeout(Duration::from_secs(1), &mut running).await;
+        assert_eq!(fleet.asked(began), [0], "when it asked");
+        // The connection it made with the new certificate, and two more.
+        for _ in 0..3 {
+            fleet.listen();
+            let _ = timeout(Duration::from_secs(600), &mut running).await;
+        }
+        assert_eq!(
+            fleet.asked(began),
+            [0],
+            "asked again at a connection, within the hour after a renewal"
+        );
+
+        // The hourly look finds 10 days left, and renews once more.
+        let _ = timeout(Duration::from_secs(3600), &mut running).await;
+        assert_eq!(fleet.asked(began), [0, 3600], "when it asked");
+
+        // Told to renew, it renews at once, whenever it renewed last.
+        tell.send(()).expect("told");
+        let _ = timeout(Duration::from_secs(1), &mut running).await;
+        assert_eq!(fleet.asked(began).len(), 3, "requests");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1127,5 +1408,96 @@ mod tests {
             1,
             "connections with the new certificate"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn says_what_failed_when_the_new_files_cannot_be_written() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let old = enrolled(dir.path(), now() + 20 * DAY);
+        // Where the new key is to be written there is a directory, which no
+        // file takes the name of.
+        std::fs::create_dir_all(dir.path().join(NEXT_KEY).join("in the way")).expect("a directory");
+        let clock = clock();
+        let fleet = Played::new(&clock, [Reply::Certificate]);
+        let link = Switches::new(dir.path(), []);
+        let config = config(&clock);
+        let renewal = Renewal {
+            did: DID,
+            state: State::new(dir.path()),
+            config: &config,
+            fleet: &fleet,
+            link: &link,
+            unreadable: false,
+        };
+
+        let Outcome::Failed(reason, error) = renewal.renew().await else {
+            panic!("the renewal did not fail");
+        };
+        assert_eq!(reason, "not-kept");
+        let error = error.expect("what failed");
+        assert!(error.contains(NEXT_KEY), "{error}");
+        assert_eq!(held(dir.path()), old, "the old files changed");
+        assert!(link.found().is_empty(), "connected with new files");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn asks_again_when_the_broker_gave_the_new_files_no_answer_and_admits_the_old_ones() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let old = enrolled(dir.path(), now() + 20 * DAY);
+        let clock = clock();
+        let fleet = Played::new(&clock, [Reply::Certificate, Reply::Certificate]);
+        let link = Switches::new(dir.path(), [Switched::Unreachable, Switched::Connected]);
+        let (_tell, told) = mpsc::unbounded_channel();
+        let config = config(&clock);
+        let running = run(DID, dir.path(), &config, &fleet, &link, told);
+        tokio::pin!(running);
+        let _ = timeout(Duration::ZERO, &mut running).await;
+        let began = Instant::now();
+
+        fleet.listen();
+        let _ = timeout(Duration::from_millis(500), &mut running).await;
+        assert_eq!(fleet.asked(began), [0], "when it asked");
+        assert_eq!(held(dir.path()), old, "the old files changed");
+        // The connection it has again with the old files asks nothing by
+        // itself: the next request comes with the back-off.
+        fleet.listen();
+        let _ = timeout(Duration::from_secs(10), &mut running).await;
+        assert_eq!(fleet.asked(began), [0, 1], "when it asked");
+        assert!(held(dir.path()) != old, "the certificate was not renewed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn takes_a_connection_with_the_new_files_an_agent_before_it_left_for_a_renewal_of_its_own(
+    ) {
+        let dir = tempfile::tempdir().expect("a directory");
+        // What the device is connected with expires in 10 days, as a new
+        // certificate of a signer does that issues short ones.
+        enrolled(dir.path(), now() + 10 * DAY);
+        let clock = clock();
+        let fleet = Played::new(&clock, [Reply::Certificate, Reply::Certificate]);
+        let link = Switches::new(dir.path(), []);
+        let (_tell, told) = mpsc::unbounded_channel();
+        let config = config(&clock);
+        let running = run(DID, dir.path(), &config, &fleet, &link, told);
+        tokio::pin!(running);
+        let _ = timeout(Duration::ZERO, &mut running).await;
+        let began = Instant::now();
+
+        // Connected with them: the certificate was renewed, and the
+        // connection that was made with it asks for no other.
+        link.leave.send(Switched::Connected).expect("told");
+        let _ = timeout(Duration::ZERO, &mut running).await;
+        fleet.listen();
+        let _ = timeout(Duration::from_secs(1800), &mut running).await;
+        assert_eq!(fleet.asked(began), [0u64; 0], "asked after a renewal");
+        let _ = timeout(Duration::from_secs(1800), &mut running).await;
+        assert_eq!(fleet.asked(began), [3600], "when it asked");
+
+        // Refused, or not reached, with them: the renewal failed, and the
+        // device asks again with its back-off.
+        link.leave.send(Switched::Refused).expect("told");
+        let again = Instant::now();
+        let _ = timeout(Duration::from_secs(10), &mut running).await;
+        assert_eq!(fleet.asked(again)[1..], [1], "when it asked");
     }
 }

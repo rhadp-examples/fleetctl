@@ -122,13 +122,9 @@ func readRecordedCA(ctx context.Context, db interface {
 // which device certificates are issued under. Its error is that of
 // TrustedCAs for a file that is not set or cannot be used.
 func (s *Store) fileCA() (*x509.Certificate, error) {
-	path := s.settings.CACert()
-	if path == "" {
-		return nil, fmt.Errorf("%w: %s is not set", ErrNoCAFile, CACertFileEnv)
-	}
-	certs, err := pki.ReadCertificates(path)
+	certs, err := s.fileCAs()
 	if err != nil {
-		return nil, fmt.Errorf("the file %s names: %w", CACertFileEnv, err)
+		return nil, err
 	}
 	return certs[0], nil
 }
@@ -141,9 +137,11 @@ func (s *Store) fileCA() (*x509.Certificate, error) {
 // file's is another than the one recorded, it starts an overlap: the former
 // CA is the old one from then on, kept with its certificate, the file's is
 // the current one, and the overlap ends length after the clock's time,
-// DefaultCAOverlap when length is 0. When an overlap runs already, the
-// file's CA becomes the current one and the overlap's old CA, start and end
-// stay as they are. The overlap is in the database: it is the same after a
+// DefaultCAOverlap when length is 0. Whatever an overlap before it left to
+// issue anew (ReissueDue) is left no more: the server certificates stay as
+// they are while an overlap runs, and its end marks them again. When an
+// overlap runs already, the file's CA becomes the current one and the
+// overlap's old CA, start and end stay as they are. The overlap is in the database: it is the same after a
 // restart and for every fleet service on the database.
 //
 // A file that is not set or cannot be read is the error of TrustedCAs, and
@@ -184,7 +182,7 @@ func (s *Store) WatchCA(ctx context.Context, length time.Duration) (CAChange, *x
 		default:
 			change = CAOverlapStarted
 			started := s.now().UTC()
-			_, err = tx.ExecContext(ctx, `UPDATE ca_overlap SET current_ca = ?, old_ca = ?, started_ns = ?, ends_ns = ? WHERE id = 1`,
+			_, err = tx.ExecContext(ctx, `UPDATE ca_overlap SET current_ca = ?, old_ca = ?, started_ns = ?, ends_ns = ?, reissue = 0 WHERE id = 1`,
 				pem, string(pki.EncodeCertificates([]*x509.Certificate{recorded.current})),
 				started.UnixNano(), started.Add(length).UnixNano())
 		}
@@ -214,8 +212,10 @@ func (s *Store) Overlap(ctx context.Context) (*Overlap, error) {
 // ahead. From then on the old CA is recorded nowhere: TrustedCAs is the
 // certificates of the file alone, and Overlap nil. The same write marks the
 // server certificates as still to be issued anew under the current CA
-// (ReissueDue), which stays until Reissued. Of several fleet services on one
-// database, one ends the overlap and the others find it ended.
+// (ReissueDue), which stays until Reissued or until the next overlap starts.
+// A fleet service that asks nobody for them calls Reissued at once. Of
+// several fleet services on one database, one ends the overlap and the
+// others find it ended.
 func (s *Store) EndOverlap(ctx context.Context) (*Overlap, error) {
 	// Most looks find nothing to end, and take no lock for it.
 	recorded, err := readRecordedCA(ctx, s.db.SqlDB)
@@ -245,8 +245,9 @@ func (s *Store) EndOverlap(ctx context.Context) (*Overlap, error) {
 
 // ReissueDue returns the CA the server certificates are still to be issued
 // anew under: the CA recorded as current, from the end of an overlap until
-// Reissued; nil when nothing is due. It waits for no change that is being
-// written.
+// Reissued or until the next overlap starts; nil when nothing is due, and
+// while an overlap runs, in which they stay under the old CA. It waits for
+// no change that is being written.
 func (s *Store) ReissueDue(ctx context.Context) (*x509.Certificate, error) {
 	var due bool
 	err := s.db.SqlDB.QueryRowContext(ctx, `SELECT reissue FROM ca_overlap WHERE id = 1`).Scan(&due)
@@ -257,7 +258,7 @@ func (s *Store) ReissueDue(ctx context.Context) (*x509.Certificate, error) {
 		return nil, fmt.Errorf("reading whether the server certificates are to be issued anew: %w", err)
 	}
 	recorded, err := readRecordedCA(ctx, s.db.SqlDB)
-	if err != nil || recorded == nil {
+	if err != nil || recorded == nil || recorded.old != nil {
 		return nil, err
 	}
 	return recorded.current, nil

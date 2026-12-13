@@ -2106,7 +2106,14 @@ components:
               required: [not_after, ca]
               properties:
                 not_after: {type: string, format: date-time}
-                ca: {type: string, description: The hexadecimal SHA-256 of the certificate of the CA it is under, or "" when under none the fleet service trusted}
+                ca:
+                  type: string
+                  description: >-
+                    The hexadecimal SHA-256 of the certificate of the CA it is
+                    under, or "" when it was recorded while the CA certificates
+                    could not be read or, for a device enrolled before
+                    certificates were recorded, when it is under none the fleet
+                    service trusted at its start
             - type: "null"
         change: {type: integer, format: int64, description: The number of the device's last change}
         created_at: {type: string, format: date-time}

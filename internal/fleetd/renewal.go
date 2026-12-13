@@ -39,7 +39,8 @@ const (
 	// when no signing request could be read.
 	eventRenewalRefused = "renewal-refused"
 	// eventRenewalNotIssued: a renewal request that was in order was not
-	// answered with a certificate.
+	// answered with a certificate. With the reason request-expired it was
+	// not answered at all.
 	eventRenewalNotIssued = "renewal-not-issued"
 )
 
@@ -59,6 +60,9 @@ const (
 	// reasonRenewalInFlight: the signer is being asked for a certificate of
 	// the same device already.
 	reasonRenewalInFlight = "renewal-in-flight"
+	// reasonRequestExpired: the request's time to live passed before the
+	// signer had issued. It is the reason of a line renewal-not-issued.
+	reasonRequestExpired = "request-expired"
 )
 
 // The payloads of the refusals of a renewal request, beside their status.
@@ -159,11 +163,14 @@ func (r *renewals) stop() {
 // the signer is not asked and nothing is recorded.
 //
 // A request that is in order is handed to renew, which answers it when the
-// signer has: this returns at once, so that the messages of the other
-// devices are not kept waiting. While the signer is being asked for the
+// signer has, if the request still lives then: this returns at once, so that
+// the messages of the other devices are not kept waiting. A request lives
+// its time to live from when the fleet service read it: the device's clock
+// is not asked. While the signer is being asked for the
 // device already, a second request is answered UNAVAILABLE with the message
 // renewal-in-flight and dropped.
 func (c *brokerClient) answerRenewal(_ context.Context, m uplink.Message) (string, error) {
+	read := time.Now()
 	did := m.Source.Authority
 	if m.Source != uplink.Device(did, uplink.ResourceResponse) {
 		return reasonUnknownSource, fmt.Errorf("%s is not where a device asks from", m.Source)
@@ -194,7 +201,7 @@ func (c *brokerClient) answerRenewal(_ context.Context, m uplink.Message) (strin
 		c.outbox.put(outgoing{message: m.Refuse(uplink.StatusUnavailable, renewalInFlight)})
 		return reasonRenewalInFlight, fmt.Errorf("the signer is being asked for a certificate of %s already, or the fleet service is stopping", did)
 	}
-	go c.renew(ctx, m, did, csr)
+	go c.renew(ctx, m, did, csr, read)
 	return "", nil
 }
 
@@ -219,17 +226,34 @@ func (c *brokerClient) refuseRenewal(m uplink.Message, did, askedFor, reason str
 // certificate the fleet service trusts, once the certificate's expiry and
 // its CA are recorded with the device and the audit log has the entry
 // device.certificate.renew on the device, by the device. A signer that
-// refuses or does not issue within the limit is answered UNAVAILABLE with
-// the message signer-unavailable, a DID no device has NOT_FOUND, and a
-// certificate that could not be recorded INTERNAL; each leaves what is
-// recorded for the device as it was. A fleet service that stops meanwhile
-// answers nothing: the device asks the one that is started then.
-func (c *brokerClient) renew(ctx context.Context, m uplink.Message, did string, csr *x509.CertificateRequest) {
+// refuses or does not issue within the limit, and one that issues under a CA
+// the fleet service does not trust, is answered UNAVAILABLE with the message
+// signer-unavailable, a DID no device has NOT_FOUND, and a certificate that
+// could not be recorded INTERNAL; each leaves what is recorded for the
+// device as it was. A fleet service that stops meanwhile answers nothing:
+// the device asks the one that is started then.
+//
+// The request was read at the time read, and lives its time to live from
+// then. A device waits no longer for the answer, and makes a new key for its
+// next request: a certificate the signer issues after that would be recorded
+// for a key the device threw away. So the wait for the signer ends with the
+// request, and what the signer issues later is neither recorded nor audited
+// nor answered; the line renewal-not-issued has the reason request-expired.
+func (c *brokerClient) renew(stopping context.Context, m uplink.Message, did string, csr *x509.CertificateRequest, read time.Time) {
 	defer c.renewals.end(did)
+	ctx := stopping
+	if m.TTL > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(stopping, read.Add(m.TTL))
+		defer cancel()
+	}
 	renewal, err := c.enrollment.Renew(ctx, did, csr, c.cfg.renewalSignTimeout)
 	if err != nil {
 		switch {
+		case stopping.Err() != nil:
 		case ctx.Err() != nil:
+			c.log(eventRenewalNotIssued).WithField("did", did).WithField("reason", reasonRequestExpired).WithField("error", err.Error()).
+				Warn("a renewal request ended before the signer had issued; nothing is recorded or answered")
 		case errors.Is(err, fleets.ErrUnknownDevice):
 			c.outbox.put(outgoing{message: m.Fail(uplink.StatusNotFound)})
 		case errors.Is(err, enrollment.ErrSignerUnavailable):
@@ -247,7 +271,7 @@ func (c *brokerClient) renew(ctx context.Context, m uplink.Message, did string, 
 		c.outbox.put(outgoing{message: m.Fail(uplink.StatusInternal)})
 		return
 	}
-	c.audit.recordReported(ctx, did, auditRenewal, "devices/"+did)
+	c.audit.recordReported(stopping, did, auditRenewal, "devices/"+did)
 	c.log(eventRenewalIssued).WithField("did", did).Info("issued a device a new certificate")
 	c.outbox.put(outgoing{message: m.Respond(payload)})
 }

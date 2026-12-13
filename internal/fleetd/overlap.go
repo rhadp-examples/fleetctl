@@ -168,7 +168,8 @@ func certManagerOf(opts Options) *kube.Client {
 // overlap when the CA was replaced (enrollment.Store.WatchCA), has the
 // broker told whenever the CAs the fleet service trusts are others than
 // before, and tells the devices under the old CA to renew, at the overlap's
-// start and when their inventories arrive. It is also the one place an
+// start, when the connection to the broker is subscribed during it, and when
+// their inventories arrive. It is also the one place an
 // overlap ends: once its end is reached by the clock the old CA is dropped
 // (enrollment.Store.EndOverlap), the broker is told the CAs that are left,
 // and, with a Kubernetes API, cert-manager is asked to issue the server
@@ -194,6 +195,10 @@ type overlapPass struct {
 	done     chan struct{}
 	start    sync.Once
 	end      sync.Once
+
+	// passing holds one pass at a time: the ticker's, and the one a
+	// certificate asks for that tells of a CA not seen yet.
+	passing sync.Mutex
 
 	mu sync.Mutex
 	// old is the fingerprint of the old CA of the overlap that runs, as the
@@ -284,8 +289,15 @@ func (p *overlapPass) log(event string) *logrus.Entry {
 // The end comes first: an overlap whose time is over is over whatever the
 // file holds by then, and a CA that replaced the current one at that moment
 // starts an overlap of its own. Nothing of the end waits for cert-manager,
-// which is asked after the pass (reissue).
+// which is asked after the pass (reissue); where nobody is asked, nothing is
+// left to ask either.
+//
+// It is also the look at the file that is made at once when a certificate
+// was issued that tells of a CA not seen in it yet
+// (enrollment.Store.OnUnseenCA): one pass runs at a time.
 func (p *overlapPass) pass() {
+	p.passing.Lock()
+	defer p.passing.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), caReadTimeout)
 	defer cancel()
 
@@ -297,6 +309,14 @@ func (p *overlapPass) pass() {
 		p.log(eventCAOverlapEnded).WithFields(logrus.Fields{
 			"old_ca": pki.Fingerprint(ended.OldCA), "new_ca": pki.Fingerprint(ended.NewCA),
 		}).Info("the overlap ended: certificates under the old CA count no more")
+		if p.kube == nil {
+			// The end marked the server certificates as to be issued anew.
+			// Nobody is asked for them here, and the mark must not wait for
+			// a fleet service that is started with cert-manager later.
+			if err := p.enrollment.Reissued(ctx, ended.NewCA); err != nil {
+				p.log(eventCANotRead).WithField("error", err.Error()).Warn("that nobody is asked to issue the server certificates anew was not recorded")
+			}
+		}
 	}
 	change, ca, err := p.enrollment.WatchCA(ctx, p.length)
 	if errors.Is(err, enrollment.ErrNoCAFile) {
@@ -341,14 +361,16 @@ func (p *overlapPass) pass() {
 
 // publishTrusted has the broker told the CAs it is to admit certificates
 // under (enrollment.Store.AdmittedCAs) when they are others than at the pass
-// before: the list of the devices carries them. The first pass only notes them, since every connection publishes the
-// list.
+// before: the list of the devices carries them. The first pass only notes
+// them, since every connection publishes the list. CAs that cannot be read
+// are logged, and the broker keeps those it was told.
 func (p *overlapPass) publishTrusted() {
 	if p.broker == nil {
 		return
 	}
 	cas, err := p.enrollment.AdmittedCAs()
 	if err != nil {
+		p.log(eventCANotRead).WithField("error", err.Error()).Warn("the CAs the broker is to admit certificates under were not read")
 		return
 	}
 	trusted := fingerprints(cas)
@@ -374,8 +396,10 @@ func fingerprints(cas []*x509.Certificate) string {
 // overlap ended and they are not all under the CA that is current since:
 // after the pass that ended the overlap, and every reissueAgain after by the
 // clock, until each Certificate was issued since that CA. It does nothing
-// without a Kubernetes API, and a fleet service that was started again goes
-// on where the one before it stopped: what is due is in the database.
+// without a Kubernetes API and nothing while an overlap runs, in which the
+// server certificates stay under the old CA, and a fleet service that was
+// started again goes on where the one before it stopped: what is due is in
+// the database.
 //
 // A Certificate counts as under the CA when the certificate its status
 // names is from no earlier than the CA's own: cert-manager signs with the CA
@@ -508,6 +532,24 @@ func (p *overlapPass) issueAnew(ctx context.Context, name string, ca *x509.Certi
 	return did, nil
 }
 
+// subscribed tells the Online devices under the old CA to renew when the
+// fleet service's connection to the broker is subscribed to what the devices
+// send, while an overlap runs: the pass that finds an overlap may run before
+// the fleet service reaches the devices, as the first pass of a start does,
+// and a connection that was lost may have lost the word. A device that was
+// told within the last renewToldAgain is not told again.
+func (p *overlapPass) subscribed() {
+	p.mu.Lock()
+	old := p.old
+	p.mu.Unlock()
+	if old == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), caReadTimeout)
+	defer cancel()
+	p.tellOnline(ctx, old)
+}
+
 // tellOnline tells every device to renew that is Online and whose recorded
 // certificate is under the old CA, with the fingerprint old: the fleet
 // service sees no connections, and a device that reported within the last
@@ -538,6 +580,7 @@ func (p *overlapPass) reported(ctx context.Context, did string) {
 	}
 	cert, err := p.fleets.DeviceCertificate(ctx, did)
 	if err != nil {
+		p.log(eventCANotRead).WithField("did", did).WithField("error", err.Error()).Warn("the CA of the device's certificate was not read, and the device was not told to renew")
 		return
 	}
 	if cert == nil || cert.CA != old {

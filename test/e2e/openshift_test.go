@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/pki"
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
 
@@ -1186,10 +1187,7 @@ func TestAfterTheCAIsReplacedAndTheOverlapEndedTheBrokerShowsAndAdmitsTheNewCAAl
 		testutil.DecodeOneJSON(t, d.mustFleetctl(t, d.AdminToken, "ca", "show"), &shown)
 		return shown
 	}
-	fingerprint := func(cert *x509.Certificate) string {
-		sum := sha256.Sum256(cert.Raw)
-		return hex.EncodeToString(sum[:])
-	}
+	fingerprint := pki.Fingerprint
 	deviceOf := func(did string, key *ecdsa.PrivateKey) (*tls.Certificate, *x509.Certificate) {
 		t.Helper()
 		state, certificate, _ := d.enrollmentOutcome(t, key, did)

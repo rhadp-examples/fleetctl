@@ -3,8 +3,6 @@ package mcpserver_test
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -18,6 +16,7 @@ import (
 	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/txsvc/fleetctl/internal/mcpserver"
+	"github.com/txsvc/fleetctl/internal/pki"
 )
 
 // callTool calls the tool name with arguments over session and fails the
@@ -596,8 +595,7 @@ func TestDeviceShowReturnsWhenTheDevicesCertificateExpiresAndTheCAItIsUnder(t *t
 		t.Errorf("device_show returned the certificate's not_after %q (%v), want an RFC 3339 time 365 days from now, about %s",
 			certificate["not_after"], err, want.UTC().Format(time.RFC3339))
 	}
-	fingerprint := sha256.Sum256(b.CA.Cert.Raw)
-	if want := hex.EncodeToString(fingerprint[:]); certificate["ca"] != want {
+	if want := pki.Fingerprint(b.CA.Cert); certificate["ca"] != want {
 		t.Errorf("device_show returned the certificate's ca %q, want the SHA-256 fingerprint of the CA's certificate, %s", certificate["ca"], want)
 	}
 	var rest map[string]json.RawMessage

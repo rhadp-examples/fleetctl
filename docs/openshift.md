@@ -225,8 +225,16 @@ it in every case. See [enrollment.md](enrollment.md#approval-and-the-signer).
 cert-manager replaces the CA on its own schedule: the Certificate
 `fleetd-ca` runs 87600 h and is renewed 1440 h before its end, with a new
 key by default since cert-manager 1.18, into the same Secret. Nothing in the
-fleet service starts a replacement. The fleet service notices the new
-`ca.crt` of the mounted Secret within a minute and runs the overlap
+fleet service starts a replacement. The fleet service reads the `ca.crt` of
+the mounted Secret once a minute, and notices a new one within a minute of
+the file showing it. That minute counts the fleet service's own look alone:
+the kubelet brings a changed Secret into a pod's volume with a lag of its
+own, a minute or more, which comes before it. cert-manager signs with the
+new CA from when it has it; a device certificate it issues before the file
+shows that CA is under no CA the fleet service trusts and is given to
+nobody, and the device or the operator asks again
+([enrollment.md](enrollment.md#renewing-a-certificate)). Once the file shows
+the new CA the fleet service runs the overlap
 [enrollment.md](enrollment.md#replacing-the-ca) describes: 30 days in which
 device certificates are issued under the new CA, both CAs are admitted at
 the broker, and every device is told to renew. The fleet service's and the
@@ -242,7 +250,9 @@ asked or was not issued since the new CA (its `status.notBefore` is before
 the new CA's own), logging `server-certificates-not-renewed` with
 `certificate`, `ca` and `reason` (`not-asked` or `not-issued`); each ask is
 logged `server-certificate-renewal-asked`, and the end
-`server-certificates-renewed`. What is left to ask is kept in the database.
+`server-certificates-renewed`. What is left to ask is kept in the database,
+until each was issued or the CA is replaced again: while an overlap runs
+nothing is asked, and its end asks anew.
 The overlap ends at the broker whether or not cert-manager answers. The
 broker shows a certificate issued anew at its next connection, without a
 restart.

@@ -159,6 +159,9 @@ type Store struct {
 	// settings name the file of the CA certificates the fleet service
 	// trusts.
 	settings Settings
+	// lookAtCA looks at that file at once, for a certificate that tells of a
+	// CA not seen in it yet (OnUnseenCA); nil for none.
+	lookAtCA func()
 }
 
 // NewStore returns the enrollment in db, creating its tables when they do not
@@ -500,8 +503,9 @@ func (s *Store) ListRequests(ctx context.Context, state, after string, limit int
 // a *RequestStateError naming its state; a label that breaks the rule for
 // labels an error of fleets.ErrInvalidDevice naming it; a device type that
 // does not exist catalog.ErrUnknownDeviceType, checked before the signer is
-// asked; a signer that cannot issue, or does not answer within the store's
-// timeout, an error of ErrSignerUnavailable; and a DID a device has already
+// asked; a signer that cannot issue, does not answer within the store's
+// timeout, or issues a certificate under no CA the fleet service trusts, an
+// error of ErrSignerUnavailable; and a DID a device has already
 // fleets.ErrDeviceExists. Each leaves the request Pending, with no device and
 // no certificate stored.
 func (s *Store) Approve(ctx context.Context, did string, labels map[string]string) (Request, error) {
@@ -528,7 +532,7 @@ func (s *Store) Approve(ctx context.Context, did string, labels map[string]strin
 	if err != nil {
 		return Request{}, err
 	}
-	issued, err := s.issued(cert)
+	issued, err := s.issued(ctx, cert)
 	if err != nil {
 		return Request{}, err
 	}

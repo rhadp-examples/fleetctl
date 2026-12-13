@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
-	"crypto/sha256"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"net/http"
@@ -14,11 +12,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/txsvc/apikit"
 
+	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/txsvc/fleetctl/internal/fleets"
 	"github.com/txsvc/fleetctl/internal/pki"
@@ -96,11 +96,9 @@ func certificateOf(t *testing.T, svc *fleetdtest.Service, did string) shownCerti
 	return certificateIn(t, "GET /api/v1/devices/"+did, mustDo(t, svc, http.MethodGet, "/api/v1/devices/"+did, nil, http.StatusOK))
 }
 
-// fingerprintOf is the hexadecimal SHA-256 of the certificate cert.
-func fingerprintOf(cert *x509.Certificate) string {
-	sum := sha256.Sum256(cert.Raw)
-	return hex.EncodeToString(sum[:])
-}
+// fingerprintOf is the fingerprint the fleet service names the CA
+// certificate cert by.
+func fingerprintOf(cert *x509.Certificate) string { return pki.Fingerprint(cert) }
 
 // certificatesIn parses every certificate of the PEM text, and fails the
 // test when the text holds anything else.
@@ -536,5 +534,144 @@ func TestShowsADeviceEnrolledBeforeCertificatesWereRecordedWithWhatItsEnrollment
 	}
 	if bare := certificateOf(t, svc, secondApproved); bare.raw != "null" {
 		t.Errorf("a device without an enrollment is shown with the certificate %s, want null", bare.raw)
+	}
+}
+
+// eitherSigner signs with the signer a test gave it last.
+type eitherSigner struct {
+	mu     sync.Mutex
+	signer enrollment.Signer
+}
+
+// use makes signer the one that signs from now on.
+func (s *eitherSigner) use(signer enrollment.Signer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.signer = signer
+}
+
+func (s *eitherSigner) Sign(ctx context.Context, csr *x509.CertificateRequest, did string) ([]byte, error) {
+	s.mu.Lock()
+	signer := s.signer
+	s.mu.Unlock()
+	return signer.Sign(ctx, csr, did)
+}
+
+func TestIssuesNothingWhenTheSignerSignsUnderACAItDoesNotTrust(t *testing.T) {
+	t.Parallel()
+	b := fleetdtest.StartBroker(t)
+	log := b.FollowLog(t)
+	own := fleetdtest.NewSigner(b)
+	// A signer that signs under a CA the fleet service's file does not hold,
+	// as cert-manager does from when it has the new CA until the file the
+	// fleet service reads shows it.
+	ahead, err := pki.NewCA(time.Now())
+	if err != nil {
+		t.Fatalf("make the CA the signer is ahead with: %v", err)
+	}
+	dir := t.TempDir()
+	aheadFiles := &fleetdtest.Broker{CAFile: filepath.Join(dir, "ca.crt"), CAKeyFile: filepath.Join(dir, "ca.key")}
+	if err := ahead.Write(aheadFiles.CAFile, aheadFiles.CAKeyFile); err != nil {
+		t.Fatalf("write the CA the signer is ahead with: %v", err)
+	}
+	foreign := fleetdtest.NewSigner(aheadFiles)
+	signer := &eitherSigner{signer: own}
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, Signer: signer, NoNudges: true})
+	createDeviceType(t, svc)
+	approve(t, svc, firstApproved)
+	device := b.Connect(t, firstApproved)
+	device.Subscribe(t, "fleet/"+firstApproved)
+	recorded := certificateOf(t, svc, firstApproved)
+
+	// A renewal: the signer issues, and the device is answered none of it.
+	signer.use(foreign)
+	csr, _ := fleetdtest.SigningRequest(t, firstApproved)
+	status, payload := askRenewal(t, device, firstApproved, csr)
+	if status != "14" || payload != renewalSignerUnavailable {
+		t.Errorf("a renewal the signer issued under a CA the fleet service does not trust is answered with the status %q and the payload %q, want 14, UNAVAILABLE, and %s", status, payload, renewalSignerUnavailable)
+	}
+	if got := foreign.Calls(); got != 1 {
+		t.Errorf("the signer was asked %d times for the renewal, want once", got)
+	}
+	if after := certificateOf(t, svc, firstApproved); after.raw != recorded.raw {
+		t.Errorf("after that renewal the device is shown with the certificate %s, want %s as before", after.raw, recorded.raw)
+	}
+	if entries := audited(t, svc, auditRenewal); len(entries) != 0 {
+		t.Errorf("the audit log holds the entries %s on %v, want none", auditRenewal, entries)
+	}
+	log.Wait(t, reportPatience, map[string]any{"event": "renewal-not-issued", "did": firstApproved})
+
+	// An approval: as with a signer that failed, the request stays Pending
+	// and no device is added.
+	svc.RequestEnrollment(t, secondApproved, "demo-a")
+	raw := mustDo(t, svc, http.MethodPost, "/api/v1/enrollments/"+secondApproved+"/approve", nil, http.StatusServiceUnavailable)
+	if body := fleetdtest.DecodeError(t, raw); body.Error.ErrorType != "unavailable" {
+		t.Errorf("the approval is refused with the error type %q, want unavailable: %s", body.Error.ErrorType, raw)
+	}
+	var pending struct {
+		Items []struct {
+			DID string `json:"did"`
+		} `json:"items"`
+	}
+	fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/enrollments?state=Pending", nil, http.StatusOK), &pending)
+	if len(pending.Items) != 1 || pending.Items[0].DID != secondApproved {
+		t.Errorf("after that approval the Pending enrollment requests are %+v, want the one of %s", pending.Items, secondApproved)
+	}
+	if got := listedDevices(t, svc); !reflect.DeepEqual(got, []string{firstApproved}) {
+		t.Errorf("after that approval the devices are %v, want %s alone", got, firstApproved)
+	}
+
+	// Once the signer signs under a CA of the file again, both work.
+	signer.use(own)
+	mustDo(t, svc, http.MethodPost, "/api/v1/enrollments/"+secondApproved+"/approve", nil, http.StatusOK)
+	if status, payload := askRenewal(t, device, firstApproved, csr); status != "" {
+		t.Errorf("with the signer under the fleet service's CA again the renewal is answered with the status %q and the payload %s, want a certificate", status, payload)
+	}
+}
+
+func TestNeitherRecordsNorAnswersARenewalTheSignerIssuesAfterTheRequestsTimeToLive(t *testing.T) {
+	t.Parallel()
+	b, svc, device, signer := startForRenewals(t, fleetdtest.Config{})
+	log := b.FollowLog(t)
+	recorded := certificateOf(t, svc, firstApproved)
+	release := signer.Block()
+	t.Cleanup(release)
+	asked := signer.Calls()
+
+	// A request that lives 1 s, which the signer takes longer for: the device
+	// has given the request up by then, and would not take its answer.
+	csr, _ := fleetdtest.SigningRequest(t, firstApproved)
+	request, id := fleetdtest.RenewalRequest(firstApproved, csr)
+	lives := uint32(1)
+	request.Properties.MessageExpiry = &lives
+	device.Publish(t, request)
+	line := log.Wait(t, answerPatience, map[string]any{"event": "renewal-not-issued", "did": firstApproved})
+	if line["reason"] != "request-expired" {
+		t.Errorf("the line %v, want the reason request-expired", line)
+	}
+	if got := signer.Calls(); got != asked+1 {
+		t.Errorf("the signer was asked %d times for the request, want once", got-asked)
+	}
+
+	// The signer issues now: nothing comes of it.
+	release()
+	staysFor(t, func() string {
+		if after := certificateOf(t, svc, firstApproved); after.raw != recorded.raw {
+			return "the device is shown with the certificate " + after.raw + " that was issued after its request had ended, want " + recorded.raw + " as before"
+		}
+		if entries := audited(t, svc, auditRenewal); len(entries) != 0 {
+			return "the audit log holds an entry " + auditRenewal + " for a certificate that was issued after its request had ended"
+		}
+		return ""
+	})
+	for p := device.Within(quiet); p != nil; p = device.Within(quiet) {
+		if bytes.Equal(p.Properties.CorrelationData, id[:]) {
+			t.Errorf("the request was answered after it had ended, with the status %q", fleetdtest.UserProperty(p, "8"))
+		}
+	}
+
+	// The device's next request is answered as any.
+	if status, payload := askRenewal(t, device, firstApproved, csr); status != "" {
+		t.Errorf("the next request is answered with the status %q and the payload %s, want a certificate", status, payload)
 	}
 }

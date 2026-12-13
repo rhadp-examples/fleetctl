@@ -256,7 +256,8 @@ type brokerClient struct {
 	// renewals are the renewals whose certificates the signer is asked for.
 	renewals *renewals
 	// overlap tells a device under the old CA to renew when its inventory
-	// arrives while an overlap runs. It is set before the client is started.
+	// arrives while an overlap runs, and the Online ones when a connection
+	// is subscribed. It is set before the client is started.
 	overlap *overlapPass
 	// changed holds one token while a list is due.
 	changed chan struct{}
@@ -441,6 +442,11 @@ func (c *brokerClient) run(ctx context.Context, conn *autopaho.ConnectionManager
 			case err == nil:
 				subscribeDue = false
 				c.subscribed.Store(true)
+				if c.overlap != nil {
+					// The devices are reached from now on: those an overlap
+					// could not tell to renew before are told.
+					c.overlap.subscribed()
+				}
 			case ctx.Err() != nil:
 				return
 			case errors.Is(err, autopaho.ConnectionDownError):

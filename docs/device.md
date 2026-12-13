@@ -620,24 +620,49 @@ once when the fleet service tells it to: a notification from
    From then on it trusts exactly the CAs of the answer.
 
 Whatever fails leaves the agent with the key and certificate it had: no
-answer in time, an answer with an error status, an answer it cannot take, or
-a broker that refuses the new certificate, after which it removes the new
-files and connects with the old ones. It then asks again after 1 s, 2 s, 4 s
-and so on up to `--retry-cap-seconds`, with a new key each time, and goes on
-reporting and reconciling meanwhile. A broker that cannot be reached during
-the switch says nothing about the certificate and is tried again with the
-new files. Being told to renew while a renewal is under way or waits out a
-back-off starts no second one. When the agent starts, new files it never
-connected with are removed and a rename that had begun is finished, so that
-`device.key` and `device.crt` are always a pair.
+answer in time, an answer with an error status, an answer it cannot take,
+new files it cannot write, or a broker that refuses the new certificate,
+after which it removes the new files and connects with the old ones. It then
+asks again after 1 s, 2 s, 4 s and so on up to `--retry-cap-seconds`, with a
+new key each time, and goes on reporting and reconciling meanwhile. Being
+told to renew while a renewal is under way or waits out a back-off starts no
+second one.
+
+A broker that gives the new files no answer says nothing about the
+certificate, and it may be the new files that keep the agent from it, as CA
+certificates do that the broker's certificate is not under. The agent logs
+`broker-unreachable` with `retry_seconds` 0 and tries the old files at once.
+When the broker admits those, the renewal failed with the reason
+`broker-unreachable-with-new`: the new files are removed, the agent stays
+connected as before and asks again with its back-off. When the broker gives
+the old files no answer either, it is not there: the agent keeps both, and
+tries the new and then the old files after each wait of its back-off, until
+one of the two connects. A device is never left offline with a key and
+certificate in its state directory that the broker admits.
+
+After a renewal the agent looks at the certificate's expiry next an hour
+later, not at the next connection, which the renewal itself causes: a new
+certificate that is due already, because the signer issues certificates of
+less than 30 days or the device's clock is ahead, is renewed once an hour
+and not in a loop. Being told to renew still renews at once.
+
+The three renames are not one step. Before every attempt to connect with the
+files it has, the agent finishes a rename that had begun, so that
+`device.key` and `device.crt` are always a pair. When it starts to hold its
+connection, new files that are whole (a key, one certificate for that key
+and the DID, and at least one CA certificate) are what an agent left that
+was stopped between the answer and the connection: the fleet service has
+recorded that certificate, so the agent connects with them first, as in
+step 3, and logs `certificate-renewed` or `renewal-failed` as for a renewal
+of its own. New files that are anything else are removed.
 
 | Event | Level | When | Fields |
 |---|---|---|---|
 | `renewal-requested` | info | the broker took the request for a new certificate | `did` |
 | `certificate-renewed` | info | the agent is connected with the new certificate and keeps it | `did`, `not_after` (RFC 3339, UTC) |
-| `renewal-failed` | warn | a renewal did not end with a new certificate | `did`, `reason` (`no-answer`, `status-<CODE>` such as `status-UNAVAILABLE`, `invalid-answer`, `wrong-certificate`, `broker-refused`, `connection-given-up`, `not-kept`, `no-key`), `retry_seconds` |
+| `renewal-failed` | warn | a renewal did not end with a new certificate | `did`, `reason` (`no-answer`, `status-<CODE>` such as `status-UNAVAILABLE`, `invalid-answer`, `wrong-certificate`, `broker-refused`, `broker-unreachable-with-new`, `connection-given-up`, `not-kept`, `no-key`), `retry_seconds`, and with `not-kept`, for new files that could not be written, `error` |
 | `certificate-unreadable` | warn | the stored certificate cannot be read; logged once, and the agent renews only when told | `did`, `reason` |
-| `renewal-not-kept` | error | the new files could not be written or renamed | `reason` |
+| `renewal-not-kept` | error | the new files could not be renamed over the old ones once the agent was connected with them; the rename is finished before the next attempt to connect | `reason` |
 
 A device whose certificate expired, or is under a CA the broker no longer
 trusts, cannot renew: the broker refuses it, the agent logs `broker-refused`

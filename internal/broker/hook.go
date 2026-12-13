@@ -35,6 +35,11 @@ const reasonTooManyClients = "too-many-clients"
 // packet over MaxPacketSize.
 const reasonPacketTooLarge = "packet-too-large"
 
+// unverified is what hook.trusted holds in place of the names of CA
+// certificates when the connections were not verified under those of the last
+// list: no names are equal to it.
+const unverified = "unverified"
+
 // hook decides who is admitted and what a client may publish and subscribe
 // to, and keeps the list of enrolled DIDs.
 type hook struct {
@@ -57,9 +62,9 @@ type hook struct {
 	// the CA file. None before the first list and after one without CAs.
 	cas []*x509.Certificate
 	// trusted names the CA certificates of the file and of the list as they
-	// were when the last list arrived, and distrusted holds, for each
-	// connection the broker is closing because its certificate is under none
-	// of them any more, why.
+	// were when the last list arrived, and is unverified when the file could
+	// not be read then; distrusted holds, for each connection the broker is
+	// closing because its certificate is under none of them any more, why.
 	trusted    string
 	distrusted map[*mqtt.Client]string
 }
@@ -164,15 +169,20 @@ func (h *hook) roots() (roots *x509.CertPool, names string, err error) {
 // the list of enrolled devices. The library answers a refusal of
 // OnConnectAuthenticate with "bad user name or password", so the CONNACK
 // that says Not authorized is sent here, and the error ends the connection.
+// While the CA file cannot be read no certificate can be verified: that is
+// logged as ca-unreadable, and the connection is ended without a CONNACK.
 func (h *hook) OnConnect(cl *mqtt.Client, _ packets.Packet) error {
 	name, ok := commonName(cl)
 	reason := reasonNoCertificate
 	if ok {
 		var err error
 		if reason, err = h.distrust(cl); err != nil {
+			// No CONNACK: whatever its reason, a client reads one that does
+			// not admit it as a refusal of its certificate, and nothing was
+			// found against the certificate. The error ends the connection,
+			// which a client sees as one that failed.
 			h.log.write(entry{Level: levelError, Event: "ca-unreadable", Remote: cl.Net.Remote, Error: err.Error()})
-			_ = h.server.SendConnack(cl, packets.ErrServerUnavailable, false, nil)
-			return packets.ErrServerUnavailable
+			return err
 		}
 		if reason == "" {
 			reason = h.refusal(name)
@@ -390,25 +400,26 @@ func parseList(payload []byte) (map[string]struct{}, []*x509.Certificate, error)
 // what the broker trusts is not guessed from a text that is partly
 // something else. An empty text holds none.
 func parseCAs(text []byte) ([]*x509.Certificate, error) {
-	var cas []*x509.Certificate
-	for {
-		block, rest := pem.Decode(text)
+	// pki.ParseCertificates passes over a block that is no certificate and
+	// over what follows the last block: both are refused here first.
+	for rest := text; ; {
+		block, after := pem.Decode(rest)
 		if block == nil {
-			if len(bytes.TrimSpace(text)) != 0 {
+			if len(bytes.TrimSpace(rest)) != 0 {
 				return nil, errors.New("text that is no PEM block")
 			}
-			return cas, nil
+			break
 		}
 		if block.Type != "CERTIFICATE" {
 			return nil, fmt.Errorf("a PEM block %q", block.Type)
 		}
-		ca, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return nil, err
-		}
-		cas = append(cas, ca)
-		text = rest
+		rest = after
 	}
+	cas, err := pki.ParseCertificates(text)
+	if errors.Is(err, pki.ErrNoCertificate) {
+		return nil, nil
+	}
+	return cas, err
 }
 
 // setList makes devices the enrolled DIDs and cas the CA certificates a
@@ -417,10 +428,12 @@ func parseCAs(text []byte) ([]*x509.Certificate, error) {
 // among the DIDs, and forgets what a device that left the list had at the
 // broker: its sessions and the message retained on its topic.
 //
-// When the CA certificates are others than at the list before, it also
-// closes the connection of every device whose certificate is under none of
-// them any more, with the reason untrusted: the end of an overlap, when the
-// fleet service names the old CA no longer. A connection of the fleet
+// When the CA certificates of the file and of the list together are others
+// than they were when the list before arrived, as they also are at the first
+// list and after a list that arrived while the file could not be read, it
+// also closes the connection of every device whose certificate is under none
+// of them any more, with the reason untrusted: the end of an overlap, when
+// the fleet service names the old CA no longer. A connection of the fleet
 // service is never closed for its CA. The fleet service's own certificate is
 // under the old CA until cert-manager has issued it anew, and cut off before
 // that it could not come back to tell the broker its list; it is refused
@@ -430,15 +443,22 @@ func (h *hook) setList(devices map[string]struct{}, cas []*x509.Certificate) {
 	before := h.devices
 	h.listed, h.devices, h.cas = true, devices, cas
 	h.mu.Unlock()
-	// A CA file that cannot be read leaves every connection as it is: the
-	// next client that connects is told, and the next list looks again.
+	// A CA file that cannot be read leaves every connection as it is, which
+	// is logged.
 	var roots *x509.CertPool
-	if pool, names, err := h.roots(); err == nil {
-		h.mu.Lock()
-		if h.trusted != names {
-			h.trusted, roots = names, pool
-		}
-		h.mu.Unlock()
+	pool, names, err := h.roots()
+	h.mu.Lock()
+	switch {
+	case err != nil:
+		// Nobody was verified for this list: the next one verifies, whatever
+		// its CAs are.
+		h.trusted = unverified
+	case h.trusted != names:
+		h.trusted, roots = names, pool
+	}
+	h.mu.Unlock()
+	if err != nil {
+		h.log.write(entry{Level: levelError, Event: "ca-unreadable", Error: err.Error()})
 	}
 	count := len(devices)
 	e := entry{Level: levelInfo, Event: "device-list", Devices: &count}

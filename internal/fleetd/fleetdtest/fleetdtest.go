@@ -419,14 +419,14 @@ func (s *Service) RequestEnrollmentWith(t testing.TB, token, did, deviceType str
 // Signer is a stand-in for the signer of device certificates that a test
 // steers while the fleet service runs: it signs under the CA in the broker's
 // CA files as they are at each issue, so that a test that replaces them gets
-// certificates under the new CA, with a validity and by a clock the test
-// sets, counts how often it was asked, and blocks or refuses on demand.
+// certificates under the new CA, with a validity the test sets, from the
+// machine's time, counts how often it was asked, and blocks or refuses on
+// demand.
 type Signer struct {
 	certFile, keyFile string
 
 	mu       sync.Mutex
 	validity time.Duration
-	now      func() time.Time
 	calls    int
 	refusal  string
 	blocked  chan struct{}
@@ -436,7 +436,7 @@ type Signer struct {
 // for enrollment.DeviceCertValidity from the machine's time, as the fleet
 // service's own signer does; give it to the fleet service as Config.Signer.
 func NewSigner(b *Broker) *Signer {
-	return &Signer{certFile: b.CAFile, keyFile: b.CAKeyFile, validity: enrollment.DeviceCertValidity, now: time.Now}
+	return &Signer{certFile: b.CAFile, keyFile: b.CAKeyFile, validity: enrollment.DeviceCertValidity}
 }
 
 // SetValidity makes every certificate issued from now on valid for validity
@@ -445,18 +445,6 @@ func (s *Signer) SetValidity(validity time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.validity = validity
-}
-
-// SetClock makes now the clock certificates are issued at, time.Now when
-// nil. The broker and a device read the machine's clock: a certificate issued
-// by a clock that is ahead of it is not valid for them yet.
-func (s *Signer) SetClock(now func() time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if now == nil {
-		now = time.Now
-	}
-	s.now = now
 }
 
 // Calls is how often the signer was asked to sign, whatever became of it.
@@ -496,8 +484,8 @@ func (s *Signer) Block() (release func()) {
 }
 
 // Sign issues the certificate for csr's key with did as its common name, as
-// the fleet service's local signer does but for the validity and by the
-// clock the test set; it waits first while the signer is blocked, and
+// the fleet service's local signer does but for the validity the test set,
+// from the machine's time; it waits first while the signer is blocked, and
 // refuses while it is told to.
 func (s *Signer) Sign(_ context.Context, csr *x509.CertificateRequest, did string) ([]byte, error) {
 	s.mu.Lock()
@@ -508,7 +496,7 @@ func (s *Signer) Sign(_ context.Context, csr *x509.CertificateRequest, did strin
 		<-blocked
 	}
 	s.mu.Lock()
-	refusal, validity, now := s.refusal, s.validity, s.now()
+	refusal, validity := s.refusal, s.validity
 	s.mu.Unlock()
 	if refusal != "" {
 		return nil, &enrollment.SignerRefusedError{Reason: refusal}
@@ -517,7 +505,7 @@ func (s *Signer) Sign(_ context.Context, csr *x509.CertificateRequest, did strin
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", enrollment.ErrSignerUnavailable, err)
 	}
-	return issue(ca, csr.PublicKey, did, now, validity)
+	return issue(ca, csr.PublicKey, did, time.Now(), validity)
 }
 
 // issue signs a device certificate for the key public with commonName as its

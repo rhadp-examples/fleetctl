@@ -14,6 +14,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -371,6 +373,168 @@ func TestADeviceKeepsItsCertificateWhenTheNewOneIsNotForItsKeyOrTheBrokerRefuses
 	}
 }
 
+func TestADeviceGoesBackToItsCertificateWhenTheCAsItWasAnsweredDoNotVerifyTheBroker(t *testing.T) {
+	c := startCloud(t)
+	d, qm, _ := connectedDevice(t, c, "--retry-cap-seconds", "2")
+	key, certificate, cas := d.State(t, "device.key"), d.State(t, "device.crt"), d.State(t, "ca.crt")
+
+	// The test answers in the fleet service's place: a certificate the
+	// broker would admit, with CA certificates the broker's own certificate
+	// is not under. With them the device cannot make a connection at all.
+	fleet := playFleetService(t, c, d.DID)
+	c.Service.Stop(t)
+	fleet.TellToRenew(t)
+	ask := fleet.Renewal(t, renewLimit)
+	other, err := pki.NewCA(time.Now())
+	if err != nil {
+		t.Fatalf("make another CA: %v", err)
+	}
+	issued := fleetdtest.DeviceCertificate(t, c.Broker.CA, ask.CSR, d.DID, enrollment.DeviceCertValidity)
+	fleet.send(t, ask.Message.Respond(renewalAnswer(t, issued, string(other.CertPEM()))))
+	answered := time.Now()
+
+	// It does not stay offline with them: the certificate it had still
+	// works, and it is connected with that one again.
+	failed := qm.Wait(t, 30*time.Second, "renewal-failed", map[string]any{"did": d.DID})
+	if failed.Fields["reason"] != "broker-unreachable-with-new" || failed.Fields["level"] != "warn" || failed.Fields["retry_seconds"] != float64(1) {
+		t.Errorf("the line %s, want the level warn, the reason broker-unreachable-with-new and the next request after 1 s", failed.Text)
+	}
+	last := qm.WaitCount(t, time.Second, 2, "connected", map[string]any{"did": d.DID})[1]
+	if took := last.At.Sub(answered); took > 30*time.Second {
+		t.Errorf("the device was connected with the certificate it had %s after the answer, want within 30 s", took)
+	}
+	if last.At.After(failed.At) {
+		t.Errorf("the device said the renewal failed %s before it was connected with the certificate it had", last.At.Sub(failed.At))
+	}
+	if !bytes.Equal(d.State(t, "device.key"), key) || !bytes.Equal(d.State(t, "device.crt"), certificate) || !bytes.Equal(d.State(t, "ca.crt"), cas) {
+		t.Errorf("the device changed its key, its certificate or its CA certificates for CA certificates it cannot reach the broker with")
+	}
+	keepsNoRenewalFiles(t, d)
+	// The broker refused nothing: the device never came as far as showing
+	// it the new certificate.
+	if refused := c.Broker.Log.With(map[string]any{"event": "refused", "common_name": d.DID}); len(refused) != 0 {
+		t.Errorf("the broker refused the device: %v", refused)
+	}
+	if said := qm.Events("broker-refused", nil); len(said) != 0 {
+		t.Errorf("the device says the broker refused it: %v", said)
+	}
+
+	// It asks again, over the connection it has with that certificate.
+	again := fleet.Renewal(t, time.Second+backOffLate)
+	if again.Key.Equal(ask.Key) {
+		t.Errorf("the device asked again for the key of the request that failed, want a new one")
+	}
+	if said := qm.Events("certificate-renewed", nil); len(said) != 0 {
+		t.Errorf("the device says its certificate was renewed: %v", said)
+	}
+	if !qm.Running() {
+		t.Fatalf("the QM agent ended after a renewal that failed; its log:\n%s", qm.Log())
+	}
+}
+
+func TestADeviceTakesABrokerThatCannotReadItsCAFileForOneItCannotReachAndNotForARefusal(t *testing.T) {
+	c := startCloud(t)
+	d, qm, _ := connectedDevice(t, c)
+	qm.Stop(t)
+	file, err := os.ReadFile(c.Broker.CAFile)
+	if err != nil {
+		t.Fatalf("read the broker's CA file: %v", err)
+	}
+	if err := os.Remove(c.Broker.CAFile); err != nil {
+		t.Fatalf("remove the broker's CA file: %v", err)
+	}
+
+	// The broker cannot verify the device's certificate, and has nothing
+	// against it: the device must not take that for a refusal, for which it
+	// would look at its seed, and give up a new certificate.
+	qm = d.StartQM(t, "--outcome-interval-seconds", "1", "--retry-cap-seconds", "2")
+	c.Broker.Log.Wait(t, connectLimit, map[string]any{"event": "ca-unreadable"})
+	unreachable := qm.Wait(t, connectLimit, "broker-unreachable", nil)
+	if unreachable.Fields["reason"] != "connect" {
+		t.Errorf("the line %s, want the reason connect", unreachable.Text)
+	}
+	if said := qm.Events("broker-refused", nil); len(said) != 0 {
+		t.Errorf("the device says the broker refused it: %v", said)
+	}
+	if refused := c.Broker.Log.With(map[string]any{"event": "refused", "common_name": d.DID}); len(refused) != 0 {
+		t.Errorf("the broker refused the device: %v", refused)
+	}
+
+	// With the file back the device is admitted at its next attempt.
+	if err := os.WriteFile(c.Broker.CAFile, file, 0o644); err != nil {
+		t.Fatalf("write the broker's CA file back: %v", err)
+	}
+	qm.Wait(t, connectLimit, "connected", map[string]any{"did": d.DID})
+	if said := qm.Events("broker-refused", nil); len(said) != 0 {
+		t.Errorf("the device says the broker refused it: %v", said)
+	}
+}
+
+func TestAnAgentStartedWithANewCertificateItNeverConnectedWithConnectsWithItAndKeepsIt(t *testing.T) {
+	c := startCloud(t)
+	d, qm, token := connectedDevice(t, c)
+	qm.Stop(t)
+
+	// What an agent leaves that wrote the answer to its request and was
+	// stopped before it connected with it: the new key, a certificate for
+	// it, and the CA certificates, each beside the one the device has. The
+	// fleet service has recorded that certificate as the device's.
+	csr, key := fleetdtest.SigningRequest(t, d.DID)
+	issued := fleetdtest.DeviceCertificate(t, c.Broker.CA, csr, d.DID, enrollment.DeviceCertValidity)
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("encode the new key: %v", err)
+	}
+	for name, content := range map[string]string{
+		"device.key.next": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})),
+		"ca.crt.next":     string(c.Broker.CA.CertPEM()),
+		"device.crt.next": issued,
+	} {
+		d.write(t, filepath.Join(d.StateDir, name), content, 0o600)
+	}
+
+	qm = d.StartQM(t, "--outcome-interval-seconds", "1")
+	connected := qm.Wait(t, connectLimit, "connected", map[string]any{"did": d.DID})
+	renewed := qm.Wait(t, switchLimit, "certificate-renewed", map[string]any{"did": d.DID})
+	if stored := privateKey(t, d.State(t, "device.key")); !stored.PublicKey.Equal(&key.PublicKey) {
+		t.Errorf("device.key is not the new key the agent before it left")
+	}
+	if got := strings.TrimSpace(string(d.State(t, "device.crt"))); got != strings.TrimSpace(issued) {
+		t.Errorf("device.crt is not the new certificate the agent before it left")
+	}
+	leaf := certificates(t, "device.crt", d.State(t, "device.crt"))[0]
+	if said := renewed.Fields["not_after"]; said != leaf.NotAfter.UTC().Format(time.RFC3339) {
+		t.Errorf("certificate-renewed names the expiry %v, want device.crt's, %s", said, leaf.NotAfter.UTC().Format(time.RFC3339))
+	}
+	checkEnrolled(t, c, d, token)
+	keepsNoRenewalFiles(t, d)
+	// One connection, made with the new files: the agent did not connect
+	// with the old ones first, and asked the fleet service for nothing.
+	if n := len(qm.Events("connected", nil)); n != 1 || connected.At.After(renewed.At) {
+		t.Errorf("the agent logged connected %d times, want once, before certificate-renewed", n)
+	}
+	if asked := qm.Events("renewal-requested", nil); len(asked) != 0 {
+		t.Errorf("the agent asked for a new certificate: %v", asked)
+	}
+
+	// New files that are no key with its certificate are removed as before.
+	qm.Stop(t)
+	stray, _ := fleetdtest.SigningRequest(t, d.DID)
+	for name, content := range map[string]string{
+		"device.key.next": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})),
+		"ca.crt.next":     string(c.Broker.CA.CertPEM()),
+		"device.crt.next": fleetdtest.DeviceCertificate(t, c.Broker.CA, stray, d.DID, enrollment.DeviceCertValidity),
+	} {
+		d.write(t, filepath.Join(d.StateDir, name), content, 0o600)
+	}
+	qm = d.StartQM(t, "--outcome-interval-seconds", "1")
+	qm.Wait(t, connectLimit, "connected", map[string]any{"did": d.DID})
+	keepsNoRenewalFiles(t, d)
+	if got := strings.TrimSpace(string(d.State(t, "device.crt"))); got != strings.TrimSpace(issued) {
+		t.Errorf("the agent changed device.crt for a certificate that is not for the key beside it")
+	}
+}
+
 func TestADeviceAsksAgainWithACappedBackOffWhenItsRequestForACertificateIsNotAnsweredOrFails(t *testing.T) {
 	c := startCloud(t)
 	d, qm, token := connectedDevice(t, c,
@@ -468,8 +632,10 @@ func TestADeviceWhoseCertificateHasExpiredIsRefusedByTheBrokerAndEnrollsAnewOnly
 	key, certificate := d.State(t, "device.key"), d.State(t, "device.crt")
 	expires := certificates(t, "device.crt", certificate)[0].NotAfter
 
-	// The broker looks at a certificate when a connection begins: one that
-	// began in time is cut once the certificate has run out.
+	// The broker looks at a certificate when a connection begins, and a
+	// connection that began in time stays when the certificate runs out. So
+	// the test waits until it has, and starts the broker anew: the device
+	// has to connect again.
 	time.Sleep(time.Until(expires) + time.Second)
 	c.Broker.Stop(t)
 	c.Broker.Start(t)

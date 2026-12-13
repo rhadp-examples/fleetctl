@@ -39,8 +39,11 @@ handshake, so that a device learns that it was refused and not merely that
 the connection failed
 ([ADR 23](adr/23-renew-over-the-one-connection-and-refuse-certificates-at-the-connect.md)):
 whoever shows some certificate completes the handshake and is refused at its
-first packet. When the CA file cannot be read at a CONNECT, the client is
-answered Server unavailable (0x88) and `ca-unreadable` is logged.
+first packet. When the CA file cannot be read at a CONNECT, no certificate
+can be verified: the broker logs `ca-unreadable` and ends the connection
+without a CONNACK. A client sees a connection that failed, not a refusal: a
+CONNACK that does not admit it, whatever its reason, reads to the QM agent
+as a refusal of its certificate.
 
 The broker reads its server certificate and key from their files for each
 connection: a certificate issued anew is shown without a restart. Files
@@ -100,11 +103,17 @@ overlap is the new CA and the old one
 ([enrollment.md](enrollment.md#replacing-the-ca)), and the CA it recorded as
 current until it has seen that its file holds another. The broker admits a
 certificate under a CA of its file or of `cas`; a list without `cas`, or
-with an empty one, leaves the file alone. When the CAs of a list differ from
-those of the list before, the broker verifies every connected device again
-and closes the connection of each whose certificate is under none that are
-left (`disconnected`, reason `untrusted` or `expired`); such a device is
-refused from then on, and keeps its session, since it is enrolled still. The
+with an empty one, leaves the file alone. When a list arrives, the broker
+compares the CAs of its file, as it is then, together with those of the list
+with what the two were when the list before arrived. When they differ, it
+verifies every connected device again and closes the connection of each
+whose certificate is under none that are left (`disconnected`, reason
+`untrusted` or `expired`); such a device is refused from then on, and keeps
+its session, since it is enrolled still. So a changed file has the
+connections verified at the next list too, and the first list after a start
+always does. A CA file that cannot be read when a list arrives is logged as
+`ca-unreadable`; nobody is verified for that list, and the next list
+verifies whatever its CAs are. The
 fleet service's own connection is not closed for its CA. The
 broker takes the list from the fleet service only, admits the devices it
 names, and disconnects a connected device that is no longer in it, with the
@@ -202,6 +211,6 @@ The broker writes one JSON object per line to stderr, each with `time`,
 | `refused` | `common_name` where there is one, `reason`; for a topic also `did`, `action` (`publish`, `subscribe` or `will`) and `topic` | a connection, a publication, a subscription or a list was refused |
 | `disconnected` | `common_name`, `remote`, `did` for a device, and a `reason` when the broker ended the connection: `not-enrolled`, `untrusted`, `expired` or `packet-too-large` | a client's connection ended; with `not-enrolled`, a device was dropped because it left the list; with `untrusted` or `expired`, because its certificate is under no CA that is left |
 | `device-list` | `devices`, `cas` | a list arrived from the fleet service, with so many devices and CA certificates |
-| `ca-unreadable` | | the CA file could not be read for a connection |
+| `ca-unreadable` | `error`, and `remote` for a connection | the CA file could not be read: for a client's CONNECT, whose connection is ended without a CONNACK, or when a list arrived, whose connections are verified at the next list |
 | `certificate-unreadable` | `error` | the server certificate's files could not be used for a connection; the one last read is shown |
 | `stopped` | | the broker ended |

@@ -318,6 +318,9 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	// cert-manager, the server certificates are issued anew when an overlap
 	// ends.
 	overlap := newOverlapPass(enroll, fl, broker, now, overlapLength, caPollInterval, certManager, serverCertificates)
+	// A certificate that tells of a CA not seen in the file yet has the file
+	// looked at at once, not at the next poll.
+	enroll.OnUnseenCA(overlap.pass)
 	if broker != nil {
 		broker.overlap = overlap
 	}

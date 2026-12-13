@@ -439,11 +439,15 @@ change and a delete.
 
 `certificate` is what the fleet service recorded of the certificate it last
 issued the device, at its approval and at every renewal: when it expires and
-the CA it is under, as the hexadecimal SHA-256 of that CA's certificate
-(`""` when it is under no CA the fleet service trusted when it recorded it).
-A device enrolled before certificates were recorded shows what its stored
-enrollment certificate says, filled in when the fleet service starts; one
-with nothing recorded shows `null`.
+the CA it is under, as the hexadecimal SHA-256 of that CA's certificate. A
+certificate under none of the CAs the fleet service trusts is not issued to
+a device ([enrollment.md](enrollment.md#renewing-a-certificate)), so `ca` is
+`""` only for a certificate recorded while the CA certificates could not be
+read, at an approval or at the fill described next. A device enrolled before
+certificates were recorded shows what its stored enrollment certificate
+says, filled in when the fleet service starts, with `""` when that
+certificate is under no CA trusted then; one with nothing recorded shows
+`null`.
 
 A device is added when its enrollment is approved ([Enrollment](#enrollment));
 no other request of this API adds one. Deleting a device also removes the
