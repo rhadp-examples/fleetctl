@@ -1011,7 +1011,9 @@ fleetctl entitlement revoke <did> ticker-ondemand
 ```
 
 `test/device/features_test.go` runs this path with the built programs and
-the stand-ins for `podman` and `systemctl`.
+the stand-ins for `podman` and `systemctl`, and
+`test/e2e/features_test.go` (`make e2e-device`) on two booted devices, with
+QM's own Podman and systemd.
 
 ### Approvals
 
