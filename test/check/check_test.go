@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -55,6 +56,87 @@ func TestCheckRunsTheGoChecksThenTheRustChecks(t *testing.T) {
 			t.Errorf("`%s` runs before the command listed ahead of it:\n%s", cmd, out)
 		}
 		last = at
+	}
+}
+
+// stubWait is how long a stubbed test command waits for the other one to
+// have started before it gives up.
+const stubWait = 20 * time.Second
+
+// stubTools writes, into a new directory, programs named go, gofmt and cargo
+// that run nothing, and returns the directory. `go test` and `cargo test`
+// each leave a file when they start and end only once the other's file is
+// there, with the exit code of GO_TEST_EXIT or CARGO_TEST_EXIT; one that
+// waits longer than stubWait says so and fails. Every other call succeeds at
+// once.
+func stubTools(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	tests := func(own, other, exit string) string {
+		return "#!/bin/sh\n" +
+			"[ \"$1\" = test ] || exit 0\n" +
+			": > \"$STUB_DIR/" + own + "\"\n" +
+			"n=0\n" +
+			"while [ ! -e \"$STUB_DIR/" + other + "\" ]; do\n" +
+			"  n=$((n + 1))\n" +
+			"  if [ \"$n\" -gt " + strconv.Itoa(int(stubWait/(100*time.Millisecond))) + " ]; then\n" +
+			"    echo \"" + own + ": " + other + " did not start while this ran\" >&2\n" +
+			"    exit 1\n" +
+			"  fi\n" +
+			"  sleep 0.1\n" +
+			"done\n" +
+			"exit \"${" + exit + ":-0}\"\n"
+	}
+	files := map[string]string{
+		"gofmt": "#!/bin/sh\nexit 0\n",
+		"go":    tests("go-test-started", "cargo-test-started", "GO_TEST_EXIT"),
+		"cargo": tests("cargo-test-started", "go-test-started", "CARGO_TEST_EXIT"),
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o755); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	return dir
+}
+
+func TestCheckRunsTheGoTestsWhileTheRustChecksRunAndFailsWhenEitherFails(t *testing.T) {
+	makeBin, err := exec.LookPath("make")
+	if err != nil {
+		t.Skip("make is not on PATH")
+	}
+	makefile := filepath.Join(testutil.RepoRoot(t), "Makefile")
+	cases := []struct {
+		name string
+		env  []string
+		fail bool
+	}{
+		{"both pass", nil, false},
+		{"the Go tests fail", []string{"GO_TEST_EXIT=1"}, true},
+		{"the Rust tests fail", []string{"CARGO_TEST_EXIT=1"}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tools, dir := stubTools(t), t.TempDir()
+			env := testutil.MakeEnv(append([]string{"PATH", "GO_TEST_EXIT", "CARGO_TEST_EXIT"}, makeSettings...),
+				append(c.env, "STUB_DIR="+dir, "PATH="+tools+string(os.PathListSeparator)+os.Getenv("PATH"))...)
+			stdout, stderr, exit := testutil.Run(t, makeBin, env, nil, 3*stubWait,
+				"--no-print-directory", "-C", dir, "-f", makefile, "check")
+			for _, started := range []string{"go-test-started", "cargo-test-started"} {
+				if _, err := os.Stat(filepath.Join(dir, started)); err != nil {
+					t.Errorf("make check did not get as far as %s:\n%s\n%s", started, stdout, stderr)
+				}
+			}
+			if strings.Contains(stderr, "did not start while this ran") {
+				t.Errorf("make check ran the Go tests and the Rust tests one after the other:\n%s", stderr)
+			}
+			if c.fail && exit == 0 {
+				t.Errorf("make check passed although %s:\n%s\n%s", c.name, stdout, stderr)
+			}
+			if !c.fail && exit != 0 {
+				t.Errorf("make check failed with nothing failing: exit %d:\n%s\n%s", exit, stdout, stderr)
+			}
+		})
 	}
 }
 

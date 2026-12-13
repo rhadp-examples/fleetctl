@@ -25,10 +25,12 @@ where they are built, started by hand or by a test.
 
 `cargo build` at the root builds all of them; `make build` runs
 `cargo build --workspace --release` after the Go builds and leaves the
-programs under `target/release/`. `make check` runs, after the Go checks,
-the targets `rust-fmt-check` (`cargo fmt --all --check`), `rust-clippy`
+programs under `target/release/`. `make check` runs, after `gofmt` and
+`go vet` and at the same time as the Go tests, the targets `rust-fmt-check`
+(`cargo fmt --all --check`), `rust-clippy`
 (`cargo clippy --workspace --all-targets -- -D warnings`) and `rust-test`
-(`cargo test --workspace`); each can be run alone.
+(`cargo test --workspace`), one after the other; each can be run alone
+([ADR 25](adr/25-run-the-go-tests-and-the-rust-checks-of-make-check-at-the-same-time.md)).
 
 Where Rust is installed with rustup, `cargo` finds its toolchain under the
 user's home directory. A run with another `HOME`, such as a check in a
