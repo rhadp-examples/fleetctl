@@ -27,6 +27,7 @@
 //! resource [`INVENTORY`] to the fleet service's resource [`REPORTS`], sent
 //! over whatever connection to the broker the agent holds: see [`run`].
 
+use std::future::Future;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -34,7 +35,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use tokio::sync::watch;
 use tokio::time::{sleep_until, Instant};
-use up_rust::{UMessageBuilder, UPayloadFormat};
+use up_rust::{UMessage, UMessageBuilder, UPayloadFormat};
 
 use crate::approval::Change;
 use crate::apps::{Entry, Listed, Observer, Report};
@@ -186,6 +187,41 @@ pub async fn run(
     sources: Sources,
     observer: Observer,
 ) {
+    over(did, interval, uplink, sources, observer).await;
+}
+
+/// What [`run`] needs of the device's way to the fleet service.
+trait Way {
+    /// The number of connections there have been.
+    fn connections(&self) -> watch::Receiver<u64>;
+    /// Whether there is a connection at this moment.
+    fn connected(&self) -> bool;
+    /// Sends a message over the connection of the moment.
+    fn send(&self, message: UMessage) -> impl Future<Output = Result<(), Unsent>>;
+}
+
+impl Way for Uplink {
+    fn connections(&self) -> watch::Receiver<u64> {
+        Uplink::connections(self)
+    }
+
+    fn connected(&self) -> bool {
+        Uplink::connected(self)
+    }
+
+    fn send(&self, message: UMessage) -> impl Future<Output = Result<(), Unsent>> {
+        Uplink::send(self, message)
+    }
+}
+
+/// [`run`], over `uplink`.
+async fn over(
+    did: &str,
+    interval: Duration,
+    uplink: &impl Way,
+    sources: Sources,
+    observer: Observer,
+) {
     let Sources {
         mut host,
         mut desired,
@@ -193,6 +229,8 @@ pub async fn run(
         mut os,
     } = sources;
     let mut connections = uplink.connections();
+    // The connection the three below are of, by its number.
+    let mut of = 0;
     // What the inventory last sent over the connection of now was made of,
     // its content, and when it is sent again unchanged: none of them while
     // nothing was sent over it.
@@ -203,12 +241,8 @@ pub async fn run(
     // before. A broker that just refused one is not asked again at once.
     let mut owed = false;
     loop {
-        let why = tokio::select! {
-            () = changed(&mut connections) => {
-                sent = None;
-                owed = false;
-                "connected"
-            }
+        let woke = tokio::select! {
+            () = changed(&mut connections) => "connected",
             () = changed(&mut host) => "changed",
             () = changed(&mut desired) => "changed",
             () = changed(&mut apps) => "changed",
@@ -223,6 +257,19 @@ pub async fn run(
             owed = false;
             continue;
         }
+        // A connection begins once, whatever woke the agent first: a change
+        // that is seen before the connection it came with must not leave the
+        // connection to be told of later, when an inventory that its broker
+        // refused meanwhile would be sent again at once.
+        let connection = *connections.borrow_and_update();
+        let why = if connection == of {
+            woke
+        } else {
+            of = connection;
+            sent = None;
+            owed = false;
+            "connected"
+        };
         if why == "changed" && owed {
             continue;
         }
@@ -347,7 +394,7 @@ where
 
 /// Sends `content` with the time of now as a notification from the device's
 /// inventory to the fleet service.
-async fn send(did: &str, content: &Value, uplink: &Uplink) -> Result<(), Unsent> {
+async fn send(did: &str, content: &Value, uplink: &impl Way) -> Result<(), Unsent> {
     let failed = |err: &dyn std::fmt::Display| Unsent::Failed(err.to_string());
     let sent_at = OffsetDateTime::now_utc()
         .format(&Rfc3339)
@@ -796,6 +843,98 @@ mod tests {
             serde_json::to_value(&listed).expect("JSON"),
             json!([unobserved("ticker-extra"), unobserved("gateway")])
         );
+    }
+
+    /// A way to the fleet service whose broker refuses the first inventory
+    /// that holds a signal, and notes when each inventory was sent.
+    struct Refusing {
+        connections: watch::Sender<u64>,
+        refused: std::sync::atomic::AtomicBool,
+        /// When each inventory with a signal was sent, and whether the
+        /// broker took it.
+        with_a_signal: std::sync::Mutex<Vec<(Instant, bool)>>,
+    }
+
+    impl Way for Refusing {
+        fn connections(&self) -> watch::Receiver<u64> {
+            self.connections.subscribe()
+        }
+
+        fn connected(&self) -> bool {
+            *self.connections.borrow() > 0
+        }
+
+        async fn send(&self, message: UMessage) -> Result<(), Unsent> {
+            let payload = message.payload.expect("a payload");
+            let inventory: Value = serde_json::from_slice(&payload).expect("JSON");
+            if inventory["signals"]["values"] == json!({}) {
+                return Ok(());
+            }
+            let taken = self.refused.swap(true, std::sync::atomic::Ordering::SeqCst);
+            self.with_a_signal
+                .lock()
+                .expect("the sends")
+                .push((Instant::now(), taken));
+            if taken {
+                Ok(())
+            } else {
+                Err(Unsent::Failed("not authorized".into()))
+            }
+        }
+    }
+
+    // The agent learns of a connection and of a change on the device from
+    // two places, and looks at them in no fixed order: each round here is one
+    // draw of that order.
+    #[tokio::test(start_paused = true)]
+    async fn an_inventory_the_broker_refused_is_sent_again_after_5_s_whichever_of_connection_and_change_is_seen_first(
+    ) {
+        for round in 0..200 {
+            let way = Refusing {
+                connections: watch::Sender::new(0),
+                refused: false.into(),
+                with_a_signal: Vec::new().into(),
+            };
+            let (host, read) = watch::channel(Reading::answered(&status(), Some(&signals(&[]))));
+            let (_desired, desired) = watch::channel(Desired::default());
+            let (_apps, apps) = watch::channel(Report::default());
+            let (_os, os) = watch::channel(os::Report::default());
+            let sources = Sources {
+                host: read,
+                desired,
+                apps,
+                os,
+            };
+            let nowhere = std::path::Path::new("/nonexistent");
+            let observer = Observer::new(crate::apps::Config::new(nowhere, nowhere));
+
+            tokio::select! {
+                () = over(DID, Duration::from_secs(60), &way, sources, observer) => {}
+                () = async {
+                    // The agent waits, without a connection.
+                    tokio::task::yield_now().await;
+                    // A connection begins and a signal changes before the
+                    // agent looks at either.
+                    way.connections.send_replace(1);
+                    let changed = signals(&[("accessory", "connected")]);
+                    host.send_replace(Reading::answered(&status(), Some(&changed)));
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                } => {}
+            }
+
+            let sent = way.with_a_signal.lock().expect("the sends").clone();
+            let taken: Vec<bool> = sent.iter().map(|(_, taken)| *taken).collect();
+            assert_eq!(
+                taken,
+                [false, true],
+                "round {round}: the refused one and the one after it"
+            );
+            assert_eq!(
+                sent[1].0 - sent[0].0,
+                SEND_AGAIN,
+                "round {round}: the wait before it was sent again"
+            );
+        }
     }
 
     #[test]
