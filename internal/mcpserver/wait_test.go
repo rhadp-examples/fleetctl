@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -599,5 +600,276 @@ func TestAWaitStopsWhenTheCallerGoesAway(t *testing.T) {
 	svc.Stop(t)
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Errorf("the wait went on %s after its caller went away, want it to stop at once", elapsed)
+	}
+}
+
+// metricsWaited is one device of the wait of a metrics tool: its state,
+// whether the wait is done with it, and the entry of the metrics collection
+// in QM of its last report, null when there is none.
+type metricsWaited struct {
+	DID     string          `json:"did"`
+	State   string          `json:"state"`
+	Done    bool            `json:"done"`
+	Metrics json.RawMessage `json:"metrics"`
+}
+
+// metricsWaitedByDID returns the devices of a metrics tool's wait by their
+// DIDs, and fails the test when one of them has other keys than did, state,
+// done and metrics.
+func metricsWaitedByDID(t *testing.T, result []byte) map[string]metricsWaited {
+	t.Helper()
+	var raw struct {
+		Devices []map[string]json.RawMessage `json:"devices"`
+	}
+	fleetdtest.Decode(t, result, &raw)
+	for _, d := range raw.Devices {
+		keys := make([]string, 0, len(d))
+		for k := range d {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		if strings.Join(keys, ",") != "did,done,metrics,state" {
+			t.Errorf("the device %s has the keys %v, want did, done, metrics and state", d["did"], keys)
+		}
+	}
+	var waited struct {
+		Devices []metricsWaited `json:"devices"`
+	}
+	fleetdtest.Decode(t, result, &waited)
+	byDID := map[string]metricsWaited{}
+	for _, d := range waited.Devices {
+		byDID[d.DID] = d
+	}
+	return byDID
+}
+
+func TestMetricsToolsWithWaitSecondsReturnOnceTheDevicesConcernedReportWhereTheirCollectionStands(t *testing.T) {
+	active := testutil.InventoryQMMetrics("Active", 5, "")
+	svc := startFleetOfTwoWithAReport(t, testutil.InventoryReportWithMetrics(did(1), laterChange, active))
+	session := connect(t, svc, svc.AdminToken)
+
+	t.Run("metrics_set of a fleet waits for its members", func(t *testing.T) {
+		start := time.Now()
+		result := resultJSON(t, callTool(t, session, "metrics_set", map[string]any{
+			"fleet": "prod", "enabled": true, "interval_seconds": 5, "wait_seconds": 10,
+		}))
+		if elapsed := time.Since(start); elapsed >= 5*time.Second {
+			t.Errorf("metrics_set returned after %s, want at once: every member is done", elapsed)
+		}
+		var waited struct {
+			Fleet *struct {
+				Name    string          `json:"name"`
+				Metrics json.RawMessage `json:"metrics"`
+				Change  int64           `json:"change"`
+			} `json:"fleet"`
+		}
+		fleetdtest.Decode(t, result, &waited)
+		if waited.Fleet == nil || waited.Fleet.Name != "prod" || waited.Fleet.Change == 0 ||
+			!jsonEqual(t, waited.Fleet.Metrics, []byte(`{"enabled":true,"interval_seconds":5}`)) {
+			t.Errorf("result %s, want the fleet prod with its new metrics and change", result)
+		}
+		got := metricsWaitedByDID(t, result)
+		if len(got) != 2 {
+			t.Fatalf("devices %+v, want the two members", got)
+		}
+		if d := got[did(1)]; !d.Done || d.State != "Online" || !jsonEqual(t, d.Metrics, []byte(active)) {
+			t.Errorf("the member that reports is %+v, want done, Online, with the metrics %s", d, active)
+		}
+		if d := got[did(2)]; !d.Done || d.State != "Enrolled" || string(d.Metrics) != "null" {
+			t.Errorf("the member that never reported is %+v, want done, Enrolled, with the metrics null", d)
+		}
+	})
+
+	for _, tt := range []struct {
+		tool      string
+		arguments map[string]any
+	}{
+		{"metrics_set", map[string]any{"device": did(1), "enabled": false, "wait_seconds": 10}},
+		{"metrics_clear", map[string]any{"did": did(1), "wait_seconds": 10}},
+	} {
+		t.Run(tt.tool+" of a device waits for that device", func(t *testing.T) {
+			start := time.Now()
+			result := resultJSON(t, callTool(t, session, tt.tool, tt.arguments))
+			if elapsed := time.Since(start); elapsed >= 5*time.Second {
+				t.Errorf("%s returned after %s, want at once: the device is done", tt.tool, elapsed)
+			}
+			var waited struct {
+				Device *struct {
+					DID    string `json:"did"`
+					Change int64  `json:"change"`
+				} `json:"device"`
+				Fleet json.RawMessage `json:"fleet"`
+			}
+			fleetdtest.Decode(t, result, &waited)
+			if waited.Device == nil || waited.Device.DID != did(1) || waited.Device.Change == 0 || waited.Fleet != nil {
+				t.Errorf("result %s, want the device %s with its change and no fleet", result, did(1))
+			}
+			got := metricsWaitedByDID(t, result)
+			if d := got[did(1)]; len(got) != 1 || !d.Done || d.State != "Online" || !jsonEqual(t, d.Metrics, []byte(active)) {
+				t.Errorf("devices %+v, want %s alone, done, Online, with the metrics %s", got, did(1), active)
+			}
+		})
+	}
+
+	t.Run("without wait_seconds the result is the device alone", func(t *testing.T) {
+		got := resultJSON(t, callTool(t, session, "metrics_clear", map[string]any{"did": did(1)}))
+		var result map[string]any
+		fleetdtest.Decode(t, got, &result)
+		if _, ok := result["devices"]; ok || result["did"] != did(1) {
+			t.Errorf("result %s, want the device object alone", got)
+		}
+	})
+}
+
+func TestMetricsToolsWhoseWaitRunsOutReturnTheTimeoutWithTheDevicesAndKeepTheChange(t *testing.T) {
+	// The member that reports runs an agent whose report carries no metrics.
+	svc := startFleetOfTwoWithAReport(t, testutil.InventoryReport(did(1), laterChange))
+	session := connect(t, svc, svc.AdminToken)
+	tests := []struct {
+		name      string
+		tool      string
+		arguments map[string]any
+		dids      []string
+		kept      func(t *testing.T)
+	}{
+		{"metrics_set of a fleet", "metrics_set", map[string]any{"fleet": "prod", "enabled": true, "wait_seconds": 2}, []string{did(1), did(2)}, func(t *testing.T) {
+			var fleet struct {
+				Metrics json.RawMessage `json:"metrics"`
+			}
+			fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/fleets/prod", nil, http.StatusOK), &fleet)
+			if !jsonEqual(t, fleet.Metrics, []byte(`{"enabled":true,"interval_seconds":10}`)) {
+				t.Errorf("the fleet's metrics are %s after the timeout, want on at 10 s: the change stays accepted", fleet.Metrics)
+			}
+		}},
+		{"metrics_set of a device", "metrics_set", map[string]any{"device": did(1), "enabled": true, "interval_seconds": 2, "wait_seconds": 2}, []string{did(1)}, func(t *testing.T) {
+			var device struct {
+				MetricsOverride json.RawMessage `json:"metrics_override"`
+			}
+			fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/devices/"+did(1), nil, http.StatusOK), &device)
+			if !jsonEqual(t, device.MetricsOverride, []byte(`{"enabled":true,"interval_seconds":2}`)) {
+				t.Errorf("the device's metrics_override is %s after the timeout, want on at 2 s: the change stays accepted", device.MetricsOverride)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start := time.Now()
+			res := callTool(t, session, tt.tool, tt.arguments)
+			if elapsed := time.Since(start); elapsed < 2*time.Second || elapsed > 4*time.Second {
+				t.Errorf("%s with wait_seconds 2 returned after %s, want 2 to 4 s", tt.tool, elapsed)
+			}
+			if !res.IsError {
+				t.Fatalf("%s returned %s, want the timeout: a device reports no metrics", tt.tool, resultText(t, res))
+			}
+			if e := toolError(t, res); e.Error.ErrorType != "timeout" || e.Error.Code != http.StatusGatewayTimeout || e.Error.Message == "" {
+				t.Errorf("error = %+v, want the code 504, a message and error_type timeout", e.Error)
+			}
+			got := metricsWaitedByDID(t, []byte(resultText(t, res)))
+			if len(got) != len(tt.dids) {
+				t.Fatalf("devices %+v, want %v", got, tt.dids)
+			}
+			if d := got[did(1)]; d.Done || d.State != "Online" || string(d.Metrics) != "null" {
+				t.Errorf("the device that reports no metrics is %+v, want not done, Online, with the metrics null", d)
+			}
+			if d, ok := got[did(2)]; ok && (!d.Done || d.State != "Enrolled") {
+				t.Errorf("the member that never reported is %+v, want done and Enrolled", d)
+			}
+			tt.kept(t)
+		})
+	}
+}
+
+func TestMetricsToolsTakeAWaitOfOneToThreeHundredSecondsAndRefuseAnyOtherAndChangeNothing(t *testing.T) {
+	svc := startFleetOfTwo(t)
+	session := connect(t, svc, svc.AdminToken)
+	calls := []struct {
+		name      string
+		tool      string
+		arguments map[string]any
+	}{
+		{"metrics_set of a fleet", "metrics_set", map[string]any{"fleet": "prod", "enabled": true}},
+		{"metrics_set of a device", "metrics_set", map[string]any{"device": did(1), "enabled": false}},
+		{"metrics_clear", "metrics_clear", map[string]any{"did": did(1)}},
+	}
+	with := func(arguments map[string]any, wait any) map[string]any {
+		out := map[string]any{"wait_seconds": wait}
+		for k, v := range arguments {
+			out[k] = v
+		}
+		return out
+	}
+	for _, c := range calls {
+		for _, wait := range []any{0, 301, 1.5} {
+			t.Run(fmt.Sprintf("%s refuses %v", c.name, wait), func(t *testing.T) {
+				before := fleetState(t, svc)
+				envelope := toolError(t, callTool(t, session, c.tool, with(c.arguments, wait)))
+				if envelope.Error.ErrorType != "invalid-request" || envelope.Error.Code != http.StatusBadRequest ||
+					!strings.Contains(envelope.Error.Message, "wait_seconds") {
+					t.Errorf("wait_seconds %v: error %+v, want 400 invalid-request naming wait_seconds", wait, envelope.Error)
+				}
+				if after := fleetState(t, svc); after != before {
+					t.Errorf("wait_seconds %v changed the fleet service:\nbefore %s\nafter  %s", wait, before, after)
+				}
+			})
+		}
+		for _, wait := range []any{1, 300} {
+			t.Run(fmt.Sprintf("%s takes %v", c.name, wait), func(t *testing.T) {
+				// Neither member ever reported, so each is done at once.
+				if res := callTool(t, session, c.tool, with(c.arguments, wait)); res.IsError {
+					t.Errorf("wait_seconds %v: refused: %s", wait, resultText(t, res))
+				}
+			})
+		}
+	}
+
+	tools := registeredTools(t)
+	for _, name := range []string{"metrics_set", "metrics_clear"} {
+		prop, ok := tools[name].InputSchema.Properties["wait_seconds"]
+		if !ok {
+			t.Errorf("%s has no argument wait_seconds", name)
+			continue
+		}
+		if prop["type"] != "integer" || prop["minimum"] != float64(1) || prop["maximum"] != float64(300) {
+			t.Errorf("%s: wait_seconds = %v, want an integer from 1 to 300", name, prop)
+		}
+		if d, _ := prop["description"].(string); d == "" {
+			t.Errorf("%s: wait_seconds has no description", name)
+		}
+		if slices.Contains(tools[name].InputSchema.Required, "wait_seconds") {
+			t.Errorf("%s: wait_seconds is required, want optional", name)
+		}
+	}
+}
+
+func TestMetricsToolsThatWouldWaitWithoutThePermissionsToWatchAreRefusedAndChangeNothing(t *testing.T) {
+	svc := startFleetOfTwo(t)
+	tests := []struct {
+		name        string
+		tool        string
+		arguments   map[string]any
+		permissions []string
+	}{
+		{"metrics_set of a fleet without devices:read", "metrics_set",
+			map[string]any{"fleet": "prod", "enabled": true, "wait_seconds": 5}, []string{"fleets:write", "fleets:read"}},
+		{"metrics_set of a fleet without fleets:read", "metrics_set",
+			map[string]any{"fleet": "prod", "enabled": true, "wait_seconds": 5}, []string{"fleets:write", "devices:read"}},
+		{"metrics_set of a device without devices:read", "metrics_set",
+			map[string]any{"device": did(1), "enabled": true, "wait_seconds": 5}, []string{"devices:write"}},
+		{"metrics_clear without devices:read", "metrics_clear",
+			map[string]any{"did": did(1), "wait_seconds": 5}, []string{"devices:write"}},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			token := svc.CreateToken(t, svc.CreateLocalUser(t, fmt.Sprintf("agent%d", i)), tt.permissions...)
+			session := connect(t, svc, token)
+			before := fleetState(t, svc)
+			res := callTool(t, session, tt.tool, tt.arguments)
+			if e := toolError(t, res); e.Error.Code != http.StatusForbidden || e.Error.ErrorType != "forbidden" {
+				t.Errorf("error = %+v, want code 403 and error_type forbidden", e.Error)
+			}
+			if after := fleetState(t, svc); after != before {
+				t.Errorf("the fleet service changed:\n%s\nwas\n%s", after, before)
+			}
+		})
 	}
 }

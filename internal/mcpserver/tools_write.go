@@ -390,7 +390,10 @@ func metricsWriteActions() []Action {
 			Description: "Change whether resource metrics are recorded in QM, and at which sampling interval, for the members of a fleet " +
 				"or for one device, whose own setting holds in place of its fleet's until it is cleared: the setting becomes part of " +
 				"the desired state of each device concerned, under a new change number. Takes exactly one of fleet and device. " +
-				"Returns the fleet or the device. Needs fleets:write for a fleet, devices:write for a device.",
+				"Returns the fleet or the device; with wait_seconds, the tool waits until every device concerned says where its " +
+				"metrics collection stands (see wait_seconds), and returns {fleet|device, devices}, or the timeout error with the " +
+				"devices as last read. Needs fleets:write for a fleet, devices:write for a device, and devices:read, and fleets:read " +
+				"for a fleet, to wait.",
 			Method: http.MethodPut,
 			Path:   "/fleets/:fleet/metrics",
 			OrPath: "/devices/:device/metrics",
@@ -401,14 +404,18 @@ func metricsWriteActions() []Action {
 				{Name: "interval_seconds", Kind: KindInteger, Minimum: int64Ptr(1), Maximum: int64Ptr(10),
 					Description: "The sampling interval in whole seconds, 1 to 10; 10 when left out."},
 			},
+			waitsForMetrics: true,
 		},
 		{
 			Name: "metrics_clear",
 			Description: "Delete the metrics setting of one device, so that its fleet's applies again, or recording off at 10 s for a device " +
-				"in no fleet; a device without a setting of its own is answered the same way. Returns the device. Needs devices:write.",
-			Method: http.MethodDelete,
-			Path:   "/devices/:did/metrics",
-			Args:   []Arg{didArg},
+				"in no fleet; a device without a setting of its own is answered the same way. Returns the device; with wait_seconds, " +
+				"the tool waits until the device says where its metrics collection stands (see wait_seconds), and returns {device, " +
+				"devices}, or the timeout error with the device as last read. Needs devices:write, and devices:read to wait.",
+			Method:          http.MethodDelete,
+			Path:            "/devices/:did/metrics",
+			Args:            []Arg{didArg},
+			waitsForMetrics: true,
 		},
 	}
 }

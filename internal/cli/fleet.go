@@ -83,13 +83,9 @@ func newFleetSetCmd() *cobra.Command {
 func runFleetSet(cmd *cobra.Command, args []string) error {
 	name := args[0]
 	flags := cmd.Flags()
-	waitSeconds := 0
-	if flags.Changed("wait") {
-		waitSeconds, _ = flags.GetInt("wait")
-		if waitSeconds < minWaitSeconds || waitSeconds > maxWaitSeconds {
-			return apikit.CLIHandleError(cmd, newClientError(ErrorTypeUsage,
-				fmt.Sprintf("invalid --wait %d: want whole seconds from %d to %d", waitSeconds, minWaitSeconds, maxWaitSeconds), nil))
-		}
+	waitSeconds, err := waitFlag(cmd)
+	if err != nil {
+		return apikit.CLIHandleError(cmd, err)
 	}
 	body, err := fleetSetBody(cmd)
 	if err != nil {
@@ -109,7 +105,7 @@ func runFleetSet(cmd *cobra.Command, args []string) error {
 		return apikit.CLIPrintResult(cmd, answer)
 	}
 
-	change, err := answerChange(answer, path)
+	change, err := answerChange(answer, http.MethodPatch, path)
 	if err != nil {
 		return apikit.CLIHandleError(cmd, err)
 	}
@@ -177,14 +173,14 @@ func fleetSetBody(cmd *cobra.Command) (map[string]any, error) {
 	return body, nil
 }
 
-// answerChange returns the change number of the answer to the change of path.
-// An answer without one is the fleet service's fault.
-func answerChange(answer any, path string) (int64, error) {
+// answerChange returns the change number of the answer to the change method
+// of path. An answer without one is the fleet service's fault.
+func answerChange(answer any, method, path string) (int64, error) {
 	object, _ := answer.(map[string]any)
 	change, ok := object["change"].(float64)
 	if !ok {
 		return 0, &APIError{Code: http.StatusInternalServerError, ErrorType: apierr.TypeFor(http.StatusInternalServerError),
-			Message: fmt.Sprintf("the answer to PATCH %s carries no change number", path)}
+			Message: fmt.Sprintf("the answer to %s %s carries no change number", method, path)}
 	}
 	return int64(change), nil
 }

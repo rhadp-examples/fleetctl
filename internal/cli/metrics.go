@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/txsvc/apikit"
@@ -51,9 +53,10 @@ func newDeviceMetricsCmd() *cobra.Command {
 			"tool":   metricsClearTool,
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runRequest(cmd, http.MethodDelete, "/devices/"+url.PathEscape(args[0])+"/metrics", nil, nil)
+			return runMetricsChange(cmd, "device", args[0], http.MethodDelete, "/devices/"+url.PathEscape(args[0])+"/metrics", nil)
 		},
 	}
+	addWaitFlag(clear)
 	cmd.AddCommand(
 		newMetricsSetCmd("device", "/devices", "/devices/:device/metrics", true,
 			"Record resource metrics in QM on one device, sampled every --interval seconds, whatever its fleet says"),
@@ -118,13 +121,81 @@ func newMetricsSetCmd(noun, collection, path string, enable bool, short string) 
 				}
 				body["interval_seconds"] = seconds
 			}
-			return runRequest(cmd, http.MethodPut, collection+"/"+url.PathEscape(args[0])+"/metrics", nil, body)
+			return runMetricsChange(cmd, noun, args[0], http.MethodPut, collection+"/"+url.PathEscape(args[0])+"/metrics", body)
 		},
 	}
 	if enable {
 		cmd.Flags().Int("interval", 0, "Sample every this many seconds (1-10; 10 when left out)")
 	}
+	addWaitFlag(cmd)
 	return cmd
+}
+
+// addWaitFlag gives the metrics command cmd its flag --wait.
+func addWaitFlag(cmd *cobra.Command) {
+	cmd.Flags().Int("wait", 0, "Wait up to this many seconds (1-3600) until every device concerned is done: it never "+
+		"reported or is Offline, or its report names the change of its desired state and its metrics collection in QM "+
+		"as Active, Inactive or Failed")
+}
+
+// runMetricsChange sends the change method of path with body, nil for none,
+// for the fleet or the device (noun) name, and prints the answer. With
+// --wait, checked before the request, it then reads the devices the change
+// concerns, the fleet's members or the one device, once a second until each
+// is done (listedDevice.metricsWaited) and prints {noun: answer, "devices":
+// [...]}, or, when the seconds run out first, the timeout envelope with the
+// devices of the last whole pass and exit code 1; the change stays accepted.
+func runMetricsChange(cmd *cobra.Command, noun, name, method, path string, body any) error {
+	waitSeconds, err := waitFlag(cmd)
+	if err != nil {
+		return apikit.CLIHandleError(cmd, err)
+	}
+	client, err := ClientFromCmd(cmd)
+	if err != nil {
+		return apikit.CLIHandleError(cmd, err)
+	}
+	answer, err := client.Do(cmd.Context(), method, path, nil, body)
+	if err != nil {
+		return apikit.CLIHandleError(cmd, err)
+	}
+	if waitSeconds == 0 {
+		if answer == nil {
+			answer = map[string]any{}
+		}
+		return apikit.CLIPrintResult(cmd, answer)
+	}
+
+	change, err := answerChange(answer, method, path)
+	if err != nil {
+		return apikit.CLIHandleError(cmd, err)
+	}
+	read := func(ctx context.Context) ([]listedDevice, error) { return readDevice(ctx, client, name) }
+	if noun == "fleet" {
+		read = func(ctx context.Context) ([]listedDevice, error) {
+			return listDevices(ctx, client, url.Values{"fleet": {name}})
+		}
+	}
+	deadline := time.Now().Add(time.Duration(waitSeconds) * time.Second)
+	devices, done, err := waitForMetrics(cmd.Context(), read, change, deadline)
+	if err != nil {
+		return apikit.CLIHandleError(cmd, err)
+	}
+	if !done {
+		message := fmt.Sprintf("device %q, as last read, had not reported where its metrics collection stands under change %d when %d s ran out; the change stays accepted",
+			name, change, waitSeconds)
+		if noun == "fleet" {
+			n := 0
+			for _, d := range devices {
+				if d.Done {
+					n++
+				}
+			}
+			message = fmt.Sprintf("%d of %d members of fleet %q, as last listed, had reported where their metrics collection stands under change %d when %d s ran out; the change stays accepted",
+				n, len(devices), name, change, waitSeconds)
+		}
+		return printWaitTimeout(cmd, message, devices)
+	}
+	return apikit.CLIPrintResult(cmd, map[string]any{noun: answer, "devices": devices})
 }
 
 // exactlyOne returns the check of a command's arguments that takes exactly

@@ -258,6 +258,27 @@ func InventoryReportWithOS(did string, desiredChange int64, osUpdate string, app
 		did, desiredChange, osUpdate, strings.Join(apps, ","))
 }
 
+// InventoryReportWithMetrics is InventoryReport with the metrics entry
+// {"qm": qm}, qm a value of InventoryQMMetrics.
+func InventoryReportWithMetrics(did string, desiredChange int64, qm string, apps ...string) string {
+	return fmt.Sprintf(`{"did":%q,"desired_change":%d,"update_mode":"automatic","apps":[%s],"changes":[],"features":[],"metrics":{"qm":%s}}`,
+		did, desiredChange, strings.Join(apps, ","), qm)
+}
+
+// InventoryQMMetrics is the entry of the metrics collection in QM of a
+// device's inventory, as JSON, in state, sampling every interval seconds,
+// null for 0, and for reason, null for "".
+func InventoryQMMetrics(state string, interval int, reason string) string {
+	seconds, why := "null", "null"
+	if interval != 0 {
+		seconds = fmt.Sprint(interval)
+	}
+	if reason != "" {
+		why = fmt.Sprintf("%q", reason)
+	}
+	return fmt.Sprintf(`{"state":%q,"interval_seconds":%s,"reason":%s}`, state, seconds, why)
+}
+
 // InventoryOSUpdate is the OS update of a device's inventory, as JSON, in
 // state for reason; without a state the device has no OS update, and without
 // a reason the update has none.

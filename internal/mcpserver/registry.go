@@ -135,6 +135,11 @@ type Action struct {
 	// carries wait_seconds and release waits until every member of the fleet
 	// has taken the change in (waitForFleet).
 	waitsForRelease bool
+	// waitsForMetrics is set for an action that changes the metrics setting
+	// of a fleet or of a device: its tool also takes wait_seconds, and a call
+	// that carries it waits until every device the change concerns says
+	// where its metrics collection stands (waitForMetrics).
+	waitsForMetrics bool
 	// sendsNow is set for an action that only does something at once, as its
 	// fleetctl command does only with --now: its tool also takes now, and
 	// sends the action's REST request only when now is true.
@@ -348,11 +353,11 @@ func (a Action) chosen(args map[string]json.RawMessage) (Action, error) {
 
 // arguments are every argument of the action's tool: the action's own,
 // confirm for an action that deletes only when confirmed, wait_seconds for
-// an action that can wait for a fleet's members, and now for an action that
-// is sent only at once. The tool's own arguments are not sent with the REST
-// request.
+// an action that can wait for a fleet's members or for the devices a
+// metrics setting concerns, and now for an action that is sent only at
+// once. The tool's own arguments are not sent with the REST request.
 func (a Action) arguments() []Arg {
-	if a.Confirms == "" && !a.waitsForRelease && !a.sendsNow {
+	if a.Confirms == "" && !a.waitsForRelease && !a.waitsForMetrics && !a.sendsNow {
 		return a.Args
 	}
 	args := append([]Arg(nil), a.Args...)
@@ -374,6 +379,9 @@ func (a Action) arguments() []Arg {
 	}
 	if a.waitsForRelease {
 		args = append(args, waitSecondsArg)
+	}
+	if a.waitsForMetrics {
+		args = append(args, metricsWaitSecondsArg)
 	}
 	return args
 }

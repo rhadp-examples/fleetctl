@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -310,16 +311,21 @@ func TestFleetSetWithAWaitThatIsNotOneToThreeThousandSixHundredSecondsSendsNoReq
 	}
 }
 
-// waitServer stands in for the fleet service while fleet set waits: it
-// answers the fleet's change with the fleet object carrying change, and the
-// device list with what devices returns for each pass over the list.
+// waitServer stands in for the fleet service while fleet set or a metrics
+// command waits: it answers the fleet's change, and the change of the metrics
+// of f1, with the fleet object carrying change, the change of a device's
+// metrics with the device carrying change, the device list with what devices
+// returns for each pass over the list, and a device with what device returns
+// for each time it is read.
 type waitServer struct {
 	requestRecorder
-	// change is the change number the answer to the fleet's change carries.
+	// change is the change number the answer to a change carries.
 	change int
 	// devices answers the device list request with cursor (the first page for
 	// ""), in the pass-th pass over the list, counting from 1.
 	devices func(pass int, cursor string) string
+	// device answers the pass-th read of one device, counting from 1.
+	device func(pass int) string
 	// hang makes the device list never answer, until the request is given up.
 	hang bool
 	// passesMu guards passes, the passes over the device list so far.
@@ -332,11 +338,25 @@ func (s *waitServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !authorized(w, r) {
 		return
 	}
+	did, metrics := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/devices/"), "/metrics")
 	switch {
-	case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/fleets/f1":
+	case (r.Method == http.MethodPatch && r.URL.Path == "/api/v1/fleets/f1") ||
+		(r.Method == http.MethodPut && r.URL.Path == "/api/v1/fleets/f1/metrics"):
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, fleetObject(s.change))
+	case (r.Method == http.MethodPut || r.Method == http.MethodDelete) && metrics && strings.HasPrefix(r.URL.Path, "/api/v1/devices/"):
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, deviceObject(did, s.change, "r2"))
+	case r.Method == http.MethodGet && s.device != nil && strings.HasPrefix(r.URL.Path, "/api/v1/devices/") && !strings.Contains(did, "/"):
+		s.passesMu.Lock()
+		s.passes++
+		pass := s.passes
+		s.passesMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, s.device(pass))
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/devices":
 		if s.hang {
 			select {
@@ -817,6 +837,334 @@ func TestFleetSetReturnsAfterTheOneRequestWhenItNeedNotWait(t *testing.T) {
 				t.Errorf("request = %s %s %s, want PATCH %s", reqs[0].Method, reqs[0].Path, reqs[0].Body, tt.wantBody)
 			}
 		})
+	}
+}
+
+// metricsWaitOutput is what a metrics command with --wait prints: the fleet
+// or the device the change was answered with on success, the error envelope
+// on a timeout, and the devices in both.
+type metricsWaitOutput struct {
+	Fleet  json.RawMessage `json:"fleet"`
+	Device json.RawMessage `json:"device"`
+	Error  *struct {
+		Code      int    `json:"code"`
+		Message   string `json:"message"`
+		ErrorType string `json:"error_type"`
+	} `json:"error"`
+	Devices []metricsWaitDevice `json:"devices"`
+}
+
+// metricsWaitDevice is one device of a metrics command's wait: its state,
+// whether the wait is done with it, and the entry of the metrics collection
+// in QM of its last report, null when there is none.
+type metricsWaitDevice struct {
+	DID     string          `json:"did"`
+	State   string          `json:"state"`
+	Done    bool            `json:"done"`
+	Metrics json.RawMessage `json:"metrics"`
+}
+
+// printedMetricsWait decodes what a metrics command with --wait printed, and
+// fails the test when its devices are not a list or one of them is printed
+// with other keys than did, state, done and metrics.
+func printedMetricsWait(t *testing.T, stdout string) metricsWaitOutput {
+	t.Helper()
+	var raw struct {
+		Devices json.RawMessage `json:"devices"`
+	}
+	testutil.DecodeOneJSON(t, stdout, &raw)
+	var devices []map[string]json.RawMessage
+	if err := json.Unmarshal(raw.Devices, &devices); err != nil || devices == nil {
+		t.Fatalf("stdout = %s, want a list of devices", stdout)
+	}
+	for _, d := range devices {
+		keys := make([]string, 0, len(d))
+		for k := range d {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		if strings.Join(keys, ",") != "did,done,metrics,state" {
+			t.Errorf("the device %s is printed with the keys %v, want did, done, metrics and state", d["did"], keys)
+		}
+	}
+	var out metricsWaitOutput
+	testutil.DecodeOneJSON(t, stdout, &out)
+	return out
+}
+
+// sameMetricsDevices reports whether got and want list the same devices, in
+// the same order, with the same metrics; a metrics entry of nil is null.
+func sameMetricsDevices(t *testing.T, got, want []metricsWaitDevice) bool {
+	t.Helper()
+	if len(got) != len(want) {
+		return false
+	}
+	orNull := func(m json.RawMessage) []byte {
+		if len(m) == 0 {
+			return []byte("null")
+		}
+		return m
+	}
+	for i := range got {
+		g, w := got[i], want[i]
+		if g.DID != w.DID || g.State != w.State || g.Done != w.Done || !sameJSON(t, orNull(g.Metrics), orNull(w.Metrics)) {
+			return false
+		}
+	}
+	return true
+}
+
+// reportingMetrics is reportingDevice for a device of fleet f1 in state whose
+// desired state is of change and whose last report names reported and carries
+// the entry qm of its metrics collection in QM, a value of
+// testutil.InventoryQMMetrics, or no metrics at all for "".
+func reportingMetrics(did, state string, change, reported int, qm string) string {
+	report := testutil.InventoryReport("d", int64(reported))
+	if qm != "" {
+		report = testutil.InventoryReportWithMetrics("d", int64(reported), qm)
+	}
+	return reportingDevice(did, change, "r2", state, report)
+}
+
+func TestMetricsCommandsWithWaitReturnOnceEveryDeviceConcernedReportsWhereItsCollectionStands(t *testing.T) {
+	t.Parallel()
+	active := testutil.InventoryQMMetrics("Active", 5, "")
+	inactive := testutil.InventoryQMMetrics("Inactive", 0, "")
+	tests := []struct {
+		name         string
+		args         []string
+		method, path string
+		body         string // "" for a request without one
+		fleet        bool   // the fleet's members are concerned, else the one device
+		qm           string // the entry the devices report from the second pass on
+	}{
+		{"fleet metrics enable", []string{"fleet", "metrics", "enable", "f1", "--interval", "5", "--wait", "10"},
+			http.MethodPut, "/api/v1/fleets/f1/metrics", `{"enabled":true,"interval_seconds":5}`, true, active},
+		{"fleet metrics disable", []string{"fleet", "metrics", "disable", "f1", "--wait", "10"},
+			http.MethodPut, "/api/v1/fleets/f1/metrics", `{"enabled":false}`, true, inactive},
+		{"device metrics enable", []string{"device", "metrics", "enable", did1, "--wait", "10"},
+			http.MethodPut, "/api/v1/devices/" + did1 + "/metrics", `{"enabled":true}`, false, active},
+		{"device metrics disable", []string{"device", "metrics", "disable", did1, "--wait", "10"},
+			http.MethodPut, "/api/v1/devices/" + did1 + "/metrics", `{"enabled":false}`, false, inactive},
+		{"device metrics clear", []string{"device", "metrics", "clear", did1, "--wait", "10"},
+			http.MethodDelete, "/api/v1/devices/" + did1 + "/metrics", "", false, active},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			// The first pass shows a device whose report carries no metrics
+			// yet; from the second on every device concerned reports qm.
+			first := func(pass int) string {
+				if pass >= 2 {
+					return reportingMetrics(did1, "Online", 7, 7, tt.qm)
+				}
+				return reportingMetrics(did1, "Online", 7, 7, "")
+			}
+			s := &waitServer{change: 7,
+				devices: func(pass int, _ string) string {
+					return devicePage("", first(pass), reportingMetrics(did2, "Online", 7, 8, tt.qm))
+				},
+				device: first,
+			}
+			flags := startWaitServer(t, s)
+			stdout, stderr, exit := runFleetctl(t, nil, append(tt.args, flags...)...)
+			if exit != 0 {
+				t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
+			}
+			out := printedMetricsWait(t, stdout)
+			if out.Error != nil {
+				t.Errorf("stdout = %s, want no error", stdout)
+			}
+			want := []metricsWaitDevice{{DID: did1, State: "Online", Done: true, Metrics: json.RawMessage(tt.qm)}}
+			object, answer, other := out.Device, deviceObject(did1, 7, "r2"), out.Fleet
+			listed := "/api/v1/devices/" + did1
+			if tt.fleet {
+				want = append(want, metricsWaitDevice{DID: did2, State: "Online", Done: true, Metrics: json.RawMessage(tt.qm)})
+				object, answer, other = out.Fleet, fleetObject(7), out.Device
+				listed = "/api/v1/devices"
+			}
+			if object == nil || !sameJSON(t, object, []byte(answer)) || other != nil {
+				t.Errorf("stdout = %s, want the answer to the change, %s, and nothing else beside the devices", stdout, answer)
+			}
+			if !sameMetricsDevices(t, out.Devices, want) {
+				t.Errorf("devices = %+v, want %+v", out.Devices, want)
+			}
+
+			reqs := s.received()
+			if len(reqs) != 3 {
+				t.Fatalf("test server got %d requests, want the change and two passes: %+v", len(reqs), reqs)
+			}
+			if r := reqs[0]; r.Method != tt.method || r.Path != tt.path || (tt.body == "") != (len(r.Body) == 0) ||
+				(tt.body != "" && !sameJSON(t, r.Body, []byte(tt.body))) {
+				t.Errorf("first request = %s %s %s, want %s %s %s", r.Method, r.Path, r.Body, tt.method, tt.path, tt.body)
+			}
+			for _, r := range reqs[1:] {
+				if r.Method != http.MethodGet || r.Path != listed || (tt.fleet && r.Query.Get("fleet") != "f1") {
+					t.Errorf("request = %s %s?%s, want GET %s of fleet f1 or of the one device", r.Method, r.Path, r.Query.Encode(), listed)
+				}
+			}
+		})
+	}
+
+	t.Run("a fleet without members", func(t *testing.T) {
+		t.Parallel()
+		s := &waitServer{change: 3, devices: func(int, string) string { return devicePage("") }}
+		flags := startWaitServer(t, s)
+		start := time.Now()
+		stdout, stderr, exit := runFleetctl(t, nil, append([]string{"fleet", "metrics", "enable", "f1", "--wait", "60"}, flags...)...)
+		if elapsed := time.Since(start); exit != 0 || elapsed > 5*time.Second {
+			t.Fatalf("exit = %d after %s, want 0 at once; stdout: %s stderr: %s", exit, elapsed, stdout, stderr)
+		}
+		if out := printedMetricsWait(t, stdout); !sameJSON(t, out.Fleet, []byte(fleetObject(3))) || len(out.Devices) != 0 {
+			t.Errorf("stdout = %s, want the fleet and no devices", stdout)
+		}
+		if n := len(s.received()); n != 2 {
+			t.Errorf("test server got %d requests, want the change and one device list", n)
+		}
+	})
+}
+
+func TestMetricsCommandsWithAWaitThatIsNotOneToThreeThousandSixHundredSecondsSendNoRequest(t *testing.T) {
+	t.Parallel()
+	commands := [][]string{
+		{"fleet", "metrics", "enable", "f1"},
+		{"fleet", "metrics", "disable", "f1"},
+		{"device", "metrics", "enable", did1},
+		{"device", "metrics", "disable", did1},
+		{"device", "metrics", "clear", did1},
+	}
+	for _, command := range commands {
+		for _, wait := range []string{"0", "3601"} {
+			t.Run(strings.Join(command[:3], " ")+" --wait "+wait, func(t *testing.T) {
+				t.Parallel()
+				s, flags := startCatalogServer(t, http.StatusOK, `{}`)
+				args := append(append(append([]string(nil), command...), "--wait", wait), flags...)
+				stdout, stderr, exit := runFleetctl(t, nil, args...)
+				if exit != 2 {
+					t.Errorf("exit = %d, want 2; stdout: %s stderr: %s", exit, stdout, stderr)
+				}
+				var env errorEnvelope
+				testutil.DecodeOneJSON(t, stdout, &env)
+				if env.Error == nil {
+					t.Fatalf("stdout is not an error envelope: %s", stdout)
+				}
+				if env.Error.ErrorType != "usage" || env.Error.Code != 2 || !strings.Contains(env.Error.Message, "--wait "+wait) {
+					t.Errorf("error = {code %d, error_type %q, message %q}, want {code 2, error_type \"usage\"} naming --wait %s",
+						env.Error.Code, env.Error.ErrorType, env.Error.Message, wait)
+				}
+				if n := len(s.received()); n != 0 {
+					t.Errorf("test server got %d requests, want 0", n)
+				}
+			})
+		}
+	}
+}
+
+func TestADeviceMetricsWaitCountsTheDeviceDoneOnceItsReportForTheChangeSaysWhereItsCollectionStands(t *testing.T) {
+	t.Parallel()
+	active := testutil.InventoryQMMetrics("Active", 5, "")
+	withOS := strings.TrimSuffix(testutil.InventoryReportWithOS("d", 9, testutil.InventoryOSUpdate("Activating", "")), "}") +
+		`,"metrics":{"qm":` + active + `}}`
+	tests := []struct {
+		name    string
+		device  string
+		done    bool
+		metrics string // the device's metrics in the output
+	}{
+		{"a desired state of an earlier change", reportingMetrics(did1, "Online", 8, 8, active), false, active},
+		{"a device that never reported", reportingDevice(did1, 9, "r2", "Enrolled", "null"), true, "null"},
+		{"an offline device with an old report", reportingMetrics(did1, "Offline", 9, 5, ""), true, "null"},
+		{"an online device whose report names an earlier change", reportingMetrics(did1, "Online", 9, 8, active), false, active},
+		{"an online device whose report carries no metrics", reportingMetrics(did1, "Online", 9, 9, ""), false, "null"},
+		{"a report whose metrics have no entry for QM",
+			reportingDevice(did1, 9, "r2", "Online", `{"did":"d","desired_change":9,"apps":[],"metrics":{}}`), false, "null"},
+		{"collection Active", reportingMetrics(did1, "Online", 9, 9, active), true, active},
+		{"collection Inactive", reportingMetrics(did1, "Online", 9, 10, testutil.InventoryQMMetrics("Inactive", 0, "")),
+			true, testutil.InventoryQMMetrics("Inactive", 0, "")},
+		{"collection Failed", reportingMetrics(did1, "Online", 9, 9, testutil.InventoryQMMetrics("Failed", 0, "pmcd-not-found")),
+			true, testutil.InventoryQMMetrics("Failed", 0, "pmcd-not-found")},
+		{"collection Starting", reportingMetrics(did1, "Online", 9, 9, testutil.InventoryQMMetrics("Starting", 5, "")),
+			false, testutil.InventoryQMMetrics("Starting", 5, "")},
+		{"an app staging beside collection Active",
+			reportingDevice(did1, 9, "r2", "Online", testutil.InventoryReportWithMetrics("d", 9, active, testutil.InventoryApp("ticker", "Staging", ""))),
+			true, active},
+		{"an OS image activating beside collection Active", reportingDevice(did1, 9, "r2", "Online", withOS), true, active},
+		{"a report that is a list", reportingDevice(did1, 9, "r2", "Online", `[{"metrics":{"qm":`+active+`}}]`), false, "null"},
+		{"a report that is a string", reportingDevice(did1, 9, "r2", "Online", `"metrics"`), false, "null"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := &waitServer{change: 9, device: func(int) string { return tt.device }}
+			flags := startWaitServer(t, s)
+			start := time.Now()
+			stdout, stderr, exit := runFleetctl(t, nil, append([]string{"device", "metrics", "enable", did1, "--wait", "2"}, flags...)...)
+			elapsed := time.Since(start)
+			out := printedMetricsWait(t, stdout)
+			var device struct {
+				State string `json:"state"`
+			}
+			if err := json.Unmarshal([]byte(tt.device), &device); err != nil {
+				t.Fatal(err)
+			}
+			want := []metricsWaitDevice{{DID: did1, State: device.State, Done: tt.done, Metrics: json.RawMessage(tt.metrics)}}
+			if !sameMetricsDevices(t, out.Devices, want) {
+				t.Errorf("devices = %s, want %+v with the metrics %s", stdout, want, tt.metrics)
+			}
+			if tt.done {
+				if exit != 0 || out.Error != nil || !sameJSON(t, out.Device, []byte(deviceObject(did1, 9, "r2"))) {
+					t.Errorf("exit = %d, want 0 with the device and no error; stdout: %s stderr: %s", exit, stdout, stderr)
+				}
+				return
+			}
+			if exit != 1 || elapsed < 2*time.Second || elapsed > 4*time.Second {
+				t.Errorf("exit = %d after %s, want 1 after 2 to 4 s; stdout: %s stderr: %s", exit, elapsed, stdout, stderr)
+			}
+			if out.Error == nil || out.Error.Code != 1 || out.Error.ErrorType != "timeout" || out.Device != nil {
+				t.Errorf("stdout = %s, want the timeout envelope with the code 1 and no device", stdout)
+			}
+		})
+	}
+}
+
+func TestFleetMetricsWaitThatRunsOutPrintsTheDevicesReachedAndExitsOne(t *testing.T) {
+	t.Parallel()
+	active := testutil.InventoryQMMetrics("Active", 5, "")
+	s := &waitServer{change: 9, devices: func(int, string) string {
+		// The second member never names the change.
+		return devicePage("", reportingMetrics(did1, "Online", 9, 9, active), reportingMetrics(did2, "Online", 4, 4, ""))
+	}}
+	flags := startWaitServer(t, s)
+	start := time.Now()
+	stdout, stderr, exit := runFleetctl(t, nil, append([]string{"fleet", "metrics", "enable", "f1", "--wait", "2"}, flags...)...)
+	if elapsed := time.Since(start); exit != 1 || elapsed < 2*time.Second || elapsed > 4*time.Second {
+		t.Errorf("exit = %d after %s, want 1 after 2 to 4 s; stdout: %s stderr: %s", exit, elapsed, stdout, stderr)
+	}
+	out := printedMetricsWait(t, stdout)
+	if out.Error == nil || out.Error.Code != 1 || out.Error.ErrorType != "timeout" || out.Error.Message == "" {
+		t.Fatalf("stdout = %s, want the timeout envelope with the code 1 and a message", stdout)
+	}
+	if out.Fleet != nil {
+		t.Errorf("stdout = %s, want no fleet beside the error", stdout)
+	}
+	want := []metricsWaitDevice{
+		{DID: did1, State: "Online", Done: true, Metrics: json.RawMessage(active)},
+		{DID: did2, State: "Online", Done: false, Metrics: json.RawMessage("null")},
+	}
+	if !sameMetricsDevices(t, out.Devices, want) {
+		t.Errorf("devices = %+v, want %+v", out.Devices, want)
+	}
+	changes := 0
+	for _, r := range s.received() {
+		if r.Method != http.MethodGet {
+			changes++
+			if r.Method != http.MethodPut || r.Path != "/api/v1/fleets/f1/metrics" {
+				t.Errorf("request = %s %s, want the one PUT of the fleet's metrics", r.Method, r.Path)
+			}
+		}
+	}
+	if changes != 1 {
+		t.Errorf("test server got %d changes, want the one PUT, which stays", changes)
 	}
 }
 

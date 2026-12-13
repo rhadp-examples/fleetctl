@@ -1111,8 +1111,8 @@ func TestMetricsToolsSetAndClearTheSettingOfAFleetOrADeviceForTheCaller(t *testi
 			t.Fatal("tools/list offers no tool metrics_set")
 		}
 		props := set.InputSchema.Properties
-		if got := slices.Sorted(maps.Keys(props)); !slices.Equal(got, []string{"device", "enabled", "fleet", "interval_seconds"}) {
-			t.Errorf("metrics_set takes %v, want device, enabled, fleet and interval_seconds", got)
+		if got := slices.Sorted(maps.Keys(props)); !slices.Equal(got, []string{"device", "enabled", "fleet", "interval_seconds", "wait_seconds"}) {
+			t.Errorf("metrics_set takes %v, want device, enabled, fleet, interval_seconds and wait_seconds", got)
 		}
 		if props["fleet"]["type"] != "string" || props["device"]["type"] != "string" || props["enabled"]["type"] != "boolean" {
 			t.Errorf("metrics_set: fleet, device and enabled are %v, %v and %v; want two strings and a boolean",
@@ -1128,8 +1128,8 @@ func TestMetricsToolsSetAndClearTheSettingOfAFleetOrADeviceForTheCaller(t *testi
 		if !ok {
 			t.Fatal("tools/list offers no tool metrics_clear")
 		}
-		if got := slices.Sorted(maps.Keys(clear.InputSchema.Properties)); !slices.Equal(got, []string{"did"}) {
-			t.Errorf("metrics_clear takes %v, want did alone and no confirm", got)
+		if got := slices.Sorted(maps.Keys(clear.InputSchema.Properties)); !slices.Equal(got, []string{"did", "wait_seconds"}) {
+			t.Errorf("metrics_clear takes %v, want did and wait_seconds and no confirm", got)
 		}
 		if got := clear.InputSchema.Required; !slices.Equal(got, []string{"did"}) {
 			t.Errorf("metrics_clear requires %v, want did", got)

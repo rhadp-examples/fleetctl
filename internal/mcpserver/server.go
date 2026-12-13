@@ -139,7 +139,10 @@ const confirmRequired = "confirm-required"
 // that waits for a fleet's members, with wait_seconds and a release other
 // than the fleet's, first reads the fleet and its members as the wait will
 // (watchFleet), and returns when they have taken the change in, or when the
-// seconds run out.
+// seconds run out. A call of an action that changes a metrics setting, with
+// wait_seconds, first checks that the caller may read what the wait reads
+// (watchMetrics), and returns when every device concerned says where its
+// metrics collection stands, or when the seconds run out.
 func (a Action) handle(api http.Handler) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args, err := a.checkArguments(req.Params.Arguments)
@@ -170,7 +173,12 @@ func (a Action) handle(api http.Handler) mcp.ToolHandler {
 		if err != nil {
 			return toolError(http.StatusInternalServerError, err.Error(), "internal"), nil
 		}
-		if wait {
+		switch {
+		case wait && a.waitsForMetrics:
+			if refusal := watchMetrics(ctx, api, authorization, args); refusal != nil {
+				return refusal, nil
+			}
+		case wait:
 			waits, refusal := watchFleet(ctx, api, authorization, args)
 			if refusal != nil {
 				return refusal, nil
@@ -182,6 +190,9 @@ func (a Action) handle(api http.Handler) mcp.ToolHandler {
 			return toolError(http.StatusInternalServerError, err.Error(), "internal"), nil
 		}
 		if wait && status < http.StatusBadRequest {
+			if a.waitsForMetrics {
+				return waitForMetrics(ctx, api, authorization, args, body, seconds), nil
+			}
 			return waitForFleet(ctx, api, authorization, body, seconds), nil
 		}
 		return toolResult(status, body), nil
