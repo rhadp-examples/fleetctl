@@ -541,7 +541,9 @@ A device that cannot enroll behaves as one without the fleet: it reads the
 host agent's status and signals and holds no network socket.
 
 The agent keeps what it got in `--state-dir` (default `/var/lib/qm-agent`,
-mode 0700), each file with mode 0600:
+mode 0711, so that Performance Co-Pilot's logger can reach the
+configuration the agent writes under `metrics/`, see [Metrics](#metrics)),
+each file with mode 0600:
 
 | File | Content |
 |---|---|
@@ -700,14 +702,15 @@ keeps the last one whole and shows it as the device's `actual`
  "features": [{"name": "ticker-ondemand", "state": "Staged", "reason": null,
                "signal": "accessory=connected", "revision": "sha256:3e…",
                "update": {"state": "Updated", "reason": null, "revision": "sha256:3e…", "failed_revision": null},
-               "unit_state": "inactive", "health": "none"}]}
+               "unit_state": "inactive", "health": "none"}],
+ "metrics": {"qm": {"state": "Active", "interval_seconds": 5, "reason": null}}}
 ```
 
 | Key | Content |
 |---|---|
 | `did` | the device's DID |
 | `sent_at` | when it was sent, RFC 3339 in UTC |
-| `desired_change`, `update_mode` | the change number and the update mode of the desired state the device last took in; `0` and `automatic` before the first. `desired_change` is never later than the change `apps` and `os_update` were worked out for: a desired state the device took in is named once its reconcile has reported and a round with the host agent has looked at its OS image, so an inventory that names change N lists the apps and the OS update of N |
+| `desired_change`, `update_mode` | the change number and the update mode of the desired state the device last took in; `0` and `automatic` before the first. `desired_change` is never later than the change `apps` and `os_update` were worked out for: a desired state the device took in is named once its reconcile has reported, a round with the host agent has looked at its OS image and `metrics.qm` tells of its metrics setting, so an inventory that names change N lists the apps, the OS update and the collection of N |
 | `os` | the host agent's `os`, as it answered it |
 | `os_update` | null, or where the update to the desired state's OS image stands: `state` (`Staging`, `ReadyToActivate`, `Activating`, `Updated`, `Failed`, `RolledBack` as the host agent tells them, `Failed` as the QM agent found it for a reference that is not pinned, a refused request or a host whose OS images cannot be read, or `AwaitingApproval` or `Denied` for a staged image the device holds in update mode `safe`), `digest` (null for a reference that names none), `reason` and `failed_checks`, and `"forced": true` for an activation that was forced: see [The OS image](#the-os-image) |
 | `qm` | `Running`, `Stopped`, or `Unknown` |
@@ -715,7 +718,7 @@ keeps the last one whole and shows it as the device's `actual`
 | `changes` | the entry `{"kind":"desired-state","state":"Failed","reason":"invalid-desired-state"}` while the fleet service's last answer was no desired state the device could take in, then one entry for each change the device holds back in update mode `safe`, the apps' before the OS image's: see [Approvals](#approvals) |
 | `apps` | one entry for each app of class platform-bound or independent that the desired state names, whose removal waits in update mode `safe`, or that QM runs from a unit of the OS image: see [The apps](#the-apps) |
 | `features` | one entry for each feature of the desired state that is installed, asked for or refused, and for one whose stop waits in update mode `safe`: see [Features](#features) |
-| `metrics` | where the recording of resource metrics stands, read by the waits of the metrics commands and tools ([cli.md](cli.md#fleets-and-devices), [mcp.md](mcp.md#waiting-for-metrics)): `metrics.qm` is `{"state": "Active", "Inactive" or "Failed", "interval_seconds": <n or null>, "reason": <a string or null>}`. The QM agent of this version does not send the key; it is sent from the package `qm_metrics_collection` on, and until then a wait for a device that is online runs out |
+| `metrics` | where the recording of resource metrics stands, read by the waits of the metrics commands and tools ([cli.md](cli.md#fleets-and-devices), [mcp.md](mcp.md#waiting-for-metrics)): `metrics.qm` is `{"state": "Active", "Inactive" or "Failed", "interval_seconds": <n or null>, "reason": <a string or null>}`, and never a metric's value: see [Metrics](#metrics) |
 
 While the host agent is silent, `os` and `signals` are
 `{"state":"Unknown","reason":"host-agent-unreachable"}` and `qm` is
@@ -756,10 +759,9 @@ With any of them of another shape the answer is no desired state.
 `metrics` is `{"enabled": <true or false>, "interval_seconds": <a whole
 number from 1 to 10>}` and nothing else: the agent keeps it with the
 desired state, in `desired.json` too, and a `desired.json` kept before
-there were metrics settings reads as off at 10 s. In this version the
-setting starts, stops and restarts nothing and is no change held in update
-mode `safe`; the recording itself comes with the package
-`qm_metrics_collection`. An agent that starts reads `desired.json`
+there were metrics settings reads as off at 10 s. The setting
+switches Performance Co-Pilot in QM ([Metrics](#metrics)); it restarts no
+app and is no change held in update mode `safe`. An agent that starts reads `desired.json`
 and names that desired state until the fleet service answers.
 
 The apps of a desired state are applied: see [The apps](#the-apps). An
@@ -1100,6 +1102,82 @@ the stand-ins for `podman` and `systemctl`, and
 `test/e2e/features_test.go` (`make e2e-device`) on two booted devices, with
 QM's own Podman and systemd.
 
+### Metrics
+
+The agent records resource metrics in QM with Performance Co-Pilot (PCP)
+while the desired state's `metrics` is on, and stops when it is off or the
+agent holds no desired state (`crates/qm-agent/src/metrics.rs`). It runs
+beside the apps' reconciler and apart from it: it starts, stops and
+restarts no app or feature, holds nothing in update mode `safe`, is no part
+of a health check or of the check after a reboot, and a `systemctl` that
+hangs for it holds no app or OS update up
+([ADR 27](adr/27-switch-the-collection-of-metrics-beside-the-apps-and-ask-systemd-whether-the-logger-is-there.md)).
+
+The image's QM content holds PCP stopped and disabled
+([The device image](#the-device-image)). Whenever the agent takes in a
+desired state, at its start from the one it kept, also without a
+connection, and whenever the host agent names another booted OS image, it
+compares `metrics` with QM's `systemctl is-active pmlogger.service` and the
+interval of the configuration it wrote:
+
+| Desired | Found | What the agent does |
+|---|---|---|
+| on at `<n>` | the logger not active | writes the configuration, then `systemctl start --no-block pmcd.service` and `pmlogger.service`; logs `metrics-started` |
+| on at `<n>` | the logger active at another interval | writes the configuration, then `systemctl restart --no-block pmlogger.service` alone; logs `metrics-started` |
+| on at `<n>` | the logger active at `<n>` | nothing |
+| off | `pmlogger.service` or `pmcd.service` active | `systemctl stop pmlogger.service`, then `pmcd.service`; logs `metrics-stopped`. No file of the recording is deleted |
+| off | neither active | nothing |
+
+Before the first start on a booted OS image it asks
+`systemctl show --property=LoadState --value pmlogger.service`; anything
+but `loaded` means the image's QM has no PCP.
+
+The configuration is `<state-dir>/metrics/pmlogger.config` (directory mode
+0755, file 0644, written whole and renamed into place), which QM's logger
+reads through the control file `/etc/pcp/pmlogger/control.d/local`. It logs
+every instance of these metrics `every <n> sec`; QM's root control group is
+QM as a whole, the others are its units (`/system.slice/ticker.service`):
+
+| Metric | What |
+|---|---|
+| `cgroup.cpu.stat`, `cgroup.cpu.stat.usage` | CPU time of each control group |
+| `cgroup.memory.current` | memory of each control group |
+| `cgroup.io.stat.rbytes`, `cgroup.io.stat.wbytes` | bytes read and written by each control group: the disk |
+| `network.interface.in.bytes`, `network.interface.out.bytes` | bytes per network interface QM sees |
+
+The recording is PCP's archive files in QM's `/var/log/pcp/pmlogger/fleet`,
+on the host `/var/qm/log/pcp/pmlogger/fleet`; read them in QM with PCP's
+tools, as `qmc exec -- pmdumplog -z -a <archive>`.
+
+Where the collection stands is the inventory's `metrics.qm`:
+
+| `state` | `interval_seconds` | `reason` | When |
+|---|---|---|---|
+| `Active` | the interval | null | `pmlogger.service` is active and the configuration has the desired interval |
+| `Inactive` | null | null | `metrics` is off and neither unit is active, or the image has no PCP and `metrics` is off |
+| `Failed` | null | `metrics-start-failed` | the configuration cannot be written, a start exits non-zero, or `pmlogger.service` is `failed` or not active 60 s after the start was asked for; the start is asked for again at the next desired state |
+| `Failed` | null | `metrics-unavailable` | `metrics` is on and QM's systemd has no `pmlogger.service` loaded; nothing of PCP is asked again until the host agent names another booted OS image |
+| `Failed` | null | `metrics-stop-failed` | `metrics` is off and a stop exits non-zero or a unit is still active after it; the stop is tried again at the next desired state |
+
+A start is asked for without waiting for it. While its outcome is open the
+entry stays as it was and the inventory names the change before
+(`desired_change`, [The inventory](#the-inventory)); the agent looks at
+`pmlogger.service` every 5 s until it is active, and for 60 s at most. Every
+call for PCP is ended after 30 s, with what it started, and fails the step
+it was made for.
+
+| Event | Level | When | Fields |
+|---|---|---|---|
+| `metrics-started` | info | a start or a restart for another interval was asked for | `interval_seconds` |
+| `metrics-stopped` | info | the units were stopped | `interval_seconds`, of the configuration on disk |
+| `metrics-failed` | warn | the collection is `Failed` | `reason`, `output` (what the program printed, or why the call could not run or did not end) |
+| `metrics-not-switched` | error | a switch panicked; the next desired state switches again | `reason` |
+
+`test/device/metrics_test.go` switches collection on, to another interval
+and off with the built `fleetctl` and its waits, against a `systemctl`
+stand-in that keeps the units' states, and `test/e2e/metrics_test.go`
+(`make e2e-device`) does it on a booted device and reads the recording.
+
 ### Approvals
 
 In update mode `safe` the agent holds back every disruptive change: an
@@ -1209,6 +1287,7 @@ under `device/units/`:
 | host | `fleet-seed.service`: copies the device's seed to `/var/lib/fleet/seed`, once (see [Devices in QEMU](#devices-in-qemu)) |
 | host | `sshd` with root login, and `chronyd`: a QEMU device has no clock the kernel reads, and without the time of day it trusts no certificate |
 | QM | the container images `localhost/fleet-ticker` and `localhost/fleet-qm-agent`, started by the quadlets `ticker.container` (config `/etc/ticker/config.toml`, health check `ticker health`) and `qm-agent.container`, which shows the agent QM's Podman socket, QM's systemd and `/etc/containers/systemd` (see [The apps](#the-apps)) |
+| QM | Performance Co-Pilot (`pcp`) with `pmcd.service`, `pmlogger.service` and every timer of it disabled, and the control file `/etc/pcp/pmlogger/control.d/local` (`device/units/pcp-pmlogger-control`): one logger, which reads `/var/lib/qm-agent/metrics/pmlogger.config` and writes to `/var/log/pcp/pmlogger/fleet`; the QM agent starts and stops it ([Metrics](#metrics)) |
 | QM | of the host, `/run/hostlink` and, read-only at `/etc/fleet/seed`, `/var/lib/fleet/seed`, through `/etc/qmc.conf.d/fleet.conf`; nothing else of the host's `/run` |
 
 The image ships no `/etc/machine-id`: every copy of the disk gets one of its
@@ -1393,7 +1472,8 @@ new certificate, under the same CA, at the next `make cloud-up`.
 boots two devices (`test/e2e/device_test.go`), the check of the apps on
 booted devices (`test/e2e/apps_test.go`) and the two checks of the OS image,
 one of images that boot and one of an image that does not
-(`test/e2e/os_test.go`), run with that variable. The
+(`test/e2e/os_test.go`), and the check of the metrics collection
+(`test/e2e/metrics_test.go`) run with that variable. The
 OpenShift checks of the same directory that need a cluster read
 `FLEETD_E2E_NAMESPACE` and are skipped without it
 ([docs/openshift.md](openshift.md)); the tests there that need neither run
