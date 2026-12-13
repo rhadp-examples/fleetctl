@@ -681,19 +681,18 @@ func rebootAndWait(t *testing.T, d listedDevice) {
 }
 
 // collection is the entry metrics.qm of the device did's last inventory as
-// `fleetctl device show` prints it, as JSON.
+// `fleetctl device show` prints it, as JSON with its keys in order: null
+// when there is none.
 func (o operator) collection(t *testing.T, did string) string {
 	t.Helper()
-	var shown struct {
-		Actual *struct {
-			Metrics map[string]any `json:"metrics"`
-		} `json:"actual"`
+	_, metrics := o.shownMetrics(t, did)
+	var qm any
+	if raw := metrics["qm"]; raw != nil {
+		if err := json.Unmarshal(raw, &qm); err != nil {
+			t.Fatalf("fleetctl device show prints metrics.qm %s: %v", raw, err)
+		}
 	}
-	testutil.DecodeOneJSON(t, o.Run(t, deviceMakeTimeout, "", "device", "show", did), &shown)
-	if shown.Actual == nil {
-		return "null"
-	}
-	entry, _ := json.Marshal(shown.Actual.Metrics["qm"])
+	entry, _ := json.Marshal(qm)
 	return string(entry)
 }
 
@@ -899,6 +898,45 @@ func TestTheHostOfABootedDeviceRecordsFromBootOnlyWhenItsImageWasBuiltWithHostMe
 		t.Skipf("%s is not set: no device image is built and no device booted", deviceTypeEnv)
 	}
 	recording := os.Getenv(hostMetricsEnv) == "on"
+	op, d := bootAnEnrolledDevice(t, deviceType)
+
+	if !recording {
+		hostRecordsNothing(t, op, d)
+		return
+	}
+
+	// Built with the option: within 120 s of the device being Online, the
+	// inventory says the host records while QM does not, and the host runs
+	// the collector, the logger and the keeper, which looks at the host's
+	// archive directory.
+	awaitHostMetrics(t, op, d, `{"state":"Active"}`, hostUnitsActive(t, d))
+	if keeper := onHost(t, d, "journalctl -b --no-pager -o cat -u metrics-keeper | grep '\"started\"' | head -n 1"); !strings.Contains(keeper, `"dir":"`+metricsArchive+`"`) {
+		t.Errorf("device %d: on the host, metrics-keeper logged no start looking at %s: %q", d.Index, metricsArchive, keeper)
+	}
+
+	// 60 s later Performance Co-Pilot's own tool reads from the host's
+	// archive samples 10 s apart of the host as a whole and of the control
+	// groups of QM's unit and of the host agent's.
+	archive, qmGroup := hostRecordsSamples(t, d)
+
+	// The documented conversion exits 0 on the host's archive, and a sample
+	// of the memory of QM's unit, as the dump prints it, is a data point of
+	// it with its value and time, its control group and the partition host.
+	converted := convertRecording(t, onTheHost, d, archive)
+	convertedSample(t, onTheHost, d, archive, "cgroup.memory.current", "the memory of qm.service", ofGroup(qmGroup), converted)
+
+	// After a reboot the archives of before are there with their sizes, and
+	// within 120 s of the device being Online the host's collection is
+	// Active again and its logger writes a new archive beside them.
+	hostKeepsRecordingOverAReboot(t, op, d)
+}
+
+// bootAnEnrolledDevice builds the image of deviceType as the run says,
+// starts the fleet service, boots two devices of the image and approves
+// their enrollment, in no fleet: nothing asks them for metrics, and no
+// desired state. It returns the operator and the first device.
+func bootAnEnrolledDevice(t *testing.T, deviceType string) (operator, listedDevice) {
+	t.Helper()
 	root := testutil.RepoRoot(t)
 	vmDir := filepath.Join(root, ".vms")
 	if _, err := os.Stat(vmDir); err == nil {
@@ -929,43 +967,39 @@ func TestTheHostOfABootedDeviceRecordsFromBootOnlyWhenItsImageWasBuiltWithHostMe
 	for _, d := range devices {
 		op.Run(t, deviceMakeTimeout, "", "enrollment", "approve", *d.DID)
 	}
-	d := devices[0]
+	return op, devices[0]
+}
 
-	if !recording {
-		// Built without the option: nothing of Performance Co-Pilot is on
-		// the host, the inventory says the host does not record, and QM
-		// holds its own collection disabled, as before.
-		awaitHostMetrics(t, op, d, `{"state":"Inactive"}`, func() string { return "" })
-		if out, installed, err := onDevice(d.SSHPort, "rpm -q pcp"); err != nil || installed || !strings.Contains(out, "not installed") {
-			t.Errorf("device %d: on the host, rpm -q pcp printed %q (exit 0: %t, error %v), want the package not installed", d.Index, strings.TrimSpace(out), installed, err)
-		}
-		if loaded := strings.Fields(onHost(t, d, "systemctl show -p LoadState --value "+hostUnits)); strings.Join(loaded, " ") != "not-found not-found not-found" {
-			t.Errorf("device %d: on the host, systemctl show -p LoadState %s prints %q, want not-found three times", d.Index, hostUnits, loaded)
-		}
-		if out, exists, err := onDevice(d.SSHPort, "ls -d /var/log/pcp"); err != nil || exists {
-			t.Errorf("device %d: on the host, /var/log/pcp exists (error %v): %s", d.Index, err, strings.TrimSpace(out))
-		}
-		if enabled := strings.Fields(inQM(t, d, "systemctl is-enabled pmcd.service pmlogger.service; true")); strings.Join(enabled, " ") != "disabled disabled" {
-			t.Errorf("device %d: in QM, systemctl is-enabled pmcd.service pmlogger.service prints %q, want disabled twice", d.Index, enabled)
-		}
-		if active := strings.Fields(inQM(t, d, "systemctl is-active pmcd.service pmlogger.service; true")); strings.Join(active, " ") != "inactive inactive" {
-			t.Errorf("device %d: in QM, systemctl is-active pmcd.service pmlogger.service prints %q, want inactive twice", d.Index, active)
-		}
-		return
+// hostRecordsNothing fails the test unless, on the device d of an image
+// built without the option, nothing of Performance Co-Pilot is on the
+// host, the inventory says the host does not record, and QM holds its own
+// collection disabled, as before.
+func hostRecordsNothing(t *testing.T, op operator, d listedDevice) {
+	t.Helper()
+	awaitHostMetrics(t, op, d, `{"state":"Inactive"}`, func() string { return "" })
+	if out, installed, err := onDevice(d.SSHPort, "rpm -q pcp"); err != nil || installed || !strings.Contains(out, "not installed") {
+		t.Errorf("device %d: on the host, rpm -q pcp printed %q (exit 0: %t, error %v), want the package not installed", d.Index, strings.TrimSpace(out), installed, err)
 	}
-
-	// Built with the option: within 120 s of the device being Online, the
-	// inventory says the host records while QM does not, and the host runs
-	// the collector, the logger and the keeper, which looks at the host's
-	// archive directory.
-	awaitHostMetrics(t, op, d, `{"state":"Active"}`, hostUnitsActive(t, d))
-	if keeper := onHost(t, d, "journalctl -b --no-pager -o cat -u metrics-keeper | grep '\"started\"' | head -n 1"); !strings.Contains(keeper, `"dir":"`+metricsArchive+`"`) {
-		t.Errorf("device %d: on the host, metrics-keeper logged no start looking at %s: %q", d.Index, metricsArchive, keeper)
+	if loaded := strings.Fields(onHost(t, d, "systemctl show -p LoadState --value "+hostUnits)); strings.Join(loaded, " ") != "not-found not-found not-found" {
+		t.Errorf("device %d: on the host, systemctl show -p LoadState %s prints %q, want not-found three times", d.Index, hostUnits, loaded)
 	}
+	if out, exists, err := onDevice(d.SSHPort, "ls -d /var/log/pcp"); err != nil || exists {
+		t.Errorf("device %d: on the host, /var/log/pcp exists (error %v): %s", d.Index, err, strings.TrimSpace(out))
+	}
+	if enabled := strings.Fields(inQM(t, d, "systemctl is-enabled pmcd.service pmlogger.service; true")); strings.Join(enabled, " ") != "disabled disabled" {
+		t.Errorf("device %d: in QM, systemctl is-enabled pmcd.service pmlogger.service prints %q, want disabled twice", d.Index, enabled)
+	}
+	if active := strings.Fields(inQM(t, d, "systemctl is-active pmcd.service pmlogger.service; true")); strings.Join(active, " ") != "inactive inactive" {
+		t.Errorf("device %d: in QM, systemctl is-active pmcd.service pmlogger.service prints %q, want inactive twice", d.Index, active)
+	}
+}
 
-	// 60 s later Performance Co-Pilot's own tool reads from the host's
-	// archive samples 10 s apart of the host as a whole and of the control
-	// groups of QM's unit and of the host agent's.
+// hostRecordsSamples waits 60 s and fails the test unless the host's newest
+// archive on the device d then holds, as pmdumplog reads it, samples 10 s
+// apart of the host as a whole and of the control groups of QM's unit and
+// of the host agent's. It returns the archive and QM's control group.
+func hostRecordsSamples(t *testing.T, d listedDevice) (archive, qmGroup string) {
+	t.Helper()
 	time.Sleep(60 * time.Second)
 	group := func(unit string) string {
 		g := onHost(t, d, "systemctl show -p ControlGroup --value "+unit)
@@ -974,8 +1008,9 @@ func TestTheHostOfABootedDeviceRecordsFromBootOnlyWhenItsImageWasBuiltWithHostMe
 		}
 		return g
 	}
-	qmGroup, agentGroup := group("qm.service"), group("host-agent.service")
-	archive := newestArchive(t, onTheHost, d)
+	qmGroup = group("qm.service")
+	agentGroup := group("host-agent.service")
+	archive = newestArchive(t, onTheHost, d)
 	for _, want := range []struct {
 		what, metric string
 		of           func(string) bool
@@ -1000,16 +1035,15 @@ func TestTheHostOfABootedDeviceRecordsFromBootOnlyWhenItsImageWasBuiltWithHostMe
 			t.Logf("device %d: the host's archive %s holds %d records of %s (%s)", d.Index, archive, len(samples), want.what, want.metric)
 		}
 	}
+	return archive, qmGroup
+}
 
-	// The documented conversion exits 0 on the host's archive, and a sample
-	// of the memory of QM's unit, as the dump prints it, is a data point of
-	// it with its value and time, its control group and the partition host.
-	converted := convertRecording(t, onTheHost, d, archive)
-	convertedSample(t, onTheHost, d, archive, "cgroup.memory.current", "the memory of qm.service", ofGroup(qmGroup), converted)
-
-	// After a reboot the archives of before are there with their sizes, and
-	// within 120 s of the device being Online the host's collection is
-	// Active again and its logger writes a new archive beside them.
+// hostKeepsRecordingOverAReboot reboots the device d and fails the test
+// unless the host's archives of before are there with their sizes, and,
+// within 120 s of the device being Online, the host's collection is Active
+// again and its logger writes a new archive beside them.
+func hostKeepsRecordingOverAReboot(t *testing.T, op operator, d listedDevice) {
+	t.Helper()
 	recorded, writing := listArchives(t, onTheHost, d)
 	rebootAndWait(t, d)
 	keptArchives(t, onTheHost, d, "after the reboot", recorded, writing)

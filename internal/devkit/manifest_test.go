@@ -680,6 +680,10 @@ func performanceCoPilot(c content) []string {
 	return out
 }
 
+// hostArchiveDir is the host's archive directory: where its logger writes
+// and its keeper looks.
+const hostArchiveDir = "/var/log/pcp/pmlogger/fleet"
+
 func TestManifestWithHostMetricsGivesTheHostPerformanceCoPilotAndTheKeeper(t *testing.T) {
 	m := hostMetricsManifest(t)
 	off, _ := loadManifest(t)
@@ -698,10 +702,35 @@ func TestManifestWithHostMetricsGivesTheHostPerformanceCoPilotAndTheKeeper(t *te
 		}
 	}
 
-	// The logger: the primary one writes to the host's archive directory
-	// with a configuration of the image, every metric at 10 s, and leaves
-	// the archives to the keeper.
-	const archiveDir = "/var/log/pcp/pmlogger/fleet"
+	checkHostLogger(t, m)
+
+	// The label every recorded metric carries.
+	var label map[string]any
+	if err := json.Unmarshal([]byte(read(t, m.Content, "/etc/pcp/labels/partition.json")), &label); err != nil {
+		t.Fatalf("the label file is not JSON: %v", err)
+	}
+	if !reflect.DeepEqual(label, map[string]any{"partition": "host"}) {
+		t.Errorf("the label file holds %v, want the label partition with the value host", label)
+	}
+
+	// The conversion to OpenTelemetry, as QM's.
+	if got, want := read(t, m.Content, "/usr/bin/fleet-pcp2opentelemetry"), read(t, off.QM.Content, "/usr/bin/fleet-pcp2opentelemetry"); got != want {
+		t.Error("the host's fleet-pcp2opentelemetry is not QM's")
+	}
+
+	checkHostKeeper(t, m)
+	if got, want := sourceOf(t, added(t, m.Content, hostMetricsFile)), "device/build/host-metrics"; got != want {
+		t.Errorf("%s comes from %s, want %s, which the build writes", hostMetricsFile, got, want)
+	}
+
+	checkOnlyAddedToTheHost(t, m, off)
+}
+
+// checkHostLogger fails the test unless, in m, the primary logger writes to
+// the host's archive directory with a configuration of the image, every
+// metric at 10 s, and leaves the archives to the keeper.
+func checkHostLogger(t *testing.T, m manifest) {
+	t.Helper()
 	control := read(t, m.Content, "/etc/pcp/pmlogger/control.d/local")
 	var logger []string
 	for _, line := range strings.Split(control, "\n") {
@@ -709,8 +738,8 @@ func TestManifestWithHostMetricsGivesTheHostPerformanceCoPilotAndTheKeeper(t *te
 			logger = fields
 		}
 	}
-	if len(logger) == 0 || logger[1] != "y" || logger[3] != archiveDir {
-		t.Fatalf("the control file names no primary logger writing to %s:\n%s", archiveDir, control)
+	if len(logger) == 0 || logger[1] != "y" || logger[3] != hostArchiveDir {
+		t.Fatalf("the control file names no primary logger writing to %s:\n%s", hostArchiveDir, control)
 	}
 	at := slices.Index(logger, "-c")
 	if at < 0 || at+1 >= len(logger) {
@@ -737,31 +766,21 @@ func TestManifestWithHostMetricsGivesTheHostPerformanceCoPilotAndTheKeeper(t *te
 	for _, f := range m.Content.AddFiles {
 		if strings.HasPrefix(f.Path, "/usr/lib/tmpfiles.d/") {
 			for _, line := range strings.Split(read(t, m.Content, f.Path), "\n") {
-				if fields := strings.Fields(line); len(fields) >= 2 && fields[0] == "d" && fields[1] == archiveDir {
+				if fields := strings.Fields(line); len(fields) >= 2 && fields[0] == "d" && fields[1] == hostArchiveDir {
 					archiveDirMade = true
 				}
 			}
 		}
 	}
 	if !archiveDirMade {
-		t.Errorf("no tmpfiles.d file of the host makes %s", archiveDir)
+		t.Errorf("no tmpfiles.d file of the host makes %s", hostArchiveDir)
 	}
+}
 
-	// The label every recorded metric carries.
-	var label map[string]any
-	if err := json.Unmarshal([]byte(read(t, m.Content, "/etc/pcp/labels/partition.json")), &label); err != nil {
-		t.Fatalf("the label file is not JSON: %v", err)
-	}
-	if !reflect.DeepEqual(label, map[string]any{"partition": "host"}) {
-		t.Errorf("the label file holds %v, want the label partition with the value host", label)
-	}
-
-	// The conversion to OpenTelemetry, as QM's.
-	if got, want := read(t, m.Content, "/usr/bin/fleet-pcp2opentelemetry"), read(t, off.QM.Content, "/usr/bin/fleet-pcp2opentelemetry"); got != want {
-		t.Error("the host's fleet-pcp2opentelemetry is not QM's")
-	}
-
-	// The keeper: its program from the build, executable, and its unit.
+// checkHostKeeper fails the test unless m gives the host the keeper: its
+// program from the build, executable, and its unit.
+func checkHostKeeper(t *testing.T, m manifest) {
+	t.Helper()
 	if got, want := sourceOf(t, added(t, m.Content, "/usr/bin/metrics-keeper")), "device/build/metrics-keeper"; got != want {
 		t.Errorf("/usr/bin/metrics-keeper comes from %s, want %s, where the programs' build leaves it", got, want)
 	}
@@ -778,19 +797,19 @@ func TestManifestWithHostMetricsGivesTheHostPerformanceCoPilotAndTheKeeper(t *te
 	keeper := read(t, m.Content, hostUnitDir+"metrics-keeper.service")
 	if start := values(keeper, "Service", "ExecStart"); len(start) != 1 || !strings.HasPrefix(start[0], "/usr/bin/metrics-keeper") {
 		t.Errorf("metrics-keeper.service does not start /usr/bin/metrics-keeper: %q", start)
-	} else if args := strings.Fields(start[0]); !hasWords(strings.Join(args, " "), "--dir", archiveDir) {
-		t.Errorf("metrics-keeper.service does not keep %s: %q", archiveDir, start)
+	} else if args := strings.Fields(start[0]); !hasWords(strings.Join(args, " "), "--dir", hostArchiveDir) {
+		t.Errorf("metrics-keeper.service does not keep %s: %q", hostArchiveDir, start)
 	}
 	if got := values(keeper, "Install", "WantedBy"); len(got) == 0 {
 		t.Error("metrics-keeper.service has no WantedBy, so enabling it starts it at no boot")
 	}
+}
 
-	if got, want := sourceOf(t, added(t, m.Content, hostMetricsFile)), "device/build/host-metrics"; got != want {
-		t.Errorf("%s comes from %s, want %s, which the build writes", hostMetricsFile, got, want)
-	}
-
-	// Everything else is the manifest's without the option: the host's
-	// content is added to, and QM's is the same.
+// checkOnlyAddedToTheHost fails the test unless everything else of m is the
+// manifest's without the option, off: the host's content is added to, and
+// QM's is the same.
+func checkOnlyAddedToTheHost(t *testing.T, m, off manifest) {
+	t.Helper()
 	for _, rpm := range off.Content.RPMs {
 		if !slices.Contains(m.Content.RPMs, rpm) {
 			t.Errorf("with the host's metrics the host has no %s", rpm)

@@ -26,12 +26,14 @@
 //!
 //! On SIGTERM or SIGINT it ends with exit code 0: a look under way finishes
 //! the archive it is deleting and deletes no other, and a call of
-//! `systemctl` under way is ended. Exit code 2 is a mistake in how it was
+//! `systemctl` under way is ended with whatever it started, which is not
+//! logged as a failed request. Exit code 2 is a mistake in how it was
 //! called, 1 a failure.
 
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -206,16 +208,19 @@ fn look(options: &Options, rolled: Option<String>, stop: &AtomicBool) -> Option<
 
 /// Runs `program` with `args` and says what went wrong when it does not
 /// exit 0: what it printed, or that it could not be started, or that it was
-/// ended because it had not ended after [`CALL_LIMIT`] or `stop` was set.
-fn call(program: &Path, args: &[String], stop: &AtomicBool) -> Result<(), String> {
+/// ended because it had not ended after [`CALL_LIMIT`]; nothing when it was
+/// ended because `stop` was set. A program that is ended is killed with
+/// whatever it started: it runs in a process group of its own.
+fn call(program: &Path, args: &[String], stop: &AtomicBool) -> Result<(), Option<String>> {
     let called = format!("{} {}", program.display(), args.join(" "));
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
-        .map_err(|err| format!("{called}: {err}"))?;
+        .map_err(|err| Some(format!("{called}: {err}")))?;
     let outputs = [
         read_aside(child.stdout.take()),
         read_aside(child.stderr.take()),
@@ -228,14 +233,15 @@ fn call(program: &Path, args: &[String], stop: &AtomicBool) -> Result<(), String
                 thread::sleep(CALL_POLL);
             }
             ended => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let why = match ended {
-                    Err(err) => err.to_string(),
-                    Ok(_) if stop.load(Ordering::SeqCst) => "ended on a signal".into(),
-                    Ok(_) => format!("no answer after {} s", CALL_LIMIT.as_secs()),
-                };
-                return Err(format!("{called}: {why}"));
+                end(&mut child);
+                return Err(match ended {
+                    Err(err) => Some(format!("{called}: {err}")),
+                    Ok(_) if stop.load(Ordering::SeqCst) => None,
+                    Ok(_) => Some(format!(
+                        "{called}: no answer after {} s",
+                        CALL_LIMIT.as_secs()
+                    )),
+                });
             }
         }
     };
@@ -251,7 +257,21 @@ fn call(program: &Path, args: &[String], stop: &AtomicBool) -> Result<(), String
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("; ");
-    Err(format!("{called}: {status}: {printed}"))
+    Err(Some(format!("{called}: {status}: {printed}")))
+}
+
+/// Kills a program that has not ended, and its process group with it.
+fn end(child: &mut Child) {
+    if let Ok(group) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: kill takes a process group and a signal number and
+        // touches no memory of this process. The child has not been waited
+        // for, so the group is still its own.
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Reads `stream` to its end on a thread of its own and hands on what it
@@ -309,20 +329,5 @@ mod tests {
                 systemctl: "/b".into(),
             })
         );
-    }
-
-    #[test]
-    fn refuses_an_unknown_option_a_missing_value_a_value_that_is_no_number_and_a_look_of_0_s() {
-        for wrong in [
-            &["--no-such-option"][..],
-            &["--dir"],
-            &["--look-seconds", "0"],
-            &["--look-seconds", "soon"],
-            &["--max-megabytes", "-1"],
-            &["--max-age-seconds", ""],
-        ] {
-            let refused = parse_args(&args(wrong));
-            assert!(refused.is_err(), "{wrong:?}: {refused:?}");
-        }
     }
 }

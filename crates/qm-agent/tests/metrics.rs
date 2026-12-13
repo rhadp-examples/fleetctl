@@ -18,8 +18,9 @@ use qm_agent::host::Reading;
 use qm_agent::{inventory, metrics, os};
 use serde_json::{json, Value};
 use testkit::{
-    bootc_slot, bootc_status, calls, demo_a_device, digest, event, pinned, Device, Program,
-    StandIns, BOOTED_DIGEST, BOOTED_IMAGE, DID, ROLLBACK_DIGEST, ROLLBACK_IMAGE, ROLLBACK_VERSION,
+    age_archive, as_root, bootc_slot, bootc_status, calls, demo_a_device, digest, event, files_of,
+    files_where, pinned, pruned_archives, write_archive, Device, Program, StandIns, BOOTED_DIGEST,
+    BOOTED_IMAGE, DID, ROLLBACK_DIGEST, ROLLBACK_IMAGE, ROLLBACK_VERSION,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -513,38 +514,6 @@ fn rolls(calls: &[String]) -> Vec<&String> {
     calls.iter().filter(|call| *call == ROLL).collect()
 }
 
-/// Writes in `dir` the three files of an archive with the base name `base`
-/// as the logger begins them: its metadata and its index, both still
-/// empty, and its first volume, of `volume` bytes.
-fn write_archive(dir: &Path, base: &str, volume: u64) {
-    std::fs::create_dir_all(dir).expect("the archive directory");
-    for part in ["meta", "index"] {
-        std::fs::write(dir.join(format!("{base}.{part}")), "").expect("a file of the archive");
-    }
-    let file = std::fs::File::create(dir.join(format!("{base}.0"))).expect("the volume");
-    file.set_len(volume).expect("the volume's size");
-}
-
-/// Has every file of `dir` whose name begins with `base` and a dot been
-/// modified `age` ago.
-fn age_archive(dir: &Path, base: &str, age: Duration) {
-    let when = SystemTime::now() - age;
-    for entry in std::fs::read_dir(dir).expect("the archive directory") {
-        let path = entry.expect("an entry").path();
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
-        if name.starts_with(&format!("{base}.")) {
-            std::fs::File::options()
-                .write(true)
-                .open(&path)
-                .and_then(|file| file.set_modified(when))
-                .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-        }
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn has_the_logger_begin_a_new_archive_once_the_one_it_writes_reaches_5_mb_and_stops_nothing()
 {
@@ -625,39 +594,6 @@ fn qm_agent_looking_every_second_with(device: &Device, more: &[&str]) -> Program
     )
 }
 
-/// The files of `dir` whose names begin with `base` and a dot, with their
-/// contents and modification times, in the order of their paths: the files
-/// of the archive `base`, none when it is gone.
-fn files_of(dir: &Path, base: &str) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
-    let prefix = format!("{base}.");
-    files_where(dir, |name| name.starts_with(&prefix))
-}
-
-/// The files of `dir` whose names `named` accepts, with their contents and
-/// modification times, in the order of their paths; a file deleted while
-/// they are read is left out.
-fn files_where(dir: &Path, named: impl Fn(&str) -> bool) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
-    let mut files: Vec<(PathBuf, Vec<u8>, SystemTime)> = std::fs::read_dir(dir)
-        .unwrap_or_else(|err| panic!("{}: {err}", dir.display()))
-        .map(|entry| entry.expect("an entry").path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(&named)
-        })
-        .filter_map(|path| {
-            // Deleted since the directory was read.
-            let content = std::fs::read(&path).ok()?;
-            let when = std::fs::metadata(&path)
-                .and_then(|meta| meta.modified())
-                .ok()?;
-            Some((path, content, when))
-        })
-        .collect();
-    files.sort();
-    files
-}
-
 /// How many bytes the files directly in `dir` take together.
 fn bytes_in(dir: &Path) -> u64 {
     std::fs::read_dir(dir)
@@ -666,18 +602,6 @@ fn bytes_in(dir: &Path) -> u64 {
         .filter(std::fs::Metadata::is_file)
         .map(|meta| meta.len())
         .sum()
-}
-
-/// The archives a `metrics-pruned` line names, in the order of their names.
-fn pruned_archives(line: &Value) -> Vec<String> {
-    let mut names: Vec<String> = line["archives"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no archives in {line}"))
-        .iter()
-        .map(|name| name.as_str().expect("a name").to_string())
-        .collect();
-    names.sort();
-    names
 }
 
 #[test]
@@ -977,13 +901,6 @@ async fn deletes_only_the_files_of_archives_directly_in_its_directory_and_follow
         Ok(meta) => assert!(meta.file_type().is_symlink(), "{meta:?}"),
         Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}"),
     }
-}
-
-/// Whether the tests run as root, for whom no directory's modes keep a
-/// file from being deleted.
-fn as_root() -> bool {
-    // SAFETY: geteuid takes nothing and touches no memory.
-    unsafe { libc::geteuid() == 0 }
 }
 
 /// A directory whose entries cannot be deleted while this is held, as its

@@ -5,10 +5,13 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use testkit::{event, Program, StandIns, SIGINT, SIGTERM};
+use testkit::{
+    age_archive, as_root, event, files_of, files_where, pruned_archives, write_archive, Program,
+    StandIns, SIGINT, SIGTERM,
+};
 
 /// How often a wait looks again.
 const POLL: Duration = Duration::from_millis(20);
@@ -56,83 +59,6 @@ impl Host {
     }
 }
 
-/// Writes in `dir` the three files of an archive with the base name `base`
-/// as the logger begins them: its metadata and its index, both still
-/// empty, and its first volume, of `volume` bytes.
-fn write_archive(dir: &Path, base: &str, volume: u64) {
-    std::fs::create_dir_all(dir).expect("the archive directory");
-    for part in ["meta", "index"] {
-        std::fs::write(dir.join(format!("{base}.{part}")), "").expect("a file of the archive");
-    }
-    let file = std::fs::File::create(dir.join(format!("{base}.0"))).expect("the volume");
-    file.set_len(volume).expect("the volume's size");
-}
-
-/// Has every file of `dir` whose name begins with `base` and a dot been
-/// modified `age` ago.
-fn age_archive(dir: &Path, base: &str, age: Duration) {
-    let when = SystemTime::now() - age;
-    for entry in std::fs::read_dir(dir).expect("the archive directory") {
-        let path = entry.expect("an entry").path();
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
-        if name.starts_with(&format!("{base}.")) {
-            std::fs::File::options()
-                .write(true)
-                .open(&path)
-                .and_then(|file| file.set_modified(when))
-                .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-        }
-    }
-}
-
-/// The files of `dir` whose names begin with `base` and a dot, with their
-/// contents and modification times, in the order of their paths: the files
-/// of the archive `base`, none when it is gone.
-fn files_of(dir: &Path, base: &str) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
-    let prefix = format!("{base}.");
-    files_where(dir, |name| name.starts_with(&prefix))
-}
-
-/// The files of `dir` whose names `named` accepts, with their contents and
-/// modification times, in the order of their paths; a file deleted while
-/// they are read is left out.
-fn files_where(dir: &Path, named: impl Fn(&str) -> bool) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
-    let mut files: Vec<(PathBuf, Vec<u8>, SystemTime)> = std::fs::read_dir(dir)
-        .unwrap_or_else(|err| panic!("{}: {err}", dir.display()))
-        .map(|entry| entry.expect("an entry").path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(&named)
-        })
-        .filter_map(|path| {
-            // Deleted since the directory was read.
-            let content = std::fs::read(&path).ok()?;
-            let when = std::fs::metadata(&path)
-                .and_then(|meta| meta.modified())
-                .ok()?;
-            Some((path, content, when))
-        })
-        .collect();
-    files.sort();
-    files
-}
-
-/// The archives a `metrics-pruned` line names, in the order of their names.
-fn pruned_archives(line: &Value) -> Vec<String> {
-    let mut names: Vec<String> = line["archives"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no archives in {line}"))
-        .iter()
-        .map(|name| name.as_str().expect("a name").to_string())
-        .collect();
-    names.sort();
-    names
-}
-
 /// The lines of the program's stderr that are JSON objects with this event.
 fn events(program: &Program, name: &str) -> Vec<Value> {
     program
@@ -160,13 +86,6 @@ fn until(limit: Duration, what: &str, met: impl Fn() -> bool) {
         assert!(began.elapsed() < limit, "{what}: not within {limit:?}");
         std::thread::sleep(POLL);
     }
-}
-
-/// Whether the tests run as root, for whom no directory's modes keep a
-/// file from being deleted or read.
-fn as_root() -> bool {
-    // SAFETY: geteuid takes nothing and touches no memory.
-    unsafe { libc::geteuid() == 0 }
 }
 
 /// Sets the modes of `dir`.
@@ -532,4 +451,69 @@ fn ends_on_sigterm_during_a_look_without_leaving_an_archive_deleted_in_part() {
             "{base}: {left} of its 100 files are left"
         );
     }
+}
+
+#[test]
+fn ends_on_sigterm_during_a_request_for_a_new_archive_without_logging_it_failed() {
+    let host = Host::new();
+    host.stand_ins
+        .answer_after("systemctl kill", Duration::from_secs(30), 0, "");
+    write_archive(&host.archives(), "20261213.10.00", 5_000_001);
+    let mut keeper = host.keeper(&[]);
+    until(FIRST_LOOK, "a new archive is asked for", || {
+        rolls(&host.stand_ins) == 1
+    });
+
+    keeper.signal(SIGTERM);
+
+    assert_eq!(
+        keeper.exit_code(Duration::from_secs(5)),
+        Some(0),
+        "{:?}",
+        keeper.stderr()
+    );
+    assert!(
+        events(&keeper, "metrics-roll-failed").is_empty(),
+        "{:?}",
+        keeper.stderr()
+    );
+    assert!(
+        !events(&keeper, "stopped").is_empty(),
+        "{:?}",
+        keeper.stderr()
+    );
+}
+
+/// A `systemctl` that starts a process which writes the file `.begun` beside
+/// it at once and `.late` 2 s later, and waits for it.
+const ROLL_STARTS_A_LATE_WRITER: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+(touch "$dir/.begun"; sleep 2; touch "$dir/.late") &
+wait
+"#;
+
+#[test]
+fn ends_what_a_request_for_a_new_archive_started_when_it_stops_during_it() {
+    let host = Host::new();
+    let systemctl = host.dir.path().join("late").join("systemctl");
+    std::fs::create_dir_all(systemctl.parent().expect("its directory")).expect("a directory");
+    std::fs::write(&systemctl, ROLL_STARTS_A_LATE_WRITER).expect("the stand-in");
+    set_mode(&systemctl, 0o755);
+    write_archive(&host.archives(), "20261213.10.00", 5_000_001);
+    let begun = systemctl.with_file_name(".begun");
+    let mut keeper = host.keeper(&["--systemctl", &systemctl.display().to_string()]);
+    until(FIRST_LOOK, "a new archive is asked for", || begun.exists());
+
+    keeper.signal(SIGTERM);
+
+    assert_eq!(
+        keeper.exit_code(Duration::from_secs(5)),
+        Some(0),
+        "{:?}",
+        keeper.stderr()
+    );
+    // Past the time the started process would write.
+    std::thread::sleep(Duration::from_secs(3));
+    let late = systemctl.with_file_name(".late");
+    assert!(!late.exists(), "what the request started still ran");
 }

@@ -1,7 +1,8 @@
 //! What the tests of the device programs share: building another crate's
 //! program, starting a program, reading what it writes line by line with the
 //! time each line arrived, sending it a signal and waiting for its end, and
-//! stand-ins for the programs a device program runs.
+//! stand-ins for the programs a device program runs, and the archives of a
+//! recording of Performance Co-Pilot in a directory of a test.
 //!
 //! A test finds the programs of its own crate in `CARGO_BIN_EXE_<name>`;
 //! [`program`] builds and finds those of the other crates.
@@ -18,9 +19,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub use libc::{SIGHUP, SIGINT, SIGKILL, SIGTERM};
 
+mod archives;
 mod device;
 mod standins;
 
+pub use archives::{age_archive, as_root, files_of, files_where, pruned_archives, write_archive};
 pub use device::{
     bootc_slot, bootc_status, calls, demo_a_device, digest, event, network_sockets, pinned,
     printing, wait_started, Device, BOOTED_DIGEST, BOOTED_IMAGE, BOOTED_VERSION, DID, REPOSITORY,

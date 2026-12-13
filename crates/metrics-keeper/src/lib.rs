@@ -315,17 +315,18 @@ pub fn roll() -> Vec<String> {
 /// of `archives` as [`prune`] leaves them, has reached [`ROLL_BYTES`],
 /// unless it was told to for that archive, `rolled`, already: it makes the
 /// call [`roll`] names with `ask`, which runs `systemctl` with those
-/// arguments and says what went wrong when it did not succeed. A request
-/// that succeeds is logged as `metrics-rolled`, with the archive and its
-/// size; one that fails as `metrics-roll-failed` at level warn, with the
-/// archive and what went wrong. Returns the archive the logger was last
-/// told to end with success: that archive after a request that succeeded,
-/// `rolled` otherwise, so that one that failed is asked again at the next
-/// look.
+/// arguments and says what went wrong when it did not succeed, or nothing
+/// when the call was ended because the caller stops. A request that
+/// succeeds is logged as `metrics-rolled`, with the archive and its size;
+/// one that fails as `metrics-roll-failed` at level warn, with the archive
+/// and what went wrong; one ended by a stop not at all. Returns the archive
+/// the logger was last told to end with success: that archive after a
+/// request that succeeded, `rolled` otherwise, so that one that failed is
+/// asked again at the next look.
 pub fn roll_if_due(
     archives: &[Archive],
     rolled: Option<String>,
-    ask: impl FnOnce(&[String]) -> Result<(), String>,
+    ask: impl FnOnce(&[String]) -> Result<(), Option<String>>,
 ) -> Option<String> {
     let Some(written) = archives.last() else {
         return rolled;
@@ -342,7 +343,8 @@ pub fn roll_if_due(
             );
             Some(written.base.clone())
         }
-        Err(output) => {
+        Err(None) => rolled,
+        Err(Some(output)) => {
             logline::log(
                 "warn",
                 "metrics-roll-failed",
@@ -483,6 +485,72 @@ mod tests {
         }
     }
 
+    /// An archive of the base name `base`, last written at `newest`, of its
+    /// metadata, its index and two volumes of `bytes` bytes each in `dir`.
+    fn archive_of_four_in(dir: &Path, base: &str, bytes: usize, newest: SystemTime) -> Archive {
+        let files: Vec<PathBuf> = ["meta", "index", "0", "1"]
+            .iter()
+            .map(|part| dir.join(format!("{base}.{part}")))
+            .collect();
+        for file in &files {
+            std::fs::write(file, vec![0; bytes]).expect("a file of the archive");
+        }
+        Archive {
+            base: base.into(),
+            files,
+            bytes: 4 * bytes as u64,
+            newest,
+        }
+    }
+
+    #[test]
+    fn deletes_the_archive_it_began_whole_once_told_to_stop_and_leaves_every_other_whole() {
+        let now = SystemTime::now();
+        let hour = Duration::from_secs(3600);
+        // Past the age, and past the size with the age far off.
+        for (why, max_age, max_bytes) in [
+            ("age", Duration::from_secs(10), MAX_BYTES),
+            ("size", 2 * hour, ROOM_BYTES),
+        ] {
+            let dir = tempfile::tempdir().expect("a directory");
+            let bases = ["a", "b", "c", "d", "e"];
+            let old: Vec<Archive> = bases
+                .iter()
+                .zip(1u64..)
+                .map(|(base, n)| {
+                    archive_of_four_in(dir.path(), base, 10, now - hour + Duration::from_secs(n))
+                })
+                .collect();
+            let first: Vec<PathBuf> = old[0].files.clone();
+            let asked = std::cell::Cell::new(0);
+
+            // Told to stop once the first archive is gone from the
+            // directory, whatever else the look did by then.
+            let left = prune_until(old, max_age, max_bytes, now, &|| {
+                asked.set(asked.get() + 1);
+                first.iter().all(|file| !file.exists())
+            });
+
+            for file in &first {
+                assert!(!file.exists(), "{why}: {} is left", file.display());
+            }
+            let names: Vec<&str> = left.iter().map(|archive| archive.base.as_str()).collect();
+            assert_eq!(names, bases[1..], "{why}: the archives left");
+            for archive in &left {
+                assert_eq!(archive.files.len(), 4, "{why}: {archive:?}");
+                for file in &archive.files {
+                    assert!(file.exists(), "{why}: {} is gone", file.display());
+                }
+            }
+            // Asked again after the first archive: the look stopped there.
+            assert!(
+                asked.get() > 1,
+                "{why}: stop was asked {} times",
+                asked.get()
+            );
+        }
+    }
+
     #[test]
     fn asks_for_a_new_archive_once_for_an_archive_being_written_of_5_mb_and_again_after_a_failure()
     {
@@ -500,7 +568,7 @@ mod tests {
         assert_eq!((below, calls.len()), (None, 0));
         let failed = roll_if_due(&[at(ROLL_BYTES)], None, |args| {
             calls.push(args.to_vec());
-            Err("refused".into())
+            Err(Some("refused".into()))
         });
         assert_eq!(failed, None);
         let rolled = roll_if_due(&[at(ROLL_BYTES)], None, |args| {

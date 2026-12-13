@@ -742,7 +742,7 @@ keeps the last one whole and shows it as the device's `actual`
 | `changes` | the entry `{"kind":"desired-state","state":"Failed","reason":"invalid-desired-state"}` while the fleet service's last answer was no desired state the device could take in, then one entry for each change the device holds back in update mode `safe`, the apps' before the OS image's: see [Approvals](#approvals) |
 | `apps` | one entry for each app of class platform-bound or independent that the desired state names, whose removal waits in update mode `safe`, or that QM runs from a unit of the OS image: see [The apps](#the-apps) |
 | `features` | one entry for each feature of the desired state that is installed, asked for or refused, and for one whose stop waits in update mode `safe`: see [Features](#features) |
-| `metrics` | where the recording of resource metrics stands, read by the waits of the metrics commands and tools ([cli.md](cli.md#fleets-and-devices), [mcp.md](mcp.md#waiting-for-metrics)): `metrics.qm` is `{"state": "Active", "Inactive" or "Failed", "interval_seconds": <n or null>, "reason": <a string or null>}` (see [Metrics](#metrics)), and `metrics.host` the host agent's `metrics`, `{"state": "Active"}` or `{"state": "Inactive"}` (see [The host's metrics](#the-hosts-metrics)); never a metric's value |
+| `metrics` | where the recording of resource metrics stands, read by the waits of the metrics commands and tools ([cli.md](cli.md#fleets-and-devices), [mcp.md](mcp.md#waiting-for-metrics)): `metrics.qm` is `{"state": "Active", "Inactive" or "Failed", "interval_seconds": <n or null>, "reason": <a string or null>}` (see [Metrics](#metrics)), and `metrics.host` the host agent's `metrics`, `{"state": "Active"}` or `{"state": "Inactive"}`, or `{"state": "Unknown", "reason": "host-agent-unreachable"}` while the host agent is silent (see [The host's metrics](#the-hosts-metrics)); never a metric's value |
 
 While the host agent is silent, `os`, `signals` and `metrics.host` are
 `{"state":"Unknown","reason":"host-agent-unreachable"}` and `qm` is
@@ -1457,7 +1457,10 @@ metrics-keeper [--dir <path>] [--look-seconds <n>] [--max-megabytes <n>]
 A wrong option, or `--look-seconds 0`, exits 2 with one line
 `metrics-keeper: <error>; usage: ...`. SIGTERM or SIGINT ends it with exit
 code 0: a look under way finishes the archive it is deleting and begins no
-other, so no archive is left with some of its files deleted.
+other, so no archive is left with some of its files deleted, and a call of
+`systemctl` under way is killed with whatever it started, without a
+`metrics-roll-failed`. A call that has not ended after 30 s is killed in
+the same way and counts as failed.
 
 | Event | Level | When | Fields |
 |---|---|---|---|
@@ -1478,7 +1481,10 @@ the image's host holds the exporter, `python3-requests` and
 fleet-pcp2opentelemetry -a /var/log/pcp/pmlogger/fleet/<base> -r cgroup network > recording.json
 ```
 
-prints the same objects, with `partition` `host`.
+prints the same objects, with `partition` `host`, for the metrics it names:
+the control groups' and the network's, which the booted check converts. The
+host's recording also holds `kernel.all.cpu`, `mem.util` and `disk.all`;
+name them too to convert them.
 
 The host agent tells whether the host records as `metrics` of read status,
 and the QM agent sends it as the inventory's `metrics.host`

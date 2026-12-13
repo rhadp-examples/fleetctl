@@ -770,7 +770,9 @@ impl Collector {
                 stopped: Some(failure(STORAGE_FULL, &output)),
             };
         }
-        let rolled = roll_if_due(&archives, rolled, |args| self.change(&[args.to_vec()]));
+        let rolled = roll_if_due(&archives, rolled, |args| {
+            self.change(&[args.to_vec()]).map_err(Some)
+        });
         Looked {
             held,
             rolled,
