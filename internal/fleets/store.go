@@ -37,8 +37,10 @@ const (
 // Fleet is a group of devices of one device type: those whose labels have
 // every pair of its selector, an empty selector choosing every device of the
 // type. Its members run its release (nil for none, which leaves them on their
-// type's default) in its update mode, with its config values. Change is the
-// number of the fleet's last change, its creation or a later one.
+// type's default) in its update mode, with its config values, and record
+// resource metrics as its metrics setting says, unless a member's own
+// setting holds in its place. Change is the number of the fleet's last
+// change, its creation or a later one.
 type Fleet struct {
 	Name         string            `json:"name"`
 	DeviceType   string            `json:"device_type"`
@@ -49,8 +51,55 @@ type Fleet struct {
 	// Features are the features an operator added to the fleet, for its
 	// members, in the order of their names; empty for none.
 	Features  []AddedFeature `json:"features"`
+	Metrics   Metrics        `json:"metrics"`
 	Change    int64          `json:"change"`
 	CreatedAt time.Time      `json:"created_at"`
+}
+
+// Metrics is a metrics setting: whether a device records resource metrics
+// in QM, and the interval it samples them at, in whole seconds from
+// MinMetricsInterval to MaxMetricsInterval.
+type Metrics struct {
+	Enabled         bool  `json:"enabled"`
+	IntervalSeconds int64 `json:"interval_seconds"`
+}
+
+// The bounds of a metrics setting's interval, in seconds, and the interval
+// of a setting that names none.
+const (
+	MinMetricsInterval     = 1
+	MaxMetricsInterval     = 10
+	DefaultMetricsInterval = 10
+)
+
+// ErrInvalidMetrics is what errors.Is finds in the error of a metrics
+// setting whose interval is out of its bounds.
+var ErrInvalidMetrics = errors.New("invalid metrics setting")
+
+// DefaultMetrics is the metrics setting of a new fleet, and of a device
+// without a fleet and without a setting of its own: off, at the default
+// interval.
+func DefaultMetrics() Metrics {
+	return Metrics{Enabled: false, IntervalSeconds: DefaultMetricsInterval}
+}
+
+// CheckMetrics returns nil when m can be stored, an error of
+// ErrInvalidMetrics naming interval_seconds otherwise.
+func CheckMetrics(m Metrics) error {
+	if m.IntervalSeconds < MinMetricsInterval || m.IntervalSeconds > MaxMetricsInterval {
+		return fmt.Errorf("%w: invalid interval_seconds: %d, want a whole number of seconds from %d to %d",
+			ErrInvalidMetrics, m.IntervalSeconds, MinMetricsInterval, MaxMetricsInterval)
+	}
+	return nil
+}
+
+// orDefault is m, or DefaultMetrics for a setting without an interval, such
+// as one stored before there were metrics settings.
+func (m Metrics) orDefault() Metrics {
+	if m.IntervalSeconds == 0 {
+		return DefaultMetrics()
+	}
+	return m
 }
 
 // AddedFeature is a feature an operator added to a fleet or to a device, and
@@ -75,6 +124,8 @@ type FleetChange struct {
 	// ConfigValues, when not nil, are all the new config values; empty for
 	// none.
 	ConfigValues map[string]string
+	// Metrics, when not nil, is the new metrics setting.
+	Metrics *Metrics
 }
 
 // Store is the fleets and the devices in the fleet service's database.
@@ -249,8 +300,10 @@ func (s *Store) withTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 // and the change counter's when they do not exist. cat is the catalog in the same database;
 // now is the clock creation times and the arrival of a device's report are
 // taken from and a device's state is worked out by, nil for time.Now. A
-// device table made before devices reported gets the columns of the report.
-// opts are the parts of the store beyond these, such as WithFeatures.
+// fleet table made before fleets had a metrics setting gets its columns, with
+// metrics off at the default interval, and a device table made before
+// devices reported or had a metrics setting gets the columns of the report
+// and of the setting. opts are the parts of the store beyond these, such as WithFeatures.
 //
 // It works in every change that was written and not worked in before the
 // last stop, registers with cat to work out the devices of a device type
@@ -275,6 +328,9 @@ func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time, opts ...O
 		created_ns    INTEGER NOT NULL
 	)`); err != nil {
 		return nil, fmt.Errorf("creating fleet table: %w", err)
+	}
+	if err := addFleetColumns(db.SqlDB); err != nil {
+		return nil, err
 	}
 	if _, err := db.SqlDB.Exec(`CREATE INDEX IF NOT EXISTS fleets_device_type ON fleets (device_type, name)`); err != nil {
 		return nil, fmt.Errorf("creating fleet index: %w", err)
@@ -316,43 +372,65 @@ func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time, opts ...O
 
 // addDeviceColumns adds the columns that came to the device table after it:
 // those of a device's last report, the report as it came and the time it
-// arrived, each NULL until the device reports, and those of the certificate
+// arrived, each NULL until the device reports, those of the certificate
 // last issued to the device, when it expires and the fingerprint of the CA it
-// is under, each NULL until one is recorded.
+// is under, each NULL until one is recorded, and those of the device's own
+// metrics setting, each NULL while it has none.
 func addDeviceColumns(db *sql.DB) error {
-	rows, err := db.Query(`SELECT name FROM pragma_table_info('devices')`)
+	return addColumns(db, "devices", "device", []column{
+		{"actual", "TEXT"}, {"last_seen_ns", "INTEGER"},
+		{"cert_not_after_ns", "INTEGER"}, {"cert_ca", "TEXT"},
+		{"metrics_enabled", "INTEGER"}, {"metrics_interval", "INTEGER"},
+	})
+}
+
+// addFleetColumns adds the columns that came to the fleet table after it:
+// those of the fleet's metrics setting, which a fleet made before them has
+// off at the default interval.
+func addFleetColumns(db *sql.DB) error {
+	return addColumns(db, "fleets", "fleet", []column{
+		{"metrics_enabled", "INTEGER NOT NULL DEFAULT 0"},
+		{"metrics_interval", fmt.Sprintf("INTEGER NOT NULL DEFAULT %d", DefaultMetricsInterval)},
+	})
+}
+
+// column is a column of a table: its name and the rest of its definition.
+type column struct{ name, kind string }
+
+// addColumns adds to table, the table of the things what names, each of
+// columns that it does not have.
+func addColumns(db *sql.DB, table, what string, columns []column) error {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info('` + table + `')`)
 	if err != nil {
-		return fmt.Errorf("reading the columns of the device table: %w", err)
+		return fmt.Errorf("reading the columns of the %s table: %w", what, err)
 	}
 	defer rows.Close()
 	has := map[string]bool{}
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			return fmt.Errorf("reading the columns of the device table: %w", err)
+			return fmt.Errorf("reading the columns of the %s table: %w", what, err)
 		}
 		has[name] = true
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("reading the columns of the device table: %w", err)
+		return fmt.Errorf("reading the columns of the %s table: %w", what, err)
 	}
-	for _, column := range []struct{ name, kind string }{
-		{"actual", "TEXT"}, {"last_seen_ns", "INTEGER"},
-		{"cert_not_after_ns", "INTEGER"}, {"cert_ca", "TEXT"},
-	} {
-		if has[column.name] {
+	for _, c := range columns {
+		if has[c.name] {
 			continue
 		}
-		if _, err := db.Exec(`ALTER TABLE devices ADD COLUMN ` + column.name + ` ` + column.kind); err != nil {
-			return fmt.Errorf("adding the column %s to the device table: %w", column.name, err)
+		if _, err := db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + c.name + ` ` + c.kind); err != nil {
+			return fmt.Errorf("adding the column %s to the %s table: %w", c.name, what, err)
 		}
 	}
 	return nil
 }
 
 // CreateFleet adds f at the clock's time under a new change number, works
-// out every device it can affect by that change, and returns it as stored: a nil selector or config values are empty, and an
-// empty update mode is automatic. A device type that does not exist is
+// out every device it can affect by that change, and returns it as stored: a nil selector or config values are empty, an
+// empty update mode is automatic, and a metrics setting without an interval
+// is DefaultMetrics. A device type that does not exist is
 // catalog.ErrUnknownDeviceType, a release that does not exist
 // catalog.ErrUnknownRelease, a release of another device type a
 // *catalog.TypeMismatchError, and a name a fleet has already ErrFleetExists;
@@ -366,6 +444,10 @@ func (s *Store) CreateFleet(ctx context.Context, f Fleet) (Fleet, error) {
 	}
 	if f.UpdateMode == "" {
 		f.UpdateMode = UpdateModeAutomatic
+	}
+	f.Metrics = f.Metrics.orDefault()
+	if err := CheckMetrics(f.Metrics); err != nil {
+		return Fleet{}, err
 	}
 	f.CreatedAt = s.now().UTC()
 	f.Features = []AddedFeature{}
@@ -388,9 +470,9 @@ func (s *Store) CreateFleet(ctx context.Context, f Fleet) (Fleet, error) {
 		}
 		f.Change = change
 		res, err := tx.ExecContext(ctx,
-			`INSERT INTO fleets (name, device_type, selector, release_name, update_mode, config_values, last_change, created_ns)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (name) DO NOTHING`,
-			f.Name, f.DeviceType, selector, nullString(f.Release), f.UpdateMode, values, f.Change, f.CreatedAt.UnixNano())
+			`INSERT INTO fleets (name, device_type, selector, release_name, update_mode, config_values, metrics_enabled, metrics_interval, last_change, created_ns)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (name) DO NOTHING`,
+			f.Name, f.DeviceType, selector, nullString(f.Release), f.UpdateMode, values, f.Metrics.Enabled, f.Metrics.IntervalSeconds, f.Change, f.CreatedAt.UnixNano())
 		if err != nil {
 			return fmt.Errorf("creating fleet %q: %w", f.Name, err)
 		}
@@ -486,11 +568,18 @@ func sortedByFeature(features []AddedFeature) []AddedFeature {
 }
 
 // SetFleet applies ch to the fleet name under a new change number, works out
-// every device the change can affect by it, and returns the fleet as stored, read in the same transaction as the change. A
+// every device the change can affect by it, and returns the fleet as stored, read in the same transaction as the change.
+// A change that leaves the fleet as it was takes a number all the same. A
 // fleet that does not exist is ErrUnknownFleet, a release that does not exist
-// catalog.ErrUnknownRelease, and a release of another device type than the
-// fleet's a *catalog.TypeMismatchError; each changes nothing.
+// catalog.ErrUnknownRelease, a release of another device type than the
+// fleet's a *catalog.TypeMismatchError, and a metrics setting whose interval
+// is out of its bounds an error of ErrInvalidMetrics; each changes nothing.
 func (s *Store) SetFleet(ctx context.Context, name string, ch FleetChange) (Fleet, error) {
+	if ch.Metrics != nil {
+		if err := CheckMetrics(*ch.Metrics); err != nil {
+			return Fleet{}, err
+		}
+	}
 	var f Fleet
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		var err error
@@ -519,6 +608,9 @@ func (s *Store) SetFleet(ctx context.Context, name string, ch FleetChange) (Flee
 		if ch.ConfigValues != nil {
 			f.ConfigValues = ch.ConfigValues
 		}
+		if ch.Metrics != nil {
+			f.Metrics = *ch.Metrics
+		}
 		selector, values, err := encodeMaps(f)
 		if err != nil {
 			return err
@@ -527,8 +619,8 @@ func (s *Store) SetFleet(ctx context.Context, name string, ch FleetChange) (Flee
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE fleets SET selector = ?, release_name = ?, update_mode = ?, config_values = ?, last_change = ? WHERE name = ?`,
-			selector, nullString(f.Release), f.UpdateMode, values, f.Change, name); err != nil {
+			`UPDATE fleets SET selector = ?, release_name = ?, update_mode = ?, config_values = ?, metrics_enabled = ?, metrics_interval = ?, last_change = ? WHERE name = ?`,
+			selector, nullString(f.Release), f.UpdateMode, values, f.Metrics.Enabled, f.Metrics.IntervalSeconds, f.Change, name); err != nil {
 			return fmt.Errorf("changing fleet %q: %w", name, err)
 		}
 		if err := s.fleetFeatures(ctx, tx, &f); err != nil {
@@ -582,7 +674,7 @@ type rowScanner interface {
 }
 
 // fleetColumns are the columns scanFleet reads, in its order.
-const fleetColumns = `name, device_type, selector, release_name, update_mode, config_values, last_change, created_ns`
+const fleetColumns = `name, device_type, selector, release_name, update_mode, config_values, metrics_enabled, metrics_interval, last_change, created_ns`
 
 // scanFleet reads a fleet from row, whose columns are fleetColumns.
 func scanFleet(row rowScanner) (Fleet, error) {
@@ -592,7 +684,7 @@ func scanFleet(row rowScanner) (Fleet, error) {
 		release          sql.NullString
 		createdNS        int64
 	)
-	if err := row.Scan(&f.Name, &f.DeviceType, &selector, &release, &f.UpdateMode, &values, &f.Change, &createdNS); err != nil {
+	if err := row.Scan(&f.Name, &f.DeviceType, &selector, &release, &f.UpdateMode, &values, &f.Metrics.Enabled, &f.Metrics.IntervalSeconds, &f.Change, &createdNS); err != nil {
 		return Fleet{}, err
 	}
 	if release.Valid {
@@ -686,8 +778,9 @@ func onlineSince(now time.Time) time.Time { return now.Add(-OnlineFor) }
 var didPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // Device is one device of the fleet: its DID, its device type and labels, its
-// state, the fleet it belongs to (nil for none), its override (nil for
-// none), the conditions that keep its desired state from being worked out,
+// state, the fleet it belongs to (nil for none), its override of release and
+// update mode (nil for none), its own metrics setting, which holds in place of
+// its fleet's (nil for none), the conditions that keep its desired state from being worked out,
 // its desired state, and beside it its actual state: the last report the
 // device sent, as it came (nil before the first), and the time that report
 // arrived (nil before the first), and the certificate last issued to it (nil
@@ -695,13 +788,14 @@ var didPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 // change, its addition or a later one; neither a report nor a certificate is
 // a change.
 type Device struct {
-	DID        string            `json:"did"`
-	DeviceType string            `json:"device_type"`
-	Labels     map[string]string `json:"labels"`
-	State      string            `json:"state"`
-	Fleet      *string           `json:"fleet"`
-	Override   *Override         `json:"override"`
-	Conditions []Condition       `json:"conditions"`
+	DID             string            `json:"did"`
+	DeviceType      string            `json:"device_type"`
+	Labels          map[string]string `json:"labels"`
+	State           string            `json:"state"`
+	Fleet           *string           `json:"fleet"`
+	Override        *Override         `json:"override"`
+	MetricsOverride *Metrics          `json:"metrics_override"`
+	Conditions      []Condition       `json:"conditions"`
 	// Features are the features an operator added to this device, in the
 	// order of their names, empty for none: those added to its fleet are the
 	// fleet's.
@@ -742,14 +836,16 @@ type Condition struct {
 // Desired is what a device should run: its release (nil for none), its
 // update mode, the release's apps that are no features, with their config
 // files filled in, the release's features the device should have, and the
-// others, which it could ask for, as worked out by the change numbered
-// Change (0 before the first). Each list is empty for none.
+// others, which it could ask for, and its metrics setting, as worked out by
+// the change numbered Change (0 before the first). Each list is empty for
+// none.
 type Desired struct {
 	Release           *string            `json:"release"`
 	UpdateMode        string             `json:"update_mode"`
 	Apps              []catalog.App      `json:"apps"`
 	Features          []Feature          `json:"features"`
 	AvailableFeatures []AvailableFeature `json:"available_features"`
+	Metrics           Metrics            `json:"metrics"`
 	Change            int64              `json:"change"`
 }
 
@@ -819,6 +915,7 @@ func (s *Store) AddDeviceIn(ctx context.Context, tx *sql.Tx, d Device) (Device, 
 		Desired: Desired{
 			UpdateMode: UpdateModeAutomatic, Apps: []catalog.App{},
 			Features: []Feature{}, AvailableFeatures: []AvailableFeature{},
+			Metrics: DefaultMetrics(),
 		},
 		CreatedAt: s.now().UTC(),
 	}
@@ -1164,6 +1261,33 @@ func (s *Store) ClearOverride(ctx context.Context, did string) (Device, error) {
 	})
 }
 
+// SetMetricsOverride replaces the metrics setting of the device did, which
+// holds in place of its fleet's, with m under a new change number, also
+// when it changes nothing, and returns the device as stored; its override
+// of release and update mode stays as it is. A device that does not exist
+// is ErrUnknownDevice; an m whose interval is out of its bounds an error of
+// ErrInvalidDevice naming interval_seconds. Either changes nothing.
+func (s *Store) SetMetricsOverride(ctx context.Context, did string, m Metrics) (Device, error) {
+	if err := CheckMetrics(m); err != nil {
+		return Device{}, invalidDevice(err)
+	}
+	return s.changeDevice(ctx, did, func(_ *sql.Tx, d *Device) error {
+		d.MetricsOverride = &m
+		return nil
+	})
+}
+
+// ClearMetricsOverride removes the metrics setting of the device did, if it
+// has one, under a new change number, so that it follows its fleet's again,
+// and returns the device as stored; its override of release and update mode
+// stays as it is. A device that does not exist is ErrUnknownDevice.
+func (s *Store) ClearMetricsOverride(ctx context.Context, did string) (Device, error) {
+	return s.changeDevice(ctx, did, func(_ *sql.Tx, d *Device) error {
+		d.MetricsOverride = nil
+		return nil
+	})
+}
+
 // DeleteDevice removes the device did, and tells every hook registered with
 // OnDeviceDelete in the same transaction; the error of one undoes the
 // deletion and is returned. A device that does not exist is
@@ -1200,7 +1324,7 @@ func (s *Store) DeleteDevice(ctx context.Context, did string) error {
 }
 
 // changeDevice reads the device did in one transaction, lets change alter its
-// labels or override, writes them back under a new change number, and works
+// labels, its override or its metrics setting, writes them back under a new change number, and works
 // out the device's fleet, conditions and desired state by that change. It
 // returns the device as written. A device that does not exist is
 // ErrUnknownDevice, and an error of change is returned as it is; either
@@ -1227,12 +1351,18 @@ func (s *Store) changeDevice(ctx context.Context, did string, change func(tx *sq
 		if d.Override != nil {
 			release, mode = nullString(d.Override.Release), nullString(d.Override.UpdateMode)
 		}
+		var metricsEnabled sql.NullBool
+		var metricsInterval sql.NullInt64
+		if m := d.MetricsOverride; m != nil {
+			metricsEnabled = sql.NullBool{Bool: m.Enabled, Valid: true}
+			metricsInterval = sql.NullInt64{Int64: m.IntervalSeconds, Valid: true}
+		}
 		if d.Change, err = nextChange(ctx, tx); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE devices SET labels = ?, override_release = ?, override_update_mode = ?, last_change = ? WHERE did = ?`,
-			string(labels), release, mode, d.Change, did); err != nil {
+			`UPDATE devices SET labels = ?, override_release = ?, override_update_mode = ?, metrics_enabled = ?, metrics_interval = ?, last_change = ? WHERE did = ?`,
+			string(labels), release, mode, metricsEnabled, metricsInterval, d.Change, did); err != nil {
 			return fmt.Errorf("changing device %s: %w", did, err)
 		}
 		if err := s.workOutDevice(ctx, tx, d.Change, did); err != nil {
@@ -1251,12 +1381,12 @@ func (s *Store) changeDevice(ctx context.Context, did string, change func(tx *sq
 }
 
 // deviceColumns are the columns scanDevice reads, in its order.
-const deviceColumns = `did, device_type, labels, fleet, override_release, override_update_mode, conditions, desired, actual, last_seen_ns, cert_not_after_ns, cert_ca, last_change, created_ns`
+const deviceColumns = `did, device_type, labels, fleet, override_release, override_update_mode, metrics_enabled, metrics_interval, conditions, desired, actual, last_seen_ns, cert_not_after_ns, cert_ca, last_change, created_ns`
 
 // deviceColumnsWithoutReport are deviceColumns for a reader that does not
 // need the device's last report, which can be large: scanDevice reads the
 // device as one that has none.
-const deviceColumnsWithoutReport = `did, device_type, labels, fleet, override_release, override_update_mode, conditions, desired, NULL, last_seen_ns, cert_not_after_ns, cert_ca, last_change, created_ns`
+const deviceColumnsWithoutReport = `did, device_type, labels, fleet, override_release, override_update_mode, metrics_enabled, metrics_interval, conditions, desired, NULL, last_seen_ns, cert_not_after_ns, cert_ca, last_change, created_ns`
 
 // scanDevice reads a device from row, whose columns are deviceColumns, in
 // the state it is in at now.
@@ -1267,9 +1397,11 @@ func scanDevice(row rowScanner, now time.Time) (Device, error) {
 		fleet, release, mode, actual sql.NullString
 		lastSeenNS, certNotAfterNS   sql.NullInt64
 		certCA                       sql.NullString
+		metricsEnabled               sql.NullBool
+		metricsInterval              sql.NullInt64
 		createdNS                    int64
 	)
-	if err := row.Scan(&d.DID, &d.DeviceType, &labels, &fleet, &release, &mode, &conditions, &desired, &actual, &lastSeenNS, &certNotAfterNS, &certCA, &d.Change, &createdNS); err != nil {
+	if err := row.Scan(&d.DID, &d.DeviceType, &labels, &fleet, &release, &mode, &metricsEnabled, &metricsInterval, &conditions, &desired, &actual, &lastSeenNS, &certNotAfterNS, &certCA, &d.Change, &createdNS); err != nil {
 		return Device{}, err
 	}
 	d.Certificate = certificateOf(certNotAfterNS, certCA)
@@ -1292,6 +1424,9 @@ func scanDevice(row rowScanner, now time.Time) (Device, error) {
 		if mode.Valid {
 			d.Override.UpdateMode = &mode.String
 		}
+	}
+	if metricsEnabled.Valid && metricsInterval.Valid {
+		d.MetricsOverride = &Metrics{Enabled: metricsEnabled.Bool, IntervalSeconds: metricsInterval.Int64}
 	}
 	if err := json.Unmarshal([]byte(labels), &d.Labels); err != nil {
 		return Device{}, fmt.Errorf("decoding the labels of device %s: %w", d.DID, err)
@@ -1321,6 +1456,9 @@ func scanDevice(row rowScanner, now time.Time) (Device, error) {
 	if d.Desired.AvailableFeatures == nil {
 		d.Desired.AvailableFeatures = []AvailableFeature{}
 	}
+	// A desired state stored before there were metrics settings is off at
+	// the default interval, as a working-out of it gives.
+	d.Desired.Metrics = d.Desired.Metrics.orDefault()
 	d.CreatedAt = time.Unix(0, createdNS).UTC()
 	return d, nil
 }

@@ -26,6 +26,8 @@ func registerDevices(api *echo.Group, h *handlers) {
 	api.PATCH("/devices/:did/labels", h.labelDevice)
 	api.PUT("/devices/:did/override", h.setOverride)
 	api.DELETE("/devices/:did/override", h.clearOverride)
+	api.PUT("/devices/:did/metrics", h.setMetricsOverride)
+	api.DELETE("/devices/:did/metrics", h.clearMetricsOverride)
 	api.DELETE("/devices/:did", h.deleteDevice)
 }
 
@@ -125,6 +127,61 @@ func (h *handlers) clearOverride(c echo.Context) error {
 	}
 	d, err := h.store.ClearOverride(c.Request().Context(), did)
 	return h.answerDevice(c, "device.override-clear", did, d, err)
+}
+
+// setMetricsOverride serves PUT /devices/:did/metrics for credentials with
+// devices:write: it replaces the device's own metrics setting, which holds in
+// place of its fleet's, with the one the body gives, under a new change
+// number also when that changes nothing, and answers the device with 200 and
+// the number of the change. A device that does not exist is answered 404
+// not-found.
+func (h *handlers) setMetricsOverride(c echo.Context) error {
+	if err := apikit.RequirePermission(c, "devices", "write"); err != nil {
+		return err
+	}
+	did := c.Param("did")
+	if !validDID(did) {
+		return unknownMetricsDevice(c, did)
+	}
+	var body metricsBody
+	if err := catalog.DecodeBody(c.Request().Body, &body); err != nil {
+		return invalidRequest(c, err)
+	}
+	m, err := body.metrics()
+	if err != nil {
+		return invalidRequest(c, err)
+	}
+	d, err := h.store.SetMetricsOverride(c.Request().Context(), did, m)
+	if errors.Is(err, ErrUnknownDevice) {
+		return unknownMetricsDevice(c, did)
+	}
+	return h.answerDevice(c, "device.metrics-set", did, d, err)
+}
+
+// clearMetricsOverride serves DELETE /devices/:did/metrics for credentials
+// with devices:write: it removes the device's own metrics setting, if it has
+// one, so that it follows its fleet's again, and answers the device with 200
+// and the number of the change. A device that does not exist is answered
+// 404 not-found.
+func (h *handlers) clearMetricsOverride(c echo.Context) error {
+	if err := apikit.RequirePermission(c, "devices", "write"); err != nil {
+		return err
+	}
+	did := c.Param("did")
+	if !validDID(did) {
+		return unknownMetricsDevice(c, did)
+	}
+	d, err := h.store.ClearMetricsOverride(c.Request().Context(), did)
+	if errors.Is(err, ErrUnknownDevice) {
+		return unknownMetricsDevice(c, did)
+	}
+	return h.answerDevice(c, "device.metrics-clear", did, d, err)
+}
+
+// unknownMetricsDevice answers 404 not-found naming did, which the metrics
+// routes answer for a device that does not exist.
+func unknownMetricsDevice(c echo.Context, did string) error {
+	return notFound(c, fmt.Sprintf("unknown device %q", did))
 }
 
 // deleteDevice serves DELETE /devices/:did for credentials with

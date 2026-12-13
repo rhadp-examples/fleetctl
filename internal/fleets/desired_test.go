@@ -671,7 +671,7 @@ func TestADeviceIsGivenItsDesiredStateWithTheOSImageAsOneReferenceAndEachAppsRev
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	if want := `{"change":3,"release":null,"update_mode":"automatic","os_image":null,"apps":[],"features":[],"available_features":[],"approvals":[]}`; string(raw) != want {
+	if want := `{"change":3,"release":null,"update_mode":"automatic","os_image":null,"apps":[],"features":[],"available_features":[],"approvals":[],"metrics":{"enabled":false,"interval_seconds":10}}`; string(raw) != want {
 		t.Errorf("a desired state without a release is delivered as %s, want %s", raw, want)
 	}
 }
@@ -819,5 +819,59 @@ func TestWorkOutKeepsThePreviousDesiredStateForAFeatureTheDeviceGetsThatCannotBe
 		len(got.Desired.Apps) != 1 || len(got.Desired.Features) != 0 ||
 		!reflect.DeepEqual(got.Desired.AvailableFeatures, []fleets.AvailableFeature{{Name: "broken"}}) {
 		t.Errorf("without the feature the device is %+v with the conditions %+v, want r1 under change 9, base, and broken available", got.Desired, got.Conditions)
+	}
+}
+
+func TestWorkOutGivesADeviceTheMetricsOfItsOverrideElseOfItsFleetElseOffAtTenSeconds(t *testing.T) {
+	t.Parallel()
+	setting := func(enabled bool, interval int64) *fleets.Metrics {
+		return &fleets.Metrics{Enabled: enabled, IntervalSeconds: interval}
+	}
+	for _, tt := range []struct {
+		name     string
+		fleet    *fleets.Metrics
+		override *fleets.Metrics
+		want     fleets.Metrics
+	}{
+		{"a device without a fleet and without an override is off at 10 s", nil, nil, fleets.Metrics{Enabled: false, IntervalSeconds: 10}},
+		{"a member of a fleet that is on at 5 s is on at 5 s", setting(true, 5), nil, fleets.Metrics{Enabled: true, IntervalSeconds: 5}},
+		{"an override that is off holds in place of the fleet's", setting(true, 5), setting(false, 10), fleets.Metrics{Enabled: false, IntervalSeconds: 10}},
+		{"an override that is on at 2 s holds in place of a fleet that is off", setting(false, 10), setting(true, 2), fleets.Metrics{Enabled: true, IntervalSeconds: 2}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			in := fleets.Inputs{DeviceTypes: []catalog.DeviceType{{Name: "demo-a"}}}
+			if tt.fleet != nil {
+				in.Fleets = []fleets.Fleet{{Name: "all", DeviceType: "demo-a", Selector: map[string]string{}, Metrics: *tt.fleet}}
+			}
+			device := fleets.Device{DID: "d1", DeviceType: "demo-a", Labels: map[string]string{}, MetricsOverride: tt.override}
+
+			got := fleets.WorkOut(device, in, 7)
+			if got.Desired.Metrics != tt.want || got.Desired.Change != 7 {
+				t.Errorf("the desired state has the metrics %+v under the change %d, want %+v under 7", got.Desired.Metrics, got.Desired.Change, tt.want)
+			}
+			if (tt.fleet != nil) != (got.Fleet != nil) {
+				t.Errorf("the device is in the fleet %v, want it in a fleet: %t", got.Fleet, tt.fleet != nil)
+			}
+
+			// The desired state is stored with its metrics and reads back so.
+			raw, err := json.Marshal(got.Desired)
+			if err != nil {
+				t.Fatalf("encode: %v", err)
+			}
+			var stored struct {
+				Metrics map[string]any `json:"metrics"`
+			}
+			if err := json.Unmarshal(raw, &stored); err != nil {
+				t.Fatalf("decode %s: %v", raw, err)
+			}
+			if want := map[string]any{"enabled": tt.want.Enabled, "interval_seconds": float64(tt.want.IntervalSeconds)}; !reflect.DeepEqual(stored.Metrics, want) {
+				t.Errorf("the desired state is stored with the metrics %v, want %v: %s", stored.Metrics, want, raw)
+			}
+			var back fleets.Desired
+			if err := json.Unmarshal(raw, &back); err != nil || !reflect.DeepEqual(back, got.Desired) {
+				t.Errorf("the desired state reads back as %+v (%v), want %+v", back, err, got.Desired)
+			}
+		})
 	}
 }

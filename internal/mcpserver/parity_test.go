@@ -129,6 +129,8 @@ func TestToolsRequireTheirArguments(t *testing.T) {
 		{"entitlement_grant", []string{"did", "feature"}},
 		{"entitlement_revoke", []string{"did", "feature"}},
 		{"entitlement_list", nil},
+		{"metrics_set", []string{"enabled"}},
+		{"metrics_clear", []string{"did"}},
 	}
 	inTable := map[string]bool{}
 	for _, tt := range tests {
@@ -171,14 +173,14 @@ func TestToolsRequireTheirArguments(t *testing.T) {
 }
 
 func TestEveryToolSaysByItsAnnotationsAndDescriptionWhatItsActionDoes(t *testing.T) {
-	commands := fleetctlCommands()
+	commands := commandsByTool()
 	for name, tool := range registeredTools(t) {
 		t.Run(name, func(t *testing.T) {
-			command, ok := commands[name]
+			of, ok := commands[name]
 			if !ok {
 				t.Fatalf("no fleetctl command for tool %s", name)
 			}
-			method := command.Method
+			method := of[0].Route.Method
 			a := tool.Annotations
 			if a == nil {
 				t.Fatal("tool has no annotations")
@@ -217,21 +219,38 @@ var apikitCommands = map[string]bool{
 	"version": true, "help": true, "completion": true,
 }
 
-// fleetctlCommands returns every command this repository adds to fleetctl,
-// by the name its tool has: the words of the command's path below the root
-// joined with underscores, a hyphen becoming an underscore. Each comes with
-// the REST method and path its annotations name, and the path of its other
-// endpoint when it names two.
-func fleetctlCommands() map[string]mcpserver.Route {
-	commands := map[string]mcpserver.Route{}
+// fleetctlCommand is a command this repository adds to fleetctl: its words
+// below the root, the name of the tool it is offered as, and the REST
+// method and path its annotations name, with the path of its other endpoint
+// when it names two.
+type fleetctlCommand struct {
+	Words string
+	Tool  string
+	Route mcpserver.Route
+}
+
+// fleetctlCommands returns every command this repository adds to fleetctl.
+// A command's tool is the one its annotation tool names, and without that
+// annotation the words of the command's path below the root joined with
+// underscores, a hyphen becoming an underscore.
+func fleetctlCommands() []fleetctlCommand {
+	var commands []fleetctlCommand
 	var walk func(cmd *cobra.Command, words []string)
 	walk = func(cmd *cobra.Command, words []string) {
 		if !cmd.HasSubCommands() {
-			commands[strings.ReplaceAll(strings.Join(words, "_"), "-", "_")] = mcpserver.Route{
-				Method: cmd.Annotations["method"],
-				Path:   cmd.Annotations["path"],
-				OrPath: cmd.Annotations["or_path"],
+			tool := cmd.Annotations["tool"]
+			if tool == "" {
+				tool = strings.ReplaceAll(strings.Join(words, "_"), "-", "_")
 			}
+			commands = append(commands, fleetctlCommand{
+				Words: strings.Join(words, " "),
+				Tool:  tool,
+				Route: mcpserver.Route{
+					Method: cmd.Annotations["method"],
+					Path:   cmd.Annotations["path"],
+					OrPath: cmd.Annotations["or_path"],
+				},
+			})
 			return
 		}
 		for _, sub := range cmd.Commands() {
@@ -246,33 +265,86 @@ func fleetctlCommands() map[string]mcpserver.Route {
 	return commands
 }
 
-func TestEveryFleetctlCommandHasExactlyOneToolOfItsNameAndNoToolIsWithoutOne(t *testing.T) {
+// commandsByTool returns the commands of fleetctlCommands by the tool they
+// are offered as.
+func commandsByTool() map[string][]fleetctlCommand {
+	byTool := map[string][]fleetctlCommand{}
+	for _, c := range fleetctlCommands() {
+		byTool[c.Tool] = append(byTool[c.Tool], c)
+	}
+	return byTool
+}
+
+func TestEveryFleetctlCommandHasExactlyOneToolAndNoToolIsWithoutOne(t *testing.T) {
 	commands := fleetctlCommands()
 	if len(commands) == 0 {
 		t.Fatal("fleetctl has no commands of its own")
 	}
+	byTool := commandsByTool()
 	tools := registeredTools(t)
 	routes := mcpserver.Routes()
 
-	for name := range commands {
-		if _, ok := tools[name]; !ok {
-			t.Errorf("the fleetctl command of tool name %s has no tool of that name", name)
+	for _, c := range commands {
+		if _, ok := tools[c.Tool]; !ok {
+			t.Errorf("the fleetctl command %q has no tool %s", c.Words, c.Tool)
 		}
 	}
 	for name := range tools {
-		if _, ok := commands[name]; !ok {
+		if _, ok := byTool[name]; !ok {
 			t.Errorf("tool %s has no fleetctl command", name)
 		}
 	}
-	for name, command := range commands {
-		if route, ok := routes[name]; ok && route != command {
-			t.Errorf("tool %s sends %s %s (or %q), its command %s %s (or %q)", name, route.Method, route.Path, route.OrPath, command.Method, command.Path, command.OrPath)
+	for name, of := range byTool {
+		route, ok := routes[name]
+		if !ok {
+			continue
+		}
+		// A tool of one command sends what the command sends; a tool of
+		// several sends, by its arguments, each one's request, and each
+		// of its endpoints is a command's.
+		if len(of) == 1 {
+			if route != of[0].Route {
+				t.Errorf("tool %s sends %s %s (or %q), its command %s %s (or %q)", name, route.Method, route.Path, route.OrPath, of[0].Route.Method, of[0].Route.Path, of[0].Route.OrPath)
+			}
+			continue
+		}
+		sent := map[string]bool{}
+		for _, c := range of {
+			if c.Route.Method != route.Method || c.Route.OrPath != "" || (c.Route.Path != route.Path && c.Route.Path != route.OrPath) {
+				t.Errorf("the command %q of tool %s sends %s %s (or %q), want %s %s or %s", c.Words, name, c.Route.Method, c.Route.Path, c.Route.OrPath, route.Method, route.Path, route.OrPath)
+			}
+			sent[c.Route.Path] = true
+		}
+		if !sent[route.Path] || (route.OrPath != "" && !sent[route.OrPath]) {
+			t.Errorf("tool %s sends %s %s (or %q), and its commands %+v do not send each", name, route.Method, route.Path, route.OrPath, of)
 		}
 	}
-	// A command over two endpoints is one tool over the same two.
+	// A command over two endpoints is one tool over the same two, and so
+	// are the commands of a setting of a fleet or a device, which differ in
+	// the setting they send.
 	for _, name := range []string{"feature_add", "feature_remove"} {
-		if route := routes[name]; route.Path == "" || route.OrPath == "" || route != commands[name] {
-			t.Errorf("tool %s sends %s %s (or %q), want the two endpoints of its command, %+v", name, route.Method, route.Path, route.OrPath, commands[name])
+		if route := routes[name]; route.Path == "" || route.OrPath == "" || len(byTool[name]) != 1 || route != byTool[name][0].Route {
+			t.Errorf("tool %s sends %s %s (or %q), want the two endpoints of its command, %+v", name, route.Method, route.Path, route.OrPath, byTool[name])
+		}
+	}
+	if route := routes["metrics_set"]; route.Path == "" || route.OrPath == "" {
+		t.Errorf("tool metrics_set sends %s %s (or %q), want the fleet's and the device's metrics", route.Method, route.Path, route.OrPath)
+	}
+	toolOf := map[string]string{}
+	for _, c := range commands {
+		toolOf[c.Words] = c.Tool
+	}
+	for words, want := range map[string]string{
+		"fleet metrics enable":   "metrics_set",
+		"fleet metrics disable":  "metrics_set",
+		"device metrics enable":  "metrics_set",
+		"device metrics disable": "metrics_set",
+		"device metrics clear":   "metrics_clear",
+		"feature add":            "feature_add",
+		"device override clear":  "device_override_clear",
+	} {
+		if got := toolOf[words]; got != want {
+			t.Errorf("the command %q is offered as the tool %q, want %s", words, got, want)
 		}
 	}
 }
@@ -559,6 +631,14 @@ func parityRows(f parityFleet) []parityRow {
 		{tool: "entitlement_revoke", arguments: map[string]any{"did": did(1), "feature": "nav"}, rest: del("/devices/" + did(2) + "/entitlements/nav"),
 			names:   []string{did(1), did(2)},
 			refused: map[string]any{"did": did(1), "feature": "nope"}, refusedREST: del("/devices/" + did(1) + "/entitlements/nope")},
+		// The tool and the REST request give the fleet, and then the device,
+		// the same setting; and clearing a device's setting twice answers
+		// the same.
+		{tool: "metrics_set", arguments: map[string]any{"fleet": "prod", "enabled": true, "interval_seconds": json.RawMessage("5.0")},
+			rest:    put("/fleets/prod/metrics", map[string]any{"enabled": true, "interval_seconds": 5}),
+			refused: map[string]any{"fleet": "nope", "enabled": true}, refusedREST: put("/fleets/nope/metrics", map[string]any{"enabled": true})},
+		{tool: "metrics_clear", arguments: map[string]any{"did": did(1)}, rest: del("/devices/" + did(1) + "/metrics"),
+			refused: map[string]any{"did": did(99)}, refusedREST: del("/devices/" + did(99) + "/metrics")},
 
 		{tool: "device_type_delete", arguments: map[string]any{"name": "t-mcp", "confirm": true}, rest: del("/device-types/t-rest"),
 			refused: map[string]any{"name": "nope", "confirm": true}, refusedREST: del("/device-types/nope")},

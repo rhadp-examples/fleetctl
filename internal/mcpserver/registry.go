@@ -103,7 +103,9 @@ type Arg struct {
 type Action struct {
 	// Name is the tool's name: the words of the fleetctl command of the
 	// action joined with underscores, a hyphen becoming an underscore, such
-	// as device_type_set for "fleetctl device-type set".
+	// as device_type_set for "fleetctl device-type set"; or, for an action
+	// several commands do, the name their annotation "tool" gives, such as
+	// metrics_set for "fleet metrics enable" and "device metrics disable".
 	Name string
 	// Description says what the action does and the permission it needs; the
 	// tool's description adds whether it only reads, changes or deletes.
@@ -133,6 +135,11 @@ type Action struct {
 	// carries wait_seconds and release waits until every member of the fleet
 	// has taken the change in (waitForFleet).
 	waitsForRelease bool
+	// waitsForMetrics is set for an action that changes the metrics setting
+	// of a fleet or of a device: its tool also takes wait_seconds, and a call
+	// that carries it waits until every device the change concerns says
+	// where its metrics collection stands (waitForMetrics).
+	waitsForMetrics bool
 	// sendsNow is set for an action that only does something at once, as its
 	// fleetctl command does only with --now: its tool also takes now, and
 	// sends the action's REST request only when now is true.
@@ -151,17 +158,24 @@ var apikitCommands = map[string]bool{
 	"version": true, "help": true, "completion": true,
 }
 
-// FleetctlCommands returns the name of every command this repository adds to
-// fleetctl, as the name of its tool: the words of the command below the root
-// joined with underscores, a hyphen becoming an underscore, such as
-// device_type_set for "fleetctl device-type set". apikit's commands are not
-// among them.
+// FleetctlCommands returns the name of the tool of every command this
+// repository adds to fleetctl, each name once, sorted. A command's tool is
+// the one its annotation "tool" names, for a command that is one of several
+// offered as one tool, such as "fleet metrics enable" and "device metrics
+// disable", which are metrics_set; without the annotation it is the words of
+// the command below the root joined with underscores, a hyphen becoming an
+// underscore, such as device_type_set for "fleetctl device-type set".
+// apikit's commands are not among them.
 func FleetctlCommands() []string {
-	var names []string
+	seen := map[string]bool{}
 	var walk func(cmd *cobra.Command, words []string)
 	walk = func(cmd *cobra.Command, words []string) {
 		if !cmd.HasSubCommands() {
-			names = append(names, strings.ReplaceAll(strings.Join(words, "_"), "-", "_"))
+			name := cmd.Annotations["tool"]
+			if name == "" {
+				name = strings.ReplaceAll(strings.Join(words, "_"), "-", "_")
+			}
+			seen[name] = true
 			return
 		}
 		for _, sub := range cmd.Commands() {
@@ -173,17 +187,18 @@ func FleetctlCommands() []string {
 			walk(cmd, []string{cmd.Name()})
 		}
 	}
-	sort.Strings(names)
-	return names
+	return slices.Sorted(maps.Keys(seen))
 }
 
 // checkActions reports an error naming every tool of actions that cannot be
 // offered: one whose name another action has too, one whose name is not
-// among commands, the names of fleetctl's commands, and one whose arguments
-// its REST request cannot carry (checkSendable). A tool is the command of
-// the same name for an agent, so one without a command, or two of one name,
-// would be a fleet service whose agents and operators disagree; and a tool
-// whose arguments cannot all be sent would fail, or drop one, on a call.
+// among commands, the names of the tools of fleetctl's commands as
+// FleetctlCommands gives them, and one whose arguments its REST request
+// cannot carry (checkSendable). A tool is, for an agent, the command of its
+// name, or the commands that name it as their tool, so one without a
+// command, or two of one name, would be a fleet service whose agents and
+// operators disagree; and a tool whose arguments cannot all be sent would
+// fail, or drop one, on a call.
 func checkActions(actions []Action, commands []string) error {
 	isCommand := map[string]bool{}
 	for _, name := range commands {
@@ -338,11 +353,11 @@ func (a Action) chosen(args map[string]json.RawMessage) (Action, error) {
 
 // arguments are every argument of the action's tool: the action's own,
 // confirm for an action that deletes only when confirmed, wait_seconds for
-// an action that can wait for a fleet's members, and now for an action that
-// is sent only at once. The tool's own arguments are not sent with the REST
-// request.
+// an action that can wait for a fleet's members or for the devices a
+// metrics setting concerns, and now for an action that is sent only at
+// once. The tool's own arguments are not sent with the REST request.
 func (a Action) arguments() []Arg {
-	if a.Confirms == "" && !a.waitsForRelease && !a.sendsNow {
+	if a.Confirms == "" && !a.waitsForRelease && !a.waitsForMetrics && !a.sendsNow {
 		return a.Args
 	}
 	args := append([]Arg(nil), a.Args...)
@@ -364,6 +379,9 @@ func (a Action) arguments() []Arg {
 	}
 	if a.waitsForRelease {
 		args = append(args, waitSecondsArg)
+	}
+	if a.waitsForMetrics {
+		args = append(args, metricsWaitSecondsArg)
 	}
 	return args
 }

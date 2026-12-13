@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
@@ -137,6 +138,7 @@ func TestCreatedFleetTakesDefaultsAndIsShownTheSame(t *testing.T) {
 		"update_mode":   "automatic",
 		"config_values": map[string]any{},
 		"features":      []any{},
+		"metrics":       map[string]any{"enabled": false, "interval_seconds": float64(10)},
 	}
 	for k, v := range want {
 		if !reflect.DeepEqual(created[k], v) {
@@ -146,8 +148,8 @@ func TestCreatedFleetTakesDefaultsAndIsShownTheSame(t *testing.T) {
 	if change, ok := created["change"].(float64); !ok || change < 1 || change != float64(int64(change)) {
 		t.Errorf("create answered change = %#v, want a positive integer", created["change"])
 	}
-	if len(created) != 9 {
-		t.Errorf("create answered %d fields, want 9: %s", len(created), raw)
+	if len(created) != 10 {
+		t.Errorf("create answered %d fields, want 10: %s", len(created), raw)
 	}
 	createdAt, _ := created["created_at"].(string)
 	at, err := time.Parse(time.RFC3339, createdAt)
@@ -279,6 +281,30 @@ func TestInvalidFleetIsRefusedNamingTheFieldAndChangesNothing(t *testing.T) {
 				t.Errorf("fleet after the refusal is %s, want it as it was: %s", after, f1)
 			}
 		})
+	}
+}
+
+func TestAMetricsSettingRefusedForALongValueShowsTheValueCutBetweenWholeCharacters(t *testing.T) {
+	svc := fleetdtest.Start(t)
+	mustCreateDeviceType(t, svc, "demo-a")
+	mustCreateFleet(t, svc, map[string]any{"name": "f1", "device_type": "demo-a"})
+
+	// Each é is two bytes, and the opening quote puts a cut after an even
+	// number of bytes in the middle of one.
+	long := `"` + strings.Repeat("é", 40) + `"`
+	for _, tt := range []struct{ field, body string }{
+		{"enabled", `{"enabled": ` + long + `}`},
+		{"interval_seconds", `{"enabled": true, "interval_seconds": ` + long + `}`},
+	} {
+		status, raw := svc.Do(t, http.MethodPut, "/api/v1/fleets/f1/metrics", svc.AdminToken, []byte(tt.body))
+		mustBeInvalidRequestNaming(t, status, raw, tt.field)
+		message := fleetdtest.DecodeError(t, raw).Error.Message
+		if !utf8.ValidString(message) || strings.ContainsRune(message, utf8.RuneError) {
+			t.Errorf("the refusal of a long %s is %q, want it valid UTF-8 without a replacement character", tt.field, message)
+		}
+		if !strings.Contains(message, `"`+strings.Repeat("é", 19)+"…") {
+			t.Errorf("the refusal of a long %s is %q, want the value cut after its 19th é", tt.field, message)
+		}
 	}
 }
 
@@ -526,5 +552,77 @@ func TestChangeNumbersKeepGrowingAcrossARestart(t *testing.T) {
 	}
 	if third.Change <= second.Change {
 		t.Errorf("change number %d after the restart, want more than %d", third.Change, second.Change)
+	}
+}
+
+func TestFleetsAndDevicesStoredBeforeMetricsReadAsOffAtTenWithoutAnOverrideAndKeepTheirChange(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "fleetd.db")
+
+	// open opens the database at path with the catalog and the fleets in it.
+	open := func() (*apikit.DB, *catalog.Store, *fleets.Store) {
+		t.Helper()
+		db, err := apikit.OpenDatabase(path)
+		if err != nil {
+			t.Fatalf("open database: %v", err)
+		}
+		cat, err := catalog.NewStore(db, nil)
+		if err != nil {
+			t.Fatalf("catalog.NewStore: %v", err)
+		}
+		s, err := fleets.NewStore(db, cat, nil)
+		if err != nil {
+			t.Fatalf("fleets.NewStore: %v", err)
+		}
+		return db, cat, s
+	}
+
+	db, cat, s := open()
+	if _, err := cat.CreateDeviceType(ctx, catalog.DeviceType{Name: "demo-a", OSImageRepository: "quay.io/ns/os", Architecture: "aarch64"}); err != nil {
+		t.Fatalf("create device type: %v", err)
+	}
+	if _, err := s.CreateFleet(ctx, fleets.Fleet{Name: "all", DeviceType: "demo-a"}); err != nil {
+		t.Fatalf("create the fleet: %v", err)
+	}
+	added, err := s.AddDevice(ctx, fleets.Device{DID: didOf(1), DeviceType: "demo-a"})
+	if err != nil {
+		t.Fatalf("add device: %v", err)
+	}
+	// The tables and the desired state as they were before a metrics setting
+	// had a place in them.
+	for _, stmt := range []string{
+		`ALTER TABLE fleets DROP COLUMN metrics_enabled`,
+		`ALTER TABLE fleets DROP COLUMN metrics_interval`,
+		`ALTER TABLE devices DROP COLUMN metrics_enabled`,
+		`ALTER TABLE devices DROP COLUMN metrics_interval`,
+		`UPDATE devices SET desired = json_remove(desired, '$.metrics')`,
+	} {
+		if _, err := db.SqlDB.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close database: %v", err)
+	}
+
+	db, _, s = open()
+	defer db.Close()
+	off := fleets.Metrics{Enabled: false, IntervalSeconds: 10}
+	f, err := s.Fleet(ctx, "all")
+	if err != nil || f.Metrics != off {
+		t.Errorf("the fleet of the older table has the metrics %+v (%v), want %+v", f.Metrics, err, off)
+	}
+	d, err := s.Device(ctx, didOf(1))
+	if err != nil {
+		t.Fatalf("read the device: %v", err)
+	}
+	if d.MetricsOverride != nil || d.Desired.Metrics != off {
+		t.Errorf("the device of the older table has the metrics override %+v and the desired metrics %+v, want none and %+v", d.MetricsOverride, d.Desired.Metrics, off)
+	}
+	// The start found nothing to work in: the device keeps its change
+	// numbers.
+	if d.Fleet == nil || *d.Fleet != "all" || d.Change != added.Change || d.Desired.Change != added.Desired.Change {
+		t.Errorf("after the start the device is in %v with the change %d and the desired change %d, want in all with %d and %d as added",
+			d.Fleet, d.Change, d.Desired.Change, added.Change, added.Desired.Change)
 	}
 }

@@ -83,6 +83,10 @@ type deliveredState struct {
 	UpdateMode string         `json:"update_mode"`
 	OSImage    *string        `json:"os_image"`
 	Apps       []deliveredApp `json:"apps"`
+	Metrics    *struct {
+		Enabled         bool  `json:"enabled"`
+		IntervalSeconds int64 `json:"interval_seconds"`
+	} `json:"metrics"`
 }
 
 // keysOf returns the keys of the JSON object raw, sorted.
@@ -159,13 +163,17 @@ func TestAnswersADevicesRequestWithItsDesiredStateTheOSImageAndEachAppsRevision(
 	_, svc, device := startWithDevice(t, fleetdtest.Config{})
 	createRelease(t, svc, "r1", osDigest("a"))
 	createFleet(t, svc, "r1", "1")
+	mustDo(t, svc, http.MethodPut, "/api/v1/fleets/all/metrics", map[string]any{"enabled": true, "interval_seconds": 5}, http.StatusOK)
 	device.Subscribe(t, "fleet/"+firstApproved)
 	before := showDevice(t, svc, firstApproved)
 
 	state, raw := desiredOf(t, device, firstApproved)
 
-	if got, want := keysOf(t, raw), []string{"approvals", "apps", "available_features", "change", "features", "os_image", "release", "update_mode"}; !reflect.DeepEqual(got, want) {
+	if got, want := keysOf(t, raw), []string{"approvals", "apps", "available_features", "change", "features", "metrics", "os_image", "release", "update_mode"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("the desired state has the keys %v, want %v: %s", got, want, raw)
+	}
+	if m := state.Metrics; m == nil || !m.Enabled || m.IntervalSeconds != 5 {
+		t.Errorf("the desired state's metrics are %+v, want the fleet's, on at 5 s: %s", m, raw)
 	}
 	var stored struct {
 		Change     int64           `json:"change"`
@@ -263,7 +271,7 @@ func TestAnswersADeviceWithoutAReleaseNoOSImageAndNoAppsAndADIDNoDeviceHasThatTh
 		Change int64 `json:"change"`
 	}
 	fleetdtest.Decode(t, showDevice(t, svc, secondApproved).Desired, &shown)
-	if want := fmt.Sprintf(`{"change":%d,"release":null,"update_mode":"automatic","os_image":null,"apps":[],"features":[],"available_features":[],"approvals":[]}`, shown.Change); string(rawBare) != want || bare.Change == 0 {
+	if want := fmt.Sprintf(`{"change":%d,"release":null,"update_mode":"automatic","os_image":null,"apps":[],"features":[],"available_features":[],"approvals":[],"metrics":{"enabled":false,"interval_seconds":10}}`, shown.Change); string(rawBare) != want || bare.Change == 0 {
 		t.Errorf("a device without a release is answered %s, want %s", rawBare, want)
 	}
 

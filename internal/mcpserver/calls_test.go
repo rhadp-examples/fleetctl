@@ -1078,3 +1078,193 @@ func TestFeatureAndEntitlementToolsDoWhatTheirCommandsDoForTheCaller(t *testing.
 		}
 	})
 }
+
+// metricsTools is what the tests of the metrics tools work on: the fleet
+// service with the fleet prod and the device did(1) in it, and the session of
+// agent, who holds every permission.
+type metricsTools struct {
+	svc           *fleetdtest.Service
+	session       *mcp.ClientSession
+	agent         string
+	fleet, device string
+}
+
+// shown returns the JSON of key in what GET path answers.
+func (m metricsTools) shown(t *testing.T, path, key string) string {
+	t.Helper()
+	var object map[string]json.RawMessage
+	fleetdtest.Decode(t, mustDo(t, m.svc, http.MethodGet, path, nil, http.StatusOK), &object)
+	return string(object[key])
+}
+
+// returnedKey returns the JSON of key in raw, a tool's result.
+func returnedKey(t *testing.T, raw []byte, key string) string {
+	t.Helper()
+	var object map[string]json.RawMessage
+	fleetdtest.Decode(t, raw, &object)
+	return string(object[key])
+}
+
+func TestMetricsToolsSetAndClearTheSettingOfAFleetOrADeviceForTheCaller(t *testing.T) {
+	svc := fleetdtest.Start(t)
+	createDeviceType(t, svc, "demo-a")
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{
+		"name": "prod", "device_type": "demo-a", "selector": map[string]any{"env": "prod"},
+	}, http.StatusCreated)
+	enrollDevice(t, svc, did(1), "demo-a")
+	agent := svc.CreateLocalUser(t, "agent")
+	m := metricsTools{
+		svc: svc, session: connect(t, svc, svc.CreateToken(t, agent, everyPermissionBut("")...)), agent: agent,
+		fleet: "/api/v1/fleets/prod", device: "/api/v1/devices/" + did(1),
+	}
+
+	t.Run("the tool list offers metrics_set with enabled required and interval_seconds from 1 to 10 and metrics_clear of a did", m.offersBothTools)
+	t.Run("metrics_set sets the metrics of a fleet and of a device as the caller", m.setsFleetAndDevice)
+	t.Run("metrics_clear takes back the setting of a device and answers the same when there is none", m.clearsTheDevicesSetting)
+	t.Run("a call without the permission of its endpoint is refused as forbidden and changes nothing", m.refusesCallsWithoutThePermission)
+	t.Run("metrics_set without exactly one of fleet and device or a boolean enabled or with an interval out of range is refused and sends nothing", m.refusesArgumentsAndSendsNothing)
+}
+
+// offersBothTools checks the schemas of metrics_set and metrics_clear as
+// tools/list offers them.
+func (m metricsTools) offersBothTools(t *testing.T) {
+	listed := toolsOf(t, m.session)
+	set, ok := listed["metrics_set"]
+	if !ok {
+		t.Fatal("tools/list offers no tool metrics_set")
+	}
+	props := set.InputSchema.Properties
+	if got := slices.Sorted(maps.Keys(props)); !slices.Equal(got, []string{"device", "enabled", "fleet", "interval_seconds", "wait_seconds"}) {
+		t.Errorf("metrics_set takes %v, want device, enabled, fleet, interval_seconds and wait_seconds", got)
+	}
+	if props["fleet"]["type"] != "string" || props["device"]["type"] != "string" || props["enabled"]["type"] != "boolean" {
+		t.Errorf("metrics_set: fleet, device and enabled are %v, %v and %v; want two strings and a boolean",
+			props["fleet"]["type"], props["device"]["type"], props["enabled"]["type"])
+	}
+	if p := props["interval_seconds"]; p["type"] != "integer" || p["minimum"] != float64(1) || p["maximum"] != float64(10) {
+		t.Errorf("metrics_set: interval_seconds is %v, want an integer from 1 to 10", p)
+	}
+	if got := slices.Sorted(slices.Values(set.InputSchema.Required)); !slices.Equal(got, []string{"enabled"}) {
+		t.Errorf("metrics_set requires %v, want enabled alone", got)
+	}
+	clear, ok := listed["metrics_clear"]
+	if !ok {
+		t.Fatal("tools/list offers no tool metrics_clear")
+	}
+	if got := slices.Sorted(maps.Keys(clear.InputSchema.Properties)); !slices.Equal(got, []string{"did", "wait_seconds"}) {
+		t.Errorf("metrics_clear takes %v, want did and wait_seconds and no confirm", got)
+	}
+	if got := clear.InputSchema.Required; !slices.Equal(got, []string{"did"}) {
+		t.Errorf("metrics_clear requires %v, want did", got)
+	}
+	if _, err := mcpserver.NewHandler(mcpserver.Config{}); err != nil {
+		t.Errorf("the registry's check of the package's own tools: %v", err)
+	}
+}
+
+// setsFleetAndDevice sets the metrics of the fleet and of the device with
+// metrics_set, and checks what it returns, what GET shows and the audit log.
+func (m metricsTools) setsFleetAndDevice(t *testing.T) {
+	got := resultJSON(t, callTool(t, m.session, "metrics_set", map[string]any{"fleet": "prod", "enabled": true, "interval_seconds": 5}))
+	want := `{"enabled":true,"interval_seconds":5}`
+	if s := returnedKey(t, got, "metrics"); !jsonEqual(t, []byte(s), []byte(want)) || returnedKey(t, got, "name") != `"prod"` {
+		t.Errorf("metrics_set of a fleet returns %s, want the fleet prod with the metrics %s", got, want)
+	}
+	if s := m.shown(t, m.fleet, "metrics"); !jsonEqual(t, []byte(s), []byte(want)) {
+		t.Errorf("after metrics_set the fleet shows the metrics %s, want %s", s, want)
+	}
+	if entries := entriesOn(t, m.svc, "fleets/prod"); len(entries) == 0 || entries[0].Action != "fleet.metrics-set" || entries[0].User != m.agent {
+		t.Errorf("the audit log holds %+v on the fleet, want a fleet.metrics-set by the agent last", entries)
+	}
+
+	got = resultJSON(t, callTool(t, m.session, "metrics_set", map[string]any{"device": did(1), "enabled": false}))
+	want = `{"enabled":false,"interval_seconds":10}`
+	if s := returnedKey(t, got, "metrics_override"); !jsonEqual(t, []byte(s), []byte(want)) || returnedKey(t, got, "did") != `"`+did(1)+`"` {
+		t.Errorf("metrics_set of a device returns %s, want the device with the metrics_override %s", got, want)
+	}
+	if s := m.shown(t, m.device, "metrics_override"); !jsonEqual(t, []byte(s), []byte(want)) {
+		t.Errorf("after metrics_set the device shows the metrics_override %s, want %s", s, want)
+	}
+}
+
+// clearsTheDevicesSetting takes back the device's setting with
+// metrics_clear twice, and checks that both calls return the same.
+func (m metricsTools) clearsTheDevicesSetting(t *testing.T) {
+	resultJSON(t, callTool(t, m.session, "metrics_set", map[string]any{"device": did(1), "enabled": true, "interval_seconds": 3}))
+	first := resultJSON(t, callTool(t, m.session, "metrics_clear", map[string]any{"did": did(1)}))
+	if s := returnedKey(t, first, "metrics_override"); s != "null" || returnedKey(t, first, "did") != `"`+did(1)+`"` {
+		t.Errorf("metrics_clear returns %s, want the device with the metrics_override null", first)
+	}
+	if s := m.shown(t, m.device, "metrics_override"); s != "null" {
+		t.Errorf("after metrics_clear the device shows the metrics_override %s, want null", s)
+	}
+	second := resultJSON(t, callTool(t, m.session, "metrics_clear", map[string]any{"did": did(1)}))
+	if g, w := normalised(t, second), normalised(t, first); g != w {
+		t.Errorf("a second metrics_clear returns\n%s\nwant what the first returned\n%s", g, w)
+	}
+}
+
+// refusesCallsWithoutThePermission calls each metrics tool as a user who
+// lacks the permission of its endpoint.
+func (m metricsTools) refusesCallsWithoutThePermission(t *testing.T) {
+	for i, tt := range []struct {
+		tool      string
+		arguments map[string]any
+		lacking   string
+	}{
+		{"metrics_set", map[string]any{"fleet": "prod", "enabled": false}, "fleets:write"},
+		{"metrics_set", map[string]any{"device": did(1), "enabled": true}, "devices:write"},
+		{"metrics_clear", map[string]any{"did": did(1)}, "devices:write"},
+	} {
+		token := m.svc.CreateToken(t, m.svc.CreateLocalUser(t, fmt.Sprintf("lacking%d", i)), everyPermissionBut(tt.lacking)...)
+		before := fleetState(t, m.svc)
+		e := toolError(t, callTool(t, connect(t, m.svc, token), tt.tool, tt.arguments))
+		if e.Error.Code != http.StatusForbidden || e.Error.ErrorType != "forbidden" {
+			t.Errorf("%s %v without %s: error %+v, want 403 forbidden", tt.tool, tt.arguments, tt.lacking, e.Error)
+		}
+		if after := fleetState(t, m.svc); after != before {
+			t.Errorf("%s without %s changed the fleet service:\n%s\nwas\n%s", tt.tool, tt.lacking, after, before)
+		}
+	}
+}
+
+// refusesArgumentsAndSendsNothing calls metrics_set with arguments its
+// schema refuses. Each refusal is the MCP server's own, worded as its check
+// of the arguments words it and not as the REST API would, which shows that
+// no request was sent.
+func (m metricsTools) refusesArgumentsAndSendsNothing(t *testing.T) {
+	const exactlyOne = `metrics_set needs exactly one of the arguments "fleet" and "device"; nothing was sent`
+	const interval = `argument "interval_seconds" must be an integer from 1 to 10`
+	for _, tt := range []struct {
+		name      string
+		arguments map[string]any
+		named     []string
+		message   string
+	}{
+		{"both fleet and device", map[string]any{"fleet": "prod", "device": did(1), "enabled": true}, []string{"fleet", "device"}, exactlyOne},
+		{"neither fleet nor device", map[string]any{"enabled": true}, []string{"fleet", "device"}, exactlyOne},
+		{"no enabled", map[string]any{"fleet": "prod"}, []string{"enabled"}, `missing required argument "enabled"`},
+		{"an enabled that is no boolean", map[string]any{"fleet": "prod", "enabled": "yes"}, []string{"enabled"}, `argument "enabled" must be true or false`},
+		{"the interval 0", map[string]any{"fleet": "prod", "enabled": true, "interval_seconds": 0}, []string{"interval_seconds"}, interval},
+		{"the interval 11", map[string]any{"fleet": "prod", "enabled": true, "interval_seconds": 11}, []string{"interval_seconds"}, interval},
+		{"the interval 2.5", map[string]any{"fleet": "prod", "enabled": true, "interval_seconds": 2.5}, []string{"interval_seconds"}, interval},
+		{"an interval that is a string", map[string]any{"device": did(1), "enabled": true, "interval_seconds": "5"}, []string{"interval_seconds"}, interval},
+	} {
+		before := m.shown(t, m.fleet, "change") + m.shown(t, m.device, "change") + fleetState(t, m.svc)
+		e := toolError(t, callTool(t, m.session, "metrics_set", tt.arguments))
+		if e.Error.Code != http.StatusBadRequest || e.Error.ErrorType != "invalid-request" {
+			t.Errorf("%s: error %+v, want 400 invalid-request", tt.name, e.Error)
+		}
+		for _, arg := range tt.named {
+			if !strings.Contains(e.Error.Message, arg) {
+				t.Errorf("%s: message %q does not name %s", tt.name, e.Error.Message, arg)
+			}
+		}
+		if e.Error.Message != tt.message {
+			t.Errorf("%s: message %q, want the MCP server's own refusal %q, sent to no endpoint", tt.name, e.Error.Message, tt.message)
+		}
+		if after := m.shown(t, m.fleet, "change") + m.shown(t, m.device, "change") + fleetState(t, m.svc); after != before {
+			t.Errorf("%s changed the fleet service:\n%s\nwas\n%s", tt.name, after, before)
+		}
+	}
+}

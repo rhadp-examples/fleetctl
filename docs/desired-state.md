@@ -48,6 +48,7 @@ A fleet has one device type and a selector, a set of `key=value` pairs.
   ],
   "features": [],
   "available_features": [],
+  "metrics": {"enabled": false, "interval_seconds": 10},
   "change": 42
 }
 ```
@@ -63,6 +64,8 @@ A fleet has one device type and a selector, a set of `key=value` pairs.
 - **features**, **available_features**: the features of the desired release
   the device gets, and the names and signals of the others
   ([Features](#features)). `[]` for none.
+- **metrics**: whether resource metrics are recorded in QM and at which
+  sampling interval ([Metrics](#metrics)); always there.
 - **change**: the number of the change this desired state was worked out by
   (see [Change numbers](#change-numbers)); `0` for a device whose desired
   state was never worked out.
@@ -133,6 +136,26 @@ keeps the desired state it had, with a `render-error`
 add is removed or the entitlement revoked. That holds for an entitlement
 too, which is granted without a look at any release.
 
+## Metrics
+
+A device's `metrics` is its own metrics setting (`metrics_override`) where
+it has one, else its fleet's setting (`metrics`), else `{"enabled": false,
+"interval_seconds": 10}`: a device in no fleet and without a setting of its
+own records nothing. A fleet's setting is off at 10 s until an operator sets
+it. Both are set through `/api/v1/fleets/<name>/metrics` and
+`/api/v1/devices/<did>/metrics` ([api.md](api.md#metrics)). The device's
+`override` of release and update mode is apart from its metrics setting:
+clearing one leaves the other.
+
+A device in `fleet-conflict`, or with a `render-error`, keeps the desired
+state it had, its `metrics` included, as it keeps the rest: a change of its
+fleet's or its own metrics setting does not reach it until that is
+resolved, and a wait for it runs out ([Conditions](#conditions)).
+
+A desired state stored before there were metrics settings reads as off at
+10 s, so the fleet service's first start of this version gives no device a
+new change number for it.
+
 ## Conditions
 
 `conditions` on the device object is a list of `{type, message}`, `[]` when
@@ -156,6 +179,8 @@ same database transaction as the change:
 | a fleet created, changed (release, update mode, selector, config values) or deleted | every device that was its member, and every device whose labels match its selector before or after the change: of its own device type, and of any type when the selector has a pair (for `type-mismatch`) |
 | a device's labels changed | that device |
 | a device's override set or cleared | that device |
+| a fleet's metrics setting set | as for a fleet changed: every member, and every device whose labels match its selector, of any type when the selector has a pair |
+| a device's metrics setting set or cleared | that device |
 | a device added | that device |
 | a device type's default release set or cleared | every device of that type |
 | a feature added to or removed from a fleet or a device, an entitlement granted, revoked or ended | every device, of which those whose desired state comes out different get the change's number |
@@ -203,7 +228,9 @@ vouches for. A device cannot ask for another's.
 ```
 
 It carries `features` and `available_features` as the stored desired state
-holds them, each `[]` for none ([Features](#features)).
+holds them, each `[]` for none ([Features](#features)), and `metrics`,
+`{"enabled": <true or false>, "interval_seconds": <1 to 10>}`, as the
+stored desired state holds it ([Metrics](#metrics)), always.
 
 It is the stored desired state, worked out for the answer and stored
 nowhere, with four additions. `approvals` holds the operator's decision,
@@ -266,8 +293,10 @@ took in as `desired_change`, is its inventory, shown as the device's
 Every change that can alter a desired state takes a number from one counter
 of the fleet service (table `fleet_changes`), which only grows and survives
 a restart: the creation, change and delete of a fleet, the addition of a
-device, each change of its labels, each override set or cleared, and each
-default release set or cleared. A refused change takes none.
+device, each change of its labels, each override set or cleared, each
+metrics setting of a fleet set and of a device set or cleared (also one
+that changes nothing), and each default release set or cleared. A refused
+change takes none.
 
 - A fleet and a device carry `change`, the number of their own last change,
   and the answer of a change carries it.

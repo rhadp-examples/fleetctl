@@ -67,6 +67,8 @@ var everyTool = []string{
 	"fleet_set",
 	"fleet_show",
 	"fleet_update",
+	"metrics_clear",
+	"metrics_set",
 	"release_create",
 	"release_delete",
 	"release_list",

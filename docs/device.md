@@ -715,6 +715,7 @@ keeps the last one whole and shows it as the device's `actual`
 | `changes` | the entry `{"kind":"desired-state","state":"Failed","reason":"invalid-desired-state"}` while the fleet service's last answer was no desired state the device could take in, then one entry for each change the device holds back in update mode `safe`, the apps' before the OS image's: see [Approvals](#approvals) |
 | `apps` | one entry for each app of class platform-bound or independent that the desired state names, whose removal waits in update mode `safe`, or that QM runs from a unit of the OS image: see [The apps](#the-apps) |
 | `features` | one entry for each feature of the desired state that is installed, asked for or refused, and for one whose stop waits in update mode `safe`: see [Features](#features) |
+| `metrics` | where the recording of resource metrics stands, read by the waits of the metrics commands and tools ([cli.md](cli.md#fleets-and-devices), [mcp.md](mcp.md#waiting-for-metrics)): `metrics.qm` is `{"state": "Active", "Inactive" or "Failed", "interval_seconds": <n or null>, "reason": <a string or null>}`. The QM agent of this version does not send the key; it is sent from the package `qm_metrics_collection` on, and until then a wait for a device that is online runs out |
 
 While the host agent is silent, `os` and `signals` are
 `{"state":"Unknown","reason":"host-agent-unreachable"}` and `qm` is
@@ -747,11 +748,18 @@ is kept in memory and, as it was answered, in `desired.json` of the state
 directory (mode 0600), and the next inventory names its `change` and its
 `update_mode`. Any other answer changes nothing the device holds: the event
 `invalid-desired-state` is logged, and the inventory's `changes` say so
-until a later answer is taken in. Two keys may be left out: `approvals`, a
+until a later answer is taken in. These keys may be left out: `approvals`, a
 list of `{"id", "decision"}` with the decision `approved` or `denied`, which
-is none without the key, and `force`, a boolean that is false without it
-([Approvals](#approvals)). With either key of another shape the answer is
-no desired state. An agent that starts reads `desired.json`
+is none without the key, `force`, a boolean that is false without it
+([Approvals](#approvals)), and `metrics`, which is off at 10 s without it.
+With any of them of another shape the answer is no desired state.
+`metrics` is `{"enabled": <true or false>, "interval_seconds": <a whole
+number from 1 to 10>}` and nothing else: the agent keeps it with the
+desired state, in `desired.json` too, and a `desired.json` kept before
+there were metrics settings reads as off at 10 s. In this version the
+setting starts, stops and restarts nothing and is no change held in update
+mode `safe`; the recording itself comes with the package
+`qm_metrics_collection`. An agent that starts reads `desired.json`
 and names that desired state until the fleet service answers.
 
 The apps of a desired state are applied: see [The apps](#the-apps). An

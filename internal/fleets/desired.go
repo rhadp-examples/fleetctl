@@ -46,6 +46,20 @@ func DesiredUpdateMode(o *Override, f *Fleet) string {
 	}
 }
 
+// DesiredMetrics returns the metrics setting a device should have: its own
+// setting m where it has one, else that of its fleet f, else
+// DefaultMetrics. m and f are nil when the device has none.
+func DesiredMetrics(m *Metrics, f *Fleet) Metrics {
+	switch {
+	case m != nil:
+		return m.orDefault()
+	case f != nil:
+		return f.Metrics.orDefault()
+	default:
+		return DefaultMetrics()
+	}
+}
+
 // RenderError is a config file of an app that cannot be rendered: App and
 // File name them, Reference is the reference that failed (such as
 // .labels.zone), empty when the file is not a valid template, and Err is
@@ -168,8 +182,9 @@ type FeatureEntitlement struct {
 // file that cannot be rendered, keeps the desired state d has, with its
 // change number; only its conditions are new. Every other device's desired
 // state is its desired release (DesiredRelease) with that release's apps,
-// their config files rendered (RenderApps), none without a release, and its
-// update mode (DesiredUpdateMode), under change.
+// their config files rendered (RenderApps), none without a release, its
+// update mode (DesiredUpdateMode) and its metrics setting (DesiredMetrics),
+// under change.
 //
 // The release's apps of the class feature-on-demand are not among the
 // desired state's apps. Its features are those of them that an add for the
@@ -206,6 +221,7 @@ func WorkOut(d Device, in Inputs, change int64) Device {
 		Apps:              []catalog.App{},
 		Features:          []Feature{},
 		AvailableFeatures: []AvailableFeature{},
+		Metrics:           DesiredMetrics(d.MetricsOverride, fleet),
 		Change:            change,
 	}
 	wanted := wantedFeatures(d, in)
@@ -416,6 +432,9 @@ type DeliveredApproval struct {
 // state and Deliver leaves them empty: whoever answers the device adds the
 // decisions kept for it.
 //
+// Metrics is the metrics setting of the stored desired state, always
+// there.
+//
 // Force tells the device to activate every change of this desired state
 // that disturbs it without waiting for an approval, except a change an
 // operator denied. The key is there only while it is true. It is no part of
@@ -430,6 +449,7 @@ type Delivered struct {
 	Features          []Feature           `json:"features"`
 	AvailableFeatures []AvailableFeature  `json:"available_features"`
 	Approvals         []DeliveredApproval `json:"approvals"`
+	Metrics           Metrics             `json:"metrics"`
 	Force             bool                `json:"force,omitempty"`
 }
 
@@ -495,6 +515,9 @@ func Deliver(d Desired, repository, osImageDigest string) Delivered {
 		Features:          append([]Feature{}, d.Features...),
 		AvailableFeatures: append([]AvailableFeature{}, d.AvailableFeatures...),
 		Approvals:         []DeliveredApproval{},
+		// A desired state that was not read from the store may name no
+		// interval; a device is given the setting of none all the same.
+		Metrics: d.Metrics.orDefault(),
 	}
 	if d.Release != nil {
 		image := repository + "@" + osImageDigest
