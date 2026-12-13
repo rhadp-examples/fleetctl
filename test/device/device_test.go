@@ -599,3 +599,21 @@ func eventually(t *testing.T, limit time.Duration, check func() string) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// backOffLate is how much later than its wait an attempt may be seen: the
+// agent never tries before its wait is over, and on a loaded machine the
+// attempt itself and the reading of its line take time.
+const backOffLate = 3 * time.Second
+
+// waitedBackOff fails t unless gap, the time between two lines of an agent
+// that waited want seconds between them, shows that wait. A line's time is
+// when the test read it, so a gap may be a little short of the wait; it is
+// not held to the wait from above beyond backOffLate. What the waits are is
+// asserted from the `retry_seconds` the agent logs, not from the clock.
+func waitedBackOff(t *testing.T, what string, gap time.Duration, want float64) {
+	t.Helper()
+	wait := time.Duration(want * float64(time.Second))
+	if gap < wait-500*time.Millisecond || gap > wait+backOffLate {
+		t.Errorf("%s came %s after the one before, want %v s, at most %s late", what, gap, want, backOffLate)
+	}
+}
