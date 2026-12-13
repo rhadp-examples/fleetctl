@@ -1,8 +1,11 @@
 # Who may do what on the cluster's API, each in the fleet service's namespace
 # only.
 
-# The fleet service: asks cert-manager for device certificates, and nothing
-# else.
+# The fleet service: asks cert-manager for device certificates, and, when an
+# overlap ends after the CA was replaced, to issue the broker's certificate
+# and its own as the broker's client anew, as `cmctl renew` does: it reads
+# each of the two Certificates and updates its status. Nothing else, and no
+# other Certificate: not the CA's own.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -20,6 +23,14 @@ rules:
   - apiGroups: ["cert-manager.io"]
     resources: ["certificaterequests"]
     verbs: ["create", "get", "delete"]
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates"]
+    resourceNames: ["fleetd-broker", "fleetd-broker-client"]
+    verbs: ["get"]
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates/status"]
+    resourceNames: ["fleetd-broker", "fleetd-broker-client"]
+    verbs: ["update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

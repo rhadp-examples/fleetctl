@@ -3,7 +3,7 @@
   "spec_id": "15",
   "spec_name": "certificate_renewal",
   "schema_version": 3,
-  "updated_at": "2026-12-13T09:45:21Z",
+  "updated_at": "2026-12-13T10:16:05Z",
   "tasks": [
     {
       "id": 1,
@@ -447,7 +447,139 @@
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestStopsTrustingTheOldCAWhenTheOverlapEndsAndHasTheBrokerCloseAndRefuseWhatIsUnderIt",
+              "failed": {
+                "at": "2026-12-13T09:56:56Z",
+                "tree": "02519b3e0d5921bb010a80bb18a8dc08e1736569"
+              },
+              "passed": {
+                "at": "2026-12-13T10:15:29Z",
+                "tree": "cf610490433be098b06a0ad967d868ece8bf2f41"
+              }
+            },
+            {
+              "test": "./internal/broker:TestClosesTheConnectionsUnderACAThatLeftTheFleetServicesListAndRefusesThemFromThenOn",
+              "failed": {
+                "at": "2026-12-13T09:56:56Z",
+                "tree": "02519b3e0d5921bb010a80bb18a8dc08e1736569"
+              },
+              "passed": {
+                "at": "2026-12-13T10:15:29Z",
+                "tree": "cf610490433be098b06a0ad967d868ece8bf2f41"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestAsksCertManagerToIssueTheBrokersCertificateAndItsOwnAnewWhenTheOverlapEnds",
+              "failed": {
+                "at": "2026-12-13T09:56:56Z",
+                "tree": "02519b3e0d5921bb010a80bb18a8dc08e1736569"
+              },
+              "passed": {
+                "at": "2026-12-13T10:15:29Z",
+                "tree": "cf610490433be098b06a0ad967d868ece8bf2f41"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestAsksForTheCertificatesItIsStartedWithOrItsSettingNamesWhenTheOverlapEnds",
+              "failed": {
+                "at": "2026-12-13T09:56:56Z",
+                "tree": "02519b3e0d5921bb010a80bb18a8dc08e1736569"
+              },
+              "passed": {
+                "at": "2026-12-13T10:15:29Z",
+                "tree": "cf610490433be098b06a0ad967d868ece8bf2f41"
+              }
+            },
+            {
+              "test": "./internal/broker:TestServesTheServerCertificateOfItsFilesAsTheyAreAtEachConnection",
+              "failed": {
+                "at": "2026-12-13T09:56:56Z",
+                "tree": "02519b3e0d5921bb010a80bb18a8dc08e1736569"
+              },
+              "passed": {
+                "at": "2026-12-13T10:15:29Z",
+                "tree": "cf610490433be098b06a0ad967d868ece8bf2f41"
+              }
+            },
+            {
+              "test": "./internal/kube:TestClientSendsJSONRequestsWithTheServiceAccountTokenAndDecodesTheAnswer/PUT",
+              "failed": {
+                "at": "2026-12-13T09:56:56Z",
+                "tree": "02519b3e0d5921bb010a80bb18a8dc08e1736569"
+              },
+              "passed": {
+                "at": "2026-12-13T10:15:29Z",
+                "tree": "cf610490433be098b06a0ad967d868ece8bf2f41"
+              }
+            },
+            {
+              "test": "./test/e2e:TestTheFleetServiceMayOnlyAskForDeviceCertificatesAndForItsTwoCertificatesAnew",
+              "failed": {
+                "at": "2026-12-13T09:56:56Z",
+                "tree": "02519b3e0d5921bb010a80bb18a8dc08e1736569"
+              },
+              "passed": {
+                "at": "2026-12-13T10:15:29Z",
+                "tree": "cf610490433be098b06a0ad967d868ece8bf2f41"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.3",
+          "tests": [
+            {
+              "test": "./test/device:TestADeviceLeftUnderTheOldCAIsRefusedByTheBrokerAfterTheOverlapAndComesBackOnlyThroughANewEnrollment",
+              "failed": {
+                "at": "2026-12-13T09:56:56Z",
+                "tree": "02519b3e0d5921bb010a80bb18a8dc08e1736569"
+              },
+              "passed": {
+                "at": "2026-12-13T10:15:29Z",
+                "tree": "cf610490433be098b06a0ad967d868ece8bf2f41"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.4",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestEndsTheOverlapAndAsksAgainEveryMinuteWhileCertManagerCannotBeAsked",
+              "failed": {
+                "at": "2026-12-13T09:56:56Z",
+                "tree": "02519b3e0d5921bb010a80bb18a8dc08e1736569"
+              },
+              "passed": {
+                "at": "2026-12-13T10:15:29Z",
+                "tree": "cf610490433be098b06a0ad967d868ece8bf2f41"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestAsksCertManagerAgainEveryMinuteWhileACertificateIsNotIssuedSinceTheNewCA",
+              "failed": {
+                "at": "2026-12-13T09:56:56Z",
+                "tree": "02519b3e0d5921bb010a80bb18a8dc08e1736569"
+              },
+              "passed": {
+                "at": "2026-12-13T10:15:29Z",
+                "tree": "cf610490433be098b06a0ad967d868ece8bf2f41"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,

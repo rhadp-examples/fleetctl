@@ -17,6 +17,14 @@
 // The list is kept in memory, and so are its CAs: a broker that was started
 // again admits no device until the fleet service has published the list
 // again, and until then trusts the CAs of its file alone.
+//
+// When a list names other CAs than the one before, the broker closes the
+// connection of every device whose certificate is under none of the CAs that
+// are left, logged as disconnected with the reason untrusted: that is how an
+// overlap ends at the broker. A connection of the fleet service is not closed
+// for its CA; its certificate is judged when it connects. The broker's own
+// certificate is read from its files for each connection, so that one issued
+// anew is shown without a restart.
 package broker
 
 import (
@@ -67,7 +75,8 @@ type Options struct {
 	// DefaultAddr when empty. Port 0 is a free port, which Addr tells.
 	Addr string
 	// CertFile and KeyFile hold the broker's server certificate and its
-	// private key, PEM.
+	// private key, PEM. They must be usable when the broker is started, and
+	// are read anew for each connection.
 	CertFile string
 	KeyFile  string
 	// CAFile holds CA certificates a client's certificate may be under,
@@ -147,7 +156,7 @@ func Start(opts Options) (*Broker, error) {
 	if err := server.AddHook(&hook{server: server, log: log, maxClients: int64(maxClients), caFile: opts.CAFile}, nil); err != nil {
 		return nil, fmt.Errorf("starting the broker: %w", err)
 	}
-	listener := newListener("tls", addr, serverTLS(cert, log), func() {
+	listener := newListener("tls", addr, serverTLS(&serverCert{certFile: opts.CertFile, keyFile: opts.KeyFile, last: cert, log: log}, log), func() {
 		for _, cl := range server.Clients.GetAll() {
 			if !cl.Closed() {
 				_ = server.DisconnectClient(cl, packets.ErrServerShuttingDown)
@@ -194,20 +203,50 @@ func loadServerCert(certFile, keyFile string) (tls.Certificate, error) {
 	return cert, err
 }
 
-// serverTLS is the listener's TLS configuration: a client has to show a
-// certificate, and gets no session without one. Whether the certificate
-// admits the client is decided when it sends its CONNECT, by the hook, which
-// can answer it: a refusal inside the handshake reaches a client as a
-// connection that failed, and says nothing of who refused it.
-func serverTLS(cert tls.Certificate, log *logger) *tls.Config {
-	certificates := []tls.Certificate{cert}
+// serverCert is the broker's server certificate, read from its files for
+// each connection: a certificate that was issued anew, as cert-manager does
+// after the CA was replaced, is shown from the next connection on, without a
+// restart.
+type serverCert struct {
+	certFile, keyFile string
+	log               *logger
+
+	mu sync.Mutex
+	// last is the certificate of the last read that could be used.
+	last tls.Certificate
+}
+
+// current reads the certificate and its key from their files. When they
+// cannot be used, which they cannot while one of the two is being replaced,
+// it logs that and returns the certificate it last read.
+func (c *serverCert) current() tls.Certificate {
+	cert, err := loadServerCert(c.certFile, c.keyFile)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		c.log.write(entry{Level: levelError, Event: "certificate-unreadable", Error: err.Error()})
+		return c.last
+	}
+	c.last = cert
+	return cert
+}
+
+// serverTLS is the listener's TLS configuration: the broker shows the
+// certificate of its files as they are when a client connects, and a client
+// has to show a certificate, and gets no session without one. Whether the
+// certificate admits the client is decided when it sends its CONNECT, by the
+// hook, which can answer it: a refusal inside the handshake reaches a client
+// as a connection that failed, and says nothing of who refused it.
+func serverTLS(cert *serverCert, log *logger) *tls.Config {
 	return &tls.Config{
-		Certificates: certificates,
+		// Every connection gets the configuration of GetConfigForClient;
+		// this certificate is shown to none.
+		Certificates: []tls.Certificate{cert.last},
 		MinVersion:   tls.VersionTLS12,
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			remote := hello.Conn.RemoteAddr().String()
 			return &tls.Config{
-				Certificates: certificates,
+				Certificates: []tls.Certificate{cert.current()},
 				MinVersion:   tls.VersionTLS12,
 				// The certificate is asked for here and verified by the
 				// hook, not by crypto/tls: a refusal is logged with its

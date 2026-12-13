@@ -5,7 +5,9 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleets"
+	"github.com/txsvc/fleetctl/internal/kube"
 	"github.com/txsvc/fleetctl/internal/pki"
 	"github.com/txsvc/fleetctl/internal/uplink"
 )
@@ -21,6 +24,19 @@ import (
 // CAOverlapEnv names the environment variable that holds how long an overlap
 // lasts, as a duration such as 720h, when Options.CAOverlap names none.
 const CAOverlapEnv = "FLEETD_CA_OVERLAP"
+
+// ServerCertificatesEnv names the environment variable that holds the names
+// of the cert-manager Certificates that are issued anew when an overlap ends,
+// separated by commas, when Options.ServerCertificates names none.
+const ServerCertificatesEnv = "FLEETD_SERVER_CERTIFICATES"
+
+// DefaultServerCertificates are the cert-manager Certificates that are
+// issued anew when an overlap ends, unless Options.ServerCertificates or
+// FLEETD_SERVER_CERTIFICATES name others: the two of the manifests in
+// deploy/openshift, the broker's server certificate and the fleet service's
+// certificate as the broker's client. The certificate of the fleet service's
+// route is no Certificate of the manifests, and is not among them.
+var DefaultServerCertificates = []string{"fleetd-broker", "fleetd-broker-client"}
 
 // DefaultCAOverlap is how long an overlap lasts when neither
 // Options.CAOverlap nor FLEETD_CA_OVERLAP names another length: for 30 days
@@ -39,8 +55,26 @@ const DefaultCAPollInterval = 60 * time.Second
 // whose notification was lost is told with a later inventory.
 const renewToldAgain = 60 * time.Second
 
+// reissueAgain is how long the fleet service waits, by its clock, before it
+// looks again at the server certificates that are to be issued anew, and
+// asks cert-manager again for each that was not.
+const reissueAgain = 60 * time.Second
+
 // caReadTimeout bounds one look at the CA file with what follows from it.
 const caReadTimeout = 30 * time.Second
+
+// The Certificates of cert-manager and the condition that has one issued
+// anew, as `cmctl renew` sets it.
+const (
+	// certificateAPI is the API group and version of cert-manager's
+	// resources.
+	certificateAPI = "cert-manager.io/v1"
+	// conditionIssuing is the type of the condition, and the others its
+	// reason and message.
+	conditionIssuing        = "Issuing"
+	conditionIssuingReason  = "ManuallyTriggered"
+	conditionIssuingMessage = "Certificate re-issuance manually triggered"
+)
 
 // The events of the CA and its replacement in the fleet service's log, each
 // the "event" of its line.
@@ -56,6 +90,20 @@ const (
 	eventCAReplacedDuringOverlap = "ca-replaced-during-overlap"
 	// eventCANotRead: the CA file, or the recorded CA, could not be read.
 	eventCANotRead = "ca-not-read"
+	// eventCAOverlapEnded: the overlap from "old_ca" to "new_ca" is over,
+	// and the old CA is trusted no more.
+	eventCAOverlapEnded = "ca-overlap-ended"
+	// eventServerCertificateAsked: cert-manager was asked to issue the
+	// Certificate "certificate" anew, to be under "ca".
+	eventServerCertificateAsked = "server-certificate-renewal-asked"
+	// eventServerCertificatesNotRenewed: the Certificate "certificate" is
+	// not under "ca" yet, and the fleet service asks again a minute later:
+	// with the "reason" not-asked and the "error", cert-manager could not be
+	// asked; with not-issued, it was asked before and has not issued.
+	eventServerCertificatesNotRenewed = "server-certificates-not-renewed"
+	// eventServerCertificatesRenewed: every server certificate is issued
+	// since "ca", and nothing more is asked.
+	eventServerCertificatesRenewed = "server-certificates-renewed"
 )
 
 // renewPayload is the payload of the notification that tells a device to
@@ -80,20 +128,65 @@ func overlapLengthOf(opts Options) (time.Duration, error) {
 	return length, nil
 }
 
+// serverCertificatesOf reads the names of the Certificates that are issued
+// anew when an overlap ends from opts and the environment:
+// DefaultServerCertificates when neither names one.
+func serverCertificatesOf(opts Options) []string {
+	names := opts.ServerCertificates
+	if len(names) == 0 {
+		names = strings.Split(os.Getenv(ServerCertificatesEnv), ",")
+	}
+	var found []string
+	for _, name := range names {
+		if name = strings.TrimSpace(name); name != "" && !slices.Contains(found, name) {
+			found = append(found, name)
+		}
+	}
+	if len(found) == 0 {
+		return slices.Clone(DefaultServerCertificates)
+	}
+	return found
+}
+
+// certManagerOf returns the Kubernetes API the fleet service asks
+// cert-manager through when an overlap ends: the one opts names, else the
+// pod's own when cert-manager is the signer of device certificates, which is
+// how the fleet service runs on OpenShift, and nil otherwise: locally nobody
+// replaces the CA and nobody is asked.
+func certManagerOf(opts Options) *kube.Client {
+	switch {
+	case opts.Kube != nil:
+		return kube.New(*opts.Kube)
+	case opts.Signer == nil && os.Getenv(enrollment.SignerEnv) == enrollment.SignerCertManager:
+		return kube.New(kube.Config{})
+	}
+	return nil
+}
+
 // overlapPass watches the CA of the fleet service's file when it starts and
 // every interval after, until it is stopped: it records the CA, starts an
 // overlap when the CA was replaced (enrollment.Store.WatchCA), has the
 // broker told whenever the CAs the fleet service trusts are others than
 // before, and tells the devices under the old CA to renew, at the overlap's
-// start and when their inventories arrive.
+// start and when their inventories arrive. It is also the one place an
+// overlap ends: once its end is reached by the clock the old CA is dropped
+// (enrollment.Store.EndOverlap), the broker is told the CAs that are left,
+// and, with a Kubernetes API, cert-manager is asked to issue the server
+// certificates anew, every minute until each is.
 type overlapPass struct {
 	enrollment *enrollment.Store
 	fleets     *fleets.Store
 	// broker is the connection the devices are told over and the broker is
 	// told the CAs with; nil without one.
 	broker *brokerClient
-	// now is the clock a device is told again by.
+	// now is the clock a device is told again by, and cert-manager asked
+	// again.
 	now func() time.Time
+	// kube is the Kubernetes API cert-manager is asked through when an
+	// overlap ends, nil without one, and certificates the names of the
+	// Certificates it is asked for.
+	kube         *kube.Client
+	certificates []string
 	// length is how long an overlap that starts lasts.
 	length   time.Duration
 	interval time.Duration
@@ -112,13 +205,18 @@ type overlapPass struct {
 	looked  bool
 	// told is when each device was last told to renew during this overlap.
 	told map[string]time.Time
+	// reissueTried is when the server certificates were last looked at, by
+	// the clock; zero before the first look of this process.
+	reissueTried time.Time
 }
 
 // newOverlapPass returns a pass that repeats every interval,
 // DefaultCAPollInterval when it is 0, and starts overlaps of length,
 // DefaultCAOverlap when it is 0. now is the fleet service's clock, time.Now
-// when nil, and broker its connection to the broker, nil without one.
-func newOverlapPass(enroll *enrollment.Store, fl *fleets.Store, broker *brokerClient, now func() time.Time, length, interval time.Duration) *overlapPass {
+// when nil, and broker its connection to the broker, nil without one. With
+// api, at an overlap's end cert-manager is asked through it to issue the
+// Certificates certificates anew; without, nobody is asked.
+func newOverlapPass(enroll *enrollment.Store, fl *fleets.Store, broker *brokerClient, now func() time.Time, length, interval time.Duration, api *kube.Client, certificates []string) *overlapPass {
 	if now == nil {
 		now = time.Now
 	}
@@ -127,6 +225,7 @@ func newOverlapPass(enroll *enrollment.Store, fl *fleets.Store, broker *brokerCl
 	}
 	return &overlapPass{
 		enrollment: enroll, fleets: fl, broker: broker, now: now, length: length, interval: interval,
+		kube: api, certificates: certificates,
 		stop: make(chan struct{}), done: make(chan struct{}), told: map[string]time.Time{},
 	}
 }
@@ -134,7 +233,9 @@ func newOverlapPass(enroll *enrollment.Store, fl *fleets.Store, broker *brokerCl
 // run makes the first pass and starts the later ones in the background; only
 // its first call does. The first pass is over when it returns: a fleet
 // service that serves has recorded the CA it started under, so that a CA
-// replaced a moment later is seen as replaced.
+// replaced a moment later is seen as replaced. cert-manager is asked in the
+// background alone, after each pass: neither the start nor the end of an
+// overlap waits for it.
 func (p *overlapPass) run() {
 	p.start.Do(func() {
 		p.pass()
@@ -143,6 +244,7 @@ func (p *overlapPass) run() {
 			ticker := time.NewTicker(p.interval)
 			defer ticker.Stop()
 			for {
+				p.reissue()
 				select {
 				case <-p.stop:
 					return
@@ -175,13 +277,27 @@ func (p *overlapPass) log(event string) *logrus.Entry {
 	return logrus.WithField("event", event)
 }
 
-// pass looks at the CA file once. A fleet service without a CA file has
-// nothing to watch, and says nothing; a file that cannot be read is logged,
-// and what is recorded stays.
+// pass ends the overlap whose end is reached, and looks at the CA file once.
+// A fleet service without a CA file has nothing to watch, and says nothing;
+// a file that cannot be read is logged, and what is recorded stays.
+//
+// The end comes first: an overlap whose time is over is over whatever the
+// file holds by then, and a CA that replaced the current one at that moment
+// starts an overlap of its own. Nothing of the end waits for cert-manager,
+// which is asked after the pass (reissue).
 func (p *overlapPass) pass() {
 	ctx, cancel := context.WithTimeout(context.Background(), caReadTimeout)
 	defer cancel()
 
+	ended, err := p.enrollment.EndOverlap(ctx)
+	if err != nil {
+		p.log(eventCANotRead).WithField("error", err.Error()).Warn("the overlap of the CAs was not ended")
+	}
+	if ended != nil {
+		p.log(eventCAOverlapEnded).WithFields(logrus.Fields{
+			"old_ca": pki.Fingerprint(ended.OldCA), "new_ca": pki.Fingerprint(ended.NewCA),
+		}).Info("the overlap ended: certificates under the old CA count no more")
+	}
 	change, ca, err := p.enrollment.WatchCA(ctx, p.length)
 	if errors.Is(err, enrollment.ErrNoCAFile) {
 		return
@@ -223,15 +339,15 @@ func (p *overlapPass) pass() {
 	}
 }
 
-// publishTrusted has the broker told the CAs the fleet service trusts when
-// they are others than at the pass before: the list of the devices carries
-// them. The first pass only notes them, since every connection publishes the
+// publishTrusted has the broker told the CAs it is to admit certificates
+// under (enrollment.Store.AdmittedCAs) when they are others than at the pass
+// before: the list of the devices carries them. The first pass only notes them, since every connection publishes the
 // list.
 func (p *overlapPass) publishTrusted() {
 	if p.broker == nil {
 		return
 	}
-	cas, err := p.enrollment.TrustedCAs()
+	cas, err := p.enrollment.AdmittedCAs()
 	if err != nil {
 		return
 	}
@@ -252,6 +368,144 @@ func fingerprints(cas []*x509.Certificate) string {
 		names = append(names, pki.Fingerprint(ca))
 	}
 	return strings.Join(names, " ")
+}
+
+// reissue has cert-manager issue the server certificates anew while an
+// overlap ended and they are not all under the CA that is current since:
+// after the pass that ended the overlap, and every reissueAgain after by the
+// clock, until each Certificate was issued since that CA. It does nothing
+// without a Kubernetes API, and a fleet service that was started again goes
+// on where the one before it stopped: what is due is in the database.
+//
+// A Certificate counts as under the CA when the certificate its status
+// names is from no earlier than the CA's own: cert-manager signs with the CA
+// its Issuer holds at that moment, and the status says nothing else of the
+// CA. The fleet service reads no Secret.
+func (p *overlapPass) reissue() {
+	if p.kube == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), caReadTimeout)
+	defer cancel()
+	ca, err := p.enrollment.ReissueDue(ctx)
+	if err != nil {
+		p.log(eventCANotRead).WithField("error", err.Error()).Warn("whether the server certificates are to be issued anew was not read")
+		return
+	}
+	if ca == nil {
+		return
+	}
+	now := p.now()
+	p.mu.Lock()
+	wait := !p.reissueTried.IsZero() && now.Sub(p.reissueTried) < reissueAgain
+	if !wait {
+		p.reissueTried = now
+	}
+	p.mu.Unlock()
+	if wait {
+		return
+	}
+
+	under := pki.Fingerprint(ca)
+	left := 0
+	for _, name := range p.certificates {
+		asked, err := p.issueAnew(ctx, name, ca, now)
+		line := logrus.Fields{"certificate": name, "ca": under}
+		switch {
+		case err != nil:
+			left++
+			line["reason"], line["error"] = "not-asked", err.Error()
+			p.log(eventServerCertificatesNotRenewed).WithFields(line).Warn("cert-manager was not asked to issue the server certificate anew; asking again in a minute")
+		case asked == askedAgain:
+			left++
+			line["reason"] = "not-issued"
+			p.log(eventServerCertificatesNotRenewed).WithFields(line).Warn("cert-manager has not issued the server certificate anew; asked again")
+		case asked == askedFirst:
+			left++
+			p.log(eventServerCertificateAsked).WithFields(line).Info("asked cert-manager to issue the server certificate anew")
+		}
+	}
+	if left > 0 {
+		return
+	}
+	if err := p.enrollment.Reissued(ctx, ca); err != nil {
+		p.log(eventCANotRead).WithField("error", err.Error()).Warn("that the server certificates were issued anew was not recorded")
+		return
+	}
+	p.log(eventServerCertificatesRenewed).WithField("ca", under).Info("every server certificate was issued since the CA was replaced")
+}
+
+// What issueAnew did for a Certificate.
+const (
+	// issuedSince: the Certificate was issued since the CA, and nothing was
+	// asked.
+	issuedSince = iota
+	// askedFirst: cert-manager was asked to issue it anew.
+	askedFirst
+	// askedAgain: it carried the request already, and was asked again.
+	askedAgain
+)
+
+// issueAnew reads the Certificate name of the fleet service's namespace and,
+// unless its certificate is from no earlier than ca, sets the condition
+// Issuing on its status as `cmctl renew` does: "True", with the reason
+// ManuallyTriggered and the Certificate's generation, in place of a
+// condition of that type and beside the others, written with an update of
+// the subresource status. A condition that is "True" already keeps the time
+// it was set at. It returns what it did; an error is the API's, or says what
+// the Certificate lacks.
+func (p *overlapPass) issueAnew(ctx context.Context, name string, ca *x509.Certificate, now time.Time) (int, error) {
+	ns, err := p.kube.Namespace()
+	if err != nil {
+		return 0, err
+	}
+	path := "/apis/" + certificateAPI + "/namespaces/" + url.PathEscape(ns) + "/certificates/" + url.PathEscape(name)
+	// The whole object goes back as it was read: the API takes its status
+	// and holds the update to the version that was read.
+	var cert map[string]any
+	if err := p.kube.Get(ctx, path, &cert); err != nil {
+		return 0, err
+	}
+	status, _ := cert["status"].(map[string]any)
+	if status == nil {
+		status = map[string]any{}
+		cert["status"] = status
+	}
+	if issued, _ := status["notBefore"].(string); issued != "" {
+		if at, err := time.Parse(time.RFC3339, issued); err == nil && !at.Before(ca.NotBefore) {
+			return issuedSince, nil
+		}
+	}
+	metadata, _ := cert["metadata"].(map[string]any)
+	issuing := map[string]any{
+		"type": conditionIssuing, "status": "True",
+		"reason": conditionIssuingReason, "message": conditionIssuingMessage,
+		"lastTransitionTime": now.UTC().Format(time.RFC3339),
+	}
+	if generation, ok := metadata["generation"]; ok {
+		issuing["observedGeneration"] = generation
+	}
+	did := askedFirst
+	conditions, _ := status["conditions"].([]any)
+	kept := make([]any, 0, len(conditions)+1)
+	for _, raw := range conditions {
+		condition, _ := raw.(map[string]any)
+		if condition["type"] != conditionIssuing {
+			kept = append(kept, raw)
+			continue
+		}
+		if condition["status"] == "True" {
+			did = askedAgain
+			if since, ok := condition["lastTransitionTime"]; ok {
+				issuing["lastTransitionTime"] = since
+			}
+		}
+	}
+	status["conditions"] = append(kept, issuing)
+	if err := p.kube.Put(ctx, path+"/status", cert, nil); err != nil {
+		return 0, err
+	}
+	return did, nil
 }
 
 // tellOnline tells every device to renew that is Online and whose recorded

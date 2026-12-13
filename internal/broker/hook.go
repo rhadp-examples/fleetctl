@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,6 +56,12 @@ type hook struct {
 	// client's certificate may be under one of them as well as under one of
 	// the CA file. None before the first list and after one without CAs.
 	cas []*x509.Certificate
+	// trusted names the CA certificates of the file and of the list as they
+	// were when the last list arrived, and distrusted holds, for each
+	// connection the broker is closing because its certificate is under none
+	// of them any more, why.
+	trusted    string
+	distrusted map[*mqtt.Client]string
 }
 
 func (h *hook) ID() string { return "fleet" }
@@ -113,21 +120,44 @@ func (h *hook) refusal(commonName string) string {
 // service's last list, or not valid at this time. The error is the CA
 // file's, when it cannot be read.
 func (h *hook) distrust(cl *mqtt.Client) (string, error) {
-	conn, ok := cl.Net.Conn.(*tls.Conn)
-	if !ok {
-		return reasonNoCertificate, nil
-	}
-	roots, err := pki.ReadCAs(h.caFile)
+	roots, _, err := h.roots()
 	if err != nil {
 		return "", err
 	}
-	h.mu.Lock()
-	for _, ca := range h.cas {
-		roots.AddCert(ca)
+	return distrustUnder(cl, roots), nil
+}
+
+// distrustUnder is why the certificate cl showed does not admit it under
+// roots at this time, "" when it does.
+func distrustUnder(cl *mqtt.Client, roots *x509.CertPool) string {
+	conn, ok := cl.Net.Conn.(*tls.Conn)
+	if !ok {
+		return reasonNoCertificate
 	}
-	h.mu.Unlock()
 	_, reason := verifyClient(conn.ConnectionState(), roots, time.Now())
-	return reason, nil
+	return reason
+}
+
+// roots returns the CA certificates a client's certificate may be under: those
+// of the CA file as it is now and those of the fleet service's last list.
+// names tells one such set from another. The error is the CA file's, when it
+// cannot be read.
+func (h *hook) roots() (roots *x509.CertPool, names string, err error) {
+	file, err := pki.ReadCertificates(h.caFile)
+	if err != nil {
+		return nil, "", fmt.Errorf("reading the CA certificates: %w", err)
+	}
+	h.mu.Lock()
+	all := append(file, h.cas...)
+	h.mu.Unlock()
+	roots = x509.NewCertPool()
+	prints := make([]string, 0, len(all))
+	for _, ca := range all {
+		roots.AddCert(ca)
+		prints = append(prints, pki.Fingerprint(ca))
+	}
+	slices.Sort(prints)
+	return roots, strings.Join(slices.Compact(prints), " "), nil
 }
 
 // OnConnect admits a client or refuses it: by its certificate first, then by
@@ -187,19 +217,53 @@ func (h *hook) OnSessionEstablish(cl *mqtt.Client, _ packets.Packet) {
 
 // OnSessionEstablished drops a device that left the list between its
 // admission and the moment the server knew it as a client, when the list's
-// arrival could not find it yet.
+// arrival could not find it yet, and likewise a device whose certificate's
+// CA left the list in that time.
 func (h *hook) OnSessionEstablished(cl *mqtt.Client, _ packets.Packet) {
-	if name, ok := commonName(cl); !ok || h.refusal(name) != "" {
+	name, ok := commonName(cl)
+	if !ok || h.refusal(name) != "" {
 		_ = h.server.DisconnectClient(cl, packets.ErrNotAuthorized)
+		return
+	}
+	if name == FleetService {
+		return
+	}
+	if reason, err := h.distrust(cl); err == nil && reason != "" {
+		h.cut(cl, reason)
 	}
 }
 
-// OnDisconnect logs the end of a connection, and forgets the session of a
-// device that is not admitted any more.
+// cut closes the connection of cl, whose certificate admits it no more, for
+// reason; OnDisconnect logs it with that reason. The session stays: the
+// device is enrolled still.
+func (h *hook) cut(cl *mqtt.Client, reason string) {
+	if cl.Closed() {
+		return
+	}
+	h.mu.Lock()
+	if h.distrusted == nil {
+		h.distrusted = map[*mqtt.Client]string{}
+	}
+	h.distrusted[cl] = reason
+	h.mu.Unlock()
+	_ = h.server.DisconnectClient(cl, packets.ErrNotAuthorized)
+}
+
+// OnDisconnect logs the end of a connection, with the reason when the broker
+// closed it: not-enrolled for a device that left the list, untrusted or
+// expired for one whose certificate admits it no more. It forgets the session
+// of a device that is not enrolled any more.
 func (h *hook) OnDisconnect(cl *mqtt.Client, err error, _ bool) {
 	name, ok := commonName(cl)
 	e := who(entry{Level: levelInfo, Event: "disconnected", Remote: cl.Net.Remote}, name)
+	h.mu.Lock()
+	distrusted := h.distrusted[cl]
+	delete(h.distrusted, cl)
+	h.mu.Unlock()
 	switch {
+	case distrusted != "":
+		// Closed for its certificate, not for its place in the list.
+		e.Level, e.Reason = levelWarn, distrusted
 	case errors.Is(cl.StopCause(), packets.ErrNotAuthorized):
 		e.Level, e.Reason = levelWarn, reasonNotEnrolled
 	case errors.Is(err, packets.ErrPacketTooLarge):
@@ -352,11 +416,30 @@ func parseCAs(text []byte) ([]*x509.Certificate, error) {
 // connection from now on, disconnects every connected device that is not
 // among the DIDs, and forgets what a device that left the list had at the
 // broker: its sessions and the message retained on its topic.
+//
+// When the CA certificates are others than at the list before, it also
+// closes the connection of every device whose certificate is under none of
+// them any more, with the reason untrusted: the end of an overlap, when the
+// fleet service names the old CA no longer. A connection of the fleet
+// service is never closed for its CA. The fleet service's own certificate is
+// under the old CA until cert-manager has issued it anew, and cut off before
+// that it could not come back to tell the broker its list; it is refused
+// like anyone at its next connection.
 func (h *hook) setList(devices map[string]struct{}, cas []*x509.Certificate) {
 	h.mu.Lock()
 	before := h.devices
 	h.listed, h.devices, h.cas = true, devices, cas
 	h.mu.Unlock()
+	// A CA file that cannot be read leaves every connection as it is: the
+	// next client that connects is told, and the next list looks again.
+	var roots *x509.CertPool
+	if pool, names, err := h.roots(); err == nil {
+		h.mu.Lock()
+		if h.trusted != names {
+			h.trusted, roots = names, pool
+		}
+		h.mu.Unlock()
+	}
 	count := len(devices)
 	e := entry{Level: levelInfo, Event: "device-list", Devices: &count}
 	if trusted := len(cas); trusted > 0 {
@@ -370,6 +453,12 @@ func (h *hook) setList(devices map[string]struct{}, cas []*x509.Certificate) {
 			continue
 		}
 		if _, listed := devices[name]; listed {
+			if roots != nil && !cl.Closed() {
+				if reason := distrustUnder(cl, roots); reason != "" {
+					// OnDisconnect logs it with this reason.
+					h.cut(cl, reason)
+				}
+			}
 			continue
 		}
 		if cl.Closed() {

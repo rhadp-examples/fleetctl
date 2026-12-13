@@ -80,9 +80,14 @@ type brokerConfig struct {
 	// trusted gives the CA certificates the broker's certificate is verified
 	// under, as they are at each connection: every CA the fleet service
 	// trusts (enrollment.Store.TrustedCAs). It is set before the first
-	// connection. The broker is told the same ones with the list of the
-	// devices.
+	// connection.
 	trusted func() ([]*x509.Certificate, error)
+	// admitted gives the CA certificates the broker is told with the list of
+	// the devices, as they are at each publication: those the fleet service
+	// trusts, and the CA it has recorded while the file holds a new one it
+	// has not seen yet (enrollment.Store.AdmittedCAs). It is set before the
+	// first connection.
+	admitted func() ([]*x509.Certificate, error)
 	// renewalSignTimeout is how long a device's renewal waits for the
 	// signer.
 	renewalSignTimeout time.Duration
@@ -489,7 +494,8 @@ func (c *brokerClient) subscribe(ctx context.Context, conn *autopaho.ConnectionM
 }
 
 // publish reads the DIDs of every device of the store, in ascending order,
-// and every CA certificate the fleet service trusts, and publishes them
+// and every CA certificate the broker is to admit certificates under
+// (enrollment.Store.AdmittedCAs), and publishes them
 // retained with QoS 1 as {"devices": [...], "cas": <PEM>}: the broker admits
 // a listed device with a certificate under any of these CAs, so that during
 // an overlap it admits the old CA and the new one. It returns how many
@@ -511,7 +517,7 @@ func (c *brokerClient) publish(ctx context.Context, conn *autopaho.ConnectionMan
 		}
 		after = page[len(page)-1]
 	}
-	trusted, err := c.cfg.trusted()
+	trusted, err := c.cfg.admitted()
 	if err != nil {
 		return 0, fmt.Errorf("reading the CA certificates: %w", err)
 	}

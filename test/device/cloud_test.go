@@ -56,6 +56,8 @@ type cloud struct {
 	Signer *fleetdtest.Signer
 
 	addr string
+	// stopProxy stops the TLS proxy Listen started; nil before Listen.
+	stopProxy func()
 }
 
 // startCloud starts the fleet service, the broker and the TLS proxy, and
@@ -163,12 +165,29 @@ func (c *cloud) Listen(t *testing.T, ca *pki.KeyPair) {
 		t.Fatalf("start the TLS proxy on %s: %v", c.addr, err)
 	}
 	go func() { _ = proxy.Serve() }()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = proxy.Shutdown(ctx)
-		_ = recorder.Shutdown(ctx)
-	})
+	var once sync.Once
+	c.stopProxy = func() {
+		once.Do(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = proxy.Shutdown(ctx)
+			_ = recorder.Shutdown(ctx)
+		})
+	}
+	t.Cleanup(c.stopProxy)
+}
+
+// ListenAnew stops the TLS proxy and starts it again on the same port with a
+// server certificate under ca: what the fleet service's address shows once
+// its certificate was issued anew after the CA was replaced. What Asked
+// holds stays.
+func (c *cloud) ListenAnew(t *testing.T, ca *pki.KeyPair) {
+	t.Helper()
+	if c.stopProxy == nil {
+		t.Fatalf("the cloud's TLS proxy was never started")
+	}
+	c.stopProxy()
+	c.Listen(t, ca)
 }
 
 // A cloud's endpoint is its own before its TLS proxy listens: the system

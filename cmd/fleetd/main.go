@@ -107,7 +107,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 // minute, and when it was replaced runs an overlap in which the old and the
 // new CA both count: for 30 days, or for FLEETD_CA_OVERLAP, a duration such
 // as 720h. A FLEETD_CA_OVERLAP that is none is exit 1 with one line naming
-// it.
+// it. When the overlap ends the old CA counts no more, and a fleet service
+// whose FLEETD_SIGNER is cert-manager asks cert-manager to issue the
+// Certificates of FLEETD_SERVER_CERTIFICATES anew, names separated by commas,
+// by default fleetd-broker and fleetd-broker-client.
 func serve(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)

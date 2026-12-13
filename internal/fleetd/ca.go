@@ -63,7 +63,10 @@ func registerCA(api *echo.Group, enroll *enrollment.Store, fl *fleets.Store) {
 // certificate is under the old CA, online or not. It reads without a
 // transaction.
 func handleCA(c echo.Context, enroll *enrollment.Store, fl *fleets.Store) error {
-	trusted, err := enroll.TrustedCAs()
+	ctx := c.Request().Context()
+	// The CAs and the overlap are of one moment: an overlap that ends while
+	// this is answered is shown whole or not at all.
+	trusted, overlap, err := enroll.TrustedCAsAndOverlap(ctx)
 	if err != nil {
 		return apikit.WriteAPIErrorWithType(c, http.StatusServiceUnavailable, noCAMessage(err), "unavailable")
 	}
@@ -75,11 +78,6 @@ func handleCA(c echo.Context, enroll *enrollment.Store, fl *fleets.Store) error 
 		})
 	}
 	answer := caAnswer{Certificates: certs}
-	ctx := c.Request().Context()
-	overlap, err := enroll.Overlap(ctx)
-	if err != nil {
-		return err
-	}
 	if overlap != nil {
 		old := pki.Fingerprint(overlap.OldCA)
 		under, err := fl.CountDevicesUnderCA(ctx, old)

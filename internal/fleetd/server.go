@@ -21,6 +21,7 @@ import (
 	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/features"
 	"github.com/txsvc/fleetctl/internal/fleets"
+	"github.com/txsvc/fleetctl/internal/kube"
 	"github.com/txsvc/fleetctl/internal/mcpserver"
 )
 
@@ -99,6 +100,16 @@ type Options struct {
 	// certificates to see whether its first certificate, the CA, was
 	// replaced; DefaultCAPollInterval, 60 s, when 0.
 	CAPollInterval time.Duration
+	// Kube is the Kubernetes API through which the fleet service asks
+	// cert-manager to issue its server certificates anew when an overlap
+	// ends; the pod's own when nil and FLEETD_SIGNER names cert-manager, and
+	// none otherwise: then nothing is asked of anyone.
+	Kube *kube.Config
+	// ServerCertificates are the names of the cert-manager Certificates, in
+	// the fleet service's namespace, that are issued anew when an overlap
+	// ends; else those FLEETD_SERVER_CERTIFICATES names, separated by
+	// commas, else DefaultServerCertificates.
+	ServerCertificates []string
 	// Extensions are parts of the fleet service beyond its own, each with
 	// its permissions, its routes and the MCP tools of its actions.
 	Extensions []Extension
@@ -224,7 +235,7 @@ func New(opts Options) (*Server, error) {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
 
-	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, settings, opts.Extensions, opts.Commands, brokerCfg, opts.EntitlementPassInterval, overlapLength, opts.CAPollInterval)
+	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, settings, opts.Extensions, opts.Commands, brokerCfg, opts.EntitlementPassInterval, overlapLength, opts.CAPollInterval, certManagerOf(opts), serverCertificatesOf(opts))
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -232,7 +243,7 @@ func New(opts Options) (*Server, error) {
 	return srv, nil
 }
 
-func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration, settings enrollment.Settings, extensions []Extension, commands []string, brokerCfg *brokerConfig, entitlementPassInterval, overlapLength, caPollInterval time.Duration) (*Server, error) {
+func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration, settings enrollment.Settings, extensions []Extension, commands []string, brokerCfg *brokerConfig, entitlementPassInterval, overlapLength, caPollInterval time.Duration, certManager *kube.Client, serverCertificates []string) (*Server, error) {
 	err := apikit.Bootstrap(context.Background(), db, apikit.BootstrapOptions{AdminEmail: adminEmail})
 	if errors.Is(err, apikit.ErrBootstrapComplete) {
 		return nil, &BootstrapCompleteError{TokenFile: tokenFile()}
@@ -289,6 +300,9 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 		// The broker's certificate is verified under the CAs the fleet
 		// service trusts when it connects.
 		brokerCfg.trusted = enroll.TrustedCAs
+		// The broker is told the same ones with the list of the devices, and
+		// the recorded CA until a replacement of it has been seen.
+		brokerCfg.admitted = enroll.AdmittedCAs
 		broker = newBrokerClient(brokerCfg, fl, appr, recorder, enroll)
 		decided = broker.approvalDecided
 		// The store tells of a device added or deleted once the change is
@@ -300,8 +314,10 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	}
 	// The CA is watched with or without a broker: the overlap is what GET
 	// /api/v1/ca shows and what approved devices are answered. With one, the
-	// broker is told the CAs and the devices are told to renew.
-	overlap := newOverlapPass(enroll, fl, broker, now, overlapLength, caPollInterval)
+	// broker is told the CAs and the devices are told to renew. With
+	// cert-manager, the server certificates are issued anew when an overlap
+	// ends.
+	overlap := newOverlapPass(enroll, fl, broker, now, overlapLength, caPollInterval, certManager, serverCertificates)
 	if broker != nil {
 		broker.overlap = overlap
 	}
@@ -391,7 +407,11 @@ func Bootstrap(opts Options) (string, error) {
 // Options.CAPollInterval: the first start records it, and when it is another
 // than the one recorded an overlap of Options.CAOverlap starts, in which the
 // old and the new CA both count, the broker is told both, and the devices
-// under the old one are told to renew. With a broker, it connects to it in the background, with a
+// under the old one are told to renew. Once the overlap's end is reached the
+// old CA counts no more, the broker is told the new one alone and closes the
+// connections of certificates under the old one, and, where the fleet
+// service runs with cert-manager, the Certificates Options.ServerCertificates
+// names are asked to be issued anew, every minute until each is. With a broker, it connects to it in the background, with a
 // wait between two attempts that grows to Options.BrokerRetryCap, and
 // publishes the DIDs of the devices on every connection and after every
 // device added or deleted, and subscribes on every connection to what the

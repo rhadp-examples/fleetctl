@@ -54,6 +54,7 @@ import (
 	"github.com/txsvc/fleetctl/internal/broker"
 	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleetd"
+	"github.com/txsvc/fleetctl/internal/kube"
 	"github.com/txsvc/fleetctl/internal/pki"
 	"github.com/txsvc/fleetctl/internal/testutil"
 )
@@ -167,6 +168,14 @@ type Config struct {
 	// CAPollInterval is how often the fleet service looks whether the CA of
 	// its file was replaced; 60 s when 0.
 	CAPollInterval time.Duration
+	// Kube is the Kubernetes API the fleet service asks cert-manager through
+	// to issue its server certificates anew when an overlap ends; none when
+	// nil.
+	Kube *kube.Config
+	// ServerCertificates are the names of the Certificates it asks for; those
+	// FLEETD_SERVER_CERTIFICATES names, else the two of the manifests, when
+	// nil.
+	ServerCertificates []string
 }
 
 // StartWith starts the fleet service as cfg says on a free loopback port: on
@@ -186,6 +195,7 @@ func StartWith(t testing.TB, cfg Config) *Service {
 		Extensions: cfg.Extensions, Commands: cfg.Commands, BrokerRetryCap: cfg.BrokerRetryCap, NoNudges: cfg.NoNudges,
 		EntitlementPassInterval: cfg.EntitlementPassInterval, RenewalSignTimeout: cfg.RenewalSignTimeout,
 		CAOverlap: cfg.CAOverlap, CAPollInterval: cfg.CAPollInterval,
+		Kube: cfg.Kube, ServerCertificates: cfg.ServerCertificates,
 	}
 	if b := cfg.Broker; b != nil {
 		opts.BrokerURL = b.URL
@@ -712,6 +722,52 @@ func (b *Broker) ReplaceCA(t testing.TB) *pki.KeyPair {
 	return ca
 }
 
+// ReissueCertificates issues the broker's server certificate and the fleet
+// service's client certificate anew under ca and writes each over the one
+// before, as cert-manager does when it is asked to issue them anew after the
+// CA was replaced. The running broker and fleet service read them at their
+// next connection, and ca is the CA of the test's own clients from then on
+// (CA).
+func (b *Broker) ReissueCertificates(t testing.TB, ca *pki.KeyPair) {
+	t.Helper()
+	now := time.Now()
+	server, err := pki.NewServerCert(ca, now, []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatalf("make the broker's server certificate: %v", err)
+	}
+	client, err := pki.NewClientCert(ca, now, broker.FleetService)
+	if err != nil {
+		t.Fatalf("make the fleet service's client certificate: %v", err)
+	}
+	for _, f := range []struct {
+		pair      *pki.KeyPair
+		cert, key string
+	}{
+		{server, b.certFile, b.keyFile},
+		{client, b.ClientCertFile, b.ClientKeyFile},
+	} {
+		keyPEM, err := f.pair.KeyPEM()
+		if err != nil {
+			t.Fatalf("encode the key of %s: %v", f.cert, err)
+		}
+		// The key first: a certificate read with the key before it is no pair,
+		// and each file is replaced whole.
+		for _, file := range []struct {
+			path string
+			data []byte
+		}{{f.key, keyPEM}, {f.cert, f.pair.CertPEM()}} {
+			next := file.path + ".next"
+			if err := os.WriteFile(next, file.data, 0o600); err != nil {
+				t.Fatalf("write %s: %v", next, err)
+			}
+			if err := os.Rename(next, file.path); err != nil {
+				t.Fatalf("replace %s: %v", file.path, err)
+			}
+		}
+	}
+	b.CA = ca
+}
+
 // ClientCert issues a client certificate for commonName under the CA, as a
 // test's own client of the broker needs one.
 func (b *Broker) ClientCert(t testing.TB, commonName string) *pki.KeyPair {
@@ -804,7 +860,16 @@ const receivedBacklog = 1024
 // disconnected when the test ends.
 func (b *Broker) Connect(t testing.TB, commonName string) *Client {
 	t.Helper()
-	tlsConfig := b.ClientTLS(b.ClientCert(t, commonName))
+	return b.ConnectWith(t, b.ClientCert(t, commonName))
+}
+
+// ConnectWith is Connect for a client that shows cert, which may be under
+// another CA than the one the broker was made with: the new CA of a
+// replacement.
+func (b *Broker) ConnectWith(t testing.TB, cert *pki.KeyPair) *Client {
+	t.Helper()
+	commonName := cert.Cert.Subject.CommonName
+	tlsConfig := b.ClientTLS(cert)
 	suffix := make([]byte, 8)
 	if _, err := rand.Read(suffix); err != nil {
 		t.Fatalf("make a client id: %v", err)

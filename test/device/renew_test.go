@@ -15,12 +15,14 @@ import (
 	"encoding/pem"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/txsvc/fleetctl/internal/enrollment"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/txsvc/fleetctl/internal/pki"
+	"github.com/txsvc/fleetctl/internal/testutil"
 	"github.com/txsvc/fleetctl/internal/uplink"
 )
 
@@ -34,6 +36,17 @@ const (
 	// day is the unit a certificate's remaining time is counted in.
 	day = 24 * time.Hour
 )
+
+// shiftedClock is the machine's clock, ahead of it by what a test moved it:
+// the fleet service's clock in a test that lets time pass for the fleet
+// service alone. The broker and the device go by the machine's.
+type shiftedClock struct{ ahead atomic.Int64 }
+
+// Now is the machine's time and what the clock was moved ahead.
+func (c *shiftedClock) Now() time.Time { return time.Now().Add(time.Duration(c.ahead.Load())) }
+
+// Advance moves the clock d further ahead.
+func (c *shiftedClock) Advance(d time.Duration) { c.ahead.Add(int64(d)) }
 
 // renewalFiles are the files a device keeps a new key, certificate and CA
 // certificates in until it is connected with them.
@@ -593,4 +606,133 @@ func TestADeviceToldToRenewBecauseTheCAWasReplacedHoldsACertificateUnderTheNewCA
 		t.Errorf("the device said a renewal failed: %v", failed)
 	}
 	noneDropped(t, c, qm)
+}
+
+func TestADeviceLeftUnderTheOldCAIsRefusedByTheBrokerAfterTheOverlapAndComesBackOnlyThroughANewEnrollment(t *testing.T) {
+	// The overlap lasts ten seconds in place of 30 days, and the fleet
+	// service looks at its CA file and its clock ten times a second.
+	const overlap = 10 * time.Second
+	clock := &shiftedClock{}
+	c := startSigningCloud(t, fleetdtest.Config{Now: clock.Now, CAPollInterval: 100 * time.Millisecond, CAOverlap: overlap})
+	c.Signer.SetValidity(300 * day)
+	d, qm, _ := connectedDevice(t, c, "--retry-cap-seconds", "2")
+	eventually(t, inventoryLimit, func() string {
+		if state := c.Stored(t, d.DID).State; state != "Online" {
+			return "the connected device is " + state + ", want Online"
+		}
+		return ""
+	})
+	key, certificate := d.State(t, "device.key"), d.State(t, "device.crt")
+	old := c.Broker.CA
+
+	// The CA is replaced and the device is told to renew, but gets no
+	// certificate for as long as the overlap lasts.
+	c.Signer.Refuse("the test keeps the device from renewing")
+	next := c.Broker.ReplaceCA(t)
+	qm.Wait(t, overlap, "renewal-failed", nil)
+
+	// The overlap ends: the broker closes the device's connection and
+	// refuses the device from then on, as one whose CA it does not trust.
+	closed := c.Broker.Log.Wait(t, overlap+30*time.Second, map[string]any{"event": "disconnected", "did": d.DID, "reason": "untrusted"})
+	if closed["level"] != "warn" {
+		t.Errorf("the broker logged the closed connection as %v, want a warning", closed)
+	}
+	refused := c.Broker.Log.Wait(t, 30*time.Second, map[string]any{"event": "refused", "reason": "untrusted", "common_name": d.DID})
+	if refused["level"] != "warn" {
+		t.Errorf("the broker's refusal has the level %v, want warn", refused["level"])
+	}
+	seen := c.Stored(t, d.DID).LastSeen
+	asked, renewals := len(c.Asked.Of(d.DID, "")), len(qm.Events("renewal-requested", nil))
+	had := len(qm.Events("broker-refused", nil))
+	for _, line := range qm.WaitCount(t, 30*time.Second, had+3, "broker-refused", nil)[had:] {
+		if wait, _ := line.Fields["retry_seconds"].(float64); line.Fields["level"] != "warn" || wait < 1 || wait > 2 {
+			t.Errorf("the line %s, want the level warn and the next attempt after 1 s or 2 s", line.Text)
+		}
+	}
+	connections := len(qm.Events("connected", nil))
+	if connections != 1 {
+		t.Errorf("the device logged connected %d times, want the once before the overlap ended", connections)
+	}
+	for _, line := range brokerLines(c, d.DID) {
+		if line["event"] == "refused" && line["reason"] != "untrusted" {
+			t.Errorf("the broker refused the device with the reason %v, want untrusted", line["reason"])
+		}
+	}
+
+	// The fleet service hears nothing of the device any more and offers it
+	// no certificate: the device has nobody to ask.
+	if now := c.Stored(t, d.DID).LastSeen; seen == nil || now == nil || !now.Equal(*seen) {
+		t.Errorf("the fleet service has a report of the refused device from %v, want its last one before the overlap ended, %v", now, seen)
+	}
+	if now := len(c.Asked.Of(d.DID, "")); now != asked {
+		t.Errorf("the refused device sent %d requests to the fleet service", now-asked)
+	}
+	if now := len(qm.Events("renewal-requested", nil)); now != renewals {
+		t.Errorf("the refused device asked %d times for a new certificate", now-renewals)
+	}
+	if !bytes.Equal(d.State(t, "device.key"), key) || !bytes.Equal(d.State(t, "device.crt"), certificate) {
+		t.Errorf("the refused device changed its key or its certificate")
+	}
+	if !qm.Running() {
+		t.Fatalf("the QM agent ended after the broker refused it; its log:\n%s", qm.Log())
+	}
+
+	// The fleet service's address shows a certificate under the new CA from
+	// here on, which is the only CA the operator is given.
+	c.ListenAnew(t, next)
+	var shown struct {
+		Certificates []struct {
+			PEM string `json:"pem"`
+		} `json:"certificates"`
+		Replacing bool `json:"replacing"`
+	}
+	testutil.DecodeOneJSON(t, c.Fleetctl(t, "ca", "show"), &shown)
+	if shown.Replacing || len(shown.Certificates) != 1 || !certificates(t, "the CA fleetctl ca show prints", []byte(shown.Certificates[0].PEM))[0].Equal(next.Cert) {
+		t.Errorf("after the overlap fleetctl ca show prints replacing %v and %d certificates, want false and the new CA alone", shown.Replacing, len(shown.Certificates))
+	}
+
+	// Three minutes after its last report the device is Offline, still
+	// recorded under the old CA.
+	clock.Advance(181 * time.Second)
+	var listed struct {
+		Items []shownDevice `json:"items"`
+	}
+	testutil.DecodeOneJSON(t, c.Fleetctl(t, "device", "list"), &listed)
+	if len(listed.Items) != 1 || listed.Items[0].DID != d.DID || listed.Items[0].State != "Offline" ||
+		listed.Items[0].Certificate == nil || listed.Items[0].Certificate.CA != pki.Fingerprint(old.Cert) {
+		t.Errorf("fleetctl device list shows %+v, want the device %s Offline with its certificate under the old CA, %s", listed.Items, d.DID, pki.Fingerprint(old.Cert))
+	}
+
+	// Only a deletion and a new enrollment bring it back: a new token in its
+	// seed, with the new CA certificate. By then cert-manager has issued the
+	// broker's certificate anew, which the broker shows without a restart.
+	c.Signer.Refuse("")
+	c.Signer.SetValidity(enrollment.DeviceCertValidity)
+	c.Broker.ReissueCertificates(t, next)
+	c.Fleetctl(t, "device", "delete", d.DID, "--confirm")
+	token := c.Token(t).Token
+	d.WriteSeed(t, c.Endpoint, c.CAFile, token)
+	qm.WaitCount(t, 15*time.Second, 2, "enrollment-requested", map[string]any{"did": d.DID})
+	c.Fleetctl(t, "enrollment", "approve", d.DID)
+	qm.WaitCount(t, connectLimit, connections+1, "connected", map[string]any{"did": d.DID})
+	checkEnrolled(t, c, d, token)
+	leaf := certificates(t, "device.crt", d.State(t, "device.crt"))[0]
+	roots := x509.NewCertPool()
+	roots.AddCert(next.Cert)
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+		t.Errorf("the certificate of the new enrollment does not verify under the new CA: %v", err)
+	}
+	if cas := certificates(t, "ca.crt", d.State(t, "ca.crt")); len(cas) != 1 || !cas[0].Equal(next.Cert) {
+		t.Errorf("after the new enrollment ca.crt holds %d certificates, want the new CA alone", len(cas))
+	}
+	if bytes.Equal(d.State(t, "device.key"), key) {
+		t.Errorf("the device enrolled anew with the key it had, want a new one")
+	}
+	eventually(t, inventoryLimit, func() string {
+		stored := c.Stored(t, d.DID)
+		if stored.State != "Online" || stored.Certificate == nil || stored.Certificate.CA != pki.Fingerprint(next.Cert) {
+			return fmt.Sprintf("the device enrolled anew is %s with the certificate %+v, want Online under the new CA", stored.State, stored.Certificate)
+		}
+		return ""
+	})
 }

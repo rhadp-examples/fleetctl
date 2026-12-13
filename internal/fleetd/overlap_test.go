@@ -5,9 +5,11 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -15,6 +17,8 @@ import (
 
 	"github.com/txsvc/fleetctl/internal/fleetd"
 	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/txsvc/fleetctl/internal/kube"
+	"github.com/txsvc/fleetctl/internal/kube/kubetest"
 	"github.com/txsvc/fleetctl/internal/pki"
 )
 
@@ -31,7 +35,17 @@ const (
 	// overlapLength is how long an overlap lasts unless the fleet service is
 	// started with another length: 30 days.
 	overlapLength = 720 * time.Hour
+	// quiet is how long a test watches for what must not happen.
+	quiet = 500 * time.Millisecond
+	// askAgain is how long the fleet service waits, by its clock, before it
+	// asks cert-manager again for a certificate that was not issued.
+	askAgain = time.Minute
 )
+
+// serverCertificates are the Certificates of the manifests the fleet service
+// has issued anew when an overlap ends: the broker's and its own as the
+// broker's client.
+var serverCertificates = []string{"fleetd-broker", "fleetd-broker-client"}
 
 // shownOverlap is the overlap as GET /api/v1/ca answers it.
 type shownOverlap struct {
@@ -517,5 +531,523 @@ func TestShowsTheOverlapItsEndAndHowManyDevicesAreStillUnderTheOldCABesideTheCAC
 	status, raw := svc.Do(t, http.MethodGet, "/api/v1/ca", svc.CreateToken(t, userID, "audit:read"), nil)
 	if status != http.StatusOK || !bytes.Contains(raw, []byte(`"devices_under_old_ca":2`)) {
 		t.Errorf("a credential without a permission of the CA's is answered %d %s, want the overlap with 2 devices under the old CA", status, raw)
+	}
+}
+
+// waitForNoOverlap waits until GET /api/v1/ca shows no overlap, and returns
+// what it shows then.
+func waitForNoOverlap(t *testing.T, svc *fleetdtest.Service) shownCAs {
+	t.Helper()
+	deadline := time.Now().Add(overlapPatience)
+	for {
+		shown := showCA(t, svc)
+		if shown.Overlap == nil {
+			return shown
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("GET /api/v1/ca still shows the overlap %s %s after its end by the fleet service's clock, want none", shown.overlap, overlapPatience)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// replaceCAUntilASecondBeforeTheEnd replaces the CA under the fleet service,
+// waits for the overlap, and moves the clock to one second before the
+// overlap's end. It returns the new CA.
+func replaceCAUntilASecondBeforeTheEnd(t *testing.T, svc *fleetdtest.Service, b *fleetdtest.Broker, clock *stepClock) *pki.KeyPair {
+	t.Helper()
+	next := b.ReplaceCA(t)
+	overlap := waitForOverlap(t, svc, next).Overlap
+	clock.Advance(overlap.EndsAt.Sub(clock.Now().Truncate(time.Second)) - time.Second)
+	return next
+}
+
+// staysFor fails the test when check returns something within quiet: what
+// it names must not happen.
+func staysFor(t *testing.T, check func() string) {
+	t.Helper()
+	for deadline := time.Now().Add(quiet); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if what := check(); what != "" {
+			t.Fatal(what)
+		}
+	}
+}
+
+// waitUntil fails the test unless check returns "" within overlapPatience;
+// until then it names what is missing.
+func waitUntil(t *testing.T, check func() string) {
+	t.Helper()
+	deadline := time.Now().Add(overlapPatience)
+	for {
+		what := check()
+		if what == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s within %s", what, overlapPatience)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// certManager starts a fake Kubernetes API with the Certificates names,
+// whose clock is the test's, and returns it with how a fleet service reaches
+// it.
+func certManager(t *testing.T, clock *stepClock, names ...string) (*kubetest.Certificates, *kube.Config) {
+	t.Helper()
+	api := kubetest.NewCertificates(t, "fleet", clock.Now, names...)
+	return api, &kube.Config{Host: api.Host, ServiceAccountDir: api.Dir}
+}
+
+// updatesOf waits until the fake API has received count status updates of the
+// Certificate name, and returns them.
+func updatesOf(t *testing.T, api *kubetest.Certificates, name string, count int) []kubetest.StatusUpdate {
+	t.Helper()
+	var updates []kubetest.StatusUpdate
+	waitUntil(t, func() string {
+		if updates = api.Updates(name); len(updates) < count {
+			return fmt.Sprintf("the Certificate %s got %d status updates, want %d", name, len(updates), count)
+		}
+		return ""
+	})
+	if len(updates) != count {
+		t.Fatalf("the Certificate %s got %d status updates, want %d: %+v", name, len(updates), count, updates)
+	}
+	return updates
+}
+
+// readAgain waits until the fake API has been asked for the Certificate name
+// more often than before times.
+func readAgain(t *testing.T, api *kubetest.Certificates, name string, before int) {
+	t.Helper()
+	waitUntil(t, func() string {
+		if api.Reads(name) <= before {
+			return "the Certificate " + name + " was not read again"
+		}
+		return ""
+	})
+}
+
+// asksToIssue fails the test unless the status update is what `cmctl renew`
+// sends: the condition Issuing "True" with the reason ManuallyTriggered, for
+// the Certificate's generation and with the time it was set, beside the
+// conditions the Certificate had.
+func asksToIssue(t *testing.T, api *kubetest.Certificates, name string, update kubetest.StatusUpdate) {
+	t.Helper()
+	issuing, ok := update.Condition("Issuing")
+	if !ok || issuing.Status != "True" || issuing.Reason != "ManuallyTriggered" || issuing.Message != "Certificate re-issuance manually triggered" {
+		t.Errorf("the status update of %s carries the condition Issuing %+v, want it True with the reason ManuallyTriggered and cmctl's message", name, issuing)
+	}
+	if issuing.ObservedGeneration != api.Generation {
+		t.Errorf("the condition Issuing of %s observed the generation %d, want the Certificate's, %d", name, issuing.ObservedGeneration, api.Generation)
+	}
+	if _, err := time.Parse(time.RFC3339, issuing.LastTransitionTime); err != nil {
+		t.Errorf("the condition Issuing of %s has the lastTransitionTime %q, want an RFC 3339 time", name, issuing.LastTransitionTime)
+	}
+	if ready, ok := update.Condition("Ready"); !ok || ready.Status != "True" || len(update.Conditions) != 2 {
+		t.Errorf("the status update of %s carries the conditions %+v, want Issuing beside the Ready the Certificate had", name, update.Conditions)
+	}
+}
+
+func TestStopsTrustingTheOldCAWhenTheOverlapEndsAndHasTheBrokerCloseAndRefuseWhatIsUnderIt(t *testing.T) {
+	t.Parallel()
+	clock := newStepClock()
+	b := fleetdtest.StartBroker(t)
+	log := b.FollowLog(t)
+	lists := watchList(t, b)
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, Now: clock.Now, NoNudges: true, CAPollInterval: caPoll})
+	lists.expect(t)
+	createDeviceType(t, svc)
+	approve(t, svc, firstApproved)
+	lists.expect(t, firstApproved)
+	old := b.CA
+	// A device that stays under the old CA through the overlap, connected.
+	b.Connect(t, firstApproved)
+
+	next := b.ReplaceCA(t)
+	shown := waitForOverlap(t, svc, next)
+	lists.expect(t, firstApproved)
+	// A device enrolled during the overlap is under the new CA.
+	approve(t, svc, secondApproved)
+	lists.expect(t, secondApproved, firstApproved)
+	underNew := func(did string) *pki.KeyPair {
+		t.Helper()
+		cert, err := pki.NewClientCert(next, time.Now(), did)
+		if err != nil {
+			t.Fatalf("make a certificate under the new CA: %v", err)
+		}
+		return cert
+	}
+	renewing := b.ConnectWith(t, underNew(secondApproved))
+	renewing.Subscribe(t, "fleet/"+secondApproved)
+
+	// A second before its end the overlap runs as before, and counts the
+	// device under the old CA.
+	clock.Advance(shown.Overlap.EndsAt.Sub(clock.Now().Truncate(time.Second)) - time.Second)
+	staysFor(t, func() string {
+		if still := showCA(t, svc); still.Overlap == nil || !still.Replacing || still.Overlap.DevicesUnderOldCA != 1 || !sameCertificates(still.Certificates, next.Cert, old.Cert) {
+			return "a second before the overlap's end GET /api/v1/ca shows the overlap " + still.overlap + ", want the overlap with one device under the old CA and both CAs"
+		}
+		return ""
+	})
+
+	// Past the end, within the next look at the clock: the overlap is over
+	// and the new CA is the only one.
+	clock.Advance(2 * time.Second)
+	if ended := waitForNoOverlap(t, svc); ended.Replacing || !sameCertificates(ended.Certificates, next.Cert) {
+		t.Errorf("after the overlap's end GET /api/v1/ca shows replacing %v and %d certificates, want false and the new CA alone", ended.Replacing, len(ended.Certificates))
+	}
+	line := log.Wait(t, overlapPatience, map[string]any{"event": "ca-overlap-ended"})
+	if line["old_ca"] != fingerprintOf(old.Cert) || line["new_ca"] != fingerprintOf(next.Cert) {
+		t.Errorf("the end of the overlap is logged as %v, want the old CA %s and the new CA %s", line, fingerprintOf(old.Cert), fingerprintOf(next.Cert))
+	}
+	lists.expect(t, secondApproved, firstApproved)
+	if !sameCertificates(lists.cas, next.Cert) {
+		t.Fatalf("after the overlap's end the list holds %d CA certificates as cas, want the new CA alone", len(lists.cas))
+	}
+
+	// The broker closes the connection of the device under the old CA, and
+	// refuses it from then on; a device under the new CA is admitted.
+	closed := b.Log.Wait(t, overlapPatience, map[string]any{"event": "disconnected", "did": firstApproved, "reason": "untrusted"})
+	if closed["level"] != "warn" {
+		t.Errorf("the broker logged the closed connection as %v, want a warning", closed)
+	}
+	reason, err := fleetdtest.ConnackReason(b.Addr, b.ClientTLS(b.ClientCert(t, firstApproved)), listPatience, "left-under-the-old-ca")
+	if err != nil || reason != 0x87 {
+		t.Errorf("a device with a certificate under the old CA is answered the CONNACK reason 0x%02X (%v) after the overlap, want 0x87, Not authorized", reason, err)
+	}
+	b.Log.Wait(t, overlapPatience, map[string]any{"event": "refused", "common_name": firstApproved, "reason": "untrusted"})
+	if reason, err := fleetdtest.ConnackReason(b.Addr, b.ClientTLS(underNew(secondApproved)), listPatience, "under-the-new-ca"); err != nil || reason != 0 {
+		t.Errorf("a device with a certificate under the new CA is answered the CONNACK reason 0x%02X (%v) after the overlap, want admitted", reason, err)
+	}
+	if lines := b.Log.With(map[string]any{"event": "disconnected", "did": secondApproved, "reason": "untrusted"}); len(lines) != 0 {
+		t.Errorf("the broker closed the connection of the device under the new CA: %v", lines)
+	}
+
+	// A renewal is answered the new CA alone.
+	csr, _ := fleetdtest.SigningRequest(t, secondApproved)
+	status, payload := askRenewal(t, renewing, secondApproved, csr)
+	if status != "" {
+		t.Fatalf("the renewal request is answered with the status %s and the payload %s, want a certificate", status, payload)
+	}
+	var answer renewalAnswer
+	fleetdtest.Decode(t, []byte(payload), &answer)
+	if trusted := certificatesIn(t, answer.CACertificates); !sameCertificates(trusted, next.Cert) {
+		t.Errorf("after the overlap the renewal's ca_certificates holds %d certificates, want the new CA alone: %s", len(trusted), answer.CACertificates)
+	}
+
+	// The fleet service's own connection is not closed, though its
+	// certificate is under the old CA until it is issued anew: it goes on
+	// telling the broker of its devices.
+	approve(t, svc, thirdApproved)
+	listed := listedDevices(t, svc)
+	lists.expect(t, listed...)
+	if lines := b.Log.With(map[string]any{"event": "disconnected", "common_name": "fleet-service", "reason": "untrusted"}); len(lines) != 0 {
+		t.Errorf("the broker closed a connection of the fleet service: %v", lines)
+	}
+
+	// Nothing replaces a CA locally, and nobody is asked to issue anything.
+	for _, event := range []string{"server-certificate-renewal-asked", "server-certificates-not-renewed", "server-certificates-renewed"} {
+		if lines := log.With(map[string]any{"event": event}); len(lines) != 0 {
+			t.Errorf("a fleet service without cert-manager logged %v", lines)
+		}
+	}
+}
+
+func TestHasTheBrokerAdmitTheCAItRecordedUntilItHasSeenThatItsFileHoldsAnother(t *testing.T) {
+	t.Parallel()
+	b := fleetdtest.StartBroker(t)
+	lists := watchList(t, b)
+	// The fleet service looks at its CA file when it starts, and not again
+	// while this test runs.
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, NoNudges: true, CAPollInterval: time.Hour})
+	lists.expect(t)
+	createDeviceType(t, svc)
+	approve(t, svc, firstApproved)
+	lists.expect(t, firstApproved)
+	old := b.CA
+	device := b.Connect(t, firstApproved)
+
+	// The file holds a new CA, and a list is published before the fleet
+	// service has seen that and started the overlap: it names the CA every
+	// device is under beside the file's, and the broker closes no connection.
+	next := b.ReplaceCA(t)
+	approve(t, svc, secondApproved)
+	lists.expect(t, secondApproved, firstApproved)
+	if !sameCertificates(lists.cas, next.Cert, old.Cert) {
+		t.Fatalf("before the fleet service saw the new CA the list holds %d CA certificates as cas, want the file's and the one it recorded", len(lists.cas))
+	}
+	if shown := showCA(t, svc); shown.Overlap != nil {
+		t.Fatalf("GET /api/v1/ca shows the overlap %s, want none before the fleet service looked at its file again", shown.overlap)
+	}
+	reportsNow(t, svc, device, "after the list")
+	if lines := b.Log.With(map[string]any{"event": "disconnected", "reason": "untrusted"}); len(lines) != 0 {
+		t.Errorf("the broker closed connections for their CA before any overlap ended: %v", lines)
+	}
+	reason, err := fleetdtest.ConnackReason(b.Addr, b.ClientTLS(b.ClientCert(t, firstApproved)), listPatience, "under-the-recorded-ca")
+	if err != nil || reason != 0 {
+		t.Errorf("a device under the recorded CA is answered the CONNACK reason 0x%02X (%v) before the overlap started, want admitted", reason, err)
+	}
+}
+
+func TestAsksCertManagerToIssueTheBrokersCertificateAndItsOwnAnewWhenTheOverlapEnds(t *testing.T) {
+	t.Parallel()
+	clock := newStepClock()
+	b := fleetdtest.StartBroker(t)
+	log := b.FollowLog(t)
+	// The CA's own Certificate is in the namespace too, and is none of the
+	// fleet service's to touch.
+	api, reach := certManager(t, clock, append([]string{"fleetd-ca"}, serverCertificates...)...)
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, Now: clock.Now, NoNudges: true, CAPollInterval: caPoll, Kube: reach})
+
+	// Nothing is asked while the overlap runs, up to its last second.
+	next := replaceCAUntilASecondBeforeTheEnd(t, svc, b, clock)
+	staysFor(t, func() string {
+		for _, name := range append([]string{"fleetd-ca"}, serverCertificates...) {
+			if reads, updates := api.Reads(name), api.Updates(name); reads != 0 || len(updates) != 0 {
+				return fmt.Sprintf("before the overlap's end the Certificate %s was read %d times and its status updated %d times, want neither", name, reads, len(updates))
+			}
+		}
+		return ""
+	})
+
+	// At the end each Certificate is asked for once, as cmctl renew does.
+	clock.Advance(2 * time.Second)
+	waitForNoOverlap(t, svc)
+	for _, name := range serverCertificates {
+		update := updatesOf(t, api, name, 1)[0]
+		if update.Code != http.StatusOK {
+			t.Fatalf("the status update of %s was answered %d, want accepted", name, update.Code)
+		}
+		asksToIssue(t, api, name, update)
+		asked := log.Wait(t, overlapPatience, map[string]any{"event": "server-certificate-renewal-asked", "certificate": name})
+		if asked["ca"] != fingerprintOf(next.Cert) {
+			t.Errorf("the fleet service logged %v, want the new CA %s the Certificate is to be under", asked, fingerprintOf(next.Cert))
+		}
+	}
+
+	// cert-manager issues them. At its next look, a minute later, the fleet
+	// service finds each issued since the new CA and asks no more.
+	reads := map[string]int{}
+	for _, name := range serverCertificates {
+		reads[name] = api.Reads(name)
+	}
+	clock.Advance(askAgain)
+	for _, name := range serverCertificates {
+		readAgain(t, api, name, reads[name])
+	}
+	renewed := log.Wait(t, overlapPatience, map[string]any{"event": "server-certificates-renewed"})
+	if renewed["ca"] != fingerprintOf(next.Cert) {
+		t.Errorf("the fleet service logged %v, want the new CA %s", renewed, fingerprintOf(next.Cert))
+	}
+	for _, name := range serverCertificates {
+		reads[name] = api.Reads(name)
+	}
+	clock.Advance(askAgain)
+	staysFor(t, func() string {
+		for _, name := range serverCertificates {
+			if got := api.Reads(name); got != reads[name] {
+				return "the Certificate " + name + " was read again after every Certificate was found under the new CA"
+			}
+		}
+		return ""
+	})
+	for _, name := range serverCertificates {
+		if updates := api.Updates(name); len(updates) != 1 {
+			t.Errorf("the status of %s was updated %d times, want once", name, len(updates))
+		}
+	}
+	if reads, updates := api.Reads("fleetd-ca"), api.Updates("fleetd-ca"); reads != 0 || len(updates) != 0 {
+		t.Errorf("the CA's own Certificate was read %d times and its status updated %d times, want neither", reads, len(updates))
+	}
+	if unexpected := api.Unexpected(); len(unexpected) != 0 {
+		t.Errorf("the Kubernetes API got requests other than a read of a Certificate and an update of its status: %v", unexpected)
+	}
+	if lines := log.With(map[string]any{"event": "server-certificates-not-renewed"}); len(lines) != 0 {
+		t.Errorf("the fleet service logged %v though cert-manager issued at once", lines)
+	}
+}
+
+func TestAsksForTheCertificatesItIsStartedWithOrItsSettingNamesWhenTheOverlapEnds(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// option is the names the fleet service is started with, and setting
+		// what FLEETD_SERVER_CERTIFICATES holds.
+		option  []string
+		setting string
+		want    []string
+	}{
+		{"the names it is started with", []string{"edge"}, "", []string{"edge"}},
+		{"the setting", nil, " edge , fleetd-broker,", []string{"edge", "fleetd-broker"}},
+		{"the names it is started with before the setting", []string{"fleetd-broker-client"}, "edge", []string{"fleetd-broker-client"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(fleetd.ServerCertificatesEnv, tt.setting)
+			clock := newStepClock()
+			b := fleetdtest.StartBroker(t)
+			all := append([]string{"edge"}, serverCertificates...)
+			api, reach := certManager(t, clock, all...)
+			svc := fleetdtest.StartWith(t, fleetdtest.Config{
+				Broker: b, Now: clock.Now, NoNudges: true, CAPollInterval: caPoll, Kube: reach, ServerCertificates: tt.option,
+			})
+			replaceCAUntilASecondBeforeTheEnd(t, svc, b, clock)
+			clock.Advance(2 * time.Second)
+			waitForNoOverlap(t, svc)
+			for _, name := range tt.want {
+				updatesOf(t, api, name, 1)
+			}
+			for _, name := range all {
+				if !slices.Contains(tt.want, name) && (api.Reads(name) != 0 || len(api.Updates(name)) != 0) {
+					t.Errorf("the Certificate %s was asked for, want only %v", name, tt.want)
+				}
+			}
+		})
+	}
+}
+
+func TestEndsTheOverlapAndAsksAgainEveryMinuteWhileCertManagerCannotBeAsked(t *testing.T) {
+	t.Parallel()
+	clock := newStepClock()
+	b := fleetdtest.StartBroker(t)
+	log := b.FollowLog(t)
+	lists := watchList(t, b)
+	api, reach := certManager(t, clock, serverCertificates...)
+	api.Refuse(2)
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, Now: clock.Now, NoNudges: true, CAPollInterval: caPoll, Kube: reach})
+	lists.expect(t)
+	old := b.CA
+
+	next := replaceCAUntilASecondBeforeTheEnd(t, svc, b, clock)
+	lists.expect(t)
+	if !sameCertificates(lists.cas, next.Cert, old.Cert) {
+		t.Fatalf("during the overlap the list holds %d CA certificates as cas, want the new CA and the old one", len(lists.cas))
+	}
+	clock.Advance(2 * time.Second)
+	ended := clock.Now()
+
+	// The overlap ends all the same: the broker is told the new CA alone.
+	if shown := waitForNoOverlap(t, svc); shown.Replacing || !sameCertificates(shown.Certificates, next.Cert) {
+		t.Errorf("after the overlap's end GET /api/v1/ca shows replacing %v and %d certificates, want false and the new CA alone", shown.Replacing, len(shown.Certificates))
+	}
+	lists.expect(t)
+	if !sameCertificates(lists.cas, next.Cert) {
+		t.Fatalf("after the overlap's end the list holds %d CA certificates as cas, want the new CA alone", len(lists.cas))
+	}
+
+	// The first two attempts are refused, each logged with the Certificate's
+	// name; the next attempt is a minute after the one before, by the fleet
+	// service's clock, and not earlier.
+	notRenewed := func(name string, count int) {
+		t.Helper()
+		var lines []map[string]any
+		waitUntil(t, func() string {
+			if lines = log.With(map[string]any{"event": "server-certificates-not-renewed", "certificate": name}); len(lines) < count {
+				return fmt.Sprintf("the log holds %d lines server-certificates-not-renewed for %s, want %d", len(lines), name, count)
+			}
+			return ""
+		})
+		if len(lines) != count {
+			t.Fatalf("the log holds %d lines server-certificates-not-renewed for %s, want %d: %v", len(lines), name, count, lines)
+		}
+		if last := lines[count-1]; last["level"] != "warning" || last["error"] == nil || last["error"] == "" {
+			t.Errorf("the line %v, want a warning with the error", last)
+		}
+	}
+	for attempt := 1; attempt <= 3; attempt++ {
+		for _, name := range serverCertificates {
+			update := updatesOf(t, api, name, attempt)[attempt-1]
+			asksToIssue(t, api, name, update)
+			if want := ended.Add(time.Duration(attempt-1) * askAgain); !update.At.Equal(want) {
+				t.Errorf("attempt %d for %s was made at %s by the fleet service's clock, want at %s: a minute after the one before", attempt, name, update.At, want)
+			}
+			if attempt < 3 {
+				if update.Code != http.StatusServiceUnavailable {
+					t.Fatalf("attempt %d for %s was answered %d, want the 503 of this test", attempt, name, update.Code)
+				}
+				notRenewed(name, attempt)
+			} else if update.Code != http.StatusOK {
+				t.Fatalf("attempt %d for %s was answered %d, want accepted", attempt, name, update.Code)
+			}
+		}
+		if attempt == 3 {
+			break
+		}
+		clock.Advance(askAgain - time.Second)
+		staysFor(t, func() string {
+			for _, name := range serverCertificates {
+				if got := len(api.Updates(name)); got != attempt {
+					return fmt.Sprintf("the fleet service asked for %s %d times within a minute of attempt %d, want once a minute", name, got, attempt)
+				}
+			}
+			return ""
+		})
+		clock.Advance(time.Second)
+	}
+
+	// Once cert-manager took the request and issued, nothing more is asked
+	// and nothing more is logged.
+	clock.Advance(askAgain)
+	log.Wait(t, overlapPatience, map[string]any{"event": "server-certificates-renewed"})
+	for _, name := range serverCertificates {
+		if updates := api.Updates(name); len(updates) != 3 {
+			t.Errorf("the status of %s was updated %d times, want three: two refused and one accepted", name, len(updates))
+		}
+		notRenewed(name, 2)
+	}
+}
+
+func TestAsksCertManagerAgainEveryMinuteWhileACertificateIsNotIssuedSinceTheNewCA(t *testing.T) {
+	t.Parallel()
+	clock := newStepClock()
+	b := fleetdtest.StartBroker(t)
+	log := b.FollowLog(t)
+	api, reach := certManager(t, clock, serverCertificates...)
+	// cert-manager takes the request and issues nothing.
+	api.Hold(true)
+	cfg := fleetdtest.Config{Broker: b, Now: clock.Now, NoNudges: true, CAPollInterval: caPoll, Kube: reach}
+	svc := fleetdtest.StartWith(t, cfg)
+
+	replaceCAUntilASecondBeforeTheEnd(t, svc, b, clock)
+	clock.Advance(2 * time.Second)
+	waitForNoOverlap(t, svc)
+	first := map[string]kubetest.StatusUpdate{}
+	for _, name := range serverCertificates {
+		first[name] = updatesOf(t, api, name, 1)[0]
+	}
+	if lines := log.With(map[string]any{"event": "server-certificates-not-renewed"}); len(lines) != 0 {
+		t.Errorf("the fleet service logged %v right after cert-manager took its requests", lines)
+	}
+
+	// A minute later nothing was issued: it says so and asks again, with the
+	// condition as it was set.
+	clock.Advance(askAgain)
+	for _, name := range serverCertificates {
+		second := updatesOf(t, api, name, 2)[1]
+		asksToIssue(t, api, name, second)
+		was, _ := first[name].Condition("Issuing")
+		if now, _ := second.Condition("Issuing"); now.LastTransitionTime != was.LastTransitionTime {
+			t.Errorf("asked again, the condition Issuing of %s has the lastTransitionTime %s, want the one it was set with, %s", name, now.LastTransitionTime, was.LastTransitionTime)
+		}
+		line := log.Wait(t, overlapPatience, map[string]any{"event": "server-certificates-not-renewed", "certificate": name})
+		if line["level"] != "warning" {
+			t.Errorf("the line %v, want a warning", line)
+		}
+	}
+
+	// What is left to ask is in the database: a fleet service started again
+	// goes on asking, and stops once cert-manager issued.
+	svc.Stop(t)
+	api.Hold(false)
+	cfg.Dir, cfg.AdminToken = svc.Dir, svc.AdminToken
+	fleetdtest.StartWith(t, cfg)
+	for _, name := range serverCertificates {
+		updatesOf(t, api, name, 3)
+	}
+	clock.Advance(askAgain)
+	log.Wait(t, overlapPatience, map[string]any{"event": "server-certificates-renewed"})
+	for _, name := range serverCertificates {
+		if updates := api.Updates(name); len(updates) != 3 {
+			t.Errorf("the status of %s was updated %d times, want three: none after cert-manager issued", name, len(updates))
+		}
 	}
 }

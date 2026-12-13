@@ -48,16 +48,30 @@ const (
 )
 
 // createOverlapTable creates the table of the CA the fleet service recorded
-// as current and of the overlap, one row, when it does not exist.
+// as current and of the overlap, one row, when it does not exist: with the
+// overlap, while one runs, and with the mark that an overlap ended and the
+// server certificates are not all under the current CA yet.
 func createOverlapTable(db *sql.DB) error {
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS ca_overlap (
 		id         INTEGER PRIMARY KEY CHECK (id = 1),
 		current_ca TEXT NOT NULL,
 		old_ca     TEXT,
 		started_ns INTEGER,
-		ends_ns    INTEGER
+		ends_ns    INTEGER,
+		reissue    INTEGER NOT NULL DEFAULT 0
 	)`); err != nil {
 		return fmt.Errorf("creating the CA overlap table: %w", err)
+	}
+	// A database whose table was made before an overlap could end lacks the
+	// column that says the server certificates are still to be issued anew.
+	var has int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('ca_overlap') WHERE name = 'reissue'`).Scan(&has); err != nil {
+		return fmt.Errorf("reading the columns of the CA overlap table: %w", err)
+	}
+	if has == 0 {
+		if _, err := db.Exec(`ALTER TABLE ca_overlap ADD COLUMN reissue INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("adding the column reissue to the CA overlap table: %w", err)
+		}
 	}
 	return nil
 }
@@ -193,4 +207,72 @@ func (s *Store) Overlap(ctx context.Context) (*Overlap, error) {
 		return nil, err
 	}
 	return &Overlap{StartedAt: recorded.started, EndsAt: recorded.ends, OldCA: recorded.old, NewCA: recorded.current}, nil
+}
+
+// EndOverlap ends the overlap that runs when its end is reached by the
+// store's clock, and returns it; nil when none runs or its end is still
+// ahead. From then on the old CA is recorded nowhere: TrustedCAs is the
+// certificates of the file alone, and Overlap nil. The same write marks the
+// server certificates as still to be issued anew under the current CA
+// (ReissueDue), which stays until Reissued. Of several fleet services on one
+// database, one ends the overlap and the others find it ended.
+func (s *Store) EndOverlap(ctx context.Context) (*Overlap, error) {
+	// Most looks find nothing to end, and take no lock for it.
+	recorded, err := readRecordedCA(ctx, s.db.SqlDB)
+	if err != nil || recorded == nil || recorded.old == nil || s.now().Before(recorded.ends) {
+		return nil, err
+	}
+	var ended *Overlap
+	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		recorded, err := readRecordedCA(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if recorded == nil || recorded.old == nil || s.now().Before(recorded.ends) {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE ca_overlap SET old_ca = NULL, started_ns = NULL, ends_ns = NULL, reissue = 1 WHERE id = 1`); err != nil {
+			return fmt.Errorf("ending the overlap: %w", err)
+		}
+		ended = &Overlap{StartedAt: recorded.started, EndsAt: recorded.ends, OldCA: recorded.old, NewCA: recorded.current}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ended, nil
+}
+
+// ReissueDue returns the CA the server certificates are still to be issued
+// anew under: the CA recorded as current, from the end of an overlap until
+// Reissued; nil when nothing is due. It waits for no change that is being
+// written.
+func (s *Store) ReissueDue(ctx context.Context) (*x509.Certificate, error) {
+	var due bool
+	err := s.db.SqlDB.QueryRowContext(ctx, `SELECT reissue FROM ca_overlap WHERE id = 1`).Scan(&due)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !due) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading whether the server certificates are to be issued anew: %w", err)
+	}
+	recorded, err := readRecordedCA(ctx, s.db.SqlDB)
+	if err != nil || recorded == nil {
+		return nil, err
+	}
+	return recorded.current, nil
+}
+
+// Reissued records that every server certificate is under ca, so that
+// ReissueDue is nil from now on. It records nothing when the CA recorded as
+// current is another than ca by now: what was found then is not about that
+// one.
+func (s *Store) Reissued(ctx context.Context, ca *x509.Certificate) error {
+	pem := string(pki.EncodeCertificates([]*x509.Certificate{ca}))
+	return s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE ca_overlap SET reissue = 0 WHERE id = 1 AND current_ca = ?`, pem); err != nil {
+			return fmt.Errorf("recording that the server certificates were issued anew: %w", err)
+		}
+		return nil
+	})
 }

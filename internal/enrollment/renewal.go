@@ -26,8 +26,8 @@ var ErrNoCAFile = errors.New("no file of CA certificates is set")
 // overlap runs, the old CA the fleet service keeps for it (Overlap), unless
 // the file holds it. They are what an approved device and a device that
 // renews its certificate are answered, what GET /api/v1/ca shows, what the
-// broker is told to admit certificates under, and what the broker's own
-// certificate is verified under.
+// broker's own certificate is verified under, and, with the CA of
+// AdmittedCAs, what the broker is told to admit certificates under.
 //
 // Its error names the setting: one of ErrNoCAFile when no file is set, the
 // error of reading the file when it cannot be read, and one of
@@ -35,22 +35,61 @@ var ErrNoCAFile = errors.New("no file of CA certificates is set")
 // certificate or one that cannot be parsed. An overlap that cannot be read
 // is an error too: the old CA must not go missing for it.
 func (s *Store) TrustedCAs() ([]*x509.Certificate, error) {
+	certs, _, err := s.TrustedCAsAndOverlap(context.Background())
+	return certs, err
+}
+
+// TrustedCAsAndOverlap returns what TrustedCAs and Overlap return, as they
+// are at one moment: an overlap that ends meanwhile is in both or in
+// neither.
+func (s *Store) TrustedCAsAndOverlap(ctx context.Context) ([]*x509.Certificate, *Overlap, error) {
+	certs, recorded, err := s.fileAndRecordedCAs(ctx)
+	if err != nil || recorded == nil || recorded.old == nil {
+		return certs, nil, err
+	}
+	if !slices.ContainsFunc(certs, recorded.old.Equal) {
+		certs = append(certs, recorded.old)
+	}
+	return certs, &Overlap{StartedAt: recorded.started, EndsAt: recorded.ends, OldCA: recorded.old, NewCA: recorded.current}, nil
+}
+
+// AdmittedCAs returns the CA certificates the broker is told to admit
+// certificates under: every CA the fleet service trusts (TrustedCAs), and
+// with them the CA recorded as current when the file holds another already
+// that the fleet service has not seen yet (WatchCA). Until it has, no overlap
+// is recorded, and the devices are all under that CA: a list published in
+// that time must not make the broker close their connections, which it does
+// for a CA that left the list. Its errors are those of TrustedCAs.
+func (s *Store) AdmittedCAs() ([]*x509.Certificate, error) {
+	certs, recorded, err := s.fileAndRecordedCAs(context.Background())
+	if err != nil || recorded == nil {
+		return certs, err
+	}
+	for _, ca := range []*x509.Certificate{recorded.old, recorded.current} {
+		if ca != nil && !slices.ContainsFunc(certs, ca.Equal) {
+			certs = append(certs, ca)
+		}
+	}
+	return certs, nil
+}
+
+// fileAndRecordedCAs reads the certificates of the file of CA certificates,
+// in the file's order, and what is recorded of the CA, nil when nothing is,
+// in one read. Its errors are those TrustedCAs names.
+func (s *Store) fileAndRecordedCAs(ctx context.Context) ([]*x509.Certificate, *recordedCA, error) {
 	path := s.settings.CACert()
 	if path == "" {
-		return nil, fmt.Errorf("%w: %s is not set", ErrNoCAFile, CACertFileEnv)
+		return nil, nil, fmt.Errorf("%w: %s is not set", ErrNoCAFile, CACertFileEnv)
 	}
 	certs, err := pki.ReadCertificates(path)
 	if err != nil {
-		return nil, fmt.Errorf("the file %s names: %w", CACertFileEnv, err)
+		return nil, nil, fmt.Errorf("the file %s names: %w", CACertFileEnv, err)
 	}
-	overlap, err := s.Overlap(context.Background())
+	recorded, err := readRecordedCA(ctx, s.db.SqlDB)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if overlap != nil && !slices.ContainsFunc(certs, overlap.OldCA.Equal) {
-		certs = append(certs, overlap.OldCA)
-	}
-	return certs, nil
+	return certs, recorded, nil
 }
 
 // Renewal is what a device that renewed its certificate is answered: the new
