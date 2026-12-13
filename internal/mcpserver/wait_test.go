@@ -212,9 +212,18 @@ func startFleetOfTwoWithAReport(t *testing.T, report string) *fleetdtest.Service
 // the fleet service's clock; nil is the clock of the machine.
 func startFleetOfTwoWithAReportAt(t *testing.T, report string, now func() time.Time) *fleetdtest.Service {
 	t.Helper()
+	svc, _ := startFleetOfTwoReporting(t, report, now)
+	return svc
+}
+
+// startFleetOfTwoReporting is startFleetOfTwoWithAReportAt that also
+// returns the client of did(1), for reports that come later.
+func startFleetOfTwoReporting(t *testing.T, report string, now func() time.Time) (*fleetdtest.Service, *fleetdtest.Client) {
+	t.Helper()
 	b := fleetdtest.StartBroker(t)
 	svc := fleetOfTwo(t, fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, Now: now}))
-	b.Connect(t, did(1)).Publish(t, fleetdtest.InventoryPublication(did(1), []byte(report)))
+	device := b.Connect(t, did(1))
+	device.Publish(t, fleetdtest.InventoryPublication(did(1), []byte(report)))
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		var stored struct {
@@ -223,7 +232,7 @@ func startFleetOfTwoWithAReportAt(t *testing.T, report string, now func() time.T
 		}
 		fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/devices/"+did(1), nil, http.StatusOK), &stored)
 		if stored.State == "Online" && jsonEqual(t, stored.Actual, []byte(report)) {
-			return svc
+			return svc, device
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("the fleet service holds the report %s of the %s device 10 s after it was sent, want %s of an Online one",
@@ -645,17 +654,40 @@ func metricsWaitedByDID(t *testing.T, result []byte) map[string]metricsWaited {
 
 func TestMetricsToolsWithWaitSecondsReturnOnceTheDevicesConcernedReportWhereTheirCollectionStands(t *testing.T) {
 	active := testutil.InventoryQMMetrics("Active", 5, "")
-	svc := startFleetOfTwoWithAReport(t, testutil.InventoryReportWithMetrics(did(1), laterChange, active))
+	// The member that reports names no metrics collection until the wait of
+	// the first call has begun.
+	svc, device := startFleetOfTwoReporting(t, testutil.InventoryReport(did(1), laterChange), nil)
 	session := connect(t, svc, svc.AdminToken)
 
 	t.Run("metrics_set of a fleet waits for its members", func(t *testing.T) {
-		start := time.Now()
-		result := resultJSON(t, callTool(t, session, "metrics_set", map[string]any{
-			"fleet": "prod", "enabled": true, "interval_seconds": 5, "wait_seconds": 10,
-		}))
-		if elapsed := time.Since(start); elapsed >= 5*time.Second {
-			t.Errorf("metrics_set returned after %s, want at once: every member is done", elapsed)
+		var err error
+		returned := make(chan *mcp.CallToolResult, 1)
+		go func() {
+			var res *mcp.CallToolResult
+			res, err = session.CallTool(context.Background(), &mcp.CallToolParams{Name: "metrics_set", Arguments: map[string]any{
+				"fleet": "prod", "enabled": true, "interval_seconds": 5, "wait_seconds": 10,
+			}})
+			returned <- res
+		}()
+		time.Sleep(1200 * time.Millisecond)
+		if len(returned) != 0 {
+			t.Fatal("metrics_set returned before the member reported its metrics collection, want it waiting")
 		}
+		sent := time.Now()
+		device.Publish(t, fleetdtest.InventoryPublication(did(1), []byte(testutil.InventoryReportWithMetrics(did(1), laterChange, active))))
+		var res *mcp.CallToolResult
+		select {
+		case res = <-returned:
+		case <-time.After(10 * time.Second):
+			t.Fatal("metrics_set did not return within 10 s of the member's report")
+		}
+		if err != nil {
+			t.Fatalf("tools/call metrics_set: %v", err)
+		}
+		if elapsed := time.Since(sent); elapsed >= 5*time.Second {
+			t.Errorf("metrics_set returned %s after the member's report, want at once: every member is done", elapsed)
+		}
+		result := resultJSON(t, res)
 		var waited struct {
 			Fleet *struct {
 				Name    string          `json:"name"`

@@ -419,7 +419,8 @@ A `device_type` no device type has is 404 `unknown-device-type`; a
 device type is 409 `type-mismatch` (`invalid release: release "rb" is of
 device type "demo-b", not "demo-a"`), on create and on change. A name no
 fleet has is 404 `unknown-fleet` (`unknown fleet "<name>"`), for a show, a
-change and a delete.
+change and a delete, except a change of its metrics setting, which is 404
+`not-found` ([Metrics](#metrics)).
 
 ### Devices
 
@@ -490,7 +491,9 @@ service's clock:
 | `DELETE /api/v1/devices/<did>` | 204 with no body |
 
 A DID no device has, or a path segment that is not a DID, is 404
-`unknown-device` (`unknown device "<did>"`), for every device request.
+`unknown-device` (`unknown device "<did>"`), for every device request but
+those of its metrics setting, which answer 404 `not-found`
+([Metrics](#metrics)).
 
 The device list's filters combine with AND: `fleet` keeps the members of the
 fleet (an unknown fleet gives an empty page), `type` the devices of the
@@ -786,7 +789,9 @@ exists.
 
 Every accepted request takes a new change number, also one that changes
 nothing, and works out the desired state of every device it concerns under
-it: the fleet's members for a fleet, the device for a device. The answer's
+it: for a fleet, the devices a change of the fleet works out (its members,
+and the devices of another type its selector matches, which it shows with
+`type-mismatch`); for a device, the device. The answer's
 `change` is that number; each device concerned shows it, or a later one, as
 `desired.change` and is nudged ([desired-state.md](desired-state.md#when-it-is-worked-out)).
 A wait for the devices to report where their collection stands is

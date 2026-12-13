@@ -337,12 +337,18 @@ func (b metricsBody) metrics() (Metrics, error) {
 // maxShownValue is how many bytes of a value a refusal shows at most.
 const maxShownValue = 40
 
-// shown is value as a refusal shows it: cut after maxShownValue bytes.
+// shown is value as a refusal shows it: cut after at most maxShownValue
+// bytes, before the character that would go past them, so that no
+// character is split.
 func shown(value string) string {
-	if len(value) > maxShownValue {
-		return value[:maxShownValue] + "…"
+	if len(value) <= maxShownValue {
+		return value
 	}
-	return value
+	cut := maxShownValue
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return value[:cut] + "…"
 }
 
 // parseRelease returns the release raw names, the field release of a body,

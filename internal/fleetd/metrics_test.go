@@ -93,19 +93,55 @@ func wantDesiredMetrics(t *testing.T, svc *fleetdtest.Service, did string, want 
 	return d
 }
 
-func TestMetricsOfAFleetAndOfADeviceReachTheDesiredStatesConcernedUnderANewChangeWithANudge(t *testing.T) {
-	t.Parallel()
+// startTwoMembers starts a broker and a fleet service beside it with the
+// release r1 and the fleet all of the devices firstApproved and
+// secondApproved, whose clients first and second are subscribed to their
+// nudges and have taken the one for the fleet.
+func startTwoMembers(t *testing.T) (svc *fleetdtest.Service, first, second *fleetdtest.Client) {
+	t.Helper()
 	b, svc, first := startWithDevice(t, fleetdtest.Config{})
 	approve(t, svc, secondApproved)
 	createRelease(t, svc, "r1", osDigest("a"))
 	first.Subscribe(t, "fleet/"+firstApproved)
-	second := b.Connect(t, secondApproved)
+	second = b.Connect(t, secondApproved)
 	second.Subscribe(t, "fleet/"+secondApproved)
 	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{
 		"name": "all", "device_type": "demo-a", "config_values": map[string]string{"level": "1"},
 	}, http.StatusCreated)
-	expectNudge(t, first, firstApproved, "after the fleet was created")
-	expectNudge(t, second, secondApproved, "after the fleet was created")
+	expectBothNudged(t, first, second, "after the fleet was created")
+	return svc, first, second
+}
+
+// expectBothNudged fails the test unless first and second, the clients of
+// firstApproved and secondApproved, are each sent a nudge after.
+func expectBothNudged(t *testing.T, first, second *fleetdtest.Client, after string) {
+	t.Helper()
+	expectNudge(t, first, firstApproved, after)
+	expectNudge(t, second, secondApproved, after)
+}
+
+// wantBothDesiredMetrics fails the test unless the devices firstApproved and
+// secondApproved both show the desired metrics want under the change after
+// or a later one.
+func wantBothDesiredMetrics(t *testing.T, svc *fleetdtest.Service, want metricsSetting, after int64) {
+	t.Helper()
+	for _, did := range []string{firstApproved, secondApproved} {
+		wantDesiredMetrics(t, svc, did, want, after)
+	}
+}
+
+// keepsReleaseR1 fails the test unless the device d, as answered after
+// what, still has the override of the release r1.
+func keepsReleaseR1(t *testing.T, d shownMetrics, after string) {
+	t.Helper()
+	if d.Override == nil || d.Override.Release == nil || *d.Override.Release != "r1" {
+		t.Errorf("the device's override is %s %s, want the release r1 as before", d.raw, after)
+	}
+}
+
+func TestMetricsOfAFleetAndOfADeviceReachTheDesiredStatesConcernedUnderANewChangeWithANudge(t *testing.T) {
+	t.Parallel()
+	svc, first, second := startTwoMembers(t)
 	const fleetPath, devicePath = "/api/v1/fleets/all/metrics", "/api/v1/devices/" + firstApproved + "/metrics"
 	on5, on10, off10 := metricsSetting{true, 5}, metricsSetting{true, 10}, metricsSetting{false, 10}
 
@@ -120,12 +156,10 @@ func TestMetricsOfAFleetAndOfADeviceReachTheDesiredStatesConcernedUnderANewChang
 		t.Errorf("the fleet is answered with the metrics %+v under the change %d, want %+v under a later change than %d", set.Metrics, set.Change, on5, before.Change)
 	}
 	sameAnswer(t, "the fleet's setting", set, fleetMetrics(t, svc, "all"))
-	for _, did := range []string{firstApproved, secondApproved} {
-		wantDesiredMetrics(t, svc, did, on5, set.Change)
-	}
-	expectNudge(t, first, firstApproved, "after the fleet's metrics were set")
-	expectNudge(t, second, secondApproved, "after the fleet's metrics were set")
+	wantBothDesiredMetrics(t, svc, on5, set.Change)
+	expectBothNudged(t, first, second, "after the fleet's metrics were set")
 	expectNothing(t, first, "after the one nudge for the fleet's metrics")
+	expectNothing(t, second, "after the one nudge for the fleet's metrics")
 	if got := auditedAs(t, svc, "fleet.metrics-set"); len(got) != 1 || !strings.HasPrefix(got[0], "fleets/all by ") {
 		t.Errorf("the audit log holds the fleet's settings %v, want the one of fleets/all", got)
 	}
@@ -140,13 +174,10 @@ func TestMetricsOfAFleetAndOfADeviceReachTheDesiredStatesConcernedUnderANewChang
 	if again.Metrics == nil || *again.Metrics != on10 || again.Change <= at10.Change {
 		t.Errorf("the same setting again is answered with %+v under the change %d, want %+v under a later change than %d", again.Metrics, again.Change, on10, at10.Change)
 	}
-	for _, did := range []string{firstApproved, secondApproved} {
-		wantDesiredMetrics(t, svc, did, on10, again.Change)
-	}
+	wantBothDesiredMetrics(t, svc, on10, again.Change)
 	set = setMetrics(t, svc, fleetPath, `{"enabled": true, "interval_seconds": 5}`, "metrics")
 	for range 3 {
-		expectNudge(t, first, firstApproved, "after another setting of the fleet's metrics")
-		expectNudge(t, second, secondApproved, "after another setting of the fleet's metrics")
+		expectBothNudged(t, first, second, "after another setting of the fleet's metrics")
 	}
 
 	// A device's override holds in place of its fleet's setting and leaves
@@ -158,9 +189,7 @@ func TestMetricsOfAFleetAndOfADeviceReachTheDesiredStatesConcernedUnderANewChang
 		t.Errorf("the device is answered with the metrics override %+v under the change %d, want %+v under a later change than %d",
 			overridden.MetricsOverride, overridden.Change, off10, set.Change)
 	}
-	if overridden.Override == nil || overridden.Override.Release == nil || *overridden.Override.Release != "r1" {
-		t.Errorf("the device's override is %s after its metrics were set, want the release r1 as before", overridden.raw)
-	}
+	keepsReleaseR1(t, overridden, "after its metrics were set")
 	sameAnswer(t, "the device's setting", overridden, wantDesiredMetrics(t, svc, firstApproved, off10, overridden.Change))
 	expectNudge(t, first, firstApproved, "after the device's metrics were set")
 	wantDesiredMetrics(t, svc, secondApproved, on5, set.Change)
@@ -173,8 +202,7 @@ func TestMetricsOfAFleetAndOfADeviceReachTheDesiredStatesConcernedUnderANewChang
 	later := setMetrics(t, svc, fleetPath, `{"enabled": true, "interval_seconds": 5}`, "metrics")
 	wantDesiredMetrics(t, svc, firstApproved, off10, later.Change)
 	wantDesiredMetrics(t, svc, secondApproved, on5, later.Change)
-	expectNudge(t, first, firstApproved, "after the fleet's metrics were set again")
-	expectNudge(t, second, secondApproved, "after the fleet's metrics were set again")
+	expectBothNudged(t, first, second, "after the fleet's metrics were set again")
 
 	// The device's override is taken back, and it follows its fleet again;
 	// taking back an override it has not is answered the same way.
@@ -182,9 +210,7 @@ func TestMetricsOfAFleetAndOfADeviceReachTheDesiredStatesConcernedUnderANewChang
 	if cleared.MetricsOverride != nil || cleared.Change <= later.Change {
 		t.Errorf("the device is answered with the metrics override %+v under the change %d, want none under a later change than %d", cleared.MetricsOverride, cleared.Change, later.Change)
 	}
-	if cleared.Override == nil || cleared.Override.Release == nil || *cleared.Override.Release != "r1" {
-		t.Errorf("the device's override is %s after its metrics override was taken back, want the release r1 as before", cleared.raw)
-	}
+	keepsReleaseR1(t, cleared, "after its metrics override was taken back")
 	sameAnswer(t, "the device without its setting", cleared, wantDesiredMetrics(t, svc, firstApproved, on5, cleared.Change))
 	expectNudge(t, first, firstApproved, "after the device's metrics override was taken back")
 	twice := metricsOf(t, mustDo(t, svc, http.MethodDelete, devicePath, nil, http.StatusOK), "metrics_override")
@@ -207,22 +233,16 @@ func TestMetricsOfAFleetAndOfADeviceReachTheDesiredStatesConcernedUnderANewChang
 	if got := auditedAs(t, svc, "device.metrics-clear"); len(got) != 2 || !strings.HasPrefix(got[1], "devices/"+firstApproved+" by ") {
 		t.Errorf("the audit log holds the devices' metrics overrides taken back %v, want two of devices/%s", got, firstApproved)
 	}
-
-	// A setting that is refused changes nothing, and nudges nobody.
-	for _, path := range []string{fleetPath, devicePath} {
-		if status, raw := svc.Do(t, http.MethodPut, path, svc.AdminToken, []byte(`{"enabled": true, "interval_seconds": 11}`)); status != http.StatusBadRequest {
-			t.Errorf("PUT %s with an interval of 11 s: status %d, want 400: %s", path, status, raw)
-		}
-	}
-	expectNothing(t, first, "after the refused settings")
 }
 
 func TestMetricsRequestsThatAreMalformedUnknownOrNotPermittedAreRefusedAndChangeNothing(t *testing.T) {
 	t.Parallel()
-	svc := startBesideABroker(t, fleetdtest.Config{})
-	createDeviceType(t, svc)
-	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{"name": "all", "device_type": "demo-a"}, http.StatusCreated)
-	approve(t, svc, firstApproved)
+	_, svc, member := startWithDevice(t, fleetdtest.Config{})
+	member.Subscribe(t, "fleet/"+firstApproved)
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{
+		"name": "all", "device_type": "demo-a", "config_values": map[string]string{"level": "1"},
+	}, http.StatusCreated)
+	expectNudge(t, member, firstApproved, "after the fleet was created")
 	operator := svc.CreateLocalUser(t, "operator")
 	fleetWriter := svc.CreateToken(t, operator, "fleets:write")
 	deviceWriter := svc.CreateToken(t, operator, "devices:write")
@@ -247,6 +267,8 @@ func TestMetricsRequestsThatAreMalformedUnknownOrNotPermittedAreRefusedAndChange
 		}
 	}
 
+	// Every body is sent for the fleet and for the device; firstApproved, the
+	// one member, is concerned by both, and no refused body nudges it.
 	t.Run("a body that is not a metrics setting is refused naming what is wrong", func(t *testing.T) {
 		check := unchanged(t)
 		for _, tt := range []struct {
@@ -275,6 +297,7 @@ func TestMetricsRequestsThatAreMalformedUnknownOrNotPermittedAreRefusedAndChange
 			}
 		}
 		check()
+		expectNothing(t, member, "after the refused bodies")
 	})
 
 	t.Run("a request for an unknown fleet or device or without the permission is refused", func(t *testing.T) {

@@ -300,8 +300,10 @@ func (s *Store) withTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 // and the change counter's when they do not exist. cat is the catalog in the same database;
 // now is the clock creation times and the arrival of a device's report are
 // taken from and a device's state is worked out by, nil for time.Now. A
-// device table made before devices reported gets the columns of the report.
-// opts are the parts of the store beyond these, such as WithFeatures.
+// fleet table made before fleets had a metrics setting gets its columns, with
+// metrics off at the default interval, and a device table made before
+// devices reported or had a metrics setting gets the columns of the report
+// and of the setting. opts are the parts of the store beyond these, such as WithFeatures.
 //
 // It works in every change that was written and not worked in before the
 // last stop, registers with cat to work out the devices of a device type

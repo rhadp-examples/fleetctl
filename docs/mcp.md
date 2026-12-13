@@ -134,8 +134,8 @@ argument types:
 
 | Type | Arguments |
 |---|---|
-| integer | `limit`, `count`, `wait_seconds`, `ttl_seconds`: a JSON number without a fraction; `1e2` and `5.0` are taken as `100` and `5`, and a string such as `"5"` is refused |
-| boolean | `confirm`, `now`, `force` |
+| integer | `limit`, `count`, `wait_seconds`, `ttl_seconds`, `interval_seconds`: a JSON number without a fraction; `1e2` and `5.0` are taken as `100` and `5`, and a string such as `"5"` is refused. The tool sends the whole number, so `metrics_set` takes `interval_seconds` `5.0` as `5`, which the REST API itself, given `5.0`, refuses |
+| boolean | `confirm`, `now`, `force`, `metrics_set`'s `enabled` |
 | string or null | `release` (of `fleet_create`, `fleet_set` and `device_override_set`), `default_release`, `device_override_set`'s `update_mode` |
 | array of strings | `device_list`'s `label`, each `k=v` |
 | array of objects | `release_create`'s `apps`, each an app as the REST API takes it |

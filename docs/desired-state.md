@@ -147,6 +147,11 @@ it. Both are set through `/api/v1/fleets/<name>/metrics` and
 `override` of release and update mode is apart from its metrics setting:
 clearing one leaves the other.
 
+A device in `fleet-conflict`, or with a `render-error`, keeps the desired
+state it had, its `metrics` included, as it keeps the rest: a change of its
+fleet's or its own metrics setting does not reach it until that is
+resolved, and a wait for it runs out ([Conditions](#conditions)).
+
 A desired state stored before there were metrics settings reads as off at
 10 s, so the fleet service's first start of this version gives no device a
 new change number for it.
@@ -174,7 +179,7 @@ same database transaction as the change:
 | a fleet created, changed (release, update mode, selector, config values) or deleted | every device that was its member, and every device whose labels match its selector before or after the change: of its own device type, and of any type when the selector has a pair (for `type-mismatch`) |
 | a device's labels changed | that device |
 | a device's override set or cleared | that device |
-| a fleet's metrics setting set | every member of the fleet |
+| a fleet's metrics setting set | as for a fleet changed: every member, and every device whose labels match its selector, of any type when the selector has a pair |
 | a device's metrics setting set or cleared | that device |
 | a device added | that device |
 | a device type's default release set or cleared | every device of that type |

@@ -54,6 +54,19 @@ func reportsAtLeast(t *testing.T, c *cloud, did string, limit time.Duration) {
 	})
 }
 
+// tookTheDesiredStateIn fails the test when actual, the device's inventory
+// after what, lists a change of the kind desired-state: one the agent did not
+// take in.
+func tookTheDesiredStateIn(t *testing.T, after string, actual map[string]any) {
+	t.Helper()
+	changes, _ := actual["changes"].([]any)
+	for _, change := range changes {
+		if fields, _ := change.(map[string]any); fields["kind"] == "desired-state" {
+			t.Errorf("%s the inventory lists the change %v: the agent did not take the desired state in", after, fields)
+		}
+	}
+}
+
 // appSwitches returns the calls of calls that stop, start or restart an app.
 func appSwitches(calls []string) []string {
 	var switched []string
@@ -89,12 +102,7 @@ func TestAnOperatorSwitchesMetricsOnForAFleetOffForOneDeviceAndBackWithoutAnAppR
 	if reported, _ := enabled.Actual["desired_change"].(float64); int64(reported) < enabled.Desired.Change {
 		t.Errorf("after the enable the inventory names the change %v, want %d or later", enabled.Actual["desired_change"], enabled.Desired.Change)
 	}
-	changes, _ := enabled.Actual["changes"].([]any)
-	for _, change := range changes {
-		if fields, _ := change.(map[string]any); fields["kind"] == "desired-state" {
-			t.Errorf("after the enable the inventory lists the change %v: the agent did not take the desired state in", fields)
-		}
-	}
+	tookTheDesiredStateIn(t, "after the enable", enabled.Actual)
 
 	// The operator switches it off for the one device.
 	c.Fleetctl(t, "device", "metrics", "disable", d.DID)
@@ -109,6 +117,7 @@ func TestAnOperatorSwitchesMetricsOnForAFleetOffForOneDeviceAndBackWithoutAnAppR
 		t.Errorf("after the disable the desired change is %d, want one after %d", disabled.Desired.Change, enabled.Desired.Change)
 	}
 	reportsAtLeast(t, c, d.DID, 30*time.Second)
+	tookTheDesiredStateIn(t, "after the disable", showMetrics(t, c, d.DID).Actual)
 
 	// The operator clears the override: the device follows its fleet again.
 	c.Fleetctl(t, "device", "metrics", "clear", d.DID)

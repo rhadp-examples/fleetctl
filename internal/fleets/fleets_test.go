@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
@@ -280,6 +281,30 @@ func TestInvalidFleetIsRefusedNamingTheFieldAndChangesNothing(t *testing.T) {
 				t.Errorf("fleet after the refusal is %s, want it as it was: %s", after, f1)
 			}
 		})
+	}
+}
+
+func TestAMetricsSettingRefusedForALongValueShowsTheValueCutBetweenWholeCharacters(t *testing.T) {
+	svc := fleetdtest.Start(t)
+	mustCreateDeviceType(t, svc, "demo-a")
+	mustCreateFleet(t, svc, map[string]any{"name": "f1", "device_type": "demo-a"})
+
+	// Each é is two bytes, and the opening quote puts a cut after an even
+	// number of bytes in the middle of one.
+	long := `"` + strings.Repeat("é", 40) + `"`
+	for _, tt := range []struct{ field, body string }{
+		{"enabled", `{"enabled": ` + long + `}`},
+		{"interval_seconds", `{"enabled": true, "interval_seconds": ` + long + `}`},
+	} {
+		status, raw := svc.Do(t, http.MethodPut, "/api/v1/fleets/f1/metrics", svc.AdminToken, []byte(tt.body))
+		mustBeInvalidRequestNaming(t, status, raw, tt.field)
+		message := fleetdtest.DecodeError(t, raw).Error.Message
+		if !utf8.ValidString(message) || strings.ContainsRune(message, utf8.RuneError) {
+			t.Errorf("the refusal of a long %s is %q, want it valid UTF-8 without a replacement character", tt.field, message)
+		}
+		if !strings.Contains(message, `"`+strings.Repeat("é", 19)+"…") {
+			t.Errorf("the refusal of a long %s is %q, want the value cut after its 19th é", tt.field, message)
+		}
 	}
 }
 
