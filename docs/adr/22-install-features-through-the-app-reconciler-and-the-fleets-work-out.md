@@ -286,8 +286,25 @@ installed feature", which is no entry or a `NotEntitled` entry without a
 revision and a unit state, beside the stand-ins' record of the stop, the
 `podman rmi` and the `podman volume rm`, and the unit file being gone.
 
+**A feature the device gets that cannot be rendered holds the desired
+state, as an app does.** The package does not say what becomes of a feature
+whose config file cannot be rendered for a device that gets it. The owner
+decided (issue 42) that it is no different from an app: the device keeps the
+desired state it had and shows a `render-error` naming the release, the
+feature, the file and the reference, whether the feature was added or the
+device is only entitled to it. Leaving the feature out and naming it in a
+condition, as an added feature the release does not list is, was the other
+reading; it was not taken, so a device never runs a release with a part
+missing that it was given. A feature the device does not get is not
+rendered and is no fault.
+
 ## Consequences
 
+- A grant, which needs `entitlements:write` alone and is not checked against
+  a release, can keep a device from getting any later change of its apps or
+  its release: for a feature whose config file cannot be rendered for that
+  device, until the entitlement is revoked or ends, or the template can be
+  rendered. The device's `render-error` names the feature.
 - The audit log holds an entry for a remove of a feature that was not added.
   It is told from a remove that removed one by its action.
 - `feature_add` and `feature_remove` name their target `fleet` or `device`,

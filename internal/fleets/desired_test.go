@@ -765,3 +765,59 @@ func TestWorkOutGivesADeviceTheFeaturesAddedToItOrItsFleetOrGrantedAndNamesTheRe
 		t.Errorf("the conditions are %+v, want one of the type UnknownFeature naming zebra and that there is no release", cs)
 	}
 }
+
+// A feature the device gets is rendered as an app is: one whose config file
+// cannot be rendered for the device holds the whole desired state, whether
+// an operator added it or the device is only entitled to it.
+func TestWorkOutKeepsThePreviousDesiredStateForAFeatureTheDeviceGetsThatCannotBeRendered(t *testing.T) {
+	t.Parallel()
+	broken := configApp("broken", "/etc/broken.conf", "{{.values.missing}}\n")
+	broken.Class = catalog.ClassFeatureOnDemand
+	old, release := "r0", "r1"
+	base := fleets.Inputs{
+		DeviceTypes: []catalog.DeviceType{{Name: "demo-a", DefaultRelease: &release}},
+		Releases: []catalog.Release{{Name: "r1", DeviceType: "demo-a", Apps: []catalog.App{
+			configApp("base", "/etc/base.conf", "b\n"), broken,
+		}}},
+	}
+	previous := fleets.Desired{Release: &old, Apps: []catalog.App{}, Features: []fleets.Feature{}, AvailableFeatures: []fleets.AvailableFeature{}, Change: 3}
+	device := fleets.Device{DID: "d1", DeviceType: "demo-a", Labels: map[string]string{}, Desired: previous}
+
+	wants := map[string]func(in *fleets.Inputs){
+		"an entitlement alone": func(in *fleets.Inputs) {
+			in.Entitlements = []fleets.FeatureEntitlement{{DID: "d1", Feature: "broken"}}
+		},
+		"an add to the device": func(in *fleets.Inputs) {
+			in.FeatureAdds = []fleets.FeatureAdd{{DID: "d1", Feature: "broken"}}
+		},
+	}
+	for name, give := range wants {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			in := base
+			give(&in)
+			got := fleets.WorkOut(device, in, 9)
+			if !reflect.DeepEqual(got.Desired, previous) {
+				t.Errorf("the desired state is %+v, want the previous one, %+v", got.Desired, previous)
+			}
+			cs := got.Conditions
+			if len(cs) != 1 || cs[0].Type != fleets.ConditionRenderError {
+				t.Fatalf("the conditions are %+v, want one of the type render-error", cs)
+			}
+			for _, m := range []string{`"r1"`, `"broken"`, "/etc/broken.conf", ".values.missing", "the previous desired state stays in force"} {
+				if !strings.Contains(cs[0].Message, m) {
+					t.Errorf("the render-error message %q does not name %s", cs[0].Message, m)
+				}
+			}
+		})
+	}
+
+	// Without the entitlement or the add the feature is only available, and
+	// the device is worked out.
+	got := fleets.WorkOut(device, base, 9)
+	if len(got.Conditions) != 0 || got.Desired.Release == nil || *got.Desired.Release != "r1" || got.Desired.Change != 9 ||
+		len(got.Desired.Apps) != 1 || len(got.Desired.Features) != 0 ||
+		!reflect.DeepEqual(got.Desired.AvailableFeatures, []fleets.AvailableFeature{{Name: "broken"}}) {
+		t.Errorf("without the feature the device is %+v with the conditions %+v, want r1 under change 9, base, and broken available", got.Desired, got.Conditions)
+	}
+}

@@ -20,6 +20,11 @@ answered 2xx.
 the release of its stored desired state, which is the previous one while a
 condition keeps the desired state from being worked out.
 
+**A feature whose config file cannot be rendered.** The package does not
+say what becomes of it. A feature the device gets is rendered as an app is:
+the device keeps the desired state it had, with a `render-error`, also when
+it gets the feature by an entitlement alone.
+
 **The condition's type.** `UnknownFeature`, as the package spells it; the
 other condition types are kebab-case.
 
