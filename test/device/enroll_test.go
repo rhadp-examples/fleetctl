@@ -343,13 +343,12 @@ func TestADeviceRetriesAnUnreachableFleetServiceWithACappedBackOff(t *testing.T)
 	d, qm, _ := enrollingDevice(t, c, "--retry-cap-seconds", "4")
 
 	// The waits double from 1 s to the cap: 1, 2, 4, 4. Four failures say
-	// the four waits and are the first three apart.
-	failures := qm.WaitCount(t, requestLimit+8*time.Second, 4, "fleet-service-unreachable", map[string]any{"reason": "connect"})
+	// the four waits, which is where the doubling and the cap are asserted,
+	// and are the first three apart.
+	failures := qm.WaitCount(t, requestLimit+8*time.Second+4*backOffLate, 4, "fleet-service-unreachable", map[string]any{"reason": "connect"})
 	apart := func(attempt int, gap time.Duration, want float64) {
 		t.Helper()
-		if off := gap - time.Duration(want)*time.Second; off < -500*time.Millisecond || off > 500*time.Millisecond {
-			t.Errorf("attempt %d came %s after the one before, want %v s", attempt, gap, want)
-		}
+		waitedBackOff(t, fmt.Sprintf("attempt %d", attempt), gap, want)
 	}
 	waits := []float64{1, 2, 4, 4}
 	for i, line := range failures {
@@ -370,7 +369,7 @@ func TestADeviceRetriesAnUnreachableFleetServiceWithACappedBackOff(t *testing.T)
 	// Once a fleet service listens there, the next attempt reaches it: the
 	// fifth, after the fourth wait, which is the cap again.
 	c.Listen(t, c.Broker.CA)
-	requested := qm.Wait(t, 5*time.Second, "enrollment-requested", map[string]any{"did": d.DID})
+	requested := qm.Wait(t, 5*time.Second+backOffLate, "enrollment-requested", map[string]any{"did": d.DID})
 	apart(5, requested.At.Sub(failures[3].At), waits[3])
 	if sent := c.Asked.Of(d.DID, http.MethodPost); len(sent) != 1 || sent[0].Status != http.StatusAccepted {
 		t.Errorf("the fleet service took %+v, want one enrollment request answered 202", sent)

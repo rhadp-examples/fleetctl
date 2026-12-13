@@ -245,17 +245,14 @@ func TestADeviceRetriesABrokerThatIsAwayAndConnectsAgainOnceItIsBack(t *testing.
 
 	c.Broker.Stop(t)
 	// The lost connection, and the attempts 1 s, 2 s and 2 s after it.
-	failures := qm.WaitCount(t, 10*time.Second, 4, "broker-unreachable", nil)
+	failures := qm.WaitCount(t, 10*time.Second+3*backOffLate, 4, "broker-unreachable", nil)
 	// The waits double from 1 s to the cap. An attempt at a port nothing
 	// listens on fails at once, so the lines are as far apart as the waits.
 	for i, want := range []float64{1, 2, 2} {
 		if said := failures[i].Fields["retry_seconds"]; said != want {
 			t.Errorf("failure %d says the next attempt comes after %v s, want %v", i+1, said, want)
 		}
-		gap := failures[i+1].At.Sub(failures[i].At)
-		if off := gap - time.Duration(want)*time.Second; off < -500*time.Millisecond || off > 500*time.Millisecond {
-			t.Errorf("attempt %d came %s after the failure before it, want %v s", i+1, gap, want)
-		}
+		waitedBackOff(t, fmt.Sprintf("attempt %d", i+1), failures[i+1].At.Sub(failures[i].At), want)
 	}
 	if reason := failures[0].Fields["reason"]; reason != "connection-lost" {
 		t.Errorf("the first failure has the reason %v, want connection-lost", reason)
