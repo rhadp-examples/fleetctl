@@ -3,7 +3,7 @@
   "spec_id": "15",
   "spec_name": "certificate_renewal",
   "schema_version": 3,
-  "updated_at": "2026-12-13T09:25:38Z",
+  "updated_at": "2026-12-13T09:45:21Z",
   "tasks": [
     {
       "id": 1,
@@ -328,7 +328,122 @@
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestStartsAnOverlapOf30DaysWhenTheCAOfItsFileIsReplacedAndKeepsItOverARestartAndAFurtherReplacement",
+              "failed": {
+                "at": "2026-12-13T09:33:19Z",
+                "tree": "58e598bf5e70d262c0d5f99b25b17008d57e99f1"
+              },
+              "passed": {
+                "at": "2026-12-13T09:45:03Z",
+                "tree": "2868600afa49461d1546ae179b3b9a1e7f03580a"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestIssuesUnderTheNewCAAndHasTheBrokerAdmitCertificatesUnderEitherCAWhileAnOverlapRuns",
+              "failed": {
+                "at": "2026-12-13T09:33:19Z",
+                "tree": "58e598bf5e70d262c0d5f99b25b17008d57e99f1"
+              },
+              "passed": {
+                "at": "2026-12-13T09:45:03Z",
+                "tree": "2868600afa49461d1546ae179b3b9a1e7f03580a"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestPublishesTheDevicesItHoldsRetainedOnConnectingAndAfterEachApprovalAndDeletion",
+              "failed": {
+                "at": "2026-12-13T09:33:19Z",
+                "tree": "58e598bf5e70d262c0d5f99b25b17008d57e99f1"
+              },
+              "passed": {
+                "at": "2026-12-13T09:45:03Z",
+                "tree": "2868600afa49461d1546ae179b3b9a1e7f03580a"
+              }
+            },
+            {
+              "test": "./internal/broker:TestAdmitsACertificateUnderACAOfTheFleetServicesListBesideTheCAsOfItsFile",
+              "failed": {
+                "at": "2026-12-13T09:33:19Z",
+                "tree": "58e598bf5e70d262c0d5f99b25b17008d57e99f1"
+              },
+              "passed": {
+                "at": "2026-12-13T09:45:03Z",
+                "tree": "2868600afa49461d1546ae179b3b9a1e7f03580a"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestTellsADeviceUnderTheOldCAToRenewWhenAnOverlapStartsAndWhenItsInventoryArrives",
+              "failed": {
+                "at": "2026-12-13T09:33:19Z",
+                "tree": "58e598bf5e70d262c0d5f99b25b17008d57e99f1"
+              },
+              "passed": {
+                "at": "2026-12-13T09:45:03Z",
+                "tree": "2868600afa49461d1546ae179b3b9a1e7f03580a"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.4",
+          "tests": [
+            {
+              "test": "./test/device:TestADeviceToldToRenewBecauseTheCAWasReplacedHoldsACertificateUnderTheNewCAAndBothCACertificates",
+              "failed": {
+                "at": "2026-12-13T09:33:19Z",
+                "tree": "58e598bf5e70d262c0d5f99b25b17008d57e99f1"
+              },
+              "passed": {
+                "at": "2026-12-13T09:45:03Z",
+                "tree": "2868600afa49461d1546ae179b3b9a1e7f03580a"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.5",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestShowsTheOverlapItsEndAndHowManyDevicesAreStillUnderTheOldCABesideTheCACertificates",
+              "failed": {
+                "at": "2026-12-13T09:33:19Z",
+                "tree": "58e598bf5e70d262c0d5f99b25b17008d57e99f1"
+              },
+              "passed": {
+                "at": "2026-12-13T09:45:03Z",
+                "tree": "2868600afa49461d1546ae179b3b9a1e7f03580a"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestCAShowPrintsTheOverlapItsEndAndHowManyDevicesAreStillUnderTheOldCA",
+              "failed": {
+                "at": "2026-12-13T09:33:19Z",
+                "tree": "58e598bf5e70d262c0d5f99b25b17008d57e99f1"
+              },
+              "passed": {
+                "at": "2026-12-13T09:45:03Z",
+                "tree": "2868600afa49461d1546ae179b3b9a1e7f03580a"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,

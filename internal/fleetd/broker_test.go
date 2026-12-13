@@ -3,6 +3,7 @@ package fleetd_test
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -50,6 +51,8 @@ type publishedList struct {
 type listWatch struct {
 	lists chan publishedList
 	last  string
+	// cas are the CA certificates of the list expect returned for last.
+	cas []*x509.Certificate
 }
 
 // watchList connects to the running broker b and subscribes to the list
@@ -85,9 +88,10 @@ func watchList(t *testing.T, b *fleetdtest.Broker) *listWatch {
 
 // expect fails the test unless the next list that differs from the last one
 // arrives within listPatience, retained and with QoS 1, as the JSON object
-// {"devices": [...]} holding exactly want in this order. The same list
-// published again, as every new connection of the fleet service does, is
-// passed over.
+// {"devices": [...], "cas": <PEM>} whose devices are exactly want in this
+// order and whose cas are one CA certificate or more, which it keeps as the
+// watch's cas. The same list published again, as every new connection of the
+// fleet service does, is passed over.
 func (w *listWatch) expect(t *testing.T, want ...string) {
 	t.Helper()
 	deadline := time.After(listPatience)
@@ -102,8 +106,15 @@ func (w *listWatch) expect(t *testing.T, want ...string) {
 				t.Errorf("the list %s was published with retain %v and QoS %d, want retained with QoS 1", got.payload, got.retain, got.qos)
 			}
 			var object map[string]json.RawMessage
-			if err := json.Unmarshal([]byte(got.payload), &object); err != nil || len(object) != 1 {
-				t.Fatalf("the list %q is not a JSON object with devices alone", got.payload)
+			if err := json.Unmarshal([]byte(got.payload), &object); err != nil || len(object) != 2 {
+				t.Fatalf("the list %q is not a JSON object of devices and cas alone", got.payload)
+			}
+			var cas string
+			if err := json.Unmarshal(object["cas"], &cas); err != nil {
+				t.Fatalf("the list %q does not hold a PEM text as cas", got.payload)
+			}
+			if w.cas = certificatesIn(t, cas); len(w.cas) == 0 {
+				t.Fatalf("the list %q holds no CA certificate as cas", got.payload)
 			}
 			var devices []string
 			if err := json.Unmarshal(object["devices"], &devices); err != nil || devices == nil {
@@ -262,6 +273,10 @@ func TestPublishesTheDevicesItHoldsRetainedOnConnectingAndAfterEachApprovalAndDe
 	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b})
 
 	lists.expect(t)
+	// With the devices the broker is told the CAs the fleet service trusts.
+	if len(lists.cas) != 1 || !lists.cas[0].Equal(b.CA.Cert) {
+		t.Errorf("the list holds %d CA certificates as cas, want the one CA of the fleet service's file", len(lists.cas))
+	}
 	log.Wait(t, listPatience, map[string]any{"event": "broker-connected"})
 	createDeviceType(t, svc)
 

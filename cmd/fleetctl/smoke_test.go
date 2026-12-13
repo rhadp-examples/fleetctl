@@ -598,6 +598,122 @@ func shownCA(t *testing.T, run func(want int, args ...string) string) []string {
 	return caPEMs
 }
 
+// printedOverlap is the overlap as fleetctl ca show prints it.
+type printedOverlap struct {
+	StartedAt         time.Time `json:"started_at"`
+	EndsAt            time.Time `json:"ends_at"`
+	OldCA             string    `json:"old_ca"`
+	NewCA             string    `json:"new_ca"`
+	DevicesUnderOldCA int       `json:"devices_under_old_ca"`
+}
+
+// printedCA is what fleetctl ca show prints: the CA certificates, whether a
+// CA is being replaced, and the overlap, nil when it printed null. stdout is
+// all of it.
+type printedCA struct {
+	Certificates []struct {
+		PEM string `json:"pem"`
+	} `json:"certificates"`
+	Replacing *bool           `json:"replacing"`
+	Overlap   *printedOverlap `json:"overlap"`
+	stdout    string
+}
+
+// printCA runs fleetctl ca show and fails the test unless it printed the keys
+// certificates, replacing and overlap, and nothing else.
+func printCA(t *testing.T, run func(want int, args ...string) string) printedCA {
+	t.Helper()
+	printed := printedCA{stdout: run(0, "ca", "show")}
+	var keys map[string]json.RawMessage
+	testutil.DecodeOneJSON(t, printed.stdout, &keys)
+	if got, want := slices.Sorted(maps.Keys(keys)), []string{"certificates", "overlap", "replacing"}; !slices.Equal(got, want) {
+		t.Fatalf("ca show printed the keys %v, want %v: %s", got, want, printed.stdout)
+	}
+	testutil.DecodeOneJSON(t, printed.stdout, &printed)
+	return printed
+}
+
+func TestCAShowPrintsTheOverlapItsEndAndHowManyDevicesAreStillUnderTheOldCA(t *testing.T) {
+	logrus.SetOutput(io.Discard)
+	const (
+		did3     = "89abcdef0123456789abcdef01234567"
+		patience = 10 * time.Second
+	)
+	b := fleetdtest.StartBroker(t)
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, NoNudges: true, CAPollInterval: 20 * time.Millisecond})
+	run := operator(t, svc.URL, svc.AdminToken)
+	run(0, "device-type", "create", writeFile(t, "demo-a.json",
+		`{"name":"demo-a","os_image_repository":"quay.io/ns/os","architecture":"aarch64"}`))
+	// Three devices: one that renews, one that is connected and does not, and
+	// one that is not there.
+	for _, did := range []string{did1, did2, did3} {
+		svc.RequestEnrollment(t, did, "demo-a")
+		run(0, "enrollment", "approve", did)
+	}
+	renewing, staying := b.Connect(t, did1), b.Connect(t, did2)
+	renewing.Subscribe(t, "fleet/"+did1)
+	staying.Publish(t, fleetdtest.InventoryPublication(did2, []byte(`{"did":"`+did2+`"}`)))
+
+	// No CA is being replaced.
+	before := printCA(t, run)
+	if before.Replacing == nil || *before.Replacing || before.Overlap != nil || len(before.Certificates) != 1 {
+		t.Fatalf("without an overlap ca show printed %s, want replacing false, overlap null and the one CA certificate", before.stdout)
+	}
+
+	old := b.CA
+	replaced := time.Now()
+	next := b.ReplaceCA(t)
+	deadline := time.Now().Add(patience)
+	printed := printCA(t, run)
+	for printed.Overlap == nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("ca show printed no overlap %s after the CA was replaced: %s", patience, printed.stdout)
+		}
+		printed = printCA(t, run)
+	}
+	if printed.Overlap.DevicesUnderOldCA != 3 {
+		t.Errorf("at the overlap's start ca show printed %d devices under the old CA, want all 3", printed.Overlap.DevicesUnderOldCA)
+	}
+
+	// The first device renews its certificate.
+	csr, _ := fleetdtest.SigningRequest(t, did1)
+	request, id := fleetdtest.RenewalRequest(did1, csr)
+	renewing.Publish(t, request)
+	for answered := false; !answered; {
+		p := renewing.Next(t, patience)
+		answered = p.Properties != nil && bytes.Equal(p.Properties.CorrelationData, id[:])
+		if status := fleetdtest.UserProperty(p, "8"); answered && status != "" && status != "0" {
+			t.Fatalf("the renewal request failed with the status %s: %s", status, p.Payload)
+		}
+	}
+
+	printed = printCA(t, run)
+	if printed.Replacing == nil || !*printed.Replacing || printed.Overlap == nil {
+		t.Fatalf("during the overlap ca show printed %s, want replacing true and the overlap", printed.stdout)
+	}
+	overlap := *printed.Overlap
+	if overlap.DevicesUnderOldCA != 2 {
+		t.Errorf("ca show printed %d devices under the old CA, want 2: the connected device that did not renew and the one that is not there", overlap.DevicesUnderOldCA)
+	}
+	if overlap.OldCA != pki.Fingerprint(old.Cert) || overlap.NewCA != pki.Fingerprint(next.Cert) {
+		t.Errorf("ca show printed the old CA %s and the new CA %s, want the fingerprints %s and %s", overlap.OldCA, overlap.NewCA, pki.Fingerprint(old.Cert), pki.Fingerprint(next.Cert))
+	}
+	if overlap.StartedAt.Before(replaced.Add(-time.Second)) || overlap.StartedAt.After(time.Now()) {
+		t.Errorf("ca show printed the overlap's start %s, want when the CA was replaced, at about %s", overlap.StartedAt, replaced)
+	}
+	if !overlap.EndsAt.Equal(overlap.StartedAt.Add(720 * time.Hour)) {
+		t.Errorf("ca show printed the overlap's end %s, want 720 h after its start at %s", overlap.EndsAt, overlap.StartedAt)
+	}
+	// Every trusted CA is beside it: the new one and the old one.
+	if shown := shownCA(t, run); !slices.Equal(shown, []string{string(next.CertPEM()), string(old.CertPEM())}) {
+		t.Errorf("ca show printed the certificates %v, want the new CA's and the old CA's", shown)
+	}
+	// It prints what the fleet service answers, as it is.
+	if _, answered := svc.Do(t, http.MethodGet, "/api/v1/ca", svc.AdminToken, nil); !sameJSON(t, []byte(printed.stdout), answered) {
+		t.Errorf("ca show printed %s, want what GET /api/v1/ca answers, %s", printed.stdout, answered)
+	}
+}
+
 // assertDeviceCertificate fails the test unless certificate, a PEM
 // certificate, is the device's: its DID as common name, valid for 365 days
 // from now within a minute, for client authentication alone, for the key of

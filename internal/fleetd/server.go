@@ -90,6 +90,15 @@ type Options struct {
 	// waits for the signer before the device is answered that it cannot be
 	// issued now; DefaultRenewalSignTimeout, 60 s, when 0.
 	RenewalSignTimeout time.Duration
+	// CAOverlap is how long the overlap lasts that starts when the CA is
+	// replaced, in which certificates under the old and the new CA both
+	// count; else FLEETD_CA_OVERLAP, a duration such as 720h, else
+	// DefaultCAOverlap, 30 days.
+	CAOverlap time.Duration
+	// CAPollInterval is how often the fleet service reads the file of the CA
+	// certificates to see whether its first certificate, the CA, was
+	// replaced; DefaultCAPollInterval, 60 s, when 0.
+	CAPollInterval time.Duration
 	// Extensions are parts of the fleet service beyond its own, each with
 	// its permissions, its routes and the MCP tools of its actions.
 	Extensions []Extension
@@ -141,6 +150,9 @@ type Server struct {
 	entitlements *entitlementPass
 	// broker is the connection to the MQTT broker; nil without one.
 	broker *brokerClient
+	// overlap watches the CA of the fleet service's file and runs the
+	// overlap when it is replaced.
+	overlap *overlapPass
 }
 
 // New loads apikit's configuration, picks the signer of device certificates,
@@ -202,13 +214,17 @@ func New(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	overlapLength, err := overlapLengthOf(opts)
+	if err != nil {
+		return nil, err
+	}
 
 	db, err := apikit.OpenDatabase(cfg.Database.Path)
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
 
-	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, settings, opts.Extensions, opts.Commands, brokerCfg, opts.EntitlementPassInterval)
+	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, settings, opts.Extensions, opts.Commands, brokerCfg, opts.EntitlementPassInterval, overlapLength, opts.CAPollInterval)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -216,7 +232,7 @@ func New(opts Options) (*Server, error) {
 	return srv, nil
 }
 
-func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration, settings enrollment.Settings, extensions []Extension, commands []string, brokerCfg *brokerConfig, entitlementPassInterval time.Duration) (*Server, error) {
+func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration, settings enrollment.Settings, extensions []Extension, commands []string, brokerCfg *brokerConfig, entitlementPassInterval, overlapLength, caPollInterval time.Duration) (*Server, error) {
 	err := apikit.Bootstrap(context.Background(), db, apikit.BootstrapOptions{AdminEmail: adminEmail})
 	if errors.Is(err, apikit.ErrBootstrapComplete) {
 		return nil, &BootstrapCompleteError{TokenFile: tokenFile()}
@@ -282,6 +298,13 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 		// is nudged.
 		fl.OnDesiredChange(broker.desiredChanged)
 	}
+	// The CA is watched with or without a broker: the overlap is what GET
+	// /api/v1/ca shows and what approved devices are answered. With one, the
+	// broker is told the CAs and the devices are told to renew.
+	overlap := newOverlapPass(enroll, fl, broker, now, overlapLength, caPollInterval)
+	if broker != nil {
+		broker.overlap = overlap
+	}
 
 	api := apikit.NewServer(cfg, check)
 	// The audit middleware runs outside the error-type middleware, which
@@ -298,7 +321,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 		return nil, fmt.Errorf("mounting handlers: %w", err)
 	}
 	// Routes added after MountHandlers run behind apikit's auth middleware.
-	registerCA(api.APIGroup(), enroll)
+	registerCA(api.APIGroup(), enroll, fl)
 	registerStatus(api.APIGroup(), fl, broker)
 	registerUpdates(api.APIGroup(), fl, broker, appr, recorder)
 	registerAudit(api.APIGroup(), store)
@@ -331,6 +354,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 		api: api, db: db, cfg: cfg, audit: recorder, purger: newPurger(store, purgeInterval),
 		catalog: cat, fleets: fl, enrollment: enroll, approvals: appr, broker: broker,
 		features: feat, entitlements: newEntitlementPass(feat, entitlementPassInterval),
+		overlap: overlap,
 	}
 	return srv, nil
 }
@@ -362,7 +386,12 @@ func Bootstrap(opts Options) (string, error) {
 // Start listens on ListenAddr and serves until Shutdown, SIGTERM or SIGINT.
 // While it serves, audit entries past the retention are removed at once and
 // every 24 hours, and an entitlement that ended is taken out of its device's
-// desired state within Options.EntitlementPassInterval. With a broker, it connects to it in the background, with a
+// desired state within Options.EntitlementPassInterval, and the CA of the
+// file FLEETD_CA_CERT_FILE names is read at once and every
+// Options.CAPollInterval: the first start records it, and when it is another
+// than the one recorded an overlap of Options.CAOverlap starts, in which the
+// old and the new CA both count, the broker is told both, and the devices
+// under the old one are told to renew. With a broker, it connects to it in the background, with a
 // wait between two attempts that grows to Options.BrokerRetryCap, and
 // publishes the DIDs of the devices on every connection and after every
 // device added or deleted, and subscribes on every connection to what the
@@ -378,6 +407,8 @@ func (s *Server) Start() error {
 		}
 		defer s.broker.stop()
 	}
+	s.overlap.run()
+	defer s.overlap.halt()
 	return s.api.Start()
 }
 
@@ -391,12 +422,13 @@ func (s *Server) listenAddress() string {
 }
 
 // Shutdown stops the removal of old audit entries, the pass over the
-// entitlements, the connection to the
+// entitlements, the watch of the CA, the connection to the
 // broker and serving, waiting for requests in flight, and closes the
 // database.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.purger.halt()
 	s.entitlements.halt()
+	s.overlap.halt()
 	if s.broker != nil {
 		s.broker.stop()
 	}

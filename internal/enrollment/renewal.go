@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -21,14 +22,18 @@ var ErrNoCAFile = errors.New("no file of CA certificates is set")
 // TrustedCAs returns every CA certificate the fleet service trusts: the
 // certificates of the file FLEETD_CA_CERT_FILE names, or of the file the
 // fleet service was started with, in the file's order, read at each call so
-// that a changed file is used without a restart. They are what an approved
-// device and a device that renews its certificate are answered, what GET
-// /api/v1/ca shows, and what the broker's certificate is verified under.
+// that a changed file is used without a restart, and after them, while an
+// overlap runs, the old CA the fleet service keeps for it (Overlap), unless
+// the file holds it. They are what an approved device and a device that
+// renews its certificate are answered, what GET /api/v1/ca shows, what the
+// broker is told to admit certificates under, and what the broker's own
+// certificate is verified under.
 //
 // Its error names the setting: one of ErrNoCAFile when no file is set, the
 // error of reading the file when it cannot be read, and one of
 // pki.ErrNoCertificate or pki.ErrBadCertificate for a file that holds no
-// certificate or one that cannot be parsed.
+// certificate or one that cannot be parsed. An overlap that cannot be read
+// is an error too: the old CA must not go missing for it.
 func (s *Store) TrustedCAs() ([]*x509.Certificate, error) {
 	path := s.settings.CACert()
 	if path == "" {
@@ -37,6 +42,13 @@ func (s *Store) TrustedCAs() ([]*x509.Certificate, error) {
 	certs, err := pki.ReadCertificates(path)
 	if err != nil {
 		return nil, fmt.Errorf("the file %s names: %w", CACertFileEnv, err)
+	}
+	overlap, err := s.Overlap(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	if overlap != nil && !slices.ContainsFunc(certs, overlap.OldCA.Equal) {
+		certs = append(certs, overlap.OldCA)
 	}
 	return certs, nil
 }

@@ -523,3 +523,74 @@ func TestADeviceWhoseCertificateHasExpiredIsRefusedByTheBrokerAndEnrollsAnewOnly
 		t.Errorf("the certificate of the new enrollment expires in %s, want in about 365 days", left)
 	}
 }
+
+func TestADeviceToldToRenewBecauseTheCAWasReplacedHoldsACertificateUnderTheNewCAAndBothCACertificates(t *testing.T) {
+	// The fleet service looks at its CA file ten times a second, in place of
+	// once a minute.
+	c := startSigningCloud(t, fleetdtest.Config{CAPollInterval: 100 * time.Millisecond})
+	c.Signer.SetValidity(300 * day)
+	d, qm, token := connectedDevice(t, c)
+	c.Signer.SetValidity(enrollment.DeviceCertValidity)
+	// The fleet service has heard from the device: it is online.
+	eventually(t, inventoryLimit, func() string {
+		if state := c.Stored(t, d.DID).State; state != "Online" {
+			return "the connected device is " + state + ", want Online"
+		}
+		return ""
+	})
+	key := d.State(t, "device.key")
+	if left := time.Until(certificates(t, "device.crt", d.State(t, "device.crt"))[0].NotAfter); left < 299*day {
+		t.Fatalf("the device's certificate expires in %s, want in about 300 days: none it would renew by itself", left)
+	}
+
+	// cert-manager replaces the CA: the fleet service starts an overlap and
+	// tells the device, which renews without waiting for its certificate's
+	// last 30 days.
+	old := c.Broker.CA
+	next := c.Broker.ReplaceCA(t)
+	replaced := time.Now()
+	renewed := qm.Wait(t, 30*time.Second, "certificate-renewed", map[string]any{"did": d.DID})
+	if took := renewed.At.Sub(replaced); took > 30*time.Second {
+		t.Errorf("the device held its new certificate %s after the CA was replaced, want within 30 s", took)
+	}
+	qm.WaitCount(t, time.Second, 2, "connected", map[string]any{"did": d.DID})
+	eventually(t, time.Second, func() string {
+		if n := len(c.Broker.Log.With(map[string]any{"event": "connected", "did": d.DID})); n != 2 {
+			return fmt.Sprintf("the broker logged %d connections of the device, want one with each certificate", n)
+		}
+		return ""
+	})
+
+	// Its certificate is under the new CA, for a new key.
+	leaf := certificates(t, "device.crt", d.State(t, "device.crt"))[0]
+	under := func(ca *pki.KeyPair) bool {
+		roots := x509.NewCertPool()
+		roots.AddCert(ca.Cert)
+		_, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
+		return err == nil
+	}
+	if !under(next) || under(old) {
+		t.Errorf("device.crt does not verify under the new CA alone")
+	}
+	if bytes.Equal(d.State(t, "device.key"), key) {
+		t.Errorf("the device kept the key it had, want a new one with the new certificate")
+	}
+	// It trusts both CAs: the broker's own certificate is still under the
+	// old one.
+	cas := certificates(t, "ca.crt", d.State(t, "ca.crt"))
+	if len(cas) != 2 || !(cas[0].Equal(next.Cert) && cas[1].Equal(old.Cert) || cas[0].Equal(old.Cert) && cas[1].Equal(next.Cert)) {
+		t.Errorf("ca.crt holds %d certificates, want the two of the new CA and the old one", len(cas))
+	}
+	checkEnrolled(t, c, d, token)
+	keepsNoRenewalFiles(t, d)
+	if shown := c.Stored(t, d.DID); shown.Certificate == nil || shown.Certificate.CA != pki.Fingerprint(next.Cert) || !shown.Certificate.NotAfter.Equal(leaf.NotAfter) {
+		t.Errorf("the fleet service shows the certificate %+v, want the one the device holds, under the new CA", shown.Certificate)
+	}
+	if n := len(qm.Events("renewal-requested", nil)); n != 1 {
+		t.Errorf("the device asked for a new certificate %d times, want once", n)
+	}
+	if failed := qm.Events("renewal-failed", nil); len(failed) != 0 {
+		t.Errorf("the device said a renewal failed: %v", failed)
+	}
+	noneDropped(t, c, qm)
+}

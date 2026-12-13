@@ -156,6 +156,10 @@ func (c *brokerClient) drop(topic, reason string, err error) {
 // app's update or in the OS update, that was not recorded for the device
 // yet is recorded in the audit log, once, as approval.forced on
 // approvals/<did>/<change>: by the device, not by an operator.
+//
+// While an overlap runs, a device whose inventory was kept and whose
+// recorded certificate is under the old CA is told to renew
+// (overlapPass.reported). That is no change and no audit entry either.
 func (c *brokerClient) keepInventory(ctx context.Context, m uplink.Message) (string, error) {
 	did := m.Source.Authority
 	if m.Source != uplink.Device(did, uplink.ResourceInventory) {
@@ -188,6 +192,11 @@ func (c *brokerClient) keepInventory(ctx context.Context, m uplink.Message) (str
 	if err != nil && ctx.Err() == nil {
 		c.log(eventHeldChangesNotKept).WithField("did", did).WithField("error", err.Error()).
 			Warn("the changes a report holds back were not kept")
+	}
+	// An inventory is how the fleet service learns that a device is there:
+	// one that is still under the old CA of an overlap is told to renew.
+	if c.overlap != nil {
+		c.overlap.reported(ctx, did)
 	}
 	return "", nil
 }

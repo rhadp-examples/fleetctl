@@ -2,9 +2,10 @@
 // service.
 //
 // A client is who its TLS client certificate says it is: the certificate
-// must be under a CA of the broker's CA file, and its common name is either
+// must be under a CA of the broker's CA file or under one of the CAs the
+// fleet service last published with its list, and its common name is either
 // FleetService or the DID of a device. A client that shows no certificate
-// gets no TLS session. One whose certificate is under no CA of the file, or
+// gets no TLS session. One whose certificate is under none of these CAs, or
 // is not valid at the time, gets one and is answered Not authorized when it
 // sends its CONNECT, as a device that is not enrolled is: a device is told
 // that the broker heard it and refuses it, which it could not tell from a
@@ -13,8 +14,9 @@
 // list the fleet service last published on ListTopic, and may publish on
 // "<did>/fleet" and subscribe to "fleet/<did>" only.
 //
-// The list is kept in memory: a broker that was started again admits no
-// device until the fleet service has published the list again.
+// The list is kept in memory, and so are its CAs: a broker that was started
+// again admits no device until the fleet service has published the list
+// again, and until then trusts the CAs of its file alone.
 package broker
 
 import (
@@ -36,8 +38,11 @@ import (
 // FleetService is the common name of the fleet service's certificate.
 const FleetService = "fleet-service"
 
-// ListTopic is where the fleet service publishes the enrolled DIDs, as the
-// JSON object {"devices": ["<did>", ...]}.
+// ListTopic is where the fleet service publishes the enrolled DIDs and the
+// CA certificates it trusts, as the JSON object {"devices": ["<did>", ...],
+// "cas": "<PEM certificates>"}. During an overlap the fleet service names
+// the old and the new CA there, and the broker admits a certificate under
+// either from the next connection on. A list without cas names none.
 const ListTopic = "fleet/broker"
 
 // DefaultAddr is where the broker listens unless Options.Addr says otherwise.
@@ -65,8 +70,9 @@ type Options struct {
 	// private key, PEM.
 	CertFile string
 	KeyFile  string
-	// CAFile holds the CA certificates a client's certificate must be
-	// under, PEM. It is read anew for each connection.
+	// CAFile holds CA certificates a client's certificate may be under,
+	// PEM. It is read anew for each connection. The fleet service's list
+	// names more.
 	CAFile string
 	// MaxClients is how many clients may be connected at once;
 	// DefaultMaxClients when 0. A device that connects beyond it is refused

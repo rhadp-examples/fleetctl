@@ -983,6 +983,43 @@ func (s *Store) DeviceCertificate(ctx context.Context, did string) (*Certificate
 	return certificateOf(notAfterNS, ca), nil
 }
 
+// CountDevicesUnderCA counts the devices whose recorded certificate is under
+// the CA with the fingerprint ca, whether or not they are online. It reads
+// neither a report nor a desired state, and waits for no change that is
+// being written.
+func (s *Store) CountDevicesUnderCA(ctx context.Context, ca string) (int, error) {
+	var n int
+	if err := s.db.SqlDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM devices WHERE cert_ca = ?`, ca).Scan(&n); err != nil {
+		return 0, fmt.Errorf("counting the devices under the CA %s: %w", ca, err)
+	}
+	return n, nil
+}
+
+// OnlineDIDsUnderCA returns the DIDs of the devices that are Online at the
+// clock's time and whose recorded certificate is under the CA with the
+// fingerprint ca, in ascending order. It reads no report and waits for no
+// change that is being written.
+func (s *Store) OnlineDIDsUnderCA(ctx context.Context, ca string) ([]string, error) {
+	rows, err := s.db.SqlDB.QueryContext(ctx,
+		`SELECT did FROM devices WHERE cert_ca = ? AND last_seen_ns > ? ORDER BY did`, ca, onlineSince(s.now()).UnixNano())
+	if err != nil {
+		return nil, fmt.Errorf("listing the online devices under the CA %s: %w", ca, err)
+	}
+	defer rows.Close()
+	dids := []string{}
+	for rows.Next() {
+		var did string
+		if err := rows.Scan(&did); err != nil {
+			return nil, fmt.Errorf("listing the online devices under the CA %s: %w", ca, err)
+		}
+		dids = append(dids, did)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("listing the online devices under the CA %s: %w", ca, err)
+	}
+	return dids, nil
+}
+
 // DIDsWithoutCertificate returns the DIDs of the devices no certificate is
 // recorded for, in ascending order: those of a database that was made before
 // certificates were recorded, and those that were issued none.

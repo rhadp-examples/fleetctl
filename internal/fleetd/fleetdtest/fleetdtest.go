@@ -161,6 +161,12 @@ type Config struct {
 	// RenewalSignTimeout is how long a device's renewal waits for the signer;
 	// 60 s when 0.
 	RenewalSignTimeout time.Duration
+	// CAOverlap is how long the overlap lasts that starts when the CA is
+	// replaced; 30 days when 0.
+	CAOverlap time.Duration
+	// CAPollInterval is how often the fleet service looks whether the CA of
+	// its file was replaced; 60 s when 0.
+	CAPollInterval time.Duration
 }
 
 // StartWith starts the fleet service as cfg says on a free loopback port: on
@@ -179,6 +185,7 @@ func StartWith(t testing.TB, cfg Config) *Service {
 		DBPath: dbPath, Addr: "127.0.0.1:0", Now: cfg.Now, Signer: cfg.Signer, SignTimeout: cfg.SignTimeout,
 		Extensions: cfg.Extensions, Commands: cfg.Commands, BrokerRetryCap: cfg.BrokerRetryCap, NoNudges: cfg.NoNudges,
 		EntitlementPassInterval: cfg.EntitlementPassInterval, RenewalSignTimeout: cfg.RenewalSignTimeout,
+		CAOverlap: cfg.CAOverlap, CAPollInterval: cfg.CAPollInterval,
 	}
 	if b := cfg.Broker; b != nil {
 		opts.BrokerURL = b.URL
@@ -667,6 +674,42 @@ func (b *Broker) Stop(t testing.TB) {
 		t.Errorf("stop the broker on %s: %v", b.Addr, err)
 	}
 	b.running = nil
+}
+
+// ReplaceCA makes a new CA and writes its certificate and key over CAFile and
+// CAKeyFile, each in one step, the key first, as cert-manager replaces the CA
+// under a running fleet service and broker: whoever reads the certificate
+// finds the key that belongs to it. It returns the new CA. CA stays the CA
+// the broker was made with, the old one from then on: the broker's server
+// certificate and the fleet service's client certificate are still under it,
+// and so is every certificate ClientCert and Connect issue.
+func (b *Broker) ReplaceCA(t testing.TB) *pki.KeyPair {
+	t.Helper()
+	ca, err := pki.NewCA(time.Now())
+	if err != nil {
+		t.Fatalf("make a new CA: %v", err)
+	}
+	keyPEM, err := ca.KeyPEM()
+	if err != nil {
+		t.Fatalf("encode the new CA's key: %v", err)
+	}
+	for _, f := range []struct {
+		path string
+		data []byte
+		perm os.FileMode
+	}{
+		{b.CAKeyFile, keyPEM, 0o600},
+		{b.CAFile, ca.CertPEM(), 0o644},
+	} {
+		next := f.path + ".next"
+		if err := os.WriteFile(next, f.data, f.perm); err != nil {
+			t.Fatalf("write %s: %v", next, err)
+		}
+		if err := os.Rename(next, f.path); err != nil {
+			t.Fatalf("replace %s: %v", f.path, err)
+		}
+	}
+	return ca
 }
 
 // ClientCert issues a client certificate for commonName under the CA, as a

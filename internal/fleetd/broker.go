@@ -80,7 +80,8 @@ type brokerConfig struct {
 	// trusted gives the CA certificates the broker's certificate is verified
 	// under, as they are at each connection: every CA the fleet service
 	// trusts (enrollment.Store.TrustedCAs). It is set before the first
-	// connection.
+	// connection. The broker is told the same ones with the list of the
+	// devices.
 	trusted func() ([]*x509.Certificate, error)
 	// renewalSignTimeout is how long a device's renewal waits for the
 	// signer.
@@ -225,8 +226,9 @@ func brokerBackoff(limit time.Duration) func(attempt int) time.Duration {
 
 // brokerClient is the fleet service's connection to the broker. It connects
 // in the background, again whenever the connection is lost, and publishes
-// the DIDs of the devices the store holds, retained, each time it connects
-// and each time it is told that the devices changed. On every connection it
+// the DIDs of the devices the store holds with the CA certificates the fleet
+// service trusts, retained, each time it connects and each time it is told
+// that the devices or those CAs changed. On every connection it
 // subscribes to what the devices send the fleet service, and works each
 // message in (receive): it keeps a device's inventory, with the changes the
 // device holds back, answers a device that asks for its desired state,
@@ -248,6 +250,9 @@ type brokerClient struct {
 	enrollment *enrollment.Store
 	// renewals are the renewals whose certificates the signer is asked for.
 	renewals *renewals
+	// overlap tells a device under the old CA to renew when its inventory
+	// arrives while an overlap runs. It is set before the client is started.
+	overlap *overlapPass
 	// changed holds one token while a list is due.
 	changed chan struct{}
 	// up holds one token while a connection that came up is not subscribed
@@ -484,8 +489,12 @@ func (c *brokerClient) subscribe(ctx context.Context, conn *autopaho.ConnectionM
 }
 
 // publish reads the DIDs of every device of the store, in ascending order,
-// and publishes them retained with QoS 1 as {"devices": [...]}. It returns
-// how many there are.
+// and every CA certificate the fleet service trusts, and publishes them
+// retained with QoS 1 as {"devices": [...], "cas": <PEM>}: the broker admits
+// a listed device with a certificate under any of these CAs, so that during
+// an overlap it admits the old CA and the new one. It returns how many
+// devices there are. CA certificates that cannot be read are an error, and
+// nothing is published: the list the broker has stays, with its CAs.
 func (c *brokerClient) publish(ctx context.Context, conn *autopaho.ConnectionManager) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, brokerPublishTimeout)
 	defer cancel()
@@ -502,9 +511,14 @@ func (c *brokerClient) publish(ctx context.Context, conn *autopaho.ConnectionMan
 		}
 		after = page[len(page)-1]
 	}
+	trusted, err := c.cfg.trusted()
+	if err != nil {
+		return 0, fmt.Errorf("reading the CA certificates: %w", err)
+	}
 	payload, err := json.Marshal(struct {
 		Devices []string `json:"devices"`
-	}{dids})
+		CAs     string   `json:"cas"`
+	}{dids, string(pki.EncodeCertificates(trusted))})
 	if err != nil {
 		return 0, fmt.Errorf("encoding the devices: %w", err)
 	}

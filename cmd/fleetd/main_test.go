@@ -657,3 +657,48 @@ func TestServeRefusesToStartWithABrokerAndAClientCertificateItCannotRead(t *test
 		})
 	}
 }
+
+func TestServeRefusesToStartWithAnOverlapLengthThatIsNoDuration(t *testing.T) {
+	const setting = "FLEETD_CA_OVERLAP"
+	for _, value := range []string{"30 days", "720", "-1h", "0s"} {
+		t.Run(value, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("XDG_CONFIG_HOME", dir)
+			t.Setenv("FLEETD_DB", "")
+			t.Setenv("FLEETD_ADDR", "")
+			db := filepath.Join(dir, "fleetd.db")
+			if _, err := fleetd.Bootstrap(fleetd.Options{DBPath: db, AdminEmail: "admin@example.invalid"}); err != nil {
+				t.Fatalf("first start: %v", err)
+			}
+			t.Setenv(setting, value)
+
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("find a free port: %v", err)
+			}
+			addr := ln.Addr().String()
+			ln.Close()
+
+			r := startCommand("serve", "--addr", addr, "--db", db)
+			var exit int
+			select {
+			case exit = <-r.exit:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("fleetd serve is still running after 5s; listening on %s: %v; stderr: %s", addr, listensOn(addr), r.stderr)
+			}
+			stderr := r.stderr.String()
+			if exit != 1 {
+				t.Errorf("exit code = %d, want 1; stderr: %s", exit, stderr)
+			}
+			if !strings.HasPrefix(stderr, "fleetd serve: ") || !strings.Contains(stderr, setting) {
+				t.Errorf("stderr %q does not name the command and %s", stderr, setting)
+			}
+			if strings.Count(stderr, "\n") != 1 || !strings.HasSuffix(stderr, "\n") {
+				t.Errorf("stderr %q is not one line", stderr)
+			}
+			if listensOn(addr) {
+				t.Errorf("something listens on %s", addr)
+			}
+		})
+	}
+}

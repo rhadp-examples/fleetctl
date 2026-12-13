@@ -1,9 +1,13 @@
 package broker
 
 import (
+	"bytes"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,8 +42,8 @@ type hook struct {
 	log    *logger
 	// maxClients is how many clients may be connected at once.
 	maxClients int64
-	// caFile holds the CA certificates a client's certificate must be under,
-	// read anew for each client that connects.
+	// caFile holds CA certificates a client's certificate may be under, read
+	// anew for each client that connects; cas are the others.
 	caFile string
 
 	mu sync.Mutex
@@ -47,6 +51,10 @@ type hook struct {
 	// broker was started.
 	listed  bool
 	devices map[string]struct{}
+	// cas are the CA certificates of the fleet service's last list: a
+	// client's certificate may be under one of them as well as under one of
+	// the CA file. None before the first list and after one without CAs.
+	cas []*x509.Certificate
 }
 
 func (h *hook) ID() string { return "fleet" }
@@ -101,8 +109,9 @@ func (h *hook) refusal(commonName string) string {
 }
 
 // distrust is why the certificate cl showed does not admit it, "" when it
-// does: under no CA of the CA file as it is now, or not valid at this time.
-// The error is the CA file's, when it cannot be read.
+// does: under no CA of the CA file as it is now and under none of the fleet
+// service's last list, or not valid at this time. The error is the CA
+// file's, when it cannot be read.
 func (h *hook) distrust(cl *mqtt.Client) (string, error) {
 	conn, ok := cl.Net.Conn.(*tls.Conn)
 	if !ok {
@@ -112,6 +121,11 @@ func (h *hook) distrust(cl *mqtt.Client) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	h.mu.Lock()
+	for _, ca := range h.cas {
+		roots.AddCert(ca)
+	}
+	h.mu.Unlock()
 	_, reason := verifyClient(conn.ConnectionState(), roots, time.Now())
 	return reason, nil
 }
@@ -241,8 +255,8 @@ func (h *hook) OnACLCheck(cl *mqtt.Client, topic string, write bool) bool {
 	return false
 }
 
-// OnPublish takes the list of enrolled DIDs from the fleet service's
-// publications on ListTopic. A list that cannot be read is refused and
+// OnPublish takes the list of enrolled DIDs, with the CA certificates the
+// fleet service trusts, from the fleet service's publications on ListTopic. A list that cannot be read is refused and
 // neither retained nor delivered; the list before it stays.
 func (h *hook) OnPublish(cl *mqtt.Client, pk packets.Packet) (packets.Packet, error) {
 	if pk.TopicName != ListTopic {
@@ -253,12 +267,12 @@ func (h *hook) OnPublish(cl *mqtt.Client, pk packets.Packet) (packets.Packet, er
 	if name, _ := commonName(cl); name != FleetService {
 		return pk, refused(pk, packets.ErrNotAuthorized)
 	}
-	devices, err := parseList(pk.Payload)
+	devices, cas, err := parseList(pk.Payload)
 	if err != nil {
 		h.log.write(entry{Level: levelError, Event: "refused", CommonName: FleetService, Action: "publish", Topic: ListTopic, Reason: reasonInvalidList, Error: err.Error()})
 		return pk, refused(pk, packets.ErrPayloadFormatInvalid)
 	}
-	h.setList(devices)
+	h.setList(devices, cas)
 	return pk, nil
 }
 
@@ -273,39 +287,82 @@ func refused(pk packets.Packet, reason packets.Code) error {
 	return reason
 }
 
-// parseList reads {"devices": ["<did>", ...]}.
-func parseList(payload []byte) (map[string]struct{}, error) {
+// parseList reads {"devices": ["<did>", ...], "cas": "<PEM>"}: the enrolled
+// DIDs, and the CA certificates the fleet service trusts as one PEM text of
+// certificates and nothing else. A list without cas, or with an empty one,
+// names no CA: the broker then trusts those of its file alone. A cas that is
+// no such text is an error, as a device that cannot be a DID is: the list is
+// refused whole.
+func parseList(payload []byte) (map[string]struct{}, []*x509.Certificate, error) {
 	var list struct {
 		Devices *[]string `json:"devices"`
+		CAs     *string   `json:"cas"`
 	}
 	if err := json.Unmarshal(payload, &list); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if list.Devices == nil {
-		return nil, errors.New(`no array "devices"`)
+		return nil, nil, errors.New(`no array "devices"`)
 	}
 	devices := make(map[string]struct{}, len(*list.Devices))
 	for _, did := range *list.Devices {
 		// A DID is a level of its device's topics.
 		if did == "" || did == FleetService || strings.ContainsAny(did, "/+#") {
-			return nil, errors.New("a device is listed under a name that cannot be a DID")
+			return nil, nil, errors.New("a device is listed under a name that cannot be a DID")
 		}
 		devices[did] = struct{}{}
 	}
-	return devices, nil
+	var cas []*x509.Certificate
+	if list.CAs != nil {
+		var err error
+		if cas, err = parseCAs([]byte(*list.CAs)); err != nil {
+			return nil, nil, fmt.Errorf(`"cas" is not PEM certificates alone: %w`, err)
+		}
+	}
+	return devices, cas, nil
 }
 
-// setList makes devices the enrolled DIDs, disconnects every connected
-// device that is not among them, and forgets what a device that left the
-// list had at the broker: its sessions and the message retained on its
-// topic.
-func (h *hook) setList(devices map[string]struct{}) {
+// parseCAs reads the certificates of the PEM text, which holds nothing else:
+// what the broker trusts is not guessed from a text that is partly
+// something else. An empty text holds none.
+func parseCAs(text []byte) ([]*x509.Certificate, error) {
+	var cas []*x509.Certificate
+	for {
+		block, rest := pem.Decode(text)
+		if block == nil {
+			if len(bytes.TrimSpace(text)) != 0 {
+				return nil, errors.New("text that is no PEM block")
+			}
+			return cas, nil
+		}
+		if block.Type != "CERTIFICATE" {
+			return nil, fmt.Errorf("a PEM block %q", block.Type)
+		}
+		ca, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		cas = append(cas, ca)
+		text = rest
+	}
+}
+
+// setList makes devices the enrolled DIDs and cas the CA certificates a
+// client's certificate may be under beside those of the CA file, for every
+// connection from now on, disconnects every connected device that is not
+// among the DIDs, and forgets what a device that left the list had at the
+// broker: its sessions and the message retained on its topic.
+func (h *hook) setList(devices map[string]struct{}, cas []*x509.Certificate) {
 	h.mu.Lock()
 	before := h.devices
-	h.listed, h.devices = true, devices
+	h.listed, h.devices, h.cas = true, devices, cas
 	h.mu.Unlock()
 	count := len(devices)
-	h.log.write(entry{Level: levelInfo, Event: "device-list", Devices: &count})
+	e := entry{Level: levelInfo, Event: "device-list", Devices: &count}
+	if trusted := len(cas); trusted > 0 {
+		e.CAs = &trusted
+	}
+	h.log.write(e)
 
 	for _, cl := range h.server.Clients.GetAll() {
 		name, ok := commonName(cl)

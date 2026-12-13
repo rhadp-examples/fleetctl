@@ -686,6 +686,83 @@ func TestReadsTheCAFileAnewForEachConnection(t *testing.T) {
 	tb.log.expect(t, map[string]any{"event": "refused", "common_name": broker.FleetService, "reason": "untrusted"})
 }
 
+// publishListWithCAs publishes the enrolled DIDs with the CA certificates
+// cas, as the fleet service does, and returns the broker's answer.
+func (c *client) publishListWithCAs(cas any, dids ...string) (*paho.PublishResponse, error) {
+	payload, err := json.Marshal(map[string]any{"devices": dids, "cas": cas})
+	if err != nil {
+		return nil, err
+	}
+	return c.publish(broker.ListTopic, string(payload), 1, true)
+}
+
+func TestAdmitsACertificateUnderACAOfTheFleetServicesListBesideTheCAsOfItsFile(t *testing.T) {
+	tb := startBroker(t)
+	fleet := tb.connect(t, broker.FleetService)
+	other, third := newCA(t), newCA(t)
+	under := func(ca *pki.KeyPair) (*client, *paho.Connack, error) {
+		t.Helper()
+		return tb.attempt(t, certFor(t, ca, time.Now(), deviceD), newConnect())
+	}
+	admitted := func(what string, ca *pki.KeyPair) {
+		t.Helper()
+		if c, ack, err := under(ca); err != nil || c == nil {
+			t.Fatalf("a device with a certificate under %s is not admitted: %v (CONNACK %+v)", what, err, ack)
+		}
+	}
+	refused := func(ca *pki.KeyPair) {
+		t.Helper()
+		c, ack, err := under(ca)
+		expectRefused(t, c, ack, err)
+	}
+
+	// A list without CAs: the file's alone count.
+	fleet.publishList(t, deviceD)
+	admitted("the CA of the file", tb.ca)
+	refused(other)
+	tb.log.expect(t, map[string]any{"event": "refused", "common_name": deviceD, "reason": "untrusted"})
+
+	// With a list that names two CAs, a certificate under either of them
+	// or under the file's is admitted, from the next connection on.
+	both := string(other.CertPEM()) + string(third.CertPEM())
+	if resp, err := fleet.publishListWithCAs(both, deviceD); err != nil {
+		t.Fatalf("publish a list with two CA certificates: %v (PUBACK %+v)", err, resp)
+	}
+	tb.log.expect(t, map[string]any{"event": "device-list", "devices": float64(1), "cas": float64(2)})
+	admitted("the first CA of the list", other)
+	admitted("the second CA of the list", third)
+	admitted("the CA of the file", tb.ca)
+	if c, _, err := under(newCA(t)); err == nil || c != nil {
+		t.Fatalf("the broker admitted a certificate under a CA that is neither in its file nor in the list")
+	}
+
+	// A list whose cas are not PEM certificates is refused whole: the list
+	// before it stays, with its CAs.
+	key, err := other.KeyPEM()
+	if err != nil {
+		t.Fatalf("encode a key: %v", err)
+	}
+	for name, cas := range map[string]any{
+		"a text that is no PEM":       "the CA",
+		"a PEM block that is a key":   string(key),
+		"a certificate and more text": string(other.CertPEM()) + "and more",
+		"a certificate cut short":     string(other.CertPEM()[:len(other.CertPEM())/2]),
+		"a number":                    7,
+		"an array":                    []string{string(other.CertPEM())},
+	} {
+		if resp, err := fleet.publishListWithCAs(cas); err == nil {
+			t.Errorf("the broker accepted a list whose cas is %s (PUBACK %+v)", name, resp)
+		}
+	}
+	tb.log.expect(t, map[string]any{"event": "refused", "common_name": broker.FleetService, "topic": broker.ListTopic, "reason": "invalid-device-list"})
+	admitted("a CA of the list before the ones it refused", third)
+
+	// A list without CAs again: the broker trusts its file alone.
+	fleet.publishList(t, deviceD)
+	refused(other)
+	admitted("the CA of the file", tb.ca)
+}
+
 func TestKeepsClientsWithOneClientIDAndDifferentCertificatesApart(t *testing.T) {
 	tb := startBroker(t)
 	fleet := tb.connect(t, broker.FleetService)

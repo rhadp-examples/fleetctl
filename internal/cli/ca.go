@@ -17,11 +17,14 @@ func newCACmd() *cobra.Command {
 	return cmd
 }
 
-// newCAShowCmd returns `ca show`: GET /ca, open to any credential.
+// newCAShowCmd returns `ca show`: GET /ca, open to any credential. It prints
+// the answer as it is: every CA certificate the fleet service trusts,
+// replacing, and the overlap with its end and the number of devices still
+// under the old CA, or null without one.
 func newCAShowCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "show",
-		Short: "Show the CA certificates the fleet service runs under",
+		Short: "Show the CA certificates the fleet service trusts and, while a CA is replaced, the overlap",
 		Args:  cobra.NoArgs,
 		Annotations: map[string]string{
 			"auth":   "api_key",

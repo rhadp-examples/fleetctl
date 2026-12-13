@@ -169,7 +169,8 @@ type Store struct {
 // nil for time.Now. signer issues the certificates of approved requests and
 // of renewals, and an approval waits signTimeout for it, DefaultSignTimeout
 // when 0. settings name the file of the CA certificates the fleet service
-// trusts (TrustedCAs).
+// trusts (TrustedCAs), whose first is the CA it records as current and
+// starts an overlap for when it is replaced (WatchCA).
 //
 // A device no certificate is recorded for, as every device of a database
 // made before certificates were recorded, gets what the certificate of its
@@ -215,6 +216,9 @@ func NewStore(db *apikit.DB, fl *fleets.Store, now func() time.Time, signer Sign
 	}
 	if _, err := db.SqlDB.Exec(`CREATE INDEX IF NOT EXISTS enrollment_requests_requested ON enrollment_requests (requested_ns, did)`); err != nil {
 		return nil, fmt.Errorf("creating enrollment request index: %w", err)
+	}
+	if err := createOverlapTable(db.SqlDB); err != nil {
+		return nil, err
 	}
 	s := &Store{db: db, fleets: fl, now: now, signer: signer, signTimeout: signTimeout, settings: settings}
 	if fl != nil {
