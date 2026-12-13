@@ -8,7 +8,9 @@
 //!          [--retry-cap-seconds <n>] [--inventory-interval-seconds <n>]
 //!          [--reconcile-interval-seconds <n>] [--units-dir <path>]
 //!          [--health-timeout-seconds <n>] [--pull-retry-seconds <n>]
-//!          [--renewal-limit-seconds <n>]
+//!          [--renewal-limit-seconds <n>] [--metrics-dir <path>]
+//!          [--metrics-look-seconds <n>] [--metrics-max-megabytes <n>]
+//!          [--metrics-max-age-seconds <n>] [--metrics-min-free-megabytes <n>]
 //! ```
 //!
 //! It connects to the socket shared with the host agent (`--socket`, else
@@ -80,7 +82,15 @@
 //! when it has them off or when the agent holds no desired state, also
 //! without a connection: see [`metrics`]. It disturbs no app for it, and
 //! holds nothing of it back in the update mode `safe`. The inventory names
-//! where the collection stands as `metrics.qm`.
+//! where the collection stands as `metrics.qm`. It looks at the logger's
+//! archives in `--metrics-dir` (default `/var/log/pcp/pmlogger/fleet`) when
+//! it starts and then every `--metrics-look-seconds` (default 30) while the
+//! directory holds an archive or `metrics` is on, and has the logger begin a
+//! new archive once the one it writes has reached 5 MB. The limits of the
+//! recording are `--metrics-max-megabytes` (default 50) for the archives
+//! together and `--metrics-max-age-seconds` (default 86400) for each, and
+//! `--metrics-min-free-megabytes` (default 20; 0 is none) is what their file
+//! system must have free for the logger. A megabyte is 1 000 000 bytes.
 //!
 //! In the update mode `safe` it holds back what would disturb the device, a
 //! restart or the removal of an app that runs and the reboot into an OS
@@ -172,13 +182,21 @@ pub const USAGE: &str = "usage: qm-agent [--socket <path>] [--answer-limit-secon
 [--ask-again-seconds <n>] [--poll-interval-seconds <n>] [--seed-dir <path>] [--state-dir <path>] \
 [--outcome-interval-seconds <n>] [--rejected-interval-seconds <n>] [--retry-cap-seconds <n>] \
 [--inventory-interval-seconds <n>] [--reconcile-interval-seconds <n>] [--units-dir <path>] \
-[--health-timeout-seconds <n>] [--pull-retry-seconds <n>] [--renewal-limit-seconds <n>]";
+[--health-timeout-seconds <n>] [--pull-retry-seconds <n>] [--renewal-limit-seconds <n>] \
+[--metrics-dir <path>] [--metrics-look-seconds <n>] [--metrics-max-megabytes <n>] \
+[--metrics-max-age-seconds <n>] [--metrics-min-free-megabytes <n>]";
 
 /// The flags that take a path.
-const PATH_FLAGS: [&str; 4] = ["--socket", "--seed-dir", "--state-dir", "--units-dir"];
+const PATH_FLAGS: [&str; 5] = [
+    "--socket",
+    "--seed-dir",
+    "--state-dir",
+    "--units-dir",
+    "--metrics-dir",
+];
 
 /// The flags that take a wait in whole seconds.
-const WAIT_FLAGS: [&str; 11] = [
+const WAIT_FLAGS: [&str; 13] = [
     "--answer-limit-seconds",
     "--ask-again-seconds",
     "--poll-interval-seconds",
@@ -190,6 +208,15 @@ const WAIT_FLAGS: [&str; 11] = [
     "--health-timeout-seconds",
     "--pull-retry-seconds",
     "--renewal-limit-seconds",
+    "--metrics-look-seconds",
+    "--metrics-max-age-seconds",
+];
+
+/// The flags that take an amount in whole megabytes, each with the least it
+/// may be.
+const MEGABYTE_FLAGS: [(&str, u64); 2] = [
+    ("--metrics-max-megabytes", 1),
+    ("--metrics-min-free-megabytes", 0),
 ];
 
 /// What the command line says.
@@ -211,10 +238,22 @@ pub struct Options {
     pub health_timeout: Duration,
     pub pull_retry: Duration,
     pub renewal_limit: Duration,
+    /// Where the logger of Performance Co-Pilot writes its archives.
+    pub metrics_dir: PathBuf,
+    /// How long between two looks at them.
+    pub metrics_look: Duration,
+    /// How many megabytes they may take together.
+    pub metrics_max_megabytes: u64,
+    /// How old one may get.
+    pub metrics_max_age: Duration,
+    /// How many megabytes their file system must have free for the logger
+    /// to record.
+    pub metrics_min_free_megabytes: u64,
 }
 
 /// Reads the command line, without the program's name. Each flag is given
-/// at most once; the waits are whole seconds, at least 1.
+/// at most once; the waits are whole seconds, at least 1, and the amounts
+/// whole megabytes, at least 1 but for the free space, which may be 0.
 ///
 /// # Errors
 ///
@@ -222,19 +261,26 @@ pub struct Options {
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut paths: HashMap<&str, &str> = HashMap::new();
     let mut waits: HashMap<&str, Duration> = HashMap::new();
+    let mut amounts: HashMap<&str, u64> = HashMap::new();
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let flag = flag.as_str();
         let is_path = PATH_FLAGS.contains(&flag);
-        if !is_path && !WAIT_FLAGS.contains(&flag) {
+        let least = MEGABYTE_FLAGS
+            .iter()
+            .find(|(megabytes, _)| *megabytes == flag)
+            .map(|&(_, least)| least);
+        if !is_path && least.is_none() && !WAIT_FLAGS.contains(&flag) {
             return Err(format!("unexpected argument {flag:?}"));
         }
-        if paths.contains_key(flag) || waits.contains_key(flag) {
+        if paths.contains_key(flag) || waits.contains_key(flag) || amounts.contains_key(flag) {
             return Err(format!("{flag} is given twice"));
         }
         let Some(value) = rest.next() else {
             let what = if is_path {
                 "a path"
+            } else if least.is_some() {
+                "a number of megabytes"
             } else {
                 "a number of seconds"
             };
@@ -242,6 +288,17 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         };
         if is_path {
             paths.insert(flag, value);
+            continue;
+        }
+        if let Some(least) = least {
+            match value.parse::<u64>() {
+                Ok(megabytes) if megabytes >= least => amounts.insert(flag, megabytes),
+                _ => {
+                    return Err(format!(
+                        "{flag} needs a whole number of megabytes, at least {least}"
+                    ))
+                }
+            };
             continue;
         }
         match value.parse::<u64>() {
@@ -256,6 +313,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let path =
         |flag: &str, default: &str| PathBuf::from(paths.get(flag).copied().unwrap_or(default));
     let wait = |flag: &str, default: Duration| waits.get(flag).copied().unwrap_or(default);
+    let amount = |flag: &str, default: u64| amounts.get(flag).copied().unwrap_or(default);
     Ok(Options {
         socket: paths.get("--socket").map(ToString::to_string),
         answer_limit: wait("--answer-limit-seconds", ANSWER_LIMIT),
@@ -272,6 +330,17 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         health_timeout: wait("--health-timeout-seconds", apps::HEALTH_TIMEOUT),
         pull_retry: wait("--pull-retry-seconds", apps::PULL_RETRY),
         renewal_limit: wait("--renewal-limit-seconds", RENEWAL_LIMIT),
+        metrics_dir: path("--metrics-dir", metrics::ARCHIVE_DIR),
+        metrics_look: wait("--metrics-look-seconds", metrics::ARCHIVE_LOOK),
+        metrics_max_megabytes: amount(
+            "--metrics-max-megabytes",
+            metrics::MAX_BYTES / metrics::MEGABYTE,
+        ),
+        metrics_max_age: wait("--metrics-max-age-seconds", metrics::MAX_AGE),
+        metrics_min_free_megabytes: amount(
+            "--metrics-min-free-megabytes",
+            metrics::MIN_FREE_BYTES / metrics::MEGABYTE,
+        ),
     })
 }
 
@@ -288,7 +357,18 @@ pub async fn run(socket: &Path, options: &Options) {
     // service answers the next: for the apps, for the OS image and for the
     // collection of metrics.
     let (wanted, apps_wanted) = watch::channel(desired::kept(&options.state_dir));
-    let collector = metrics::Collector::new(metrics::Config::new(&options.state_dir));
+    let collector = metrics::Collector::new(metrics::Config {
+        archive_dir: options.metrics_dir.clone(),
+        archive_look: options.metrics_look,
+        max_bytes: options
+            .metrics_max_megabytes
+            .saturating_mul(metrics::MEGABYTE),
+        max_age: options.metrics_max_age,
+        min_free_bytes: options
+            .metrics_min_free_megabytes
+            .saturating_mul(metrics::MEGABYTE),
+        ..metrics::Config::new(&options.state_dir)
+    });
     let collection = collector.reports();
     let metrics_wanted = apps_wanted.clone();
     let config = apps::Config {
@@ -459,6 +539,11 @@ mod tests {
             health_timeout: Duration::from_secs(120),
             pull_retry: Duration::from_secs(5),
             renewal_limit: Duration::from_secs(60),
+            metrics_dir: "/var/log/pcp/pmlogger/fleet".into(),
+            metrics_look: Duration::from_secs(30),
+            metrics_max_megabytes: 50,
+            metrics_max_age: Duration::from_secs(86_400),
+            metrics_min_free_megabytes: 20,
         }
     }
 
@@ -535,6 +620,43 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_recording_of_metrics_in_its_directory_and_limits_as_it_is_told_or_by_default() {
+        let defaults = parse_args(&args(&[])).expect("the defaults");
+        assert_eq!(
+            defaults.metrics_dir,
+            PathBuf::from("/var/log/pcp/pmlogger/fleet")
+        );
+        assert_eq!(defaults.metrics_look, Duration::from_secs(30));
+        assert_eq!(defaults.metrics_max_megabytes, 50);
+        assert_eq!(defaults.metrics_max_age, Duration::from_secs(86_400));
+        assert_eq!(defaults.metrics_min_free_megabytes, 20);
+
+        let read = parse_args(&args(&[
+            "--metrics-dir",
+            "/archives",
+            "--metrics-look-seconds",
+            "1",
+            "--metrics-max-megabytes",
+            "12",
+            "--metrics-max-age-seconds",
+            "20",
+            "--metrics-min-free-megabytes",
+            "0",
+        ]));
+        assert_eq!(
+            read,
+            Ok(Options {
+                metrics_dir: "/archives".into(),
+                metrics_look: Duration::from_secs(1),
+                metrics_max_megabytes: 12,
+                metrics_max_age: Duration::from_secs(20),
+                metrics_min_free_megabytes: 0,
+                ..options(None, 5, 10)
+            })
+        );
+    }
+
+    #[test]
     fn refuses_a_command_line_it_cannot_read() {
         for bad in [
             &["--socket"][..],
@@ -572,6 +694,24 @@ mod tests {
                 "--inventory-interval-seconds",
                 "1",
             ],
+            &["--metrics-dir"],
+            &["--metrics-dir", "/a", "--metrics-dir", "/b"],
+            &["--metrics-look-seconds", "0"],
+            &["--metrics-look-seconds"],
+            &["--metrics-max-age-seconds", "0"],
+            &["--metrics-max-age-seconds", "a day"],
+            &["--metrics-max-megabytes", "0"],
+            &["--metrics-max-megabytes", "1.5"],
+            &["--metrics-max-megabytes"],
+            &[
+                "--metrics-max-megabytes",
+                "5",
+                "--metrics-max-megabytes",
+                "5",
+            ],
+            &["--metrics-min-free-megabytes", "-1"],
+            &["--metrics-min-free-megabytes", "some"],
+            &["--metrics-min-free-megabytes"],
         ] {
             assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
         }

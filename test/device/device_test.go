@@ -131,6 +131,10 @@ type device struct {
 	// first on the QM agent's PATH.
 	UnitsDir string
 	StandIns string
+	// ArchiveDir is where the QM agent looks at the recording's archives in
+	// place of QM's /var/log/pcp/pmlogger/fleet, so that no test reads or
+	// deletes the machine's own. A new device does not have it.
+	ArchiveDir string
 	// HostStandIns is the directory of the stand-ins for the host's bootc,
 	// systemctl and skopeo, which the host agent is told one by one, and
 	// HostStateDir where the host agent keeps its state, which it makes
@@ -168,6 +172,7 @@ func newDevice(t *testing.T) *device {
 		DID: hex.EncodeToString(id), Dir: dir,
 		SeedDir: filepath.Join(dir, "seed"), StateDir: filepath.Join(dir, "state"),
 		UnitsDir: filepath.Join(dir, "units"), StandIns: filepath.Join(dir, "qm"),
+		ArchiveDir:   filepath.Join(dir, "archives"),
 		HostStandIns: filepath.Join(dir, "host"), HostStateDir: filepath.Join(dir, "host-state"),
 	}
 	if err := os.Mkdir(d.UnitsDir, 0o755); err != nil {
@@ -399,17 +404,17 @@ func (d *device) StartHostAgent(t *testing.T, args ...string) *process {
 	return d.HostAgent
 }
 
-// StartQM starts the QM agent on the device's socket, seed, state directory
-// and units directory, with args after them: the waits a test shortens. The
-// device's stand-ins for podman and systemctl are first on its PATH, so that
-// no test runs the machine's own. It is stopped when the test ends, unless
-// the test stopped it before.
+// StartQM starts the QM agent on the device's socket, seed, state directory,
+// units directory and archive directory, with args after them: the waits a
+// test shortens. The device's stand-ins for podman and systemctl are first
+// on its PATH, so that no test runs the machine's own. It is stopped when
+// the test ends, unless the test stopped it before.
 func (d *device) StartQM(t *testing.T, args ...string) *process {
 	t.Helper()
 	env := append(os.Environ(), "PATH="+d.StandIns+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return startWith(t, env, "qm-agent", append([]string{
 		"--socket", d.path("l.sock"), "--seed-dir", d.SeedDir, "--state-dir", d.StateDir,
-		"--units-dir", d.UnitsDir,
+		"--units-dir", d.UnitsDir, "--metrics-dir", d.ArchiveDir,
 	}, args...)...)
 }
 

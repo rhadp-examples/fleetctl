@@ -106,6 +106,10 @@ qm:
       # the QM agent's configuration and writes to /var/log/pcp/pmlogger/fleet.
       - path: /etc/pcp/pmlogger/control.d/local
         source_path: ../units/pcp-pmlogger-control
+      # Its archive directory, there before the QM agent's container, which
+      # mounts it, starts.
+      - path: /usr/lib/tmpfiles.d/pcp-fleet-archives.conf
+        source_path: ../units/pcp-fleet-archives.conf
     # The package's presets would have some of its units start at boot: the
     # QM agent starts the collector and the logger, and nothing else of
     # Performance Co-Pilot runs on its own.

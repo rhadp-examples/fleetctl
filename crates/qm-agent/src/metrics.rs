@@ -46,11 +46,25 @@
 //! tried again at the next desired state; a QM without the logger is not
 //! asked anything of Performance Co-Pilot again until the host agent names
 //! another booted OS image.
+//!
+//! The logger writes its recording as archives, each a set of files with a
+//! common base name (see [`archives`]), to [`Config::archive_dir`]. The
+//! agent looks at them when it starts and then every
+//! [`Config::archive_look`], for as long as the directory held an archive at
+//! the last look or the desired state has `metrics` on. While the
+//! collection is `Active`, a look that finds the archive being written, the
+//! one modified last, at [`ROLL_BYTES`] or more has the logger end it and
+//! begin a new one beside it: QM's systemd sends the logger's own process
+//! `SIGUSR2`, on which it re-executes itself and opens a new archive, and
+//! neither unit is stopped. That is asked once for each archive, and again
+//! at the next look only when the call failed. A look reads the directory
+//! and changes nothing in it.
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 use serde_json::json;
@@ -75,6 +89,32 @@ pub const LOOK_INTERVAL: Duration = Duration::from_secs(5);
 /// config says otherwise.
 pub const START_LIMIT: Duration = Duration::from_secs(60);
 
+/// One megabyte, as the limits of the recording count them.
+pub const MEGABYTE: u64 = 1_000_000;
+
+/// Where the logger writes its archives, as the image's control file names
+/// it, unless the config says otherwise.
+pub const ARCHIVE_DIR: &str = "/var/log/pcp/pmlogger/fleet";
+
+/// How long between two looks at the archives, unless the config says
+/// otherwise.
+pub const ARCHIVE_LOOK: Duration = Duration::from_secs(30);
+
+/// The size at which the archive being written is ended and a new one
+/// begun.
+pub const ROLL_BYTES: u64 = 5 * MEGABYTE;
+
+/// How much the archives may take together, unless the config says
+/// otherwise.
+pub const MAX_BYTES: u64 = 50 * MEGABYTE;
+
+/// How old an archive may get, unless the config says otherwise.
+pub const MAX_AGE: Duration = Duration::from_secs(86_400);
+
+/// How much the file system of the archives must have free for the logger
+/// to record, unless the config says otherwise.
+pub const MIN_FREE_BYTES: u64 = 20 * MEGABYTE;
+
 /// The collector daemon of Performance Co-Pilot.
 const PMCD: &str = "pmcd.service";
 
@@ -94,6 +134,9 @@ const DIR_MODE: u32 = 0o755;
 /// How the configuration's one group of metrics begins, before its
 /// interval.
 const LOGGED_AT: &str = "log mandatory on every ";
+
+/// The suffixes a file of an archive may carry after it is compressed.
+const COMPRESSED: [&str; 6] = [".xz", ".lzma", ".bz2", ".gz", ".z", ".Z"];
 
 /// What `systemctl is-active` prints for a unit that runs, and for one
 /// whose start failed.
@@ -139,6 +182,16 @@ pub struct Config {
     pub look_interval: Duration,
     /// How long after a start it is looked at, at most.
     pub start_limit: Duration,
+    /// The directory the logger writes its archives to.
+    pub archive_dir: PathBuf,
+    /// How long between two looks at the archives.
+    pub archive_look: Duration,
+    /// How much the archives may take together.
+    pub max_bytes: u64,
+    /// How old an archive may get.
+    pub max_age: Duration,
+    /// How much the file system of the archives must have free.
+    pub min_free_bytes: u64,
 }
 
 impl Config {
@@ -152,6 +205,11 @@ impl Config {
             call_limit: CALL_LIMIT,
             look_interval: LOOK_INTERVAL,
             start_limit: START_LIMIT,
+            archive_dir: ARCHIVE_DIR.into(),
+            archive_look: ARCHIVE_LOOK,
+            max_bytes: MAX_BYTES,
+            max_age: MAX_AGE,
+            min_free_bytes: MIN_FREE_BYTES,
         }
     }
 
@@ -182,6 +240,102 @@ fn interval_of(text: &str) -> Option<u64> {
     let (_, after) = text.split_once(LOGGED_AT)?;
     let (seconds, _) = after.split_once(" sec")?;
     seconds.parse().ok()
+}
+
+/// One archive of the recording: the files with its base name, how much
+/// they take together, and when the newest of them was last modified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Archive {
+    pub base: String,
+    pub files: Vec<PathBuf>,
+    pub bytes: u64,
+    pub newest: SystemTime,
+}
+
+/// The base name of the archive a file of the name `name` belongs to: the
+/// part before its metadata's `.meta`, its index's `.index` or a volume's
+/// number, after any compression suffix is taken off. A name that is none
+/// of these, as the logger's own log, is of no archive.
+fn base_of(name: &str) -> Option<&str> {
+    let name = COMPRESSED
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(name);
+    let (base, part) = name.rsplit_once('.')?;
+    let volume = !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    (!base.is_empty() && (volume || part == "meta" || part == "index")).then_some(base)
+}
+
+/// The archives in `dir`, the one modified longest ago first: of its
+/// regular files directly in it, those [`base_of`] names an archive for.
+/// A symbolic link, followed or not, and a subdirectory are of no archive.
+/// A directory that does not exist holds none.
+///
+/// # Errors
+///
+/// Why the directory, or a file in it, cannot be read.
+pub fn archives(dir: &Path) -> Result<Vec<Archive>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("{}: {err}", dir.display())),
+    };
+    let mut found: BTreeMap<String, Archive> = BTreeMap::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("{}: {err}", dir.display()))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(base) = name.to_str().and_then(base_of) else {
+            continue;
+        };
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            // Deleted since the directory was read.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("{}: {err}", path.display())),
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let modified = meta
+            .modified()
+            .map_err(|err| format!("{}: {err}", path.display()))?;
+        let archive = found.entry(base.to_string()).or_insert_with(|| Archive {
+            base: base.to_string(),
+            files: Vec::new(),
+            bytes: 0,
+            newest: SystemTime::UNIX_EPOCH,
+        });
+        archive.files.push(path);
+        archive.bytes = archive.bytes.saturating_add(meta.len());
+        archive.newest = archive.newest.max(modified);
+    }
+    let mut archives: Vec<Archive> = found.into_values().collect();
+    for archive in &mut archives {
+        archive.files.sort();
+    }
+    archives.sort_by(|a, b| a.newest.cmp(&b.newest).then_with(|| a.base.cmp(&b.base)));
+    Ok(archives)
+}
+
+/// The call that has QM's systemd send the logger's own process, the
+/// unit's main one, `SIGUSR2`: the logger ends its archive and re-executes
+/// itself, which begins a new one. Without `--kill-whom=main` every process
+/// of the unit would get it.
+fn roll() -> Vec<String> {
+    ["kill", "--kill-whom=main", "--signal=SIGUSR2", PMLOGGER]
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// What a look at the archives found and did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Looked {
+    /// Whether the directory held an archive.
+    held: bool,
+    /// The archive the logger was last told to end, with success.
+    rolled: Option<String>,
 }
 
 /// Where the collection stands, as the inventory names it.
@@ -566,6 +720,50 @@ impl Collector {
         }
     }
 
+    /// Looks at the archives: when the collection is `Active` and the
+    /// archive being written has reached [`ROLL_BYTES`], has the logger
+    /// begin a new one, unless it was told to for that archive, `rolled`,
+    /// already. It blocks on the call it makes, and changes no file.
+    fn look_at_archives(&self, rolled: Option<String>) -> Looked {
+        let archives = match archives(&self.config.archive_dir) {
+            Ok(archives) => archives,
+            Err(why) => {
+                hostlink::log("warn", "metrics-look-failed", json!({"reason": why}));
+                // Looked at again, as a directory that holds archives.
+                return Looked { held: true, rolled };
+            }
+        };
+        let held = !archives.is_empty();
+        let active = self.reports.borrow().entry.state == State::Active;
+        let Some(written) = archives.last() else {
+            return Looked { held, rolled };
+        };
+        if !active || written.bytes < ROLL_BYTES || rolled.as_deref() == Some(&written.base) {
+            return Looked { held, rolled };
+        }
+        match self.change(&[roll()]) {
+            Ok(()) => {
+                hostlink::log(
+                    "info",
+                    "metrics-rolled",
+                    json!({"archive": written.base, "bytes": written.bytes}),
+                );
+                Looked {
+                    held,
+                    rolled: Some(written.base.clone()),
+                }
+            }
+            Err(output) => {
+                hostlink::log(
+                    "warn",
+                    "metrics-roll-failed",
+                    json!({"archive": written.base, "output": output}),
+                );
+                Looked { held, rolled }
+            }
+        }
+    }
+
     /// Tells the inventory that the collection stands as `entry` says for
     /// the desired state of `change`, when that is news.
     fn tell(&self, change: u64, entry: Entry) {
@@ -663,6 +861,8 @@ enum Wake {
     TakenIn,
     /// A logger that was started is to be looked at.
     Look,
+    /// The archives are to be looked at.
+    Archives,
     /// Nothing that changes the collection.
     Nothing,
 }
@@ -692,15 +892,30 @@ enum Wake {
 /// `host` is what the host agent tells: on an image whose QM was found
 /// without the logger, the collection is switched again as soon as it
 /// names another booted OS image.
+///
+/// Beside that, the archives are looked at when it starts and then every
+/// [`Config::archive_look`] while the directory held an archive at the last
+/// look or the desired state taken in last has `metrics` on; when neither,
+/// the next look is the one [`Config::archive_look`] after a desired state
+/// turns `metrics` on.
 pub async fn run(
     collector: Collector,
     mut desired: watch::Receiver<Option<DesiredState>>,
     mut host: watch::Receiver<Reading>,
 ) {
-    let (look_interval, start_limit) =
-        (collector.config.look_interval, collector.config.start_limit);
+    let (look_interval, start_limit, archive_look) = (
+        collector.config.look_interval,
+        collector.config.start_limit,
+        collector.config.archive_look,
+    );
     let mut booted = booted_of(&host.borrow_and_update());
     let mut open: Option<Open> = None;
+    // The next look at the archives, the first at once, whether the
+    // desired state taken in last has metrics on, and the archive the
+    // logger was last told to end.
+    let mut archive_next = Some(Instant::now());
+    let mut metrics_on = false;
+    let mut rolled: Option<String> = None;
     let mut wake = Wake::TakenIn;
     loop {
         match wake {
@@ -711,6 +926,10 @@ pub async fn run(
                     .map_or((0, Metrics::default()), |desired| {
                         (desired.change, desired.metrics)
                     });
+                metrics_on = wanted.enabled;
+                if metrics_on && archive_next.is_none() {
+                    archive_next = Some(Instant::now() + archive_look);
+                }
                 if let Some(start) = open.as_mut().filter(|start| start.for_setting(wanted)) {
                     // The start this setting asked for is still open: it now
                     // stands for this change too, is looked at at once and
@@ -787,11 +1006,31 @@ pub async fn run(
                     }
                 }
             }
+            Wake::Archives => {
+                let looking = collector.clone();
+                let before = rolled.clone();
+                let held =
+                    match tokio::task::spawn_blocking(move || looking.look_at_archives(before))
+                        .await
+                    {
+                        Ok(looked) => {
+                            rolled = looked.rolled;
+                            looked.held
+                        }
+                        Err(err) => {
+                            let why = err.to_string();
+                            hostlink::log("error", "metrics-look-failed", json!({"reason": why}));
+                            true
+                        }
+                    };
+                archive_next = (held || metrics_on).then(|| Instant::now() + archive_look);
+            }
             Wake::Nothing => {}
         }
         wake = tokio::select! {
             () = changed(&mut desired) => Wake::TakenIn,
             () = at(open.as_ref().map(|start| start.next)) => Wake::Look,
+            () = at(archive_next) => Wake::Archives,
             () = changed(&mut host) => {
                 let now = booted_of(&host.borrow_and_update());
                 let again = collector.unavailable(booted.as_deref())
@@ -819,5 +1058,30 @@ mod tests {
         }
         assert_eq!(interval_of("log mandatory on once { a }"), None);
         assert_eq!(interval_of(""), None);
+    }
+
+    #[test]
+    fn names_the_archive_of_its_metadata_index_and_volumes_compressed_or_not_and_of_nothing_else() {
+        for (name, base) in [
+            ("20261213.10.00.meta", Some("20261213.10.00")),
+            ("20261213.10.00.index", Some("20261213.10.00")),
+            ("20261213.10.00.0", Some("20261213.10.00")),
+            ("20261213.10.00.12", Some("20261213.10.00")),
+            ("20261213.10.00-00.0", Some("20261213.10.00-00")),
+            ("20261213.10.00.0.xz", Some("20261213.10.00")),
+            ("20261213.10.00.meta.xz", Some("20261213.10.00")),
+            ("20261213.10.00.1.gz", Some("20261213.10.00")),
+            ("20261213.10.00.1.Z", Some("20261213.10.00")),
+            ("pmlogger.log", None),
+            ("pmlogger.log.prior", None),
+            ("Latest", None),
+            ("notes.txt", None),
+            ("lock", None),
+            (".0", None),
+            ("20261213.10.00.", None),
+            ("20261213.10.00.0a", None),
+        ] {
+            assert_eq!(base_of(name), base, "{name}");
+        }
     }
 }

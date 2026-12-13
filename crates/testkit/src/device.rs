@@ -357,6 +357,15 @@ impl Device {
         self.path("state")
     }
 
+    /// The directory the QM agent looks at the archives of the recording of
+    /// metrics in, in place of the one of QM's Performance Co-Pilot, so that
+    /// no test reads or deletes the machine's own. The device does not have
+    /// it before a test makes it.
+    #[must_use]
+    pub fn archive_dir(&self) -> PathBuf {
+        self.path("archives")
+    }
+
     /// The names of the files in the device's directory.
     ///
     /// # Panics
@@ -480,8 +489,9 @@ impl Device {
     }
 
     /// The QM agent's arguments for this device: the shared socket, the
-    /// seed, its state and QM's units directory, so that no test reads or
-    /// writes outside the device's directory.
+    /// seed, its state, QM's units directory and the directory of the
+    /// recording's archives, so that no test reads or writes outside the
+    /// device's directory.
     #[must_use]
     pub fn qm_agent_args(&self) -> Vec<OsString> {
         vec![
@@ -493,6 +503,8 @@ impl Device {
             self.state_dir().into(),
             "--units-dir".into(),
             self.units_dir().into(),
+            "--metrics-dir".into(),
+            self.archive_dir().into(),
         ]
     }
 

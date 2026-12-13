@@ -3,11 +3,56 @@
   "spec_id": "18",
   "spec_name": "metrics_recordings",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-13T17:29:29Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:has_the_logger_begin_a_new_archive_once_the_one_it_writes_reaches_5_mb_and_stops_nothing",
+              "failed": {
+                "at": "2026-12-13T17:23:26Z",
+                "tree": "43e1b8c0358cf3c805cbca222681cd9a78446d24"
+              },
+              "passed": {
+                "at": "2026-12-13T17:29:09Z",
+                "tree": "49139d28376a2b0ab1c9e3ad7acad02190db0c39"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:the_agent_leaves_every_archive_in_place_when_it_starts_with_metrics_on_and_with_them_off",
+              "failed": {
+                "at": "2026-12-13T17:23:26Z",
+                "tree": "43e1b8c0358cf3c805cbca222681cd9a78446d24"
+              },
+              "passed": {
+                "at": "2026-12-13T17:29:09Z",
+                "tree": "49139d28376a2b0ab1c9e3ad7acad02190db0c39"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:lib:tests::keeps_the_recording_of_metrics_in_its_directory_and_limits_as_it_is_told_or_by_default",
+              "failed": {
+                "at": "2026-12-13T17:23:26Z",
+                "tree": "43e1b8c0358cf3c805cbca222681cd9a78446d24"
+              },
+              "passed": {
+                "at": "2026-12-13T17:29:09Z",
+                "tree": "49139d28376a2b0ab1c9e3ad7acad02190db0c39"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,
