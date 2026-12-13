@@ -227,10 +227,13 @@ func resolveCAFile(cmd *cobra.Command) (string, error) {
 
 // trustingHTTPClient returns the HTTP client for endpointURL: one that trusts
 // the system's authorities and, for an https endpoint with a CA file, the
-// file's certificates too.
+// file's certificates too. Its TLS handshake has no bound of its own: the
+// request's limit bounds it, as it bounds the rest of the request.
 func trustingHTTPClient(endpointURL, caFile string) (*http.Client, error) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSHandshakeTimeout = 0
 	if caFile == "" || !strings.HasPrefix(strings.ToLower(endpointURL), "https://") {
-		return &http.Client{}, nil
+		return &http.Client{Transport: transport}, nil
 	}
 	data, err := os.ReadFile(caFile)
 	if err != nil {
@@ -243,7 +246,6 @@ func trustingHTTPClient(endpointURL, caFile string) (*http.Client, error) {
 	if !pool.AppendCertsFromPEM(data) {
 		return nil, fmt.Errorf("CA file %s contains no PEM certificate", caFile)
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if transport.TLSClientConfig == nil {
 		transport.TLSClientConfig = &tls.Config{}
 	}

@@ -682,6 +682,57 @@ func TestClosedPortIsUnreachableAndExitsTwo(t *testing.T) {
 	}
 }
 
+// slowHandshakeListener hands out connections that read nothing for delay
+// after they are accepted, so that the server's side of the TLS handshake
+// starts only once delay has passed.
+type slowHandshakeListener struct {
+	net.Listener
+	delay time.Duration
+}
+
+func (l *slowHandshakeListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &slowFirstReadConn{Conn: c, delay: l.delay}, nil
+}
+
+// slowFirstReadConn sleeps for delay before its first read.
+type slowFirstReadConn struct {
+	net.Conn
+	delay time.Duration
+	once  sync.Once
+}
+
+func (c *slowFirstReadConn) Read(p []byte) (int, error) {
+	c.once.Do(func() { time.Sleep(c.delay) })
+	return c.Conn.Read(p)
+}
+
+func TestTLSHandshakeSlowerThanTenSecondsIsWaitedForWithinTheRequestsBound(t *testing.T) {
+	t.Parallel()
+	ca := newTestCA(t)
+	srv := httptest.NewUnstartedServer(&fakeService{})
+	srv.Listener = &slowHandshakeListener{Listener: srv.Listener, delay: 12 * time.Second}
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{ca.serverCert(t)}}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	start := time.Now()
+	stdout, stderr, exit := runFleetctl(t, nil, append([]string{"ca", "show"}, connFlags(srv, ca)...)...)
+	elapsed := time.Since(start)
+	if exit != 0 {
+		t.Fatalf("exit = %d after %s, want 0 once the handshake ends; stdout: %s stderr: %s", exit, elapsed, stdout, stderr)
+	}
+	if elapsed >= 30*time.Second {
+		t.Errorf("returned after %s, want under the request's 30 s", elapsed)
+	}
+	if !strings.Contains(stdout, `"certificates"`) {
+		t.Errorf("stdout = %s, want the fleet service's CA answer", stdout)
+	}
+}
+
 func TestServerUnderAnotherCAGetsNoRequestAndNoCredential(t *testing.T) {
 	t.Parallel()
 	for _, command := range [][]string{{"ca", "show"}, {"audit", "list"}} {
