@@ -4,14 +4,16 @@
 # archive when the one it writes reaches 5 MB, and deletes the oldest ones to
 # keep the recording within 24 h and 50 MB. It needs nothing of the logger: a
 # logger that does not start leaves it looking at a directory without
-# archives, and nothing else of the device waits for it.
+# archives, and nothing else of the device waits for it. It starts again
+# whenever it ends, with exit code 0 too (a SIGTERM that is not systemd's
+# stop), so that the limits are kept for as long as the host records.
 
 [Unit]
 Description=Keeper of the host's metrics recording
 
 [Service]
 ExecStart=/usr/bin/metrics-keeper --dir /var/log/pcp/pmlogger/fleet
-Restart=on-failure
+Restart=always
 RestartSec=2
 
 [Install]

@@ -647,7 +647,7 @@ func TestADeviceUpdatesToAHealthyOSImageReturnsToItsFirstOnRequestAndLeavesOneWh
 	waitForMetrics(t, op, *d.DID, collectionEntry("Active", convertedInterval, nil),
 		"enable", *d.DID, "--interval", strconv.Itoa(convertedInterval))
 	time.Sleep(35 * time.Second)
-	recorded, writing := listArchives(t, d)
+	recorded, writing := listArchives(t, inTheQM, d)
 
 	osRelease := func(name, digest string) {
 		t.Helper()

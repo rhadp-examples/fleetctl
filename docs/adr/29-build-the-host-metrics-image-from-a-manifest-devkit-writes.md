@@ -96,3 +96,52 @@ speak of the host.
 - Whether the host's content works on a booted device (the metric names, the
   control groups as instances, the keeper's unit) is not shown by the checks
   against stand-ins; the package's booted check is where it is.
+
+## Amendment: what the booted device showed (2026-12-13)
+
+A `demo-a` device booted in QEMU from `make image DEVICE_TYPE=demo-a
+HOST_METRICS=on`, on macOS arm64, showed the host's content working as the
+fragment gives it; the device showed nothing that had to change, and the
+keeper's unit changed for the step's own words (the last point).
+
+- The host's build takes `pcp`, `pcp-export-pcp2opentelemetry` (both
+  7.2.3-1.el10) and `python3-requests` from the repositories it already
+  uses for the host. `pmcd`, `pmlogger` and `metrics-keeper` are active
+  about 12 s into the boot, before the device has the time of day.
+- The logger takes the control file and writes to
+  `/var/log/pcp/pmlogger/fleet` every 10 s. `kernel.all.cpu`, `mem.util`,
+  `disk.all` and `network.interface.{in,out}.bytes` all exist on the host;
+  the network's instances include QM's `qm-veth`, since QM has a network
+  of its own, so QM's collector and the host's do not meet on a port.
+- The control groups are instances under the name systemd gives them:
+  `/system.slice/host-agent.service`, and `/qm.service` (QM's unit is not
+  in `system.slice`), with QM's own groups below it (`/qm.service/payload/…`).
+  The booted check asks `systemctl show -p ControlGroup` for the name.
+- The label file gives every converted metric the resource attribute
+  `partition` `host`, and `fleet-pcp2opentelemetry -a <archive> -r cgroup
+  network` exits 0 on the host as it does in QM.
+- The logger begins its first archive with the clock the image was built
+  with (a QEMU device has no clock that keeps the time, ADR 10), named by
+  that date; when chrony sets the clock, the logger's daily timer begins a
+  new archive named by the right time. After a reboot the first archive
+  of the new boot takes the same early name with `-00` appended, and the
+  files of before are there with their sizes, the one being written at the
+  reboot at least as large. An archive's age, to the keeper, is that of
+  its newest file, so the early `.meta` file does not make it old.
+- `/etc` on the device is a transient overlay: a drop-in written there is
+  gone after a reboot. A logger that fails to start was therefore shown by
+  replacing `/var/log/pcp/pmlogger/fleet` with a plain file and rebooting:
+  `pmlogger.service` failed with `exit-code`, and the boot reached
+  `multi-user.target` with `systemctl is-system-running` `running`;
+  `pmcd`, `device-state`, `host-agent`, `qm`, `sshd`, and in QM `qm-agent`
+  and `ticker` were active; `metrics-keeper` ran on and logged
+  `metrics-look-failed` (`not a directory`) at every look; and
+  `fleetctl device show` gave `metrics.host` `{"state": "Inactive"}`
+  within 30 s of the boot. Nothing requires the logger: of the host's
+  units only `multi-user.target` wants `pmlogger.service`, `pmcd.service`
+  and `metrics-keeper.service`, and `pmcd.service` is also wanted by
+  `pmlogger.service`.
+- `metrics-keeper.service` had `Restart=on-failure`, which leaves a keeper
+  that ended with exit code 0 (on a SIGTERM that is not systemd's stop)
+  stopped; it now has `Restart=always`, so the keeper starts again whenever
+  it ends, as the host's limits need. systemd's own stop still stops it.

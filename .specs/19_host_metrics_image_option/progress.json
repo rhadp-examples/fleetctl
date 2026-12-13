@@ -3,7 +3,7 @@
   "spec_id": "19",
   "spec_name": "host_metrics_image_option",
   "schema_version": 3,
-  "updated_at": "2026-12-13T22:41:16Z",
+  "updated_at": "2026-12-13T23:20:45Z",
   "tasks": [
     {
       "id": 1,
@@ -415,7 +415,61 @@
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-2.1",
+          "no_red": "the host's content was added by task 1, whose manifest check (internal/devkit TestManifestWithHostMetricsGivesTheHostPerformanceCoPilotAndTheKeeper) asserts it; this check is the booted proof, and a device booted from the image built with HOST_METRICS=on before this test ran showed every end state already holding",
+          "tests": [
+            {
+              "test": "./test/e2e:TestTheHostOfABootedDeviceRecordsFromBootOnlyWhenItsImageWasBuiltWithHostMetrics",
+              "passed": {
+                "at": "2026-12-13T23:15:42Z",
+                "tree": "92bc15f21f72581f2f6cbd55ae3dae22c1da14a9"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "no_red": "the host's content was added by task 1, whose manifest check (internal/devkit TestManifestWithHostMetricsGivesTheHostPerformanceCoPilotAndTheKeeper) asserts it; this check is the booted proof, and a device booted from the image built with HOST_METRICS=on before this test ran showed every end state already holding",
+          "tests": [
+            {
+              "test": "./test/e2e:TestTheHostOfABootedDeviceRecordsFromBootOnlyWhenItsImageWasBuiltWithHostMetrics",
+              "passed": {
+                "at": "2026-12-13T23:15:42Z",
+                "tree": "92bc15f21f72581f2f6cbd55ae3dae22c1da14a9"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "no_red": "the host's content was added by task 1, whose manifest check (internal/devkit TestManifestWithHostMetricsGivesTheHostPerformanceCoPilotAndTheKeeper) asserts it; this check is the booted proof, and a device booted from the image built with HOST_METRICS=on before this test ran showed every end state already holding",
+          "tests": [
+            {
+              "test": "./test/e2e:TestTheHostOfABootedDeviceRecordsFromBootOnlyWhenItsImageWasBuiltWithHostMetrics",
+              "passed": {
+                "at": "2026-12-13T23:15:42Z",
+                "tree": "92bc15f21f72581f2f6cbd55ae3dae22c1da14a9"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "no_red": "the host's content was added by task 1, whose manifest check (internal/devkit TestManifestWithHostMetricsGivesTheHostPerformanceCoPilotAndTheKeeper) asserts it; this check is the booted proof, and a device booted from the image built with HOST_METRICS=on before this test ran showed every end state already holding",
+          "tests": [
+            {
+              "test": "./test/e2e:TestTheHostOfABootedDeviceRecordsFromBootOnlyWhenItsImageWasBuiltWithHostMetrics",
+              "passed": {
+                "at": "2026-12-13T23:15:42Z",
+                "tree": "92bc15f21f72581f2f6cbd55ae3dae22c1da14a9"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,

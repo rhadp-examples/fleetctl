@@ -7,6 +7,7 @@ package e2e_test
 // OpenTelemetry metrics in QM, and outlives a reboot and an OS update.
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -42,6 +43,20 @@ const (
 	recordedInterval = 2
 )
 
+// partition is where on a device a recording of metrics is kept, QM or the
+// host itself: name says it in a message, label is the value of the label
+// partition its recording carries, and run runs a script there and returns
+// what it printed, failing the test unless the script exits 0.
+type partition struct {
+	name, label string
+	run         func(t *testing.T, d listedDevice, script string) string
+}
+
+var (
+	inTheQM   = partition{name: "in QM", label: "qm", run: inQM}
+	onTheHost = partition{name: "on the host", label: "host", run: onHost}
+)
+
 // recordedSample is one record of an archive that holds a metric: its time
 // of day, in seconds, and the instances it holds a value of.
 type recordedSample struct {
@@ -55,10 +70,14 @@ var (
 	recordLine = regexp.MustCompile(`^(\d\d):(\d\d):(\d\d(?:\.\d+)?)\s+\d+ metrics?\s*$`)
 	// instanceLine is the value of one instance in what pmdumplog prints.
 	instanceLine = regexp.MustCompile(`inst \[\d+ or "([^"]*)"\] value`)
+	// singularLine is the value of a metric without instances in what
+	// pmdumplog prints, beside the metric's id and name.
+	singularLine = regexp.MustCompile(`^\s*[\d.]+ \([^)]+\): value `)
 )
 
 // recordedSamples reads what pmdumplog printed of one metric of an archive:
-// each record and the instances it holds a value of.
+// each record and the instances it holds a value of, the one of a metric
+// without instances named "".
 func recordedSamples(dumped string) []recordedSample {
 	var samples []recordedSample
 	for _, line := range strings.Split(dumped, "\n") {
@@ -71,6 +90,8 @@ func recordedSamples(dumped string) []recordedSample {
 		}
 		if m := instanceLine.FindStringSubmatch(line); m != nil && len(samples) > 0 {
 			samples[len(samples)-1].instances[m[1]] = true
+		} else if singularLine.MatchString(line) && len(samples) > 0 {
+			samples[len(samples)-1].instances[""] = true
 		}
 	}
 	return samples
@@ -80,6 +101,13 @@ func recordedSamples(dumped string) []recordedSample {
 // instance that of accepts, the last ten of them seconds apart, or "" when
 // they do.
 func sampledEvery(samples []recordedSample, seconds float64, of func(instance string) bool) string {
+	return sampledAtLeast(samples, 10, seconds, of)
+}
+
+// sampledAtLeast says why samples do not hold at least n values of an
+// instance that of accepts, the last n of them seconds apart, or "" when
+// they do.
+func sampledAtLeast(samples []recordedSample, n int, seconds float64, of func(instance string) bool) string {
 	var times []float64
 	for _, sample := range samples {
 		for instance := range sample.instances {
@@ -89,10 +117,10 @@ func sampledEvery(samples []recordedSample, seconds float64, of func(instance st
 			}
 		}
 	}
-	if len(times) < 10 {
-		return fmt.Sprintf("%d samples, want at least 10", len(times))
+	if len(times) < n {
+		return fmt.Sprintf("%d samples, want at least %d", len(times), n)
 	}
-	last := times[len(times)-10:]
+	last := times[len(times)-n:]
 	for i := 1; i < len(last); i++ {
 		gap := last[i] - last[i-1]
 		if gap < 0 {
@@ -262,7 +290,7 @@ func TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM(t *tes
 	}
 
 	time.Sleep(30 * time.Second)
-	archive := newestArchive(t, d)
+	archive := newestArchive(t, inTheQM, d)
 	for _, want := range []struct {
 		what, metric string
 		of           func(string) bool
@@ -313,8 +341,8 @@ func TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM(t *tes
 	waitForMetrics(t, op, did, collectionEntry("Active", convertedInterval, nil),
 		"enable", did, "--interval", strconv.Itoa(convertedInterval))
 	time.Sleep(35 * time.Second)
-	archive = newestArchive(t, d)
-	converted := convertRecording(t, d, archive)
+	archive = newestArchive(t, inTheQM, d)
+	converted := convertRecording(t, inTheQM, d, archive)
 	for _, want := range []struct {
 		what string
 		of   func(string) bool
@@ -322,13 +350,13 @@ func TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM(t *tes
 		{"the memory of ticker's unit", ofTicker},
 		{"the memory of QM as a whole", qmAsAWhole},
 	} {
-		convertedSample(t, d, archive, "cgroup.memory.current", want.what, want.of, converted)
+		convertedSample(t, inTheQM, d, archive, "cgroup.memory.current", want.what, want.of, converted)
 	}
 
 	// The operator reboots the device: the archives of before are there
 	// with their sizes, and once the device is Online again the collection
 	// is Active again within 120 s and writes a new archive beside them.
-	recorded, writing := listArchives(t, d)
+	recorded, writing := listArchives(t, inTheQM, d)
 	rebootAndWait(t, d)
 	online := time.Now()
 	for shown := op.Show(t, did); shown.State != "Online"; shown = op.Show(t, did) {
@@ -420,32 +448,33 @@ func attributeValues(list []otelAttribute) map[string]string {
 	return values
 }
 
-// convertRecording runs the documented conversion of archive in QM of the
-// device d, fails the test unless it exits 0 and every line it prints parses
-// as OpenTelemetry metrics in JSON, and returns every data point it holds.
-func convertRecording(t *testing.T, d listedDevice, archive string) []convertedPoint {
+// convertRecording runs the documented conversion of archive in the
+// partition where of the device d, fails the test unless it exits 0 and every
+// line it prints parses as OpenTelemetry metrics in JSON, and returns every
+// data point it holds.
+func convertRecording(t *testing.T, where partition, d listedDevice, archive string) []convertedPoint {
 	t.Helper()
 	command := fmt.Sprintf(convertCommand, archive)
-	out := inQM(t, d, command+" 2>/tmp/fleet-e2e-convert.err || { code=$?; cat /tmp/fleet-e2e-convert.err; exit $code; }")
+	out := where.run(t, d, command+" 2>/tmp/fleet-e2e-convert.err || { code=$?; cat /tmp/fleet-e2e-convert.err; exit $code; }")
 	var points []convertedPoint
 	lines := strings.Split(out, "\n")
 	for n, line := range lines {
 		var parsed otelMetrics
 		if err := json.Unmarshal([]byte(line), &parsed); err != nil || len(parsed.ResourceMetrics) == 0 {
-			t.Fatalf("device %d: in QM, line %d of what `%s` printed is no OpenTelemetry metrics in JSON (%v): %s", d.Index, n+1, command, err, firstLines(line, 1))
+			t.Fatalf("device %d: %s, line %d of what `%s` printed is no OpenTelemetry metrics in JSON (%v): %s", d.Index, where.name, n+1, command, err, firstLines(line, 1))
 		}
 		for _, rm := range parsed.ResourceMetrics {
 			resource := attributeValues(rm.Resource.Attributes)
 			if len(rm.ScopeMetrics) == 0 {
-				t.Fatalf("device %d: in QM, line %d of what `%s` printed holds a resource without scope metrics", d.Index, n+1, command)
+				t.Fatalf("device %d: %s, line %d of what `%s` printed holds a resource without scope metrics", d.Index, where.name, n+1, command)
 			}
 			for _, sm := range rm.ScopeMetrics {
 				if sm.Scope.Name == "" {
-					t.Fatalf("device %d: in QM, line %d of what `%s` printed holds scope metrics without a scope", d.Index, n+1, command)
+					t.Fatalf("device %d: %s, line %d of what `%s` printed holds scope metrics without a scope", d.Index, where.name, n+1, command)
 				}
 				for _, m := range sm.Metrics {
 					if m.Name == "" || (m.Sum == nil) == (m.Gauge == nil) {
-						t.Fatalf("device %d: in QM, `%s` printed a metric without its name or with other than one sum or gauge: %+v", d.Index, command, m)
+						t.Fatalf("device %d: %s, `%s` printed a metric without its name or with other than one sum or gauge: %+v", d.Index, where.name, command, m)
 					}
 					series := m.Gauge
 					if m.Sum != nil {
@@ -454,7 +483,7 @@ func convertRecording(t *testing.T, d listedDevice, archive string) []convertedP
 					for _, p := range series.DataPoints {
 						at, err := strconv.ParseInt(p.TimeUnixNano.String(), 10, 64)
 						if err != nil {
-							t.Fatalf("device %d: in QM, `%s` printed a data point of %s whose time is %q", d.Index, command, m.Name, p.TimeUnixNano)
+							t.Fatalf("device %d: %s, `%s` printed a data point of %s whose time is %q", d.Index, where.name, command, m.Name, p.TimeUnixNano)
 						}
 						value := p.AsInt.String()
 						if value == "" {
@@ -471,7 +500,7 @@ func convertRecording(t *testing.T, d listedDevice, archive string) []convertedP
 	if len(first) > 2000 {
 		first = first[:2000] + "..."
 	}
-	t.Logf("device %d: in QM, `%s` printed %d lines of OpenTelemetry metrics, %d data points; the first line begins\n%s", d.Index, command, len(lines), len(points), first)
+	t.Logf("device %d: %s, `%s` printed %d lines of OpenTelemetry metrics, %d data points; the first line begins\n%s", d.Index, where.name, command, len(lines), len(points), first)
 	return points
 }
 
@@ -516,24 +545,24 @@ func dumpedRecords(dumped string) []dumpedRecord {
 }
 
 // convertedSample takes a sample of metric of an instance that of accepts
-// from archive in QM of the device d, the middle one of the records that
-// hold one, with Performance Co-Pilot's own dump, and fails the test unless
-// points hold a data point of it: of a metric of that name, with the unit
-// of its units, its value, its time to the millisecond, an attribute that
-// names its instance, the control group, and the attribute or resource
-// attribute partition qm.
-func convertedSample(t *testing.T, d listedDevice, archive, metric, what string, of func(string) bool, points []convertedPoint) {
+// from archive in the partition where of the device d, the middle one of the
+// records that hold one, with Performance Co-Pilot's own dump, and fails the
+// test unless points hold a data point of it: of a metric of that name, with
+// the unit of its units, its value, its time to the millisecond, an
+// attribute that names its instance, the control group, and the attribute or
+// resource attribute partition with the partition's label.
+func convertedSample(t *testing.T, where partition, d listedDevice, archive, metric, what string, of func(string) bool, points []convertedPoint) {
 	t.Helper()
-	described := inQM(t, d, "pmdumplog -d "+archive+" "+metric)
+	described := where.run(t, d, "pmdumplog -d "+archive+" "+metric)
 	units := dumpedUnits.FindStringSubmatch(strings.TrimSpace(described))
 	if units == nil {
-		t.Fatalf("device %d: in QM, pmdumplog -d names no units of %s:\n%s", d.Index, metric, described)
+		t.Fatalf("device %d: %s, pmdumplog -d names no units of %s:\n%s", d.Index, where.name, metric, described)
 	}
 	unit, ok := otelUnits[strings.TrimSpace(units[1])]
 	if !ok {
 		t.Fatalf("device %d: %s has the units %q, which the test knows no OpenTelemetry unit of", d.Index, metric, units[1])
 	}
-	dumped := inQM(t, d, "pmdumplog -xxx "+archive+" "+metric)
+	dumped := where.run(t, d, "pmdumplog -xxx "+archive+" "+metric)
 	var holding []dumpedRecord
 	for _, r := range dumpedRecords(dumped) {
 		for instance := range r.values {
@@ -572,9 +601,9 @@ func convertedSample(t *testing.T, d listedDevice, archive, metric, what string,
 		if !ok {
 			partition = p.resource["partition"]
 		}
-		if p.unit != unit || p.value != value || partition != "qm" {
-			t.Errorf("device %d: the conversion of %s holds of %s (%s, instance %q) at %d ns the data point with the unit %q, the value %s and the partition %q, want %q, %s and qm as pmdumplog prints; its attributes are %v, its resource's %v",
-				d.Index, archive, what, metric, instance, sample.at, p.unit, p.value, partition, unit, value, p.attributes, p.resource)
+		if p.unit != unit || p.value != value || partition != where.label {
+			t.Errorf("device %d: the conversion of %s holds of %s (%s, instance %q) at %d ns the data point with the unit %q, the value %s and the partition %q, want %q, %s and %s as pmdumplog prints; its attributes are %v, its resource's %v",
+				d.Index, archive, what, metric, instance, sample.at, p.unit, p.value, partition, unit, value, where.label, p.attributes, p.resource)
 			return
 		}
 		t.Logf("device %d: the sample of %s (%s, instance %q) at %d ns, %s %s, is the data point at %d ns with the attributes %v and the resource's %v",
@@ -586,12 +615,12 @@ func convertedSample(t *testing.T, d listedDevice, archive, metric, what string,
 }
 
 // newestArchive is the base name, with its directory, of the archive of the
-// recording in QM of the device d last written to.
-func newestArchive(t *testing.T, d listedDevice) string {
+// recording in the partition where of the device d last written to.
+func newestArchive(t *testing.T, where partition, d listedDevice) string {
 	t.Helper()
-	archive := inQM(t, d, "ls -t "+metricsArchive+"/*.meta | head -n 1 | sed 's/[.]meta$//'")
+	archive := where.run(t, d, "ls -t "+metricsArchive+"/*.meta | head -n 1 | sed 's/[.]meta$//'")
 	if archive == "" {
-		t.Fatalf("device %d: in QM, %s holds no archive: %s", d.Index, metricsArchive, inQM(t, d, "ls -l "+metricsArchive))
+		t.Fatalf("device %d: %s, %s holds no archive: %s", d.Index, where.name, metricsArchive, where.run(t, d, "ls -l "+metricsArchive))
 	}
 	return archive
 }
@@ -600,16 +629,16 @@ func newestArchive(t *testing.T, d listedDevice) string {
 // its metadata, its index or one of its volumes.
 var archiveFile = regexp.MustCompile(`^(.+)[.](meta|index|[0-9]+)$`)
 
-// archiveFiles lists the files of the archives in QM of the device d, each
-// with its size, by its name.
-func archiveFiles(t *testing.T, d listedDevice) map[string]int64 {
+// archiveFiles lists the files of the archives in the partition where of the
+// device d, each with its size, by its name.
+func archiveFiles(t *testing.T, where partition, d listedDevice) map[string]int64 {
 	t.Helper()
 	files := map[string]int64{}
-	for _, line := range strings.Split(inQM(t, d, "cd "+metricsArchive+" && ls | grep -E '[.](meta|index|[0-9]+)$' | xargs -r stat -c '%n %s'"), "\n") {
+	for _, line := range strings.Split(where.run(t, d, "cd "+metricsArchive+" && ls | grep -E '[.](meta|index|[0-9]+)$' | xargs -r stat -c '%n %s'"), "\n") {
 		if name, size, ok := strings.Cut(line, " "); ok {
 			n, err := strconv.ParseInt(size, 10, 64)
 			if err != nil {
-				t.Fatalf("device %d: in QM, stat printed %q of a file of %s", d.Index, line, metricsArchive)
+				t.Fatalf("device %d: %s, stat printed %q of a file of %s", d.Index, where.name, line, metricsArchive)
 			}
 			files[name] = n
 		}
@@ -617,14 +646,14 @@ func archiveFiles(t *testing.T, d listedDevice) map[string]int64 {
 	return files
 }
 
-// listArchives lists the files of the recording in QM of the device d with
-// their sizes, and names the archive the logger is writing, whose files may
-// still grow; it fails the test when there is none.
-func listArchives(t *testing.T, d listedDevice) (files map[string]int64, writing string) {
+// listArchives lists the files of the recording in the partition where of
+// the device d with their sizes, and names the archive the logger is
+// writing, whose files may still grow; it fails the test when there is none.
+func listArchives(t *testing.T, where partition, d listedDevice) (files map[string]int64, writing string) {
 	t.Helper()
-	writing = filepath.Base(newestArchive(t, d))
-	files = archiveFiles(t, d)
-	t.Logf("device %d: in QM, %s holds %v; the logger writes %s", d.Index, metricsArchive, files, writing)
+	writing = filepath.Base(newestArchive(t, where, d))
+	files = archiveFiles(t, where, d)
+	t.Logf("device %d: %s, %s holds %v; the logger writes %s", d.Index, where.name, metricsArchive, files, writing)
 	return files, writing
 }
 
@@ -675,27 +704,14 @@ func (o operator) collection(t *testing.T, did string) string {
 // 1 s and the logger writes a new archive beside them.
 func keepsTheRecording(t *testing.T, op operator, d listedDevice, when string, recorded map[string]int64, writing string) {
 	t.Helper()
-	files := archiveFiles(t, d)
-	for name, size := range recorded {
-		got, ok := files[name]
-		m := archiveFile.FindStringSubmatch(name)
-		switch {
-		case !ok:
-			t.Errorf("device %d: in QM, %s/%s is gone %s; the directory holds %q", d.Index, metricsArchive, name, when, strings.Fields(inQM(t, d, "ls "+metricsArchive)))
-		case m != nil && m[1] == writing && got < size:
-			t.Errorf("device %d: in QM, %s/%s of the archive being written has %d bytes %s, want at least the %d it had", d.Index, metricsArchive, name, got, when, size)
-		case (m == nil || m[1] != writing) && got != size:
-			t.Errorf("device %d: in QM, %s/%s has %d bytes %s, want the %d it had", d.Index, metricsArchive, name, got, when, size)
-		}
-	}
-	t.Logf("device %d: in QM, %s holds %v %s", d.Index, metricsArchive, files, when)
+	keptArchives(t, inTheQM, d, when, recorded, writing)
 
 	want, _ := json.Marshal(collectionEntry("Active", convertedInterval, nil))
 	began := time.Now()
 	for {
 		entry := op.collection(t, *d.DID)
 		active := inQM(t, d, "systemctl is-active pmlogger.service; true")
-		newest := filepath.Base(newestArchive(t, d))
+		newest := filepath.Base(newestArchive(t, inTheQM, d))
 		_, listed := recorded[newest+".meta"]
 		var missing string
 		switch {
@@ -726,6 +742,28 @@ func keepsTheRecording(t *testing.T, op operator, d listedDevice, when string, r
 	}
 }
 
+// keptArchives fails the test unless the files of recorded, listed in the
+// partition where of the device d before when, are there with the sizes they
+// had, the ones of the archive the logger was writing then at least as
+// large.
+func keptArchives(t *testing.T, where partition, d listedDevice, when string, recorded map[string]int64, writing string) {
+	t.Helper()
+	files := archiveFiles(t, where, d)
+	for name, size := range recorded {
+		got, ok := files[name]
+		m := archiveFile.FindStringSubmatch(name)
+		switch {
+		case !ok:
+			t.Errorf("device %d: %s, %s/%s is gone %s; the directory holds %q", d.Index, where.name, metricsArchive, name, when, strings.Fields(where.run(t, d, "ls "+metricsArchive)))
+		case m != nil && m[1] == writing && got < size:
+			t.Errorf("device %d: %s, %s/%s of the archive being written has %d bytes %s, want at least the %d it had", d.Index, where.name, metricsArchive, name, got, when, size)
+		case (m == nil || m[1] != writing) && got != size:
+			t.Errorf("device %d: %s, %s/%s has %d bytes %s, want the %d it had", d.Index, where.name, metricsArchive, name, got, when, size)
+		}
+	}
+	t.Logf("device %d: %s, %s holds %v %s", d.Index, where.name, metricsArchive, files, when)
+}
+
 // collectionEntry is the entry metrics.qm of a collection in state, with
 // its interval and its reason, nil for null.
 func collectionEntry(state string, interval any, reason any) map[string]any {
@@ -739,4 +777,256 @@ func firstLines(s string, n int) string {
 		lines = lines[:n]
 	}
 	return strings.Join(lines, "\n")
+}
+
+const (
+	// hostInterval is the interval, in seconds, the host of an image built
+	// with HOST_METRICS=on records at.
+	hostInterval = 10
+	// hostSamples is how many samples the test reads of each metric of the
+	// host's recording.
+	hostSamples = 5
+	// hostMetricsTimeout is how long, after the device is Online, its host's
+	// collection has to be Active and its units active.
+	hostMetricsTimeout = 120 * time.Second
+	// hostUnits are the units of the host's collection: the collector, the
+	// logger and the keeper of its limits.
+	hostUnits = "pmcd.service pmlogger.service metrics-keeper.service"
+)
+
+// shownMetrics is the entry metrics of the device did's last inventory as
+// `fleetctl device show` prints it, with each partition's entry as JSON, and
+// the device's state.
+func (o operator) shownMetrics(t *testing.T, did string) (state string, metrics map[string]json.RawMessage) {
+	t.Helper()
+	var shown struct {
+		State  string `json:"state"`
+		Actual *struct {
+			Metrics map[string]json.RawMessage `json:"metrics"`
+		} `json:"actual"`
+	}
+	testutil.DecodeOneJSON(t, o.Run(t, deviceMakeTimeout, "", "device", "show", did), &shown)
+	if shown.Actual == nil {
+		return shown.State, nil
+	}
+	return shown.State, shown.Actual.Metrics
+}
+
+// awaitHostMetrics waits until the fleet service shows the device d Online,
+// and then up to hostMetricsTimeout until `fleetctl device show` prints
+// metrics.host as want with metrics.qm Inactive, and until ready says ""
+// of the device; it fails the test when it does not, saying why.
+func awaitHostMetrics(t *testing.T, op operator, d listedDevice, want string, ready func() string) {
+	t.Helper()
+	began := time.Now()
+	var online time.Time
+	for {
+		state, metrics := op.shownMetrics(t, *d.DID)
+		missing := ""
+		switch {
+		case state != "Online":
+			missing = "the fleet service shows it as " + state + ", want Online"
+		default:
+			if online.IsZero() {
+				online = time.Now()
+				t.Logf("device %d: Online %s after the check began", d.Index, online.Sub(began).Round(time.Second))
+			}
+			var qm struct {
+				State string `json:"state"`
+			}
+			_ = json.Unmarshal(metrics["qm"], &qm)
+			host := compacted(metrics["host"])
+			switch {
+			case host != want:
+				missing = fmt.Sprintf("fleetctl device show prints metrics.host %s, want %s", host, want)
+			case qm.State != "Inactive":
+				missing = fmt.Sprintf("fleetctl device show prints metrics.qm %s, want it Inactive", metrics["qm"])
+			default:
+				missing = ready()
+			}
+		}
+		if missing == "" {
+			if !online.IsZero() {
+				t.Logf("device %d: metrics.host is %s %s after the device was Online", d.Index, want, time.Since(online).Round(time.Second))
+			}
+			return
+		}
+		switch {
+		case online.IsZero() && time.Since(began) > firstReportTimeout:
+			logAgentJournals(t, []listedDevice{d}, 40)
+			t.Fatalf("device %d: %s after the check began: %s", d.Index, firstReportTimeout, missing)
+		case !online.IsZero() && time.Since(online) > hostMetricsTimeout:
+			logAgentJournals(t, []listedDevice{d}, 40)
+			for _, command := range []string{"systemctl status --no-pager " + hostUnits, "journalctl -b --no-pager -o cat -u pmlogger -u pmcd -u metrics-keeper | tail -n 40"} {
+				out, _, err := onDevice(d.SSHPort, command)
+				t.Logf("device %d: `%s` (error %v):\n%s", d.Index, command, err, strings.TrimSpace(out))
+			}
+			t.Fatalf("device %d: %s after it was Online: %s", d.Index, hostMetricsTimeout, missing)
+		}
+		time.Sleep(5 * time.Second)
+	}
+}
+
+// compacted is entry as JSON without the spaces fleetctl prints it with.
+func compacted(entry json.RawMessage) string {
+	var b bytes.Buffer
+	if err := json.Compact(&b, entry); err != nil {
+		return string(entry)
+	}
+	return b.String()
+}
+
+// hostUnitsActive says why systemctl on the host of the device d does not
+// print the collector, the logger and the keeper active, or "" when it
+// does.
+func hostUnitsActive(t *testing.T, d listedDevice) func() string {
+	return func() string {
+		if active := strings.Fields(onHost(t, d, "systemctl is-active "+hostUnits+"; true")); strings.Join(active, " ") != "active active active" {
+			return fmt.Sprintf("on the host, systemctl is-active %s prints %q, want active three times", hostUnits, active)
+		}
+		return ""
+	}
+}
+
+// ofGroup accepts the instance of the control group group.
+func ofGroup(group string) func(string) bool {
+	return func(instance string) bool { return instance == group }
+}
+
+func TestTheHostOfABootedDeviceRecordsFromBootOnlyWhenItsImageWasBuiltWithHostMetrics(t *testing.T) {
+	deviceType := os.Getenv(deviceTypeEnv)
+	if deviceType == "" {
+		t.Skipf("%s is not set: no device image is built and no device booted", deviceTypeEnv)
+	}
+	recording := os.Getenv(hostMetricsEnv) == "on"
+	root := testutil.RepoRoot(t)
+	vmDir := filepath.Join(root, ".vms")
+	if _, err := os.Stat(vmDir); err == nil {
+		t.Fatalf("%s exists: run `make vm-down` first", vmDir)
+	}
+	fleetd, fleetctl := filepath.Join(root, "bin", "fleetd"), filepath.Join(root, "bin", "fleetctl")
+	for _, built := range []string{fleetd, fleetctl} {
+		if _, err := os.Stat(built); err != nil {
+			t.Fatalf("%s is not built: `make e2e-device` builds it: %v", built, err)
+		}
+	}
+	arch, ok := map[string]string{"arm64": "aarch64", "amd64": "x86_64"}[runtime.GOARCH]
+	if !ok {
+		t.Fatalf("no device image is built on %s", runtime.GOARCH)
+	}
+	env := testutil.MakeEnv(deviceMakeSettings)
+
+	// The image is built as the run says, and its devices are enrolled in no
+	// fleet: nothing asks them for metrics, and no desired state.
+	buildDeviceImage(t, env, root, deviceType)
+	stateDir, token := startFleetService(t, env, fleetd)
+	op := operator{fleetctl: fleetctl, stateDir: stateDir, token: token}
+	op.Create(t, "device-type", map[string]any{
+		"name": deviceType, "os_image_repository": "quay.io/ns/" + deviceType + "-os", "architecture": arch,
+	})
+	devices, started := bootTwoDevices(t, env, root, vmDir, deviceType, stateDir, token)
+	awaitEnrollmentRequests(t, fleetctl, stateDir, token, deviceType, devices, started)
+	for _, d := range devices {
+		op.Run(t, deviceMakeTimeout, "", "enrollment", "approve", *d.DID)
+	}
+	d := devices[0]
+
+	if !recording {
+		// Built without the option: nothing of Performance Co-Pilot is on
+		// the host, the inventory says the host does not record, and QM
+		// holds its own collection disabled, as before.
+		awaitHostMetrics(t, op, d, `{"state":"Inactive"}`, func() string { return "" })
+		if out, installed, err := onDevice(d.SSHPort, "rpm -q pcp"); err != nil || installed || !strings.Contains(out, "not installed") {
+			t.Errorf("device %d: on the host, rpm -q pcp printed %q (exit 0: %t, error %v), want the package not installed", d.Index, strings.TrimSpace(out), installed, err)
+		}
+		if loaded := strings.Fields(onHost(t, d, "systemctl show -p LoadState --value "+hostUnits)); strings.Join(loaded, " ") != "not-found not-found not-found" {
+			t.Errorf("device %d: on the host, systemctl show -p LoadState %s prints %q, want not-found three times", d.Index, hostUnits, loaded)
+		}
+		if out, exists, err := onDevice(d.SSHPort, "ls -d /var/log/pcp"); err != nil || exists {
+			t.Errorf("device %d: on the host, /var/log/pcp exists (error %v): %s", d.Index, err, strings.TrimSpace(out))
+		}
+		if enabled := strings.Fields(inQM(t, d, "systemctl is-enabled pmcd.service pmlogger.service; true")); strings.Join(enabled, " ") != "disabled disabled" {
+			t.Errorf("device %d: in QM, systemctl is-enabled pmcd.service pmlogger.service prints %q, want disabled twice", d.Index, enabled)
+		}
+		if active := strings.Fields(inQM(t, d, "systemctl is-active pmcd.service pmlogger.service; true")); strings.Join(active, " ") != "inactive inactive" {
+			t.Errorf("device %d: in QM, systemctl is-active pmcd.service pmlogger.service prints %q, want inactive twice", d.Index, active)
+		}
+		return
+	}
+
+	// Built with the option: within 120 s of the device being Online, the
+	// inventory says the host records while QM does not, and the host runs
+	// the collector, the logger and the keeper, which looks at the host's
+	// archive directory.
+	awaitHostMetrics(t, op, d, `{"state":"Active"}`, hostUnitsActive(t, d))
+	if keeper := onHost(t, d, "journalctl -b --no-pager -o cat -u metrics-keeper | grep '\"started\"' | head -n 1"); !strings.Contains(keeper, `"dir":"`+metricsArchive+`"`) {
+		t.Errorf("device %d: on the host, metrics-keeper logged no start looking at %s: %q", d.Index, metricsArchive, keeper)
+	}
+
+	// 60 s later Performance Co-Pilot's own tool reads from the host's
+	// archive samples 10 s apart of the host as a whole and of the control
+	// groups of QM's unit and of the host agent's.
+	time.Sleep(60 * time.Second)
+	group := func(unit string) string {
+		g := onHost(t, d, "systemctl show -p ControlGroup --value "+unit)
+		if g == "" {
+			t.Fatalf("device %d: on the host, systemd names no control group of %s", d.Index, unit)
+		}
+		return g
+	}
+	qmGroup, agentGroup := group("qm.service"), group("host-agent.service")
+	archive := newestArchive(t, onTheHost, d)
+	for _, want := range []struct {
+		what, metric string
+		of           func(string) bool
+	}{
+		{"the CPU of the host", "kernel.all.cpu.user", anyInstance},
+		{"the memory of the host", "mem.util.used", anyInstance},
+		{"the disk reads of the host", "disk.all.read_bytes", anyInstance},
+		{"the disk writes of the host", "disk.all.write_bytes", anyInstance},
+		{"the network of the host, in", "network.interface.in.bytes", anyInstance},
+		{"the network of the host, out", "network.interface.out.bytes", anyInstance},
+		{"the CPU of qm.service", "cgroup.cpu.stat.usage", ofGroup(qmGroup)},
+		{"the memory of qm.service", "cgroup.memory.current", ofGroup(qmGroup)},
+		{"the CPU of host-agent.service", "cgroup.cpu.stat.usage", ofGroup(agentGroup)},
+		{"the memory of host-agent.service", "cgroup.memory.current", ofGroup(agentGroup)},
+	} {
+		dumped := onHost(t, d, "pmdumplog -z "+archive+" "+want.metric)
+		samples := recordedSamples(dumped)
+		if why := sampledAtLeast(samples, hostSamples, hostInterval, want.of); why != "" {
+			t.Errorf("device %d: the host's archive %s holds of %s (%s) %s; its instances are %q; pmdumplog printed, first:\n%s",
+				d.Index, archive, want.what, want.metric, why, instancesOf(samples), firstLines(dumped, 30))
+		} else {
+			t.Logf("device %d: the host's archive %s holds %d records of %s (%s)", d.Index, archive, len(samples), want.what, want.metric)
+		}
+	}
+
+	// The documented conversion exits 0 on the host's archive, and a sample
+	// of the memory of QM's unit, as the dump prints it, is a data point of
+	// it with its value and time, its control group and the partition host.
+	converted := convertRecording(t, onTheHost, d, archive)
+	convertedSample(t, onTheHost, d, archive, "cgroup.memory.current", "the memory of qm.service", ofGroup(qmGroup), converted)
+
+	// After a reboot the archives of before are there with their sizes, and
+	// within 120 s of the device being Online the host's collection is
+	// Active again and its logger writes a new archive beside them.
+	recorded, writing := listArchives(t, onTheHost, d)
+	rebootAndWait(t, d)
+	keptArchives(t, onTheHost, d, "after the reboot", recorded, writing)
+	awaitHostMetrics(t, op, d, `{"state":"Active"}`, func() string {
+		if why := hostUnitsActive(t, d)(); why != "" {
+			return why
+		}
+		newest := filepath.Base(newestArchive(t, onTheHost, d))
+		if _, listed := recorded[newest+".meta"]; listed {
+			return "the newest archive on the host is " + newest + ", one from before"
+		}
+		size := func() string { return onHost(t, d, "cat "+metricsArchive+"/"+newest+".* | wc -c") }
+		first := size()
+		time.Sleep(hostInterval*time.Second + 2*time.Second)
+		if grown := size(); grown == first {
+			return "the new archive " + newest + " does not grow"
+		}
+		return ""
+	})
 }
