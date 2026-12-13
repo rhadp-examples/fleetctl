@@ -3,7 +3,7 @@
   "spec_id": "15",
   "spec_name": "certificate_renewal",
   "schema_version": 3,
-  "updated_at": "2026-12-13T10:16:05Z",
+  "updated_at": "2026-12-13T10:19:41Z",
   "tasks": [
     {
       "id": 1,
@@ -583,7 +583,22 @@
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "no_red": "the integration task's smoke test of a path the four tasks already made live; it need not fail first",
+          "tests": [
+            {
+              "test": "./test/device:TestADeviceAboutToExpireRenewsByItselfAndTheOperatorSeesItsNewExpiry",
+              "passed": {
+                "at": "2026-12-13T10:19:35Z",
+                "tree": "77d03021230b76ffead11d506d7e6d366eeb70ba"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

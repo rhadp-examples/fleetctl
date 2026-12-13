@@ -736,3 +736,66 @@ func TestADeviceLeftUnderTheOldCAIsRefusedByTheBrokerAfterTheOverlapAndComesBack
 		return ""
 	})
 }
+
+// The whole way once, with nothing played: the fleet service issues, the
+// broker carries, the device's three programs run, and the operator reads
+// the outcome with fleetctl.
+func TestADeviceAboutToExpireRenewsByItselfAndTheOperatorSeesItsNewExpiry(t *testing.T) {
+	c := startSigningCloud(t, fleetdtest.Config{})
+	c.Signer.SetValidity(20 * day)
+	d, qm, _ := enrollingDevice(t, c, "--outcome-interval-seconds", "1")
+	qm.Wait(t, requestLimit, "enrollment-requested", nil)
+	c.Fleetctl(t, "enrollment", "approve", d.DID)
+	c.Signer.SetValidity(enrollment.DeviceCertValidity)
+	connected := qm.Wait(t, connectLimit, "connected", map[string]any{"did": d.DID})
+	enrolled := requestKeys(t, c, d.DID)
+	if len(enrolled) != 1 {
+		t.Fatalf("the fleet service took %d enrollment requests of the device, want one", len(enrolled))
+	}
+
+	// Nobody does anything from here on.
+	asked := qm.Wait(t, renewLimit, "renewal-requested", map[string]any{"did": d.DID})
+	renewed := qm.Wait(t, switchLimit, "certificate-renewed", map[string]any{"did": d.DID})
+	if took := renewed.At.Sub(connected.At); took > 60*time.Second {
+		t.Errorf("the device held its new certificate %s after it first connected, want within 60 s", took)
+	}
+	eventually(t, time.Second, func() string {
+		if n := len(c.Broker.Log.With(map[string]any{"event": "connected", "did": d.DID})); n != 2 {
+			return fmt.Sprintf("the broker logged %d connections of the device, want a second one with the new certificate", n)
+		}
+		return ""
+	})
+	if took := time.Since(asked.At); took > switchLimit {
+		t.Errorf("the broker had the device's second connection %s after the device asked, want within %s of the issue", took, switchLimit)
+	}
+
+	leaf := certificates(t, "device.crt", d.State(t, "device.crt"))[0]
+	if leaf.Subject.CommonName != d.DID {
+		t.Errorf("device.crt has the common name %q, want the DID %s", leaf.Subject.CommonName, d.DID)
+	}
+	if key, ok := leaf.PublicKey.(*ecdsa.PublicKey); !ok || key.Equal(enrolled[0]) {
+		t.Errorf("device.crt is for the key the device enrolled with, want another")
+	}
+	if left := time.Until(leaf.NotAfter); left < 364*day || left > 366*day {
+		t.Errorf("device.crt expires in %s, want in about 365 days", left)
+	}
+
+	// What the operator sees: the report over the new connection makes the
+	// device Online, with the expiry of the certificate it now holds.
+	eventually(t, inventoryLimit, func() string {
+		shown := c.Show(t, d.DID)
+		if shown.State != "Online" {
+			return fmt.Sprintf("fleetctl device show has the device %s, want Online", shown.State)
+		}
+		if shown.Certificate == nil || !shown.Certificate.NotAfter.Equal(leaf.NotAfter) {
+			return fmt.Sprintf("fleetctl device show has the certificate %+v, want the one that expires at %s", shown.Certificate, leaf.NotAfter)
+		}
+		return ""
+	})
+	if got, want := c.audited(t, "device.certificate.renew"), "devices/"+d.DID; count(got, want) != 1 || len(got) != 1 {
+		t.Errorf("the audit log holds device.certificate.renew on %v, want once on %s", got, want)
+	}
+	if got, want := c.audited(t, "enrollment.approve"), "enrollments/"+d.DID; count(got, want) != 1 || len(got) != 1 {
+		t.Errorf("the audit log holds enrollment.approve on %v, want the one approval of the enrollment, on %s", got, want)
+	}
+}
