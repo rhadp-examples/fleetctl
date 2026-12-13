@@ -3,7 +3,7 @@
   "spec_id": "16",
   "spec_name": "metrics_desired_state",
   "schema_version": 3,
-  "updated_at": "2026-12-13T13:39:39Z",
+  "updated_at": "2026-12-13T13:47:32Z",
   "tasks": [
     {
       "id": 1,
@@ -803,7 +803,21 @@
     },
     {
       "id": 6,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "tests": [
+            {
+              "test": "./test/device:TestAnOperatorSwitchesMetricsOnForAFleetOffForOneDeviceAndBackWithoutAnAppRestarting",
+              "passed": {
+                "at": "2026-12-13T13:47:27Z",
+                "tree": "4bbb22b8380bf042ed732f5753c852e7e90762ee"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
