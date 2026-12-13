@@ -258,7 +258,8 @@ fleetctl device metrics clear 0123456789abcdef0123456789abcdef
 Each sends its one request and prints the fleet or the device as the fleet
 service answered it; a refusal is printed as it came with exit 1 (404
 `not-found` for a fleet or a DID that does not exist). Only `enable` takes
-`--interval`, a whole number of seconds from 1 to 10 (10 when left out);
+`--interval`, a whole number of seconds from 1 to 10 written in decimal (10
+when left out; `010` is 10, and `0x5` is `usage`);
 another value (`invalid --interval 11: want whole seconds from 1 to 10`), an
 `--interval` given to `disable` or `clear` (`fleet metrics disable takes no
 --interval`), and anything but exactly one `<name>` or `<did>` (`device

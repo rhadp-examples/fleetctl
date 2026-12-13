@@ -2,9 +2,11 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -101,6 +103,7 @@ func newMetricsSetCmd(noun, collection, path string, enable bool, short string) 
 	if noun == "device" {
 		arg = "did"
 	}
+	interval := new(decimalInt)
 	cmd := &cobra.Command{
 		Use:   verb + " <" + arg + ">",
 		Short: short,
@@ -114,7 +117,7 @@ func newMetricsSetCmd(noun, collection, path string, enable bool, short string) 
 		RunE: func(cmd *cobra.Command, args []string) error {
 			body := map[string]any{"enabled": enable}
 			if enable && cmd.Flags().Changed("interval") {
-				seconds, _ := cmd.Flags().GetInt("interval")
+				seconds := int(*interval)
 				if seconds < minMetricsInterval || seconds > maxMetricsInterval {
 					return apikit.CLIHandleError(cmd, newClientError(ErrorTypeUsage,
 						fmt.Sprintf("invalid --interval %d: want whole seconds from %d to %d", seconds, minMetricsInterval, maxMetricsInterval), nil))
@@ -125,10 +128,28 @@ func newMetricsSetCmd(noun, collection, path string, enable bool, short string) 
 		},
 	}
 	if enable {
-		cmd.Flags().Int("interval", 0, "Sample every this many seconds (1-10; 10 when left out)")
+		cmd.Flags().Var(interval, "interval", "Sample every this many seconds (1-10; 10 when left out)")
 	}
 	addWaitFlag(cmd)
 	return cmd
+}
+
+// decimalInt is the value of a flag that takes a whole number written in
+// decimal only: pflag's own int reads "010" as 8 and "0x5" as 5, which a
+// number of seconds is not.
+type decimalInt int64
+
+func (n *decimalInt) String() string { return strconv.FormatInt(int64(*n), 10) }
+
+func (n *decimalInt) Type() string { return "int" }
+
+func (n *decimalInt) Set(s string) error {
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return errors.New("not a whole number in decimal")
+	}
+	*n = decimalInt(v)
+	return nil
 }
 
 // addWaitFlag gives the metrics command cmd its flag --wait.
