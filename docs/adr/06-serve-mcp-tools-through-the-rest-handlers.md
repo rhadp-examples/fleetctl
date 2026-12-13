@@ -60,7 +60,9 @@ that comes through the proxy.
   commands (`mcpserver.FleetctlCommands`), words joined by `_` and `-` read
   as `_`; they are an input of the check (`Config.Commands`,
   `fleetd.Options.Commands`), so that a test can register an action without
-  adding a command to `fleetctl`.
+  adding a command to `fleetctl`. A command may instead name the tool it is
+  offered as, so that several commands are one tool
+  ([ADR 26](26-offer-several-fleetctl-commands-as-one-mcp-tool.md)).
   The same check refuses an action that cannot be sent as it is described
   (`checkSendable`): a method other than GET, POST, PUT, PATCH or DELETE, a
   path segment no argument names, a path argument that is not a required
@@ -75,7 +77,8 @@ that comes through the proxy.
   audit entries come from the same handler. A later package that adds an
   endpoint adds its tool by describing the action, not by writing a handler,
   and the fleet service does not start until the action has a `fleetctl`
-  command of the same name.
+  command of the same name, or one that names it as its tool
+  ([ADR 26](26-offer-several-fleetctl-commands-as-one-mcp-tool.md)).
 - `fleetd` links `fleetctl`'s command tree, to read the command names at
   start.
 - The request to `/mcp` itself is outside `/api/v1` and is never audited; the

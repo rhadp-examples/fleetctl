@@ -25,13 +25,14 @@ const (
 func newFleetCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "fleet",
-		Short: "Group devices of one type and give them a release, an update mode and config values",
+		Short: "Group devices of one type and give them a release, an update mode, config values and a metrics setting",
 	}
 	cmd.AddCommand(
 		newCatalogCreateCmd("/fleets", "Create a fleet from a JSON file, or stdin for -"),
 		newCatalogListCmd("/fleets", "List fleets in the order of their names"),
 		newCatalogShowCmd("/fleets", "Show a fleet"),
 		newFleetSetCmd(),
+		newFleetMetricsCmd(),
 		newUpdateNowCmd("fleet", "name", "/fleets",
 			"Nudge every member of a fleet to reconcile now, and print what became of each nudge"),
 		newCatalogDeleteCmd("/fleets", "fleet", "Delete a fleet; its members are left in no fleet"),

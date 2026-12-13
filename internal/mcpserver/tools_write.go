@@ -87,13 +87,14 @@ var forceArg = Arg{Name: "force", Kind: KindBoolean,
 // override clear, update and delete of devices; create and revoke of
 // enrollment tokens;
 // approve, deny and reopen of enrollment requests; approve and deny of
-// the changes devices hold back; and add and remove of features and grant
-// and revoke of entitlements. The create actions take
+// the changes devices hold back; add and remove of features and grant
+// and revoke of entitlements; and set and clear of metrics settings. The create actions take
 // the object itself as their arguments, as the JSON file of fleetctl's create
 // commands holds it.
 func writeActions() []Action {
 	return slices.Concat(deviceTypeWriteActions(), releaseWriteActions(), fleetWriteActions(),
-		deviceWriteActions(), enrollmentWriteActions(), approvalWriteActions(), featureWriteActions())
+		deviceWriteActions(), enrollmentWriteActions(), approvalWriteActions(), featureWriteActions(),
+		metricsWriteActions())
 }
 
 // deviceTypeWriteActions create, set the default release of and delete
@@ -372,6 +373,42 @@ func featureWriteActions() []Action {
 			Method:      http.MethodDelete,
 			Path:        "/devices/:did/entitlements/:feature",
 			Args:        []Arg{didArg, featureArg},
+		},
+	}
+}
+
+// metricsWriteActions set the metrics setting of a fleet or of a device,
+// and clear a device's own. metrics_set is the tool of the commands
+// "fleet metrics enable|disable" and "device metrics enable|disable", which
+// differ in its argument enabled; metrics_clear, of "device metrics clear",
+// takes back a setting, as device_override_clear does, and needs no
+// confirmation.
+func metricsWriteActions() []Action {
+	return []Action{
+		{
+			Name: "metrics_set",
+			Description: "Change whether resource metrics are recorded in QM, and at which sampling interval, for the members of a fleet " +
+				"or for one device, whose own setting holds in place of its fleet's until it is cleared: the setting becomes part of " +
+				"the desired state of each device concerned, under a new change number. Takes exactly one of fleet and device. " +
+				"Returns the fleet or the device. Needs fleets:write for a fleet, devices:write for a device.",
+			Method: http.MethodPut,
+			Path:   "/fleets/:fleet/metrics",
+			OrPath: "/devices/:device/metrics",
+			Args: []Arg{
+				{Name: "fleet", Kind: KindString, Description: "The name of the fleet whose members the setting is for; give this or device, not both."},
+				{Name: "device", Kind: KindString, Description: "The DID of the one device the setting is for, in place of its fleet's; give this or fleet, not both."},
+				{Name: "enabled", Kind: KindBoolean, Required: true, Description: "true to record resource metrics, false to record none."},
+				{Name: "interval_seconds", Kind: KindInteger, Minimum: int64Ptr(1), Maximum: int64Ptr(10),
+					Description: "The sampling interval in whole seconds, 1 to 10; 10 when left out."},
+			},
+		},
+		{
+			Name: "metrics_clear",
+			Description: "Delete the metrics setting of one device, so that its fleet's applies again, or recording off at 10 s for a device " +
+				"in no fleet; a device without a setting of its own is answered the same way. Returns the device. Needs devices:write.",
+			Method: http.MethodDelete,
+			Path:   "/devices/:did/metrics",
+			Args:   []Arg{didArg},
 		},
 	}
 }

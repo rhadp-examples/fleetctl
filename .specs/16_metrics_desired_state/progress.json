@@ -3,7 +3,7 @@
   "spec_id": "16",
   "spec_name": "metrics_desired_state",
   "schema_version": 3,
-  "updated_at": "2026-12-13T13:14:01Z",
+  "updated_at": "2026-12-13T13:26:26Z",
   "tasks": [
     {
       "id": 1,
@@ -218,11 +218,463 @@
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsSendOneRequestAndPrintTheAnswer/fleet_metrics_enable_with_an_interval",
+              "failed": {
+                "at": "2026-12-13T13:19:26Z",
+                "tree": "d7be1131af5166b3113932c5147ce03f69cbee25"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsSendOneRequestAndPrintTheAnswer/fleet_metrics_enable_with_the_longest_interval",
+              "failed": {
+                "at": "2026-12-13T13:19:26Z",
+                "tree": "d7be1131af5166b3113932c5147ce03f69cbee25"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsSendOneRequestAndPrintTheAnswer/fleet_metrics_enable_without_an_interval",
+              "failed": {
+                "at": "2026-12-13T13:19:26Z",
+                "tree": "d7be1131af5166b3113932c5147ce03f69cbee25"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsSendOneRequestAndPrintTheAnswer/fleet_metrics_disable",
+              "failed": {
+                "at": "2026-12-13T13:19:26Z",
+                "tree": "d7be1131af5166b3113932c5147ce03f69cbee25"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceMetricsCommandsPrintARefusalOfTheFleetServiceAsItCameAndExitOne/fleet_metrics_enable_of_an_unknown_fleet",
+              "failed": {
+                "at": "2026-12-13T13:19:26Z",
+                "tree": "d7be1131af5166b3113932c5147ce03f69cbee25"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceMetricsCommandsPrintARefusalOfTheFleetServiceAsItCameAndExitOne/fleet_metrics_disable_of_an_unknown_fleet",
+              "failed": {
+                "at": "2026-12-13T13:19:26Z",
+                "tree": "d7be1131af5166b3113932c5147ce03f69cbee25"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsSendOneRequestAndPrintTheAnswer/device_metrics_enable_with_an_interval",
+              "failed": {
+                "at": "2026-12-13T13:19:26Z",
+                "tree": "d7be1131af5166b3113932c5147ce03f69cbee25"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsSendOneRequestAndPrintTheAnswer/device_metrics_enable_with_the_shortest_interval",
+              "failed": {
+                "at": "2026-12-13T13:19:26Z",
+                "tree": "d7be1131af5166b3113932c5147ce03f69cbee25"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsSendOneRequestAndPrintTheAnswer/device_metrics_enable_without_an_interval",
+              "failed": {
+                "at": "2026-12-13T13:19:26Z",
+                "tree": "d7be1131af5166b3113932c5147ce03f69cbee25"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsSendOneRequestAndPrintTheAnswer/device_metrics_disable",
+              "failed": {
+                "at": "2026-12-13T13:19:26Z",
+                "tree": "d7be1131af5166b3113932c5147ce03f69cbee25"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsSendOneRequestAndPrintTheAnswer/device_metrics_clear",
+              "failed": {
+                "at": "2026-12-13T13:19:26Z",
+                "tree": "d7be1131af5166b3113932c5147ce03f69cbee25"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceMetricsCommandsPrintARefusalOfTheFleetServiceAsItCameAndExitOne/device_metrics_enable_of_an_unknown_device",
+              "failed": {
+                "at": "2026-12-13T13:19:26Z",
+                "tree": "d7be1131af5166b3113932c5147ce03f69cbee25"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceMetricsCommandsPrintARefusalOfTheFleetServiceAsItCameAndExitOne/device_metrics_disable_of_an_unknown_device",
+              "failed": {
+                "at": "2026-12-13T13:19:26Z",
+                "tree": "d7be1131af5166b3113932c5147ce03f69cbee25"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceMetricsCommandsPrintARefusalOfTheFleetServiceAsItCameAndExitOne/device_metrics_clear_of_an_unknown_device",
+              "failed": {
+                "at": "2026-12-13T13:19:26Z",
+                "tree": "d7be1131af5166b3113932c5147ce03f69cbee25"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsThatCannotBeSentSendNoRequest/fleet_metrics_enable_with_the_interval_0",
+              "failed": {
+                "at": "2026-12-13T13:20:13Z",
+                "tree": "c050ec75711f59f823485ac01388c4499967a2e9"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsThatCannotBeSentSendNoRequest/fleet_metrics_enable_with_the_interval_11",
+              "failed": {
+                "at": "2026-12-13T13:20:13Z",
+                "tree": "c050ec75711f59f823485ac01388c4499967a2e9"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsThatCannotBeSentSendNoRequest/fleet_metrics_enable_with_a_fraction_of_an_interval",
+              "failed": {
+                "at": "2026-12-13T13:20:13Z",
+                "tree": "c050ec75711f59f823485ac01388c4499967a2e9"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsThatCannotBeSentSendNoRequest/fleet_metrics_enable_with_an_interval_that_is_no_number",
+              "failed": {
+                "at": "2026-12-13T13:20:13Z",
+                "tree": "c050ec75711f59f823485ac01388c4499967a2e9"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsThatCannotBeSentSendNoRequest/device_metrics_enable_with_a_negative_interval",
+              "failed": {
+                "at": "2026-12-13T13:20:13Z",
+                "tree": "c050ec75711f59f823485ac01388c4499967a2e9"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsThatCannotBeSentSendNoRequest/fleet_metrics_enable_without_a_fleet",
+              "failed": {
+                "at": "2026-12-13T13:20:13Z",
+                "tree": "c050ec75711f59f823485ac01388c4499967a2e9"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsThatCannotBeSentSendNoRequest/fleet_metrics_disable_with_two_fleets",
+              "failed": {
+                "at": "2026-12-13T13:20:13Z",
+                "tree": "c050ec75711f59f823485ac01388c4499967a2e9"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsThatCannotBeSentSendNoRequest/device_metrics_enable_with_an_extra_argument",
+              "failed": {
+                "at": "2026-12-13T13:20:13Z",
+                "tree": "c050ec75711f59f823485ac01388c4499967a2e9"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsThatCannotBeSentSendNoRequest/device_metrics_clear_without_a_DID",
+              "failed": {
+                "at": "2026-12-13T13:20:13Z",
+                "tree": "c050ec75711f59f823485ac01388c4499967a2e9"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsThatCannotBeSentSendNoRequest/fleet_metrics_disable_with_an_interval",
+              "failed": {
+                "at": "2026-12-13T13:20:13Z",
+                "tree": "c050ec75711f59f823485ac01388c4499967a2e9"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsThatCannotBeSentSendNoRequest/device_metrics_disable_with_an_interval",
+              "failed": {
+                "at": "2026-12-13T13:20:13Z",
+                "tree": "c050ec75711f59f823485ac01388c4499967a2e9"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            },
+            {
+              "test": "./cmd/fleetctl:TestFleetAndDeviceCommandsThatCannotBeSentSendNoRequest/device_metrics_clear_with_an_interval",
+              "failed": {
+                "at": "2026-12-13T13:20:13Z",
+                "tree": "c050ec75711f59f823485ac01388c4499967a2e9"
+              },
+              "passed": {
+                "at": "2026-12-13T13:25:54Z",
+                "tree": "60783d11acf9a64df5bdd678f30c9561aa6f2a70"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "./internal/mcpserver:TestMetricsToolsSetAndClearTheSettingOfAFleetOrADeviceForTheCaller/the_tool_list_offers_metrics_set_with_enabled_required_and_interval_seconds_from_1_to_10_and_metrics_clear_of_a_did",
+              "failed": {
+                "at": "2026-12-13T13:20:44Z",
+                "tree": "f7346ac6e1e6a3b5b9ff6a0e8264835912d5bd49"
+              },
+              "passed": {
+                "at": "2026-12-13T13:26:20Z",
+                "tree": "3acbb971adc0dadfa126a08e491d71dd4d6218c1"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestMetricsToolsSetAndClearTheSettingOfAFleetOrADeviceForTheCaller/metrics_set_sets_the_metrics_of_a_fleet_and_of_a_device_as_the_caller",
+              "failed": {
+                "at": "2026-12-13T13:20:44Z",
+                "tree": "f7346ac6e1e6a3b5b9ff6a0e8264835912d5bd49"
+              },
+              "passed": {
+                "at": "2026-12-13T13:26:20Z",
+                "tree": "3acbb971adc0dadfa126a08e491d71dd4d6218c1"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestMetricsToolsSetAndClearTheSettingOfAFleetOrADeviceForTheCaller/a_call_without_the_permission_of_its_endpoint_is_refused_as_forbidden_and_changes_nothing",
+              "failed": {
+                "at": "2026-12-13T13:20:44Z",
+                "tree": "f7346ac6e1e6a3b5b9ff6a0e8264835912d5bd49"
+              },
+              "passed": {
+                "at": "2026-12-13T13:26:20Z",
+                "tree": "3acbb971adc0dadfa126a08e491d71dd4d6218c1"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestEveryFleetctlCommandHasExactlyOneToolAndNoToolIsWithoutOne",
+              "failed": {
+                "at": "2026-12-13T13:20:44Z",
+                "tree": "f7346ac6e1e6a3b5b9ff6a0e8264835912d5bd49"
+              },
+              "passed": {
+                "at": "2026-12-13T13:26:20Z",
+                "tree": "3acbb971adc0dadfa126a08e491d71dd4d6218c1"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestFleetctlCommandsNameTheToolOfEveryCommandOfFleetctlsOwnOnce",
+              "failed": {
+                "at": "2026-12-13T13:20:44Z",
+                "tree": "f7346ac6e1e6a3b5b9ff6a0e8264835912d5bd49"
+              },
+              "passed": {
+                "at": "2026-12-13T13:26:20Z",
+                "tree": "3acbb971adc0dadfa126a08e491d71dd4d6218c1"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestEveryToolReturnsWhatItsEndpointReturnsToTheSameCaller/metrics_set",
+              "failed": {
+                "at": "2026-12-13T13:20:44Z",
+                "tree": "f7346ac6e1e6a3b5b9ff6a0e8264835912d5bd49"
+              },
+              "passed": {
+                "at": "2026-12-13T13:26:20Z",
+                "tree": "3acbb971adc0dadfa126a08e491d71dd4d6218c1"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestToolsRequireTheirArguments/metrics_set",
+              "failed": {
+                "at": "2026-12-13T13:20:44Z",
+                "tree": "f7346ac6e1e6a3b5b9ff6a0e8264835912d5bd49"
+              },
+              "passed": {
+                "at": "2026-12-13T13:26:20Z",
+                "tree": "3acbb971adc0dadfa126a08e491d71dd4d6218c1"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "tests": [
+            {
+              "test": "./internal/mcpserver:TestMetricsToolsSetAndClearTheSettingOfAFleetOrADeviceForTheCaller/metrics_clear_takes_back_the_setting_of_a_device_and_answers_the_same_when_there_is_none",
+              "failed": {
+                "at": "2026-12-13T13:20:44Z",
+                "tree": "f7346ac6e1e6a3b5b9ff6a0e8264835912d5bd49"
+              },
+              "passed": {
+                "at": "2026-12-13T13:26:20Z",
+                "tree": "3acbb971adc0dadfa126a08e491d71dd4d6218c1"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestMetricsToolsSetAndClearTheSettingOfAFleetOrADeviceForTheCaller/a_call_without_the_permission_of_its_endpoint_is_refused_as_forbidden_and_changes_nothing",
+              "failed": {
+                "at": "2026-12-13T13:20:44Z",
+                "tree": "f7346ac6e1e6a3b5b9ff6a0e8264835912d5bd49"
+              },
+              "passed": {
+                "at": "2026-12-13T13:26:20Z",
+                "tree": "3acbb971adc0dadfa126a08e491d71dd4d6218c1"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestEveryToolReturnsWhatItsEndpointReturnsToTheSameCaller/metrics_clear",
+              "failed": {
+                "at": "2026-12-13T13:20:44Z",
+                "tree": "f7346ac6e1e6a3b5b9ff6a0e8264835912d5bd49"
+              },
+              "passed": {
+                "at": "2026-12-13T13:26:20Z",
+                "tree": "3acbb971adc0dadfa126a08e491d71dd4d6218c1"
+              }
+            },
+            {
+              "test": "./internal/mcpserver:TestToolsRequireTheirArguments/metrics_clear",
+              "failed": {
+                "at": "2026-12-13T13:20:44Z",
+                "tree": "f7346ac6e1e6a3b5b9ff6a0e8264835912d5bd49"
+              },
+              "passed": {
+                "at": "2026-12-13T13:26:20Z",
+                "tree": "3acbb971adc0dadfa126a08e491d71dd4d6218c1"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.3",
+          "tests": [
+            {
+              "test": "./internal/mcpserver:TestMetricsToolsSetAndClearTheSettingOfAFleetOrADeviceForTheCaller/metrics_set_without_exactly_one_of_fleet_and_device_or_a_boolean_enabled_or_with_an_interval_out_of_range_is_refused_and_sends_nothing",
+              "failed": {
+                "at": "2026-12-13T13:20:44Z",
+                "tree": "f7346ac6e1e6a3b5b9ff6a0e8264835912d5bd49"
+              },
+              "passed": {
+                "at": "2026-12-13T13:26:20Z",
+                "tree": "3acbb971adc0dadfa126a08e491d71dd4d6218c1"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,

@@ -374,16 +374,27 @@ func TestBuildingTheMCPServerFailsOnAToolThatCannotBeOfferedOrSent(t *testing.T)
 	})
 }
 
-func TestFleetctlCommandsNameEveryCommandOfFleetctlsOwn(t *testing.T) {
+func TestFleetctlCommandsNameTheToolOfEveryCommandOfFleetctlsOwnOnce(t *testing.T) {
 	var want []string
-	for name := range fleetctlCommands() {
+	for name := range commandsByTool() {
 		want = append(want, name)
 	}
 	sort.Strings(want)
 	got := append([]string(nil), mcpserver.FleetctlCommands()...)
-	sort.Strings(got)
 	if len(got) == 0 || !reflect.DeepEqual(got, want) {
-		t.Errorf("FleetctlCommands() = %v, want %v", got, want)
+		t.Errorf("FleetctlCommands() = %v, want %v, sorted and each once", got, want)
+	}
+	// The commands that name the tool they are offered as are known by
+	// that name alone.
+	for _, name := range []string{"metrics_set", "metrics_clear"} {
+		if !slices.Contains(got, name) {
+			t.Errorf("FleetctlCommands() = %v, want it to name %s", got, name)
+		}
+	}
+	for _, name := range []string{"fleet_metrics_enable", "device_metrics_clear"} {
+		if slices.Contains(got, name) {
+			t.Errorf("FleetctlCommands() = %v, want no %s: its command names its tool", got, name)
+		}
 	}
 }
 

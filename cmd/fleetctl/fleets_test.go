@@ -136,6 +136,24 @@ func TestFleetAndDeviceCommandsSendOneRequestAndPrintTheAnswer(t *testing.T) {
 			http.StatusOK, object, http.MethodDelete, "/api/v1/devices/" + did1 + "/override", url.Values{}, "", object},
 		{"device delete", args("device", "delete", did1, "--confirm"),
 			http.StatusNoContent, "", http.MethodDelete, "/api/v1/devices/" + did1, url.Values{}, "", `{}`},
+		{"fleet metrics enable with an interval", args("fleet", "metrics", "enable", "f1", "--interval", "5"),
+			http.StatusOK, object, http.MethodPut, "/api/v1/fleets/f1/metrics", url.Values{}, `{"enabled":true,"interval_seconds":5}`, object},
+		{"fleet metrics enable with the longest interval", args("fleet", "metrics", "enable", "f1", "--interval", "10"),
+			http.StatusOK, object, http.MethodPut, "/api/v1/fleets/f1/metrics", url.Values{}, `{"enabled":true,"interval_seconds":10}`, object},
+		{"fleet metrics enable without an interval", args("fleet", "metrics", "enable", "f1"),
+			http.StatusOK, object, http.MethodPut, "/api/v1/fleets/f1/metrics", url.Values{}, `{"enabled":true}`, object},
+		{"fleet metrics disable", args("fleet", "metrics", "disable", "f1"),
+			http.StatusOK, object, http.MethodPut, "/api/v1/fleets/f1/metrics", url.Values{}, `{"enabled":false}`, object},
+		{"device metrics enable with an interval", args("device", "metrics", "enable", did1, "--interval", "2"),
+			http.StatusOK, object, http.MethodPut, "/api/v1/devices/" + did1 + "/metrics", url.Values{}, `{"enabled":true,"interval_seconds":2}`, object},
+		{"device metrics enable with the shortest interval", args("device", "metrics", "enable", did1, "--interval", "1"),
+			http.StatusOK, object, http.MethodPut, "/api/v1/devices/" + did1 + "/metrics", url.Values{}, `{"enabled":true,"interval_seconds":1}`, object},
+		{"device metrics enable without an interval", args("device", "metrics", "enable", did1),
+			http.StatusOK, object, http.MethodPut, "/api/v1/devices/" + did1 + "/metrics", url.Values{}, `{"enabled":true}`, object},
+		{"device metrics disable", args("device", "metrics", "disable", did1),
+			http.StatusOK, object, http.MethodPut, "/api/v1/devices/" + did1 + "/metrics", url.Values{}, `{"enabled":false}`, object},
+		{"device metrics clear", args("device", "metrics", "clear", did1),
+			http.StatusOK, object, http.MethodDelete, "/api/v1/devices/" + did1 + "/metrics", url.Values{}, "", object},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -180,6 +198,18 @@ func TestFleetAndDeviceCommandsThatCannotBeSentSendNoRequest(t *testing.T) {
 		{"device label with a lone dash", args("device", "label", did1, "-"), "usage", `"-"`},
 		{"device label without a label", args("device", "label", did1), "usage", "k=v"},
 		{"device override set with neither flag", args("device", "override", "set", did1), "usage", "--release"},
+		{"fleet metrics enable with the interval 0", args("fleet", "metrics", "enable", "f1", "--interval", "0"), "usage", "--interval 0"},
+		{"fleet metrics enable with the interval 11", args("fleet", "metrics", "enable", "f1", "--interval", "11"), "usage", "--interval 11"},
+		{"fleet metrics enable with a fraction of an interval", args("fleet", "metrics", "enable", "f1", "--interval", "2.5"), "usage", `"2.5" for "--interval"`},
+		{"fleet metrics enable with an interval that is no number", args("fleet", "metrics", "enable", "f1", "--interval", "x"), "usage", `"x" for "--interval"`},
+		{"device metrics enable with a negative interval", args("device", "metrics", "enable", did1, "--interval", "-1"), "usage", "--interval -1"},
+		{"fleet metrics disable with an interval", args("fleet", "metrics", "disable", "f1", "--interval", "5"), "usage", "fleet metrics disable takes no --interval"},
+		{"device metrics disable with an interval", args("device", "metrics", "disable", did1, "--interval", "5"), "usage", "device metrics disable takes no --interval"},
+		{"device metrics clear with an interval", args("device", "metrics", "clear", did1, "--interval", "5"), "usage", "device metrics clear takes no --interval"},
+		{"fleet metrics enable without a fleet", args("fleet", "metrics", "enable"), "usage", "<fleet>"},
+		{"fleet metrics disable with two fleets", args("fleet", "metrics", "disable", "f1", "f2"), "usage", "<fleet>"},
+		{"device metrics enable with an extra argument", args("device", "metrics", "enable", did1, "extra"), "usage", "<did>"},
+		{"device metrics clear without a DID", args("device", "metrics", "clear"), "usage", "<did>"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -203,6 +233,50 @@ func TestFleetAndDeviceCommandsThatCannotBeSentSendNoRequest(t *testing.T) {
 			}
 			if n := len(s.received()); n != 0 {
 				t.Errorf("test server got %d requests, want 0", n)
+			}
+		})
+	}
+}
+
+func TestFleetAndDeviceMetricsCommandsPrintARefusalOfTheFleetServiceAsItCameAndExitOne(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		args []string
+		path string
+	}{
+		{"fleet metrics enable of an unknown fleet", []string{"fleet", "metrics", "enable", "f9", "--interval", "5"}, "/api/v1/fleets/f9/metrics"},
+		{"fleet metrics disable of an unknown fleet", []string{"fleet", "metrics", "disable", "f9"}, "/api/v1/fleets/f9/metrics"},
+		{"device metrics enable of an unknown device", []string{"device", "metrics", "enable", did3}, "/api/v1/devices/" + did3 + "/metrics"},
+		{"device metrics disable of an unknown device", []string{"device", "metrics", "disable", did3}, "/api/v1/devices/" + did3 + "/metrics"},
+		{"device metrics clear of an unknown device", []string{"device", "metrics", "clear", did3}, "/api/v1/devices/" + did3 + "/metrics"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			message := "refused by the test server: no such object"
+			answer, err := json.Marshal(map[string]any{"error": map[string]any{
+				"code": http.StatusNotFound, "message": message, "error_type": "not-found",
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, flags := startCatalogServer(t, http.StatusNotFound, string(answer))
+			stdout, stderr, exit := runFleetctl(t, nil, append(tt.args, flags...)...)
+			if exit != 1 {
+				t.Errorf("exit = %d, want 1; stdout: %s stderr: %s", exit, stdout, stderr)
+			}
+			var env errorEnvelope
+			testutil.DecodeOneJSON(t, stdout, &env)
+			if env.Error == nil {
+				t.Fatalf("stdout is not an error envelope: %s", stdout)
+			}
+			if env.Error.Code != http.StatusNotFound || env.Error.ErrorType != "not-found" || env.Error.Message != message {
+				t.Errorf("error = {%d, %q, %q}, want the server's {404, \"not-found\", %q}",
+					env.Error.Code, env.Error.ErrorType, env.Error.Message, message)
+			}
+			if reqs := s.received(); len(reqs) != 1 || reqs[0].Path != tt.path {
+				t.Errorf("test server got %+v, want one request to %s", reqs, tt.path)
 			}
 		})
 	}

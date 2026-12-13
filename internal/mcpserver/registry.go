@@ -103,7 +103,9 @@ type Arg struct {
 type Action struct {
 	// Name is the tool's name: the words of the fleetctl command of the
 	// action joined with underscores, a hyphen becoming an underscore, such
-	// as device_type_set for "fleetctl device-type set".
+	// as device_type_set for "fleetctl device-type set"; or, for an action
+	// several commands do, the name their annotation "tool" gives, such as
+	// metrics_set for "fleet metrics enable" and "device metrics disable".
 	Name string
 	// Description says what the action does and the permission it needs; the
 	// tool's description adds whether it only reads, changes or deletes.
@@ -151,17 +153,24 @@ var apikitCommands = map[string]bool{
 	"version": true, "help": true, "completion": true,
 }
 
-// FleetctlCommands returns the name of every command this repository adds to
-// fleetctl, as the name of its tool: the words of the command below the root
-// joined with underscores, a hyphen becoming an underscore, such as
-// device_type_set for "fleetctl device-type set". apikit's commands are not
-// among them.
+// FleetctlCommands returns the name of the tool of every command this
+// repository adds to fleetctl, each name once, sorted. A command's tool is
+// the one its annotation "tool" names, for a command that is one of several
+// offered as one tool, such as "fleet metrics enable" and "device metrics
+// disable", which are metrics_set; without the annotation it is the words of
+// the command below the root joined with underscores, a hyphen becoming an
+// underscore, such as device_type_set for "fleetctl device-type set".
+// apikit's commands are not among them.
 func FleetctlCommands() []string {
-	var names []string
+	seen := map[string]bool{}
 	var walk func(cmd *cobra.Command, words []string)
 	walk = func(cmd *cobra.Command, words []string) {
 		if !cmd.HasSubCommands() {
-			names = append(names, strings.ReplaceAll(strings.Join(words, "_"), "-", "_"))
+			name := cmd.Annotations["tool"]
+			if name == "" {
+				name = strings.ReplaceAll(strings.Join(words, "_"), "-", "_")
+			}
+			seen[name] = true
 			return
 		}
 		for _, sub := range cmd.Commands() {
@@ -173,17 +182,18 @@ func FleetctlCommands() []string {
 			walk(cmd, []string{cmd.Name()})
 		}
 	}
-	sort.Strings(names)
-	return names
+	return slices.Sorted(maps.Keys(seen))
 }
 
 // checkActions reports an error naming every tool of actions that cannot be
 // offered: one whose name another action has too, one whose name is not
-// among commands, the names of fleetctl's commands, and one whose arguments
-// its REST request cannot carry (checkSendable). A tool is the command of
-// the same name for an agent, so one without a command, or two of one name,
-// would be a fleet service whose agents and operators disagree; and a tool
-// whose arguments cannot all be sent would fail, or drop one, on a call.
+// among commands, the names of the tools of fleetctl's commands as
+// FleetctlCommands gives them, and one whose arguments its REST request
+// cannot carry (checkSendable). A tool is, for an agent, the command of its
+// name, or the commands that name it as their tool, so one without a
+// command, or two of one name, would be a fleet service whose agents and
+// operators disagree; and a tool whose arguments cannot all be sent would
+// fail, or drop one, on a call.
 func checkActions(actions []Action, commands []string) error {
 	isCommand := map[string]bool{}
 	for _, name := range commands {

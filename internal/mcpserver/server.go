@@ -35,9 +35,9 @@ type Config struct {
 	// authentication, the argument check, the confirm rule, the refusals and
 	// the audit log of its REST request.
 	Actions []Action
-	// Commands are the names of fleetctl's commands, as FleetctlCommands
-	// gives them; every tool needs a command of its name. Nil stands for
-	// FleetctlCommands().
+	// Commands are the names of the tools of fleetctl's commands, as
+	// FleetctlCommands gives them; every tool needs a command offered as it.
+	// Nil stands for FleetctlCommands().
 	Commands []string
 }
 

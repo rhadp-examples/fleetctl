@@ -15,7 +15,7 @@ import (
 func newDeviceCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "device",
-		Short: "List and show devices, label them, override their release or update mode, and update them now",
+		Short: "List and show devices, label them, override their release, update mode or metrics setting, and update them now",
 	}
 	show := newCatalogShowCmd("/devices", "Show a device with its desired state and, as actual, its last report")
 	show.Use = "show <did>"
@@ -28,6 +28,7 @@ func newDeviceCmd() *cobra.Command {
 		show,
 		newDeviceLabelCmd(),
 		newDeviceOverrideCmd(),
+		newDeviceMetricsCmd(),
 		newUpdateNowCmd("device", "did", "/devices",
 			"Nudge a device to reconcile now, and print what became of the nudge"),
 		del,
