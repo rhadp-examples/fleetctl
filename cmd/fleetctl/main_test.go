@@ -606,6 +606,40 @@ func TestServerRefusalIsPrintedAndExitsOne(t *testing.T) {
 	}
 }
 
+func TestServerRefusalIsPrintedAndExitsOneWhenTheHandshakeIsSlow(t *testing.T) {
+	t.Parallel()
+	for _, command := range [][]string{{"ca", "show"}, {"audit", "list"}} {
+		t.Run(strings.Join(command, " "), func(t *testing.T) {
+			t.Parallel()
+			ca := newTestCA(t)
+			svc := &fakeService{}
+			svc.refuse(http.StatusUnauthorized, "unauthenticated")
+			srv := httptest.NewUnstartedServer(svc)
+			srv.Listener = &slowHandshakeListener{Listener: srv.Listener, delay: 12 * time.Second}
+			srv.TLS = &tls.Config{Certificates: []tls.Certificate{ca.serverCert(t)}}
+			srv.StartTLS()
+			t.Cleanup(srv.Close)
+
+			stdout, stderr, exit := runFleetctl(t, nil, append(command, connFlags(srv, ca)...)...)
+			if exit != 1 {
+				t.Errorf("exit = %d, want 1 once the handshake ends; stdout: %s stderr: %s", exit, stdout, stderr)
+			}
+			var env errorEnvelope
+			testutil.DecodeOneJSON(t, stdout, &env)
+			if env.Error == nil {
+				t.Fatalf("stdout is not an error envelope: %s", stdout)
+			}
+			if env.Error.Code != http.StatusUnauthorized || env.Error.ErrorType != "unauthenticated" {
+				t.Errorf("error = {code %d, error_type %q}, want {code 401, error_type \"unauthenticated\"}; message: %s",
+					env.Error.Code, env.Error.ErrorType, env.Error.Message)
+			}
+			if env.Error.Message != "refused by the test server" {
+				t.Errorf("message = %q, want the server's", env.Error.Message)
+			}
+		})
+	}
+}
+
 func TestAuditListSendsOnlyTheFiltersGiven(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
