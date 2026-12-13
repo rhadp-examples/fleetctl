@@ -3,7 +3,7 @@
   "spec_id": "19",
   "spec_name": "host_metrics_image_option",
   "schema_version": 3,
-  "updated_at": "2026-12-13T23:20:45Z",
+  "updated_at": "2026-12-13T23:32:15Z",
   "tasks": [
     {
       "id": 1,
@@ -473,7 +473,35 @@
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "no_red": "the path's smoke test, written by the task that wired it (task 3) and recorded failing there; the integration task records it as the path's end-to-end run",
+          "tests": [
+            {
+              "test": "./test/device:TestAnOperatorSeesInTheInventoryWhetherTheHostOfEachDeviceRecords",
+              "passed": {
+                "at": "2026-12-13T23:27:39Z",
+                "tree": "5b212559534235aa36eae578f54f602a56f48dae"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "PATH-2",
+          "no_red": "the path's booted smoke test, written by task 4 on content task 1 added; the integration task records it as the path's end-to-end run",
+          "tests": [
+            {
+              "test": "./test/e2e:TestTheHostOfABootedDeviceRecordsFromBootOnlyWhenItsImageWasBuiltWithHostMetrics",
+              "passed": {
+                "at": "2026-12-13T23:27:39Z",
+                "tree": "5b212559534235aa36eae578f54f602a56f48dae"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
