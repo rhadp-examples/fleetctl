@@ -15,7 +15,7 @@ use qm_agent::apps::{self, Observer, Reconciler, Report, Update, UpdateState};
 use qm_agent::desired::{self, DesiredState};
 use qm_agent::features::{Answer, Asked, Demand, Entry, Fleet, Link, Signals, State};
 use qm_agent::host::Reading;
-use qm_agent::inventory;
+use qm_agent::{inventory, metrics};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -156,6 +156,7 @@ fn inventory_of(qm: &Qm, report: &Report) -> Value {
         &observer.list(&report.apps),
         &observer.features(&report.features),
         &report.pending,
+        &metrics::Entry::default(),
     )
 }
 
@@ -445,6 +446,7 @@ fn lists_each_feature_in_the_inventory_as_the_desired_state_names_it_and_none_am
             "desired_change",
             "did",
             "features",
+            "metrics",
             "os",
             "os_update",
             "qm",

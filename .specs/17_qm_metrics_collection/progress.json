@@ -3,7 +3,7 @@
   "spec_id": "17",
   "spec_name": "qm_metrics_collection",
   "schema_version": 3,
-  "updated_at": "2026-12-13T15:18:08Z",
+  "updated_at": "2026-12-13T15:39:34Z",
   "tasks": [
     {
       "id": 1,
@@ -180,7 +180,90 @@
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:the_inventory_names_the_collection_inactive_while_off_and_active_at_its_interval_while_the_logger_runs",
+              "failed": {
+                "at": "2026-12-13T15:26:22Z",
+                "tree": "3816d08cbfc5c74e765e2229881b491d13a906bc"
+              },
+              "passed": {
+                "at": "2026-12-13T15:39:01Z",
+                "tree": "993896ea2239e32c56dd4cb1a66da5dd8818f6a1"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:lib:inventory::tests::an_inventory_is_sent_within_5_s_of_the_collection_changing_and_names_no_change_the_collection_does_not_tell_of",
+              "failed": {
+                "at": "2026-12-13T15:26:22Z",
+                "tree": "3816d08cbfc5c74e765e2229881b491d13a906bc"
+              },
+              "passed": {
+                "at": "2026-12-13T15:39:01Z",
+                "tree": "993896ea2239e32c56dd4cb1a66da5dd8818f6a1"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:names_a_change_only_once_the_collection_tells_of_its_setting_while_a_start_is_open",
+              "failed": {
+                "at": "2026-12-13T15:26:22Z",
+                "tree": "3816d08cbfc5c74e765e2229881b491d13a906bc"
+              },
+              "passed": {
+                "at": "2026-12-13T15:39:01Z",
+                "tree": "993896ea2239e32c56dd4cb1a66da5dd8818f6a1"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:lib:inventory::tests::an_inventory_is_sent_within_5_s_of_the_collection_changing_and_names_no_change_the_collection_does_not_tell_of",
+              "failed": {
+                "at": "2026-12-13T15:26:22Z",
+                "tree": "3816d08cbfc5c74e765e2229881b491d13a906bc"
+              },
+              "passed": {
+                "at": "2026-12-13T15:39:01Z",
+                "tree": "993896ea2239e32c56dd4cb1a66da5dd8818f6a1"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:looks_at_the_logger_every_5_s_after_a_start_until_it_runs",
+              "failed": {
+                "at": "2026-12-13T15:26:22Z",
+                "tree": "3816d08cbfc5c74e765e2229881b491d13a906bc"
+              },
+              "passed": {
+                "at": "2026-12-13T15:39:01Z",
+                "tree": "993896ea2239e32c56dd4cb1a66da5dd8818f6a1"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:metrics:stops_looking_at_the_logger_once_the_start_limit_has_passed",
+              "failed": {
+                "at": "2026-12-13T15:26:22Z",
+                "tree": "3816d08cbfc5c74e765e2229881b491d13a906bc"
+              },
+              "passed": {
+                "at": "2026-12-13T15:39:01Z",
+                "tree": "993896ea2239e32c56dd4cb1a66da5dd8818f6a1"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,

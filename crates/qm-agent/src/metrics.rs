@@ -15,21 +15,39 @@
 //! The collection is switched beside the apps' reconciler and apart from
 //! it: it disturbs no app, is no change the update mode `safe` holds back,
 //! and a `systemctl` that hangs for it holds no app up.
+//!
+//! Where it stands is the inventory's entry `metrics.qm` (see [`Entry`]),
+//! which the collection reports with the change of the desired state it
+//! tells of (see [`Report`]). A start, or a restart for another interval,
+//! is asked for without waiting for it: while its outcome is open the
+//! report stays as it was, and the logger is looked at every
+//! [`Config::look_interval`] until it is active, when the entry is
+//! `Active` for the new change, or until [`Config::start_limit`] has passed.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::json;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::apps::{ask, call, execute};
 use crate::desired::{DesiredState, Metrics};
-use crate::inventory::changed;
+use crate::inventory::{at, changed};
 use crate::state;
 
 /// How long a call of `systemctl` for Performance Co-Pilot has, unless the
 /// config says otherwise.
 pub const CALL_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long after a start the logger is looked at again while it is not
+/// active yet, unless the config says otherwise.
+pub const LOOK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long after a start the logger is looked at, at most, unless the
+/// config says otherwise.
+pub const START_LIMIT: Duration = Duration::from_secs(60);
 
 /// The collector daemon of Performance Co-Pilot.
 const PMCD: &str = "pmcd.service";
@@ -78,6 +96,11 @@ pub struct Config {
     pub systemctl: PathBuf,
     /// How long a call of it has.
     pub call_limit: Duration,
+    /// How long after a start the logger is looked at again while it is
+    /// not active yet.
+    pub look_interval: Duration,
+    /// How long after a start it is looked at, at most.
+    pub start_limit: Duration,
 }
 
 impl Config {
@@ -89,6 +112,8 @@ impl Config {
             state_dir: state_dir.into(),
             systemctl: "systemctl".into(),
             call_limit: CALL_LIMIT,
+            look_interval: LOOK_INTERVAL,
+            start_limit: START_LIMIT,
         }
     }
 
@@ -121,39 +146,119 @@ fn interval_of(text: &str) -> Option<u64> {
     seconds.parse().ok()
 }
 
+/// Where the collection stands, as the inventory names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum State {
+    /// The logger records, at the desired interval.
+    Active,
+    /// Nothing records.
+    Inactive,
+    /// The collection is not as the desired state says, for a reason.
+    Failed,
+}
+
+/// The inventory's entry of the collection in QM: where it stands, the
+/// interval it records at while it is active, and why it failed when it
+/// did. It holds no metric's value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Entry {
+    pub state: State,
+    pub interval_seconds: Option<u64>,
+    pub reason: Option<String>,
+}
+
+impl Entry {
+    /// The entry of a logger that records every `interval_seconds`.
+    #[must_use]
+    pub fn active(interval_seconds: u64) -> Entry {
+        Entry {
+            state: State::Active,
+            interval_seconds: Some(interval_seconds),
+            reason: None,
+        }
+    }
+
+    /// The entry of a collection that records nothing.
+    #[must_use]
+    pub fn inactive() -> Entry {
+        Entry {
+            state: State::Inactive,
+            interval_seconds: None,
+            reason: None,
+        }
+    }
+
+    /// The entry of a collection that is not as the desired state says, for
+    /// `reason`.
+    #[must_use]
+    pub fn failed(reason: &str) -> Entry {
+        Entry {
+            state: State::Failed,
+            interval_seconds: None,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+impl Default for Entry {
+    /// Nothing records, as before the agent was given any desired state.
+    fn default() -> Entry {
+        Entry::inactive()
+    }
+}
+
+/// What the collection tells the inventory: its entry, and the change of
+/// the desired state whose setting the entry tells of. Before any desired
+/// state, change 0 and nothing records.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub change: u64,
+    pub entry: Entry,
+}
+
 /// Switches the collection as a desired state's metrics setting says.
 #[derive(Clone, Debug)]
 pub struct Collector {
     config: Config,
+    reports: watch::Sender<Report>,
 }
 
 impl Collector {
     /// A collector with `config`.
     #[must_use]
     pub fn new(config: Config) -> Collector {
-        Collector { config }
+        Collector {
+            config,
+            reports: watch::Sender::new(Report::default()),
+        }
     }
 
-    /// Brings the collection in line with `wanted`, and returns when what
-    /// it asked QM's systemd for was asked: a start is not waited for. It
-    /// blocks on the calls it makes.
-    pub fn switch(&self, wanted: Metrics) {
+    /// Where the collection's report is read as it changes.
+    #[must_use]
+    pub fn reports(&self) -> watch::Receiver<Report> {
+        self.reports.subscribe()
+    }
+
+    /// Brings the collection in line with `wanted`, returns when what it
+    /// asked QM's systemd for was asked, as a start is not waited for, and
+    /// says what came of it. It blocks on the calls it makes.
+    pub fn switch(&self, wanted: Metrics) -> Switched {
         if wanted.enabled {
-            self.on(wanted.interval_seconds);
+            self.on(wanted.interval_seconds)
         } else {
-            self.off();
+            self.off()
         }
     }
 
     /// Has the logger record at `interval_seconds`: writes the configuration
     /// when the one on disk is another, and starts both units, or restarts
     /// the logger alone when it runs.
-    fn on(&self, interval_seconds: u64) {
+    fn on(&self, interval_seconds: u64) -> Switched {
         let wanted = configuration(interval_seconds);
         let running = self.active(PMLOGGER);
         let written = self.written().as_deref() == Some(wanted.as_str());
         if running && written {
-            return;
+            return Switched::Stands(Entry::active(interval_seconds));
         }
         if !written {
             let path = self.config.configuration();
@@ -161,7 +266,7 @@ impl Collector {
                 // Nothing is started on a configuration that is not there:
                 // the next desired state tries again.
                 hostlink::log("warn", "metrics-failed", json!({"reason": reason}));
-                return;
+                return Switched::Untold;
             }
         }
         let asked = if running {
@@ -169,30 +274,56 @@ impl Collector {
         } else {
             vec![call::start_no_block(PMCD), call::start_no_block(PMLOGGER)]
         };
-        if self.change(&asked) {
-            hostlink::log(
-                "info",
-                "metrics-started",
-                json!({"interval_seconds": interval_seconds}),
-            );
+        if !self.change(&asked) {
+            return Switched::Untold;
         }
+        hostlink::log(
+            "info",
+            "metrics-started",
+            json!({"interval_seconds": interval_seconds}),
+        );
+        Switched::Started
     }
 
     /// Stops both units when either runs. The recording's files, and the
     /// configuration, stay where they are.
-    fn off(&self) {
+    fn off(&self) -> Switched {
         if !self.active(PMLOGGER) && !self.active(PMCD) {
-            return;
+            return Switched::Stands(Entry::inactive());
         }
         let asked = [call::stop(PMLOGGER), call::stop(PMCD)];
-        if self.change(&asked) {
-            let interval = self.written().as_deref().and_then(interval_of);
-            hostlink::log(
-                "info",
-                "metrics-stopped",
-                json!({"interval_seconds": interval}),
-            );
+        if !self.change(&asked) {
+            return Switched::Untold;
         }
+        let interval = self.written().as_deref().and_then(interval_of);
+        hostlink::log(
+            "info",
+            "metrics-stopped",
+            json!({"interval_seconds": interval}),
+        );
+        Switched::Stands(Entry::inactive())
+    }
+
+    /// Whether the logger records at `interval_seconds`: it is active, and
+    /// the configuration on disk is the one of that interval. It blocks on
+    /// the call it makes.
+    #[must_use]
+    pub fn records_at(&self, interval_seconds: u64) -> bool {
+        self.active(PMLOGGER)
+            && self.written().as_deref() == Some(configuration(interval_seconds).as_str())
+    }
+
+    /// Tells the inventory that the collection stands as `entry` says for
+    /// the desired state of `change`, when that is news.
+    fn tell(&self, change: u64, entry: Entry) {
+        let report = Report { change, entry };
+        self.reports.send_if_modified(|told| {
+            let news = *told != report;
+            if news {
+                *told = report;
+            }
+            news
+        });
     }
 
     /// Whether QM's systemd says `unit` is active.
@@ -222,6 +353,29 @@ impl Collector {
     }
 }
 
+/// What a switch made of the collection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Switched {
+    /// The collection stands as the entry says.
+    Stands(Entry),
+    /// A start or a restart of the logger was asked for, and its outcome is
+    /// open.
+    Started,
+    /// A step of the switch did not succeed: where the collection stands is
+    /// not told.
+    Untold,
+}
+
+/// A start of the logger whose outcome is open: the change of the desired
+/// state it was asked for, the interval it is to record at, when it is next
+/// looked at, and when the looks end.
+struct Open {
+    change: u64,
+    interval_seconds: u64,
+    next: Instant,
+    until: Instant,
+}
+
 /// Switches the collection with `collector` for as long as the agent runs:
 /// as the desired state the agent holds when it starts says, and again for
 /// every desired state it takes in, the same one again included, since the
@@ -230,21 +384,76 @@ impl Collector {
 /// ended, the collection is off. The switch runs off the threads that
 /// serve the broker; a desired state that arrives meanwhile is next, and of
 /// several the latest only.
+///
+/// After each switch the collection's report tells where it stands for that
+/// desired state's change, except while a start's outcome is open: then the
+/// logger is looked at every [`Config::look_interval`], and the report
+/// tells of the change once the logger records at the desired interval.
+/// The looks end then, when [`Config::start_limit`] has passed since the
+/// start, or when the next desired state is taken in.
 pub async fn run(collector: Collector, mut desired: watch::Receiver<Option<DesiredState>>) {
+    let (look_interval, start_limit) =
+        (collector.config.look_interval, collector.config.start_limit);
+    let mut open: Option<Open> = None;
+    let mut taken_in = true;
     loop {
-        let wanted = desired
-            .borrow_and_update()
-            .as_ref()
-            .map_or_else(Metrics::default, |desired| desired.metrics);
-        let switching = collector.clone();
-        if let Err(err) = tokio::task::spawn_blocking(move || switching.switch(wanted)).await {
-            hostlink::log(
-                "error",
-                "metrics-not-switched",
-                json!({"reason": err.to_string()}),
-            );
+        if taken_in {
+            let (change, wanted) = desired
+                .borrow_and_update()
+                .as_ref()
+                .map_or((0, Metrics::default()), |desired| {
+                    (desired.change, desired.metrics)
+                });
+            let switching = collector.clone();
+            open = match tokio::task::spawn_blocking(move || switching.switch(wanted)).await {
+                Ok(Switched::Stands(entry)) => {
+                    collector.tell(change, entry);
+                    None
+                }
+                Ok(Switched::Started) => {
+                    let now = Instant::now();
+                    Some(Open {
+                        change,
+                        interval_seconds: wanted.interval_seconds,
+                        next: now + look_interval,
+                        until: now + start_limit,
+                    })
+                }
+                Ok(Switched::Untold) => None,
+                Err(err) => {
+                    hostlink::log(
+                        "error",
+                        "metrics-not-switched",
+                        json!({"reason": err.to_string()}),
+                    );
+                    None
+                }
+            };
+        } else if let Some(start) = open.take() {
+            let looking = collector.clone();
+            let interval = start.interval_seconds;
+            match tokio::task::spawn_blocking(move || looking.records_at(interval)).await {
+                Ok(true) => collector.tell(start.change, Entry::active(interval)),
+                Ok(false) => {
+                    let now = Instant::now();
+                    if now < start.until {
+                        open = Some(Open {
+                            next: now + look_interval,
+                            ..start
+                        });
+                    }
+                }
+                Err(err) => hostlink::log(
+                    "error",
+                    "metrics-not-switched",
+                    json!({"reason": err.to_string()}),
+                ),
+            }
         }
-        changed(&mut desired).await;
+        taken_in = tokio::select! {
+            () = changed(&mut desired) => true,
+            () = at(open.as_ref().map(|start| start.next)) => false,
+        };
     }
 }
 

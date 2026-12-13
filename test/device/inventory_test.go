@@ -105,7 +105,7 @@ func TestAConnectedDeviceSendsItsInventoryOnConnectingAndWithin5sOfAChangedSigna
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	want := []string{"apps", "changes", "desired_change", "did", "features", "os", "os_update", "qm", "sent_at", "signals", "update_mode"}
+	want := []string{"apps", "changes", "desired_change", "did", "features", "metrics", "os", "os_update", "qm", "sent_at", "signals", "update_mode"}
 	if !reflect.DeepEqual(keys, want) {
 		t.Errorf("the inventory has the keys %v, want %v", keys, want)
 	}

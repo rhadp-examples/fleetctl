@@ -4,6 +4,8 @@
 //! `pmlogger.service` with QM's `systemctl`, here a stand-in. The tests hand
 //! the agent its desired state where the fleet service's answer would; each
 //! one they hand it is a reconcile, as each answer of the fleet service is.
+//! What the inventory says of the collection is read as the agent makes it,
+//! from what the collection reports.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -140,6 +142,84 @@ fn assert_logs_every(text: &str, interval: u64) {
     }
 }
 
+/// Lines a stand-in for `systemctl` runs before it answers from its table:
+/// a started unit of Performance Co-Pilot is inactive for 3 s and active
+/// after them, as one whose start takes that long, and a stopped one is
+/// inactive. Its calls are recorded as any other.
+const ACTIVE_3_S_AFTER_A_START: &str = r#"dir=$(dirname "$0")
+for unit in pmcd.service pmlogger.service; do
+    case "$*" in
+    "start --no-block $unit" | "restart --no-block $unit") date +%s >"$dir/.started-$unit" ;;
+    "stop $unit") rm -f "$dir/.started-$unit" ;;
+    "is-active $unit")
+        printf '%s\n' "systemctl $*" >>"$dir/.calls"
+        if [ -f "$dir/.started-$unit" ] && [ $(($(date +%s) - $(cat "$dir/.started-$unit"))) -ge 3 ]; then
+            echo active
+            exit 0
+        fi
+        echo inactive
+        exit 3
+        ;;
+    esac
+done
+"#;
+
+/// Lines a stand-in for `systemctl` runs before it answers from its table:
+/// `is-active pmlogger.service` prints `activating` the first two times and
+/// `active` from the third on.
+const ACTIVE_FROM_THE_THIRD_LOOK: &str = r#"if [ "$*" = "is-active pmlogger.service" ]; then
+    dir=$(dirname "$0")
+    printf '%s\n' "systemctl $*" >>"$dir/.calls"
+    looks=$(($(cat "$dir/.looks" 2>/dev/null || echo 0) + 1))
+    echo "$looks" >"$dir/.looks"
+    if [ "$looks" -ge 3 ]; then
+        echo active
+        exit 0
+    fi
+    echo activating
+    exit 3
+fi
+"#;
+
+/// Has the stand-in for `systemctl` of `stand_ins` run `lines` before it
+/// answers from its table.
+fn systemctl_runs_first(stand_ins: &StandIns, lines: &str) {
+    let path = stand_ins.program("systemctl");
+    let script = std::fs::read_to_string(&path).expect("the stand-in");
+    let (shebang, rest) = script.split_once('\n').expect("a script");
+    let new = path.with_extension("new");
+    std::fs::write(&new, format!("{shebang}\n{lines}{rest}")).expect("the stand-in");
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))
+        .expect("a stand-in that can be run");
+    std::fs::rename(&new, &path).expect("the stand-in in its place");
+}
+
+/// The inventory as the agent makes it of the collection's `report`, without
+/// the time, on a device that took in the desired state of the change
+/// `taken` and whose apps and OS image are worked out for it.
+fn inventory_of(taken: u64, report: &metrics::Report) -> Value {
+    let desired = inventory::Desired {
+        change: taken,
+        ..inventory::Desired::default()
+    }
+    .reached(report.change);
+    inventory::content(
+        DID,
+        &desired,
+        &Reading::unreachable(),
+        None,
+        &[],
+        &[],
+        &[],
+        &report.entry,
+    )
+}
+
+/// The entry `metrics.qm` an inventory holds in each of its three forms.
+fn entry(state: &str, interval: Option<u64>, reason: Option<&str>) -> Value {
+    json!({"state": state, "interval_seconds": interval, "reason": reason})
+}
+
 /// The modification time of the file at `path`.
 fn modified(path: &Path) -> SystemTime {
     std::fs::metadata(path)
@@ -153,6 +233,7 @@ struct Collection {
     dir: tempfile::TempDir,
     stand_ins: StandIns,
     wanted: watch::Sender<Option<DesiredState>>,
+    reports: watch::Receiver<metrics::Report>,
     task: JoinHandle<()>,
 }
 
@@ -166,17 +247,60 @@ impl Collection {
     /// Starts the collection on a QM in which Performance Co-Pilot does not
     /// run, without a desired state.
     fn start() -> Collection {
+        Collection::starting("", |_| {})
+    }
+
+    /// As [`Collection::start`], with a stand-in for `systemctl` that runs
+    /// `lines` before it answers from its table, and with the config as
+    /// `config` leaves it.
+    fn starting(lines: &str, config: impl FnOnce(&mut metrics::Config)) -> Collection {
         let dir = tempfile::tempdir().expect("a directory");
         let stand_ins = StandIns::new(&dir.path().join("bin"));
-        let mut config = metrics::Config::new(&dir.path().join("state"));
-        config.systemctl = stand_ins.program("systemctl");
+        systemctl_runs_first(&stand_ins, lines);
+        let mut collecting = metrics::Config::new(&dir.path().join("state"));
+        collecting.systemctl = stand_ins.program("systemctl");
+        config(&mut collecting);
         let (wanted, desired) = watch::channel(None);
-        let task = tokio::spawn(metrics::run(metrics::Collector::new(config), desired));
+        let collector = metrics::Collector::new(collecting);
+        let reports = collector.reports();
+        let task = tokio::spawn(metrics::run(collector, desired));
         Collection {
             dir,
             stand_ins,
             wanted,
+            reports,
             task,
+        }
+    }
+
+    /// The inventory as the agent makes it now, on a device that took in
+    /// the desired state of the change `taken`.
+    fn inventory(&self, taken: u64) -> Value {
+        inventory_of(taken, &self.reports.borrow())
+    }
+
+    /// Waits until the inventory on a device that took in the change
+    /// `taken` is one that `met` accepts, for at most `limit`, and returns
+    /// it.
+    async fn inventory_until(
+        &self,
+        taken: u64,
+        limit: Duration,
+        what: &str,
+        met: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let began = Instant::now();
+        loop {
+            let inventory = self.inventory(taken);
+            if met(&inventory) {
+                return inventory;
+            }
+            assert!(
+                began.elapsed() < limit,
+                "{what}: not after {limit:?}; the inventory is {inventory:#}, and QM was told {:?}",
+                self.stand_ins.calls()
+            );
+            tokio::time::sleep(POLL).await;
         }
     }
 
@@ -395,6 +519,7 @@ struct Agent {
     reading: watch::Receiver<Reading>,
     apps: watch::Receiver<apps::Report>,
     os: watch::Receiver<os::Report>,
+    collection: watch::Receiver<metrics::Report>,
     stand_ins: StandIns,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -409,7 +534,8 @@ impl Drop for Agent {
 
 impl Agent {
     /// Starts the agent's loops on `device`, with a second between two
-    /// rounds with the host agent.
+    /// rounds with the host agent and between two looks at a logger that
+    /// was started.
     fn start(device: &Device) -> Agent {
         let args: Vec<String> = [
             "--poll-interval-seconds",
@@ -440,6 +566,9 @@ impl Agent {
         let reconciler = Reconciler::new(config);
         let mut collecting = metrics::Config::new(&options.state_dir);
         collecting.systemctl = device.stand_ins().program("systemctl");
+        collecting.look_interval = Duration::from_secs(1);
+        let collector = metrics::Collector::new(collecting);
+        let collection = collector.reports();
         let driver = os::Driver::new();
         let (wanted, desired) = watch::channel(None);
         let (kept, reading) = watch::channel(Reading::unreachable());
@@ -465,12 +594,13 @@ impl Agent {
             reading.clone(),
             fleet,
         ));
-        let collecting = tokio::spawn(metrics::run(metrics::Collector::new(collecting), desired));
+        let collecting = tokio::spawn(metrics::run(collector, desired));
         Agent {
             wanted,
             reading,
             apps,
             os,
+            collection,
             stand_ins: device.stand_ins().clone(),
             tasks: vec![rounds, reconciling, collecting],
         }
@@ -485,8 +615,9 @@ impl Agent {
     /// without asking QM anything of the apps for it.
     fn inventory(&self) -> Value {
         let (apps, os) = (self.apps.borrow().clone(), self.os.borrow().clone());
+        let collection = self.collection.borrow().clone();
         let desired = inventory::Desired {
-            change: apps.change.min(os.change),
+            change: apps.change.min(os.change).min(collection.change),
             update_mode: self
                 .wanted
                 .borrow()
@@ -504,6 +635,7 @@ impl Agent {
             &listed,
             &[],
             &inventory::pending(&apps, &os),
+            &collection.entry,
         )
     }
 
@@ -578,6 +710,7 @@ async fn switches_collection_in_the_update_mode_safe_without_touching_an_app_or_
         !asked(calls, "start", PMCD).is_empty() && !asked(calls, "start", PMLOGGER).is_empty()
     })
     .await;
+    set_active(&agent.stand_ins, true);
     let unheld = |inventory: &Value| inventory["changes"] == json!([]);
     agent
         .until("the switch on is held by nothing", |inventory| {
@@ -585,7 +718,6 @@ async fn switches_collection_in_the_update_mode_safe_without_touching_an_app_or_
         })
         .await;
 
-    set_active(&agent.stand_ins, true);
     agent.take_in(desired(3, "safe", &[extra()], Some((true, 2))));
     until_called(&agent.stand_ins, "collection is switched to 2 s", |calls| {
         !asked(calls, "restart", PMLOGGER).is_empty()
@@ -677,4 +809,214 @@ fn the_agent_stops_active_collection_when_it_starts_without_metrics_in_its_kept_
             );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_inventory_names_the_collection_inactive_while_off_and_active_at_its_interval_while_the_logger_runs(
+) {
+    let collection = Collection::start();
+    let inactive = json!({"qm": entry("Inactive", None, None)});
+    // Before any desired state nothing records.
+    assert_eq!(collection.inventory(0)["metrics"], inactive);
+
+    collection.take_in(off(1));
+    let off = collection
+        .inventory_until(1, SOON, "the inventory of change 1", |inventory| {
+            inventory["desired_change"] == 1
+        })
+        .await;
+    assert_eq!(off["metrics"], inactive, "{off:#}");
+
+    collection.take_in(on(2, 5));
+    collection
+        .until("both units are started", |calls| {
+            !asked(calls, "start", PMCD).is_empty() && !asked(calls, "start", PMLOGGER).is_empty()
+        })
+        .await;
+    set_active(&collection.stand_ins, true);
+    let on = collection
+        .inventory_until(2, SOON, "the inventory of change 2", |inventory| {
+            inventory["desired_change"] == 2
+        })
+        .await;
+    // The collection's entry and nothing else: no metric's value.
+    assert_eq!(
+        on["metrics"],
+        json!({"qm": entry("Active", Some(5), None)}),
+        "{on:#}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn names_a_change_only_once_the_collection_tells_of_its_setting_while_a_start_is_open() {
+    let collection = Collection::starting(ACTIVE_3_S_AFTER_A_START, |_| {});
+    collection.take_in(off(1));
+    collection
+        .inventory_until(1, SOON, "the inventory of change 1", |inventory| {
+            inventory["desired_change"] == 1
+        })
+        .await;
+    // Every report the collection makes from here on, with the change the
+    // device took in when it was made.
+    let taken = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recording = {
+        let (taken, seen) = (taken.clone(), seen.clone());
+        let mut reports = collection.reports.clone();
+        tokio::spawn(async move {
+            while reports.changed().await.is_ok() {
+                let report = reports.borrow_and_update().clone();
+                let change = taken.load(std::sync::atomic::Ordering::SeqCst);
+                seen.lock().expect("the reports").push((change, report));
+            }
+        })
+    };
+
+    taken.store(2, std::sync::atomic::Ordering::SeqCst);
+    let asked_on = Instant::now();
+    collection.take_in(on(2, 5));
+    collection
+        .until("both units are started", |calls| {
+            !asked(calls, "start", PMCD).is_empty() && !asked(calls, "start", PMLOGGER).is_empty()
+        })
+        .await;
+    // The start's outcome is open: the inventory names the change before.
+    let open = collection.inventory(2);
+    assert_eq!(open["desired_change"], 1, "{open:#}");
+    assert_eq!(open["metrics"]["qm"], entry("Inactive", None, None));
+    let active = collection
+        .inventory_until(
+            2,
+            Duration::from_secs(15),
+            "the inventory of change 2",
+            |inventory| inventory["desired_change"] == 2,
+        )
+        .await;
+    assert_eq!(active["metrics"]["qm"], entry("Active", Some(5), None));
+    assert!(asked_on.elapsed() < Duration::from_secs(15));
+
+    taken.store(3, std::sync::atomic::Ordering::SeqCst);
+    collection.take_in(off(3));
+    let off = collection
+        .inventory_until(3, SOON, "the inventory of change 3", |inventory| {
+            inventory["desired_change"] == 3
+        })
+        .await;
+    assert_eq!(off["metrics"]["qm"], entry("Inactive", None, None));
+    recording.abort();
+
+    let seen = seen.lock().expect("the reports").clone();
+    assert!(!seen.is_empty());
+    for (taken, report) in seen {
+        let inventory = inventory_of(taken, &report);
+        let named = inventory["desired_change"].as_u64().expect("a change");
+        let state = inventory["metrics"]["qm"]["state"].clone();
+        // The change 2 has metrics on, the changes 1 and 3 off.
+        let told = match named {
+            2 => ["Active", "Failed"],
+            1 | 3 => ["Inactive", "Failed"],
+            _ => panic!("an inventory names the change {named}: {inventory:#}"),
+        };
+        assert!(told.iter().any(|told| state == *told), "{inventory:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn looks_at_the_logger_every_5_s_after_a_start_until_it_runs() {
+    let collection = Collection::starting(ACTIVE_FROM_THE_THIRD_LOOK, |_| {});
+    // The collection is off before any desired state: the calls of that
+    // switch are none of the looks.
+    collection
+        .until("the collection is found off", |calls| {
+            calls.contains(&format!("systemctl is-active {PMCD}"))
+        })
+        .await;
+    let _ = std::fs::remove_file(collection.dir.path().join("bin/.looks"));
+    collection.stand_ins.forget_calls();
+    let looks = |calls: &[String]| {
+        calls
+            .iter()
+            .filter(|call| *call == &format!("systemctl is-active {PMLOGGER}"))
+            .count()
+    };
+    let asked_on = Instant::now();
+    collection.take_in(on(1, 5));
+
+    // When each look at the logger is made, as far as a look at the record
+    // every few milliseconds tells.
+    let mut looked = Vec::new();
+    loop {
+        let calls = collection.stand_ins.calls();
+        while looks(&calls) > looked.len() {
+            looked.push(Instant::now());
+        }
+        if collection.inventory(1)["desired_change"] == 1 {
+            break;
+        }
+        assert!(
+            asked_on.elapsed() < Duration::from_secs(20),
+            "no inventory of change 1 after 20 s; the inventory is {:#}, and QM was told {calls:?}",
+            collection.inventory(1)
+        );
+        tokio::time::sleep(POLL).await;
+    }
+    assert_eq!(
+        collection.inventory(1)["metrics"]["qm"],
+        entry("Active", Some(5), None)
+    );
+    let calls = collection.stand_ins.calls();
+    assert_eq!(looks(&calls), 3, "{calls:?}");
+    for pair in looked.windows(2) {
+        let apart = pair[1] - pair[0];
+        assert!(
+            apart >= Duration::from_millis(4500) && apart <= Duration::from_millis(6500),
+            "looks {apart:?} apart: {calls:?}"
+        );
+    }
+    assert_eq!(asked(&calls, "start", PMCD).len(), 1, "{calls:?}");
+    assert_eq!(asked(&calls, "start", PMLOGGER).len(), 1, "{calls:?}");
+    // Once the logger runs, nobody looks at it again until the next desired
+    // state.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let calls = collection.stand_ins.calls();
+    assert_eq!(looks(&calls), 3, "{calls:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stops_looking_at_the_logger_once_the_start_limit_has_passed() {
+    let collection = Collection::starting("", |config| {
+        config.look_interval = Duration::from_millis(300);
+        config.start_limit = Duration::from_secs(2);
+    });
+    let looks = || {
+        collection
+            .stand_ins
+            .calls()
+            .iter()
+            .filter(|call| *call == &format!("systemctl is-active {PMLOGGER}"))
+            .count()
+    };
+    collection.take_in(on(1, 5));
+    collection
+        .until("both units are started", |calls| {
+            !asked(calls, "start", PMLOGGER).is_empty()
+        })
+        .await;
+
+    tokio::time::sleep(Duration::from_millis(2800)).await;
+    let within_the_limit = looks();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    // The one before the start, and a look every 300 ms for 2 s.
+    assert!(within_the_limit >= 4, "{:?}", collection.stand_ins.calls());
+    assert_eq!(
+        looks(),
+        within_the_limit,
+        "{:?}",
+        collection.stand_ins.calls()
+    );
+    assert_eq!(
+        asked(&collection.stand_ins.calls(), "start", PMLOGGER).len(),
+        1
+    );
 }

@@ -79,7 +79,8 @@
 //! desired state has `metrics` on, at the interval it names, and stops
 //! when it has them off or when the agent holds no desired state, also
 //! without a connection: see [`metrics`]. It disturbs no app for it, and
-//! holds nothing of it back in the update mode `safe`.
+//! holds nothing of it back in the update mode `safe`. The inventory names
+//! where the collection stands as `metrics.qm`.
 //!
 //! In the update mode `safe` it holds back what would disturb the device, a
 //! restart or the removal of an app that runs and the reboot into an OS
@@ -288,6 +289,7 @@ pub async fn run(socket: &Path, options: &Options) {
     // collection of metrics.
     let (wanted, apps_wanted) = watch::channel(desired::kept(&options.state_dir));
     let collector = metrics::Collector::new(metrics::Config::new(&options.state_dir));
+    let collection = collector.reports();
     let metrics_wanted = apps_wanted.clone();
     let config = apps::Config {
         health_timeout: options.health_timeout,
@@ -304,6 +306,7 @@ pub async fn run(socket: &Path, options: &Options) {
         apps_wanted: apps_wanted.clone(),
         observer: observer.clone(),
         os: driver.reports(),
+        collection,
         platform_apps,
     };
     let qm = host::Qm {
@@ -333,6 +336,8 @@ struct Fleet {
     observer: apps::Observer,
     /// Where the update to the desired OS image stands.
     os: watch::Receiver<os::Report>,
+    /// Where the collection of metrics in QM stands.
+    collection: watch::Receiver<metrics::Report>,
     /// The platform-bound apps as the host agent was last told them.
     platform_apps: watch::Receiver<Vec<PlatformApp>>,
 }
@@ -368,6 +373,7 @@ async fn fleet_side(
         apps_wanted,
         observer,
         os,
+        collection,
         platform_apps,
     } = fleet;
     // Where each of the apps stands.
@@ -407,6 +413,7 @@ async fn fleet_side(
                 desired: held,
                 apps: reports,
                 os,
+                metrics: collection,
             },
             observer,
         ),

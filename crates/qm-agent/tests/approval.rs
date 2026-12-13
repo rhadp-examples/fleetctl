@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use qm_agent::apps::{self, Observer, Reconciler};
 use qm_agent::desired::{self, DesiredState};
 use qm_agent::host::{self, Reading};
-use qm_agent::{features, inventory, os};
+use qm_agent::{features, inventory, metrics, os};
 use serde_json::{json, Value};
 use testkit::{calls, demo_a_device, digest, pinned, Device, Program, StandIns, DID};
 use tokio::sync::{oneshot, watch};
@@ -145,6 +145,7 @@ impl Agent {
             &self.observer.list(&apps.apps),
             &self.observer.features(&apps.features),
             &inventory::pending(&apps, &os),
+            &metrics::Entry::default(),
         )
     }
 
