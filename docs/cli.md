@@ -98,7 +98,8 @@ client side carries one of these:
 | `unreadable-file` | the file of a `create` cannot be read, is empty, or does not hold exactly one JSON object; the message names the file, or `stdin` for `-` (`file r1.json is empty`); nothing was sent | 2 |
 | `confirm-required` | a `delete` without `--confirm` (`deleting release "r1" needs --confirm; nothing was deleted`); nothing was sent | 2 |
 
-Each request of the fleet service's own commands gives up after 30 s.
+Each request of the fleet service's own commands gives up after 30 s, its
+TLS handshake included.
 `fleet set --wait <seconds>`, and the `--wait` of a metrics command, that
 runs out before every device it waits for is done prints the envelope `{"error": {"code": 1, "message": "…",
 "error_type": "timeout"}, "devices": [ … ]}` and exits 1 (see [Fleets and
