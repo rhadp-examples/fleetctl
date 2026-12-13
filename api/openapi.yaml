@@ -392,6 +392,13 @@ paths:
                     properties:
                       name: {type: string, minLength: 1, description: Unique in the release}
                       class: {type: string, enum: [platform-bound, independent, feature-on-demand]}
+                      signal:
+                        type: string
+                        description: >-
+                          On a feature-on-demand app only: one <name>=<value>,
+                          the name a lower-case letter followed by up to 63 of
+                          a-z, 0-9 and -, the value 1 to 256 characters without
+                          a control character.
                       image:
                         type: string
                         description: >-
@@ -930,6 +937,258 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/UnknownDevice"
+  /api/v1/fleets/{name}/features/{feature}:
+    parameters:
+      - {name: name, in: path, required: true, schema: {$ref: "#/components/schemas/Name"}}
+      - {name: feature, in: path, required: true, schema: {type: string}}
+    put:
+      summary: Add a feature to a fleet
+      description: >-
+        Needs fleets:write. fleetctl feature add. Replaces an earlier add of the
+        feature there. The feature must be one the release in force lists as
+        a feature. Audit action feature.add.
+      operationId: fleet.feature-add
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                prestage: {type: boolean, default: false}
+      responses:
+        "200":
+          description: The add as it is stored.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AddedFeature"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: >-
+            No fleet has the name (error_type unknown-fleet), or the release in force does not list the feature or
+            there is none (error_type unknown-feature).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    delete:
+      summary: Remove a feature from a fleet
+      description: >-
+        Needs fleets:write. fleetctl feature remove. Answers 200 also when the
+        feature was not added there. Audit action feature.remove when an add
+        was deleted.
+      operationId: fleet.feature-remove
+      responses:
+        "200":
+          description: The feature that is not added there.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [feature]
+                properties:
+                  feature: {type: string}
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No fleet has the name (error_type unknown-fleet).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/devices/{did}/features/{feature}:
+    parameters:
+      - $ref: "#/components/parameters/DID"
+      - {name: feature, in: path, required: true, schema: {type: string}}
+    put:
+      summary: Add a feature to a device
+      description: >-
+        Needs devices:write. fleetctl feature add. Replaces an earlier add of the
+        feature there. The feature must be one the release in force lists as
+        a feature. Audit action feature.add.
+      operationId: device.feature-add
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                prestage: {type: boolean, default: false}
+      responses:
+        "200":
+          description: The add as it is stored.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AddedFeature"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: >-
+            No device has the DID (error_type unknown-device), or the release in force does not list the feature or
+            there is none (error_type unknown-feature).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    delete:
+      summary: Remove a feature from a device
+      description: >-
+        Needs devices:write. fleetctl feature remove. Answers 200 also when the
+        feature was not added there. Audit action feature.remove when an add
+        was deleted.
+      operationId: device.feature-remove
+      responses:
+        "200":
+          description: The feature that is not added there.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [feature]
+                properties:
+                  feature: {type: string}
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No device has the DID (error_type unknown-device).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/devices/{did}/entitlements/{feature}:
+    parameters:
+      - $ref: "#/components/parameters/DID"
+      - {name: feature, in: path, required: true, schema: {$ref: "#/components/schemas/Name"}}
+    put:
+      summary: Grant a device an entitlement
+      description: >-
+        Needs entitlements:write. fleetctl entitlement grant. Replaces an
+        earlier entitlement for the feature. The feature need not be in any
+        release. Audit action entitlement.grant.
+      operationId: entitlement.grant
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                until:
+                  type: [string, "null"]
+                  description: >-
+                    An RFC 3339 time, or a date (2030-01-31) for the end of
+                    that day in UTC; null or left out for no end. It must be
+                    after the fleet service's clock and not after
+                    2261-12-31T23:59:59Z.
+      responses:
+        "200":
+          description: The entitlement.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Entitlement"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No device has the DID (error_type unknown-device).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+    delete:
+      summary: Revoke a device's entitlement
+      description: >-
+        Needs entitlements:write. fleetctl entitlement revoke. Audit action
+        entitlement.revoke.
+      operationId: entitlement.revoke
+      responses:
+        "200":
+          description: The device and the feature it is no longer entitled to.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [did, feature]
+                properties:
+                  did: {type: string}
+                  feature: {type: string}
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: >-
+            The device holds no entitlement in force for the feature, or no
+            device has the DID (error_type unknown-entitlement for both).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /api/v1/entitlements:
+    get:
+      summary: List the entitlements in force
+      description: >-
+        Needs entitlements:read. fleetctl entitlement list. Ordered by DID
+        and feature, without the entitlements that have ended.
+      operationId: entitlement.list
+      parameters:
+        - {name: did, in: query, schema: {type: string}, description: Only the entitlements of this device}
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: A page of entitlements.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entitlements]
+                properties:
+                  entitlements:
+                    type: array
+                    items: {$ref: "#/components/schemas/Entitlement"}
+                  next_cursor: {type: string}
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
   /api/v1/approvals:
     get:
       summary: List the changes devices in safe mode hold back
@@ -1620,6 +1879,11 @@ components:
                     content: {type: string}
               activation: {type: string, enum: [restart, reload, none]}
               min_os_version: {type: [string, "null"]}
+              signal:
+                type: [string, "null"]
+                description: >-
+                  Only on an app of class feature-on-demand: its signal,
+                  <name>=<value>, null when it names none.
         created_at: {type: string, format: date-time}
     Pairs:
       type: object
@@ -1690,7 +1954,7 @@ components:
         id:
           type: string
           description: app-<name>-<12 hex of the revision>, app-<name>-removal or os-<12 hex of the digest>.
-        kind: {type: string, description: "app or os, as the device reported it."}
+        kind: {type: string, description: "app, feature or os, as the device reported it."}
         target: {type: string, description: "The app's name, or os."}
         summary: {type: string, description: "What the change would do, as the device reported it."}
         state: {type: string, enum: [AwaitingApproval, Denied]}
@@ -1708,9 +1972,24 @@ components:
         decided_at:
           type: [string, "null"]
           format: date-time
+    AddedFeature:
+      type: object
+      required: [feature, prestage]
+      properties:
+        feature: {type: string}
+        prestage: {type: boolean, description: Whether a feature with a signal is installed before its signal turns on}
+    Entitlement:
+      type: object
+      required: [did, feature, until, granted_by, granted_at]
+      properties:
+        did: {type: string}
+        feature: {$ref: "#/components/schemas/Name"}
+        until: {type: [string, "null"], format: date-time, description: When it ends; null for no end}
+        granted_by: {type: string, description: The user of the credential; admin-token for the admin token}
+        granted_at: {type: string, format: date-time}
     Fleet:
       type: object
-      required: [name, device_type, selector, release, update_mode, config_values, change, created_at]
+      required: [name, device_type, selector, release, update_mode, config_values, features, change, created_at]
       properties:
         name: {$ref: "#/components/schemas/Name"}
         device_type: {$ref: "#/components/schemas/Name"}
@@ -1721,13 +2000,21 @@ components:
             - type: "null"
         update_mode: {$ref: "#/components/schemas/UpdateMode"}
         config_values: {$ref: "#/components/schemas/Pairs"}
+        features:
+          type: array
+          description: The features added to the fleet, in the order of their names; [] for none.
+          items: {$ref: "#/components/schemas/AddedFeature"}
         change: {type: integer, format: int64, description: The number of the fleet's last change}
         created_at: {type: string, format: date-time}
     Device:
       type: object
-      required: [did, device_type, labels, state, fleet, override, conditions, desired, actual, last_seen, change, created_at]
+      required: [did, device_type, labels, state, fleet, override, features, conditions, desired, actual, last_seen, change, created_at]
       properties:
         did: {$ref: "#/components/schemas/DID"}
+        features:
+          type: array
+          description: The features added to the device itself, in the order of their names; [] for none.
+          items: {$ref: "#/components/schemas/AddedFeature"}
         device_type: {$ref: "#/components/schemas/Name"}
         labels: {$ref: "#/components/schemas/Pairs"}
         state: {$ref: "#/components/schemas/DeviceState"}
@@ -1756,7 +2043,7 @@ components:
         desired:
           type: object
           description: What the device should run (docs/desired-state.md).
-          required: [release, update_mode, apps, change]
+          required: [release, update_mode, apps, features, available_features, change]
           properties:
             release: {type: [string, "null"]}
             update_mode: {$ref: "#/components/schemas/UpdateMode"}
@@ -1765,6 +2052,23 @@ components:
               description: The desired release's apps with their config files filled in; [] without a release.
               items:
                 $ref: "#/components/schemas/Release/properties/apps/items"
+            features:
+              type: array
+              description: >-
+                The features of the desired release that were added to the
+                device or its fleet or that the device is entitled to, each
+                the app with signal, revision, config_digest, prestage and
+                entitled; [] for none. They are not among apps.
+              items: {type: object}
+            available_features:
+              type: array
+              description: The other features of the desired release; [] for none.
+              items:
+                type: object
+                required: [name, signal]
+                properties:
+                  name: {type: string}
+                  signal: {type: [string, "null"]}
             change: {type: integer, format: int64, description: The number of the change this desired state was worked out by}
         actual:
           description: >-

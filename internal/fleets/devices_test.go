@@ -114,7 +114,7 @@ func TestAddedDeviceIsShownWithEveryFieldOfTheDeviceObject(t *testing.T) {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
-	want := []string{"actual", "change", "conditions", "created_at", "desired", "device_type", "did", "fleet", "labels", "last_seen", "override", "state"}
+	want := []string{"actual", "change", "conditions", "created_at", "desired", "device_type", "did", "features", "fleet", "labels", "last_seen", "override", "state"}
 	if !slices.Equal(keys, want) {
 		t.Errorf("show answered the fields %v, want %v: %s", keys, want, raw)
 	}

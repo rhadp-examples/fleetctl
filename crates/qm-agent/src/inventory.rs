@@ -11,7 +11,10 @@
 //! in, and after it one for each change the device holds back until the
 //! operator and the device approve it (see [`crate::approval`]), `apps`, which holds an entry for each app the agent brings to a
 //! revision and for each app of the OS image (see [`Listed`]), and
-//! `features`, which is an empty list.
+//! `features`, which holds an entry for each feature of the desired state
+//! that is installed, is being installed or failed, and for each feature
+//! whose signal is on while the fleet service could not be asked for it or
+//! refused it (see [`features::Listed`]). A feature is never among `apps`.
 //!
 //! `desired_change` never runs ahead of `apps` and `os_update`: it is the
 //! change of the desired state the device took in only once the apps listed
@@ -36,6 +39,7 @@ use up_rust::{UMessageBuilder, UPayloadFormat};
 use crate::approval::Change;
 use crate::apps::{Entry, Listed, Observer, Report};
 use crate::broker::{self, Unsent, Uplink};
+use crate::features;
 use crate::host::Reading;
 use crate::os;
 
@@ -94,17 +98,19 @@ impl Default for Desired {
 /// desired state it took in, what the host agent last answered, where the
 /// update to the desired OS image stands, where each app stands, whether
 /// the last desired state could be taken in, the changes the device holds
-/// back (`pending`), and the list that nothing fills yet.
+/// back (`pending`), and where each feature stands.
 ///
 /// Whatever the device holds is named as it holds it: a signal is a name and
 /// a value under `signals.values`, and nothing here knows one signal from
-/// another.
+/// another. A feature is named as the desired state names it, and so is its
+/// signal: nothing here knows one feature from another either.
 pub fn content(
     did: &str,
     desired: &Desired,
     host: &Reading,
     os_update: Option<&os::Update>,
     apps: &[Listed],
+    features: &[features::Listed],
     pending: &[Change],
 ) -> Value {
     json!({
@@ -117,7 +123,7 @@ pub fn content(
         "os_update": os_update,
         "apps": apps,
         "changes": changes(desired, pending),
-        "features": [],
+        "features": features,
     })
 }
 
@@ -232,7 +238,21 @@ pub async fn run(
         let listed = {
             let observer = observer.clone();
             let entries = inputs.report.apps.clone();
-            listing(did, entries, move |entries| observer.list(entries)).await
+            let list = move |entries: &[Entry]| observer.list(entries);
+            listing(did, "apps-not-listed", entries, list, Listed::unobserved).await
+        };
+        let features = {
+            let observer = observer.clone();
+            let entries = inputs.report.features.clone();
+            let list = move |entries: &[features::Entry]| observer.features(entries);
+            listing(
+                did,
+                "features-not-listed",
+                entries,
+                list,
+                features::Listed::unobserved,
+            )
+            .await
         };
         let now = content(
             did,
@@ -242,6 +262,7 @@ pub async fn run(
             &inputs.host,
             inputs.os.os_update.as_ref(),
             &listed,
+            &features,
             &pending(&inputs.report, &inputs.os),
         );
         if why == "changed" && sent.as_ref().map(|(_, content)| content) == Some(&now) {
@@ -294,26 +315,32 @@ fn observes(why: &str, sent: Option<&Inputs>, now: &Inputs) -> bool {
     why != "changed" || sent != Some(now)
 }
 
-/// The apps as an inventory lists them: what `list` makes of `entries`,
-/// which runs off the threads that serve the broker. When it fails, which
-/// is logged, the entries are listed with nothing read of QM
-/// ([`Listed::unobserved`]): an inventory never lacks an app the reconciler
-/// reported.
-async fn listing(
+/// The apps, or the features, as an inventory lists them: what `list` makes
+/// of `entries`, which runs off the threads that serve the broker. When it
+/// fails, which is logged as `event`, each entry is listed as `unobserved` makes it,
+/// with nothing read of QM ([`Listed::unobserved`]): an inventory never
+/// lacks an app or a feature the reconciler reported.
+async fn listing<E, L>(
     did: &str,
-    entries: Vec<Entry>,
-    list: impl FnOnce(&[Entry]) -> Vec<Listed> + Send + 'static,
-) -> Vec<Listed> {
-    let unobserved = entries.clone();
+    event: &str,
+    entries: Vec<E>,
+    list: impl FnOnce(&[E]) -> Vec<L> + Send + 'static,
+    unobserved: fn(E) -> L,
+) -> Vec<L>
+where
+    E: Clone + Send + 'static,
+    L: Send + 'static,
+{
+    let not_listed = entries.clone();
     match tokio::task::spawn_blocking(move || list(&entries)).await {
         Ok(listed) => listed,
         Err(err) => {
             hostlink::log(
                 "error",
-                "apps-not-listed",
+                event,
                 json!({"did": did, "reason": err.to_string()}),
             );
-            unobserved.into_iter().map(Listed::unobserved).collect()
+            not_listed.into_iter().map(unobserved).collect()
         }
     }
 }
@@ -406,7 +433,7 @@ mod tests {
         let told = signals(&[("a", "1"), ("safe-to-update", "true"), ("x-y", "z")]);
         let host = Reading::answered(&status(), Some(&told));
         let inventory = stamped(
-            &content(DID, &Desired::default(), &host, None, &[], &[]),
+            &content(DID, &Desired::default(), &host, None, &[], &[], &[]),
             "2026-12-12T10:00:00.5Z",
         );
 
@@ -468,7 +495,7 @@ mod tests {
         ] {
             let host = Reading::answered(&status(), Some(&told));
             let other = stamped(
-                &content(DID, &Desired::default(), &host, None, &[], &[]),
+                &content(DID, &Desired::default(), &host, None, &[], &[], &[]),
                 "t",
             );
             let mut other_keys = keys(&other.to_string());
@@ -490,7 +517,7 @@ mod tests {
             update_mode: "manual".into(),
             invalid: false,
         };
-        let taken = stamped(&content(DID, &desired, &host, None, &[], &[]), "t");
+        let taken = stamped(&content(DID, &desired, &host, None, &[], &[], &[]), "t");
         assert_eq!(taken["desired_change"], 7);
         assert_eq!(taken["update_mode"], "manual");
     }
@@ -507,7 +534,7 @@ mod tests {
         let behind = taken.reached(7);
         assert_eq!(behind.change, 7);
         assert_eq!(
-            content(DID, &behind, &Reading::unreachable(), None, &[], &[])["desired_change"],
+            content(DID, &behind, &Reading::unreachable(), None, &[], &[], &[])["desired_change"],
             7
         );
         // What else is said of the desired state is said of the one taken in.
@@ -532,6 +559,7 @@ mod tests {
             None,
             &[],
             &[],
+            &[],
         );
         let unknown = json!({"state": "Unknown", "reason": "host-agent-unreachable"});
         assert_eq!(silent["os"], unknown);
@@ -544,6 +572,7 @@ mod tests {
             &Desired::default(),
             &Reading::answered(&status(), None),
             None,
+            &[],
             &[],
             &[],
         );
@@ -563,7 +592,7 @@ mod tests {
             update_mode: "safe".into(),
             invalid: true,
         };
-        let failed = content(DID, &held, &host, None, &[], &[]);
+        let failed = content(DID, &held, &host, None, &[], &[], &[]);
         assert_eq!(
             failed["changes"],
             json!([{"kind": "desired-state", "state": "Failed", "reason": "invalid-desired-state"}])
@@ -577,7 +606,7 @@ mod tests {
             invalid: false,
             ..held
         };
-        let whole = content(DID, &taken, &host, None, &[], &[]);
+        let whole = content(DID, &taken, &host, None, &[], &[], &[]);
         assert_eq!(whole["changes"], json!([]));
         assert_eq!(whole["desired_change"], 8);
     }
@@ -597,6 +626,7 @@ mod tests {
             change: 7,
             apps: vec![],
             pending: restart.iter().chain(&removal).cloned().collect(),
+            features: vec![],
         };
         let os = os::Report {
             change: 7,
@@ -635,7 +665,7 @@ mod tests {
             invalid: false,
         };
         assert_eq!(
-            content(DID, &taken, &host, None, &[], &held)["changes"],
+            content(DID, &taken, &host, None, &[], &[], &held)["changes"],
             listed
         );
         // An answer that was no desired state is told before them.
@@ -648,7 +678,7 @@ mod tests {
         ];
         both.extend(listed.as_array().expect("a list").iter().cloned());
         assert_eq!(
-            content(DID, &invalid, &host, None, &[], &held)["changes"],
+            content(DID, &invalid, &host, None, &[], &[], &held)["changes"],
             json!(both)
         );
         // A device that holds nothing back lists nothing.
@@ -668,7 +698,15 @@ mod tests {
             failed_checks: vec!["qm-not-running".into()],
             forced: false,
         };
-        let inventory = content(DID, &Desired::default(), &host, Some(&update), &[], &[]);
+        let inventory = content(
+            DID,
+            &Desired::default(),
+            &host,
+            Some(&update),
+            &[],
+            &[],
+            &[],
+        );
         assert_eq!(
             inventory["os_update"],
             json!({
@@ -685,7 +723,7 @@ mod tests {
             failed_checks: vec![],
             ..update
         };
-        let inventory = content(DID, &Desired::default(), &host, Some(&held), &[], &[]);
+        let inventory = content(DID, &Desired::default(), &host, Some(&held), &[], &[], &[]);
         assert_eq!(inventory["os_update"]["state"], "AwaitingApproval");
         assert_eq!(inventory["os_update"]["reason"], Value::Null);
         assert_eq!(inventory["os_update"]["failed_checks"], json!([]));
@@ -694,7 +732,15 @@ mod tests {
             forced: true,
             ..held
         };
-        let inventory = content(DID, &Desired::default(), &host, Some(&forced), &[], &[]);
+        let inventory = content(
+            DID,
+            &Desired::default(),
+            &host,
+            Some(&forced),
+            &[],
+            &[],
+            &[],
+        );
         assert_eq!(inventory["os_update"]["forced"], true);
     }
 
@@ -719,7 +765,14 @@ mod tests {
     async fn a_listing_that_fails_lists_the_entries_with_nothing_read_of_qm() {
         let entries = vec![entry("ticker-extra"), entry("gateway")];
 
-        let listed = listing(DID, entries, |_| panic!("QM cannot be read")).await;
+        let listed = listing(
+            DID,
+            "apps-not-listed",
+            entries,
+            |_| panic!("QM cannot be read"),
+            Listed::unobserved,
+        )
+        .await;
 
         let unobserved = |name: &str| {
             json!({
@@ -758,6 +811,7 @@ mod tests {
                 change: 7,
                 apps: vec![entry("ticker-extra")],
                 pending: vec![],
+                features: vec![],
             },
             os: os::Report {
                 change: 7,
@@ -787,6 +841,7 @@ mod tests {
                 change: 7,
                 apps: vec![],
                 pending: vec![],
+                features: vec![],
             },
             ..sent.clone()
         };

@@ -13,6 +13,7 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,8 +46,18 @@ type Fleet struct {
 	Release      *string           `json:"release"`
 	UpdateMode   string            `json:"update_mode"`
 	ConfigValues map[string]string `json:"config_values"`
-	Change       int64             `json:"change"`
-	CreatedAt    time.Time         `json:"created_at"`
+	// Features are the features an operator added to the fleet, for its
+	// members, in the order of their names; empty for none.
+	Features  []AddedFeature `json:"features"`
+	Change    int64          `json:"change"`
+	CreatedAt time.Time      `json:"created_at"`
+}
+
+// AddedFeature is a feature an operator added to a fleet or to a device, and
+// whether the add asked for it to be pre-staged.
+type AddedFeature struct {
+	Feature  string `json:"feature"`
+	Prestage bool   `json:"prestage"`
 }
 
 // FleetChange is a change of a fleet: each part that is set replaces that
@@ -77,10 +88,18 @@ type Store struct {
 	// removes, changeHooks, what is told once a device was added or deleted,
 	// and desiredHooks, what is told once the desired state of devices
 	// changed.
-	mu           sync.RWMutex
-	deleteHooks  []DeviceDeleteHook
-	changeHooks  []func()
-	desiredHooks []func(dids []string)
+	mu               sync.RWMutex
+	deleteHooks      []DeviceDeleteHook
+	fleetDeleteHooks []FleetDeleteHook
+	changeHooks      []func()
+	desiredHooks     []func(dids []string)
+
+	// features reads the feature adds and the entitlements a working-out
+	// rests on; nil for a store without features.
+	features FeatureReader
+	// added reads the features added to the fleets and the devices that are
+	// shown; nil for a store without features.
+	added AddedReader
 
 	// workedMu guards worked: for each transaction that is working devices
 	// out, the devices whose desired state it gave another change number,
@@ -104,6 +123,48 @@ func (s *Store) OnDeviceDelete(fn DeviceDeleteHook) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.deleteHooks = append(s.deleteHooks, fn)
+}
+
+// FleetDeleteHook is told, inside the transaction of a deletion, that the
+// fleet name was removed, before its members are worked out without it. Its
+// error undoes the deletion.
+type FleetDeleteHook func(ctx context.Context, tx *sql.Tx, name string) error
+
+// OnFleetDelete adds fn to what DeleteFleet tells of the fleet it removes.
+// What is kept for a fleet elsewhere, such as the features added to it,
+// registers here so that it goes with the fleet.
+func (s *Store) OnFleetDelete(fn FleetDeleteHook) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fleetDeleteHooks = append(s.fleetDeleteHooks, fn)
+}
+
+// FeatureReader reads, through tx, every feature added to a fleet or to a
+// device and every entitlement that is stored, which is what a working-out
+// rests on beside the fleets and the catalog.
+type FeatureReader func(ctx context.Context, tx *sql.Tx) ([]FeatureAdd, []FeatureEntitlement, error)
+
+// Querier is what a read is made through: the database, for a read that
+// waits for no change being written, or the transaction of a change.
+type Querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// AddedReader reads, through q, the features added to the fleets named
+// fleets and to the devices with the DIDs dids, and no others: it is what
+// showing those fleets and devices needs.
+type AddedReader func(ctx context.Context, q Querier, fleets, dids []string) ([]FeatureAdd, error)
+
+// Option is a part of a Store that NewStore is told of.
+type Option func(*Store)
+
+// WithFeatures has the store read the feature adds and the entitlements with
+// read whenever it works devices out, the first time when NewStore works in
+// what the last stop left out: so read must be usable before NewStore is
+// called. added reads the features that were added to the fleets and the
+// devices the store shows. Without the option no device has a feature.
+func WithFeatures(read FeatureReader, added AddedReader) Option {
+	return func(s *Store) { s.features, s.added = read, added }
 }
 
 // OnDevicesChanged adds fn to what is told once a device was added or
@@ -189,13 +250,14 @@ func (s *Store) withTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 // now is the clock creation times and the arrival of a device's report are
 // taken from and a device's state is worked out by, nil for time.Now. A
 // device table made before devices reported gets the columns of the report.
+// opts are the parts of the store beyond these, such as WithFeatures.
 //
 // It works in every change that was written and not worked in before the
 // last stop, registers with cat to work out the devices of a device type
 // whose default release changes, and registers with cat the fleets and the
 // devices that refer to a device type or a release, so that cat refuses to
 // delete it.
-func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time) (*Store, error) {
+func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time, opts ...Option) (*Store, error) {
 	if now == nil {
 		now = time.Now
 	}
@@ -236,6 +298,9 @@ func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time) (*Store, 
 		return nil, err
 	}
 	s := &Store{db: db, cat: cat, now: now}
+	for _, opt := range opts {
+		opt(s)
+	}
 	if err := s.catchUp(context.Background()); err != nil {
 		return nil, fmt.Errorf("working in the changes left before the last stop: %w", err)
 	}
@@ -298,6 +363,7 @@ func (s *Store) CreateFleet(ctx context.Context, f Fleet) (Fleet, error) {
 		f.UpdateMode = UpdateModeAutomatic
 	}
 	f.CreatedAt = s.now().UTC()
+	f.Features = []AddedFeature{}
 	selector, values, err := encodeMaps(f)
 	if err != nil {
 		return Fleet{}, err
@@ -339,7 +405,8 @@ func (s *Store) CreateFleet(ctx context.Context, f Fleet) (Fleet, error) {
 	return f, nil
 }
 
-// Fleet returns the fleet name, or ErrUnknownFleet.
+// Fleet returns the fleet name, or ErrUnknownFleet. It waits for no change
+// that is being written.
 func (s *Store) Fleet(ctx context.Context, name string) (Fleet, error) {
 	f, err := scanFleet(s.db.SqlDB.QueryRowContext(ctx, `SELECT `+fleetColumns+` FROM fleets WHERE name = ?`, name))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -348,7 +415,69 @@ func (s *Store) Fleet(ctx context.Context, name string) (Fleet, error) {
 	if err != nil {
 		return Fleet{}, fmt.Errorf("reading fleet %q: %w", name, err)
 	}
+	if err := s.fleetFeatures(ctx, s.db.SqlDB, &f); err != nil {
+		return Fleet{}, err
+	}
 	return f, nil
+}
+
+// fleetFeatures gives each of fleets the features added to it, in the order
+// of their names, read through q with the store's reader of added features;
+// a store without one leaves them as they are.
+func (s *Store) fleetFeatures(ctx context.Context, q Querier, fleets ...*Fleet) error {
+	if s.added == nil || len(fleets) == 0 {
+		return nil
+	}
+	names := make([]string, len(fleets))
+	for i, f := range fleets {
+		names[i] = f.Name
+	}
+	adds, err := s.added(ctx, q, names, nil)
+	if err != nil {
+		return err
+	}
+	to := map[string][]AddedFeature{}
+	for _, add := range adds {
+		to[add.Fleet] = append(to[add.Fleet], AddedFeature{Feature: add.Feature, Prestage: add.Prestage})
+	}
+	for _, f := range fleets {
+		if features := to[f.Name]; features != nil {
+			f.Features = sortedByFeature(features)
+		}
+	}
+	return nil
+}
+
+// deviceFeatures gives each of devices the features added to it, as
+// fleetFeatures does for fleets.
+func (s *Store) deviceFeatures(ctx context.Context, q Querier, devices ...*Device) error {
+	if s.added == nil || len(devices) == 0 {
+		return nil
+	}
+	dids := make([]string, len(devices))
+	for i, d := range devices {
+		dids[i] = d.DID
+	}
+	adds, err := s.added(ctx, q, nil, dids)
+	if err != nil {
+		return err
+	}
+	to := map[string][]AddedFeature{}
+	for _, add := range adds {
+		to[add.DID] = append(to[add.DID], AddedFeature{Feature: add.Feature, Prestage: add.Prestage})
+	}
+	for _, d := range devices {
+		if features := to[d.DID]; features != nil {
+			d.Features = sortedByFeature(features)
+		}
+	}
+	return nil
+}
+
+// sortedByFeature returns features in the order of their names.
+func sortedByFeature(features []AddedFeature) []AddedFeature {
+	slices.SortFunc(features, func(x, y AddedFeature) int { return strings.Compare(x.Feature, y.Feature) })
+	return features
 }
 
 // SetFleet applies ch to the fleet name under a new change number, works out
@@ -397,6 +526,9 @@ func (s *Store) SetFleet(ctx context.Context, name string, ch FleetChange) (Flee
 			selector, nullString(f.Release), f.UpdateMode, values, f.Change, name); err != nil {
 			return fmt.Errorf("changing fleet %q: %w", name, err)
 		}
+		if err := s.fleetFeatures(ctx, tx, &f); err != nil {
+			return err
+		}
 		return s.workOutDevices(ctx, tx, f.Change, fleetAffects(&before, &f))
 	})
 	if err != nil {
@@ -407,9 +539,14 @@ func (s *Store) SetFleet(ctx context.Context, name string, ch FleetChange) (Flee
 
 // DeleteFleet removes the fleet name under a new change number, since its
 // members leave it, and works out every device it can affect by that change:
-// its members remain, in no fleet. A fleet that does not exist is
-// ErrUnknownFleet.
+// its members remain, in no fleet. Every hook registered with OnFleetDelete
+// is told in the same transaction, before the members are worked out; the
+// error of one undoes the deletion and is returned. A fleet that does not
+// exist is ErrUnknownFleet.
 func (s *Store) DeleteFleet(ctx context.Context, name string) error {
+	s.mu.RLock()
+	hooks := slices.Clone(s.fleetDeleteHooks)
+	s.mu.RUnlock()
 	return s.withTx(ctx, func(tx *sql.Tx) error {
 		before, err := scanFleet(tx.QueryRowContext(ctx, `SELECT `+fleetColumns+` FROM fleets WHERE name = ?`, name))
 		if errors.Is(err, sql.ErrNoRows) {
@@ -420,6 +557,11 @@ func (s *Store) DeleteFleet(ctx context.Context, name string) error {
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM fleets WHERE name = ?`, name); err != nil {
 			return fmt.Errorf("deleting fleet %q: %w", name, err)
+		}
+		for _, fn := range hooks {
+			if err := fn(ctx, tx, name); err != nil {
+				return err
+			}
 		}
 		change, err := nextChange(ctx, tx)
 		if err != nil {
@@ -463,6 +605,9 @@ func scanFleet(row rowScanner) (Fleet, error) {
 	if f.ConfigValues == nil {
 		f.ConfigValues = map[string]string{}
 	}
+	// The features added to the fleet are another store's: whoever shows
+	// the fleet reads them (fleetFeatures).
+	f.Features = []AddedFeature{}
 	f.CreatedAt = time.Unix(0, createdNS).UTC()
 	return f, nil
 }
@@ -550,11 +695,15 @@ type Device struct {
 	Fleet      *string           `json:"fleet"`
 	Override   *Override         `json:"override"`
 	Conditions []Condition       `json:"conditions"`
-	Desired    Desired           `json:"desired"`
-	Actual     json.RawMessage   `json:"actual"`
-	LastSeen   *time.Time        `json:"last_seen"`
-	Change     int64             `json:"change"`
-	CreatedAt  time.Time         `json:"created_at"`
+	// Features are the features an operator added to this device, in the
+	// order of their names, empty for none: those added to its fleet are the
+	// fleet's.
+	Features  []AddedFeature  `json:"features"`
+	Desired   Desired         `json:"desired"`
+	Actual    json.RawMessage `json:"actual"`
+	LastSeen  *time.Time      `json:"last_seen"`
+	Change    int64           `json:"change"`
+	CreatedAt time.Time       `json:"created_at"`
 }
 
 // Override is the release and the update mode set for one device, each nil
@@ -572,13 +721,17 @@ type Condition struct {
 }
 
 // Desired is what a device should run: its release (nil for none), its
-// update mode and the release's apps with their config files filled in, as
-// worked out by the change numbered Change (0 before the first).
+// update mode, the release's apps that are no features, with their config
+// files filled in, the release's features the device should have, and the
+// others, which it could ask for, as worked out by the change numbered
+// Change (0 before the first). Each list is empty for none.
 type Desired struct {
-	Release    *string       `json:"release"`
-	UpdateMode string        `json:"update_mode"`
-	Apps       []catalog.App `json:"apps"`
-	Change     int64         `json:"change"`
+	Release           *string            `json:"release"`
+	UpdateMode        string             `json:"update_mode"`
+	Apps              []catalog.App      `json:"apps"`
+	Features          []Feature          `json:"features"`
+	AvailableFeatures []AvailableFeature `json:"available_features"`
+	Change            int64              `json:"change"`
 }
 
 // invalidDeviceError is an error of ErrInvalidDevice with a message of its
@@ -644,8 +797,11 @@ func (s *Store) AddDeviceIn(ctx context.Context, tx *sql.Tx, d Device) (Device, 
 		Labels:     labels,
 		State:      StateEnrolled,
 		Conditions: []Condition{},
-		Desired:    Desired{UpdateMode: UpdateModeAutomatic, Apps: []catalog.App{}},
-		CreatedAt:  s.now().UTC(),
+		Desired: Desired{
+			UpdateMode: UpdateModeAutomatic, Apps: []catalog.App{},
+			Features: []Feature{}, AvailableFeatures: []AvailableFeature{},
+		},
+		CreatedAt: s.now().UTC(),
 	}
 	labelsJSON, err := json.Marshal(dev.Labels)
 	if err != nil {
@@ -708,7 +864,8 @@ func CheckLabels(labels map[string]string) error {
 	return nil
 }
 
-// Device returns the device did, or ErrUnknownDevice.
+// Device returns the device did, or ErrUnknownDevice. It waits for no change
+// that is being written.
 func (s *Store) Device(ctx context.Context, did string) (Device, error) {
 	d, err := scanDevice(s.db.SqlDB.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, did), s.now())
 	if errors.Is(err, sql.ErrNoRows) {
@@ -716,6 +873,9 @@ func (s *Store) Device(ctx context.Context, did string) (Device, error) {
 	}
 	if err != nil {
 		return Device{}, fmt.Errorf("reading device %s: %w", did, err)
+	}
+	if err := s.deviceFeatures(ctx, s.db.SqlDB, &d); err != nil {
+		return Device{}, err
 	}
 	return d, nil
 }
@@ -731,6 +891,21 @@ func DeviceExists(ctx context.Context, tx *sql.Tx, did string) (bool, error) {
 	}
 	if err != nil {
 		return false, fmt.Errorf("reading device %s: %w", did, err)
+	}
+	return true, nil
+}
+
+// FleetExists reports whether a fleet has the name name. It reads through
+// tx, so that the answer holds until tx ends; what is kept for a fleet
+// elsewhere checks its name here.
+func FleetExists(ctx context.Context, tx *sql.Tx, name string) (bool, error) {
+	var one int
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM fleets WHERE name = ?`, name).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading fleet %q: %w", name, err)
 	}
 	return true, nil
 }
@@ -925,7 +1100,7 @@ func (s *Store) changeDevice(ctx context.Context, did string, change func(tx *sq
 		if err != nil {
 			return fmt.Errorf("reading device %s: %w", did, err)
 		}
-		return nil
+		return s.deviceFeatures(ctx, tx, &d)
 	})
 	if err != nil {
 		return Device{}, err
@@ -989,8 +1164,18 @@ func scanDevice(row rowScanner, now time.Time) (Device, error) {
 	if d.Conditions == nil {
 		d.Conditions = []Condition{}
 	}
+	// The features added to the device are another store's: whoever shows
+	// the device reads them (deviceFeatures).
+	d.Features = []AddedFeature{}
 	if d.Desired.Apps == nil {
 		d.Desired.Apps = []catalog.App{}
+	}
+	// A desired state stored before there were features names none.
+	if d.Desired.Features == nil {
+		d.Desired.Features = []Feature{}
+	}
+	if d.Desired.AvailableFeatures == nil {
+		d.Desired.AvailableFeatures = []AvailableFeature{}
 	}
 	d.CreatedAt = time.Unix(0, createdNS).UTC()
 	return d, nil

@@ -28,7 +28,8 @@ The fleet service registers these permissions for PATs:
 `device_types:read`, `device_types:write`, `fleets:read`, `fleets:write`,
 `releases:read`, `releases:write`, `devices:read`, `devices:write`,
 `enrollments:read`, `enrollments:write`, `audit:read`, `approvals:read`,
-`approvals:write`, `approvals:force`. A PAT requested with
+`approvals:write`, `approvals:force`, `entitlements:read`,
+`entitlements:write`. A PAT requested with
 any other permission is refused with 400 `invalid-request`
 (`unknown permission: <p>`) and no token is made.
 
@@ -280,7 +281,12 @@ The body of `POST /api/v1/releases` holds `name`, `device_type`,
   `..` on its way, and holds no control character, no white space and none
   of `:`, `%`, `$`, `"`, `'` and `\`;
 - `activation`: `restart`, `reload` or `none`;
-- `min_os_version` (optional): not empty when given.
+- `min_os_version` (optional): not empty when given;
+- `signal` (optional, on an app of class `feature-on-demand` only): one
+  `<name>=<value>`, split at its first `=`. The name is a lower-case letter
+  followed by up to 63 of `a-z`, `0-9` and `-`; the value is 1 to 256
+  characters without a control character. See
+  [Features and entitlements](#features-and-entitlements).
 
 A name or a path outside these rules is 400 `invalid-request` naming the
 field (`apps[1].name`, `apps[2].config_files[0].path`): a device could not
@@ -289,7 +295,11 @@ that a unit of the OS image has too is not refused here; the device reports
 that app `Failed`, reason `unit-not-ours`.
 
 In the answer, `config_files` is always a list and `image` and
-`min_os_version` are null when not given.
+`min_os_version` are null when not given. An app of class
+`feature-on-demand` has `signal`, null when it names none; an app of another
+class has no such key. A `signal` on an app of another class, or one that is
+not such a pair, is 400 `invalid-request` naming `apps[<i>].signal` and the
+app.
 
 An image named by a tag instead of a digest is refused with 409 `not-pinned`
 naming it, once the rest of the body is valid: an `os_image_digest` that is a
@@ -361,6 +371,7 @@ numbers](desired-state.md#change-numbers).
   "release": "r1",
   "update_mode": "automatic",
   "config_values": {"interval": "5"},
+  "features": [{"feature": "ticker-ondemand", "prestage": true}],
   "change": 7,
   "created_at": "2026-12-11T09:40:00Z"
 }
@@ -397,7 +408,7 @@ change and a delete.
   "fleet": "f1",
   "override": null,
   "conditions": [],
-  "desired": {"release": "r1", "update_mode": "automatic", "apps": [ … ], "change": 7},
+  "desired": {"release": "r1", "update_mode": "automatic", "apps": [ … ], "features": [ … ], "available_features": [ … ], "change": 7},
   "actual": {"did": "0123456789abcdef0123456789abcdef", "sent_at": "2026-12-11T09:40:00.123Z", "desired_change": 7, … },
   "last_seen": "2026-12-11T09:40:00.2Z",
   "change": 3,
@@ -495,7 +506,8 @@ DID no device has is 404 `unknown-device`, a name no fleet has 404
 ## Approvals
 
 A device in update mode `safe` holds back every change that restarts an
-app, removes a running app or reboots the device, and lists each in its
+app, removes a running app, stops a running feature that left its desired
+state, or reboots the device, and lists each in its
 inventory's `changes` ([device.md](device.md#approvals)). Such a change is
 activated once the operator has approved it here and the device's signal
 `safe-to-update` is `true`, in either order. The fleet service keeps the
@@ -610,6 +622,89 @@ service is connected to the broker and how many devices are in each state:
 broker says `unreachable`. Without `devices:read` the answer is 403
 `forbidden` and holds nothing of the broker or the devices. `/readyz` does
 not depend on the broker.
+
+## Features and entitlements
+
+A feature is an app of class `feature-on-demand` that a release lists; it
+may name a `signal`. A device gets a feature of its release when an operator
+added it to the device or to its fleet, or when the device holds an
+entitlement for it ([desired-state.md](desired-state.md#features)). The
+fleet's and the device's object show the adds made there under `features`,
+`[{"feature", "prestage"}]` in the order of the names, `[]` for none.
+
+| Request | Permission | Answer |
+|---|---|---|
+| `PUT /api/v1/fleets/<name>/features/<feature>` | `fleets:write` | 200 `{"feature", "prestage"}` |
+| `DELETE /api/v1/fleets/<name>/features/<feature>` | `fleets:write` | 200 `{"feature"}` |
+| `PUT /api/v1/devices/<did>/features/<feature>` | `devices:write` | 200 `{"feature", "prestage"}` |
+| `DELETE /api/v1/devices/<did>/features/<feature>` | `devices:write` | 200 `{"feature"}` |
+| `PUT /api/v1/devices/<did>/entitlements/<feature>` | `entitlements:write` | 200 with the entitlement |
+| `DELETE /api/v1/devices/<did>/entitlements/<feature>` | `entitlements:write` | 200 `{"did", "feature"}` |
+| `GET /api/v1/entitlements` | `entitlements:read` | 200 `{"entitlements": [...]}` |
+
+**Adding.** The body of an add is `{"prestage": <true or false>}`, `{}` or
+nothing; `prestage` is false when left out, and any other key is 400
+`invalid-request`. An add replaces an earlier add of the same feature there.
+`prestage` has a feature with a signal installed on the device before the
+signal turns on. The feature must be one the release in force lists as a
+feature: the fleet's own `release`, or for a device the release of its
+desired state. Otherwise the add is refused with 404 `unknown-feature`
+naming the feature and the release, or saying that there is no release in
+force; an unknown fleet or DID is 404 `unknown-fleet` or `unknown-device`.
+The permission is checked first, then the body, then the names. The audit
+action is `feature.add` on `fleets/<name>/features/<feature>` or
+`devices/<did>/features/<feature>`.
+
+**Removing.** A remove answers 200 whether the feature was added there or
+not. Only one that deleted an add is recorded as `feature.remove`; the other
+is recorded as any request no handler named, under its method and route. A
+device that holds an entitlement for the feature, or gets it by another add,
+keeps it.
+
+**Entitlements.** An entitlement is a device's right to a feature:
+
+```json
+{"did": "0123456789abcdef0123456789abcdef",
+ "feature": "ticker-ondemand",
+ "until": "2030-01-31T23:59:59Z",
+ "granted_by": "admin-token",
+ "granted_at": "2026-12-12T10:00:00Z"}
+```
+
+The body of a grant is `{"until": <an RFC 3339 time, a date, or null>}`,
+`{}` or nothing. A date such as `2030-01-31` means the end of that day in
+UTC, `2030-01-31T23:59:59Z`; null or left out means no end. A grant replaces
+an earlier one of the same feature. The feature's name is a name as the
+catalog writes names (1 to 63 characters of `a-z`, `0-9`, `.`, `_` and `-`,
+starting with a letter or a digit) and need not be in any release: the
+entitlement takes effect for whichever release of the device lists the
+feature. `granted_by` is the user of the credential, `admin-token` for the
+admin token. An `until` that is not after the fleet service's clock, is
+after `2261-12-31T23:59:59Z`, the latest end an entitlement can have, or is
+no time and no date, and a feature name that is no such name, are 400
+`invalid-request` naming `until` or the feature; a DID no device has is 404
+`unknown-device`. A revoke of an entitlement that does not exist, or has
+ended, is 404 `unknown-entitlement`. The audit actions are
+`entitlement.grant` and `entitlement.revoke` on
+`devices/<did>/entitlements/<feature>`.
+
+`GET /api/v1/entitlements` lists the entitlements in force, without those
+that have ended, in the order of DID and feature, with `did`, `limit` and
+`cursor` as the other [lists](#lists) take them and `next_cursor` beside
+`entitlements` when there is a further page.
+
+An entitlement ends at its `until`: from then on it is off the list and
+cannot be revoked. Its feature leaves the desired state at the fleet
+service's first look for ended entitlements after that, which it takes when
+it starts and then once a minute: it deletes them and works the desired
+state of their devices out again, with a nudge.
+
+Every add, remove, grant, revoke and end works out the desired state of the
+devices it concerns before it is answered; a device whose desired state
+differs gets a new change number and is nudged
+([desired-state.md](desired-state.md#when-it-is-worked-out)). A deleted
+fleet's adds go with it, and a deleted device's adds and entitlements with
+the device.
 
 ## Enrollment
 

@@ -104,6 +104,14 @@ func keysOf(t *testing.T, raw []byte) []string {
 func askDesired(t *testing.T, client *fleetdtest.Client, did string) *paho.Publish {
 	t.Helper()
 	request, id := fleetdtest.DesiredStateRequest(did)
+	return answerTo(t, client, did, request, id, "//fleet/1/1/1")
+}
+
+// answerTo has the client send the request with the id id as the device did,
+// and returns the fleet service's response to it, which comes from method.
+// The client is subscribed to fleet/<did>.
+func answerTo(t *testing.T, client *fleetdtest.Client, did string, request *paho.Publish, id uuid.UUID, method string) *paho.Publish {
+	t.Helper()
 	client.Publish(t, request)
 	deadline := time.Now().Add(answerPatience)
 	for {
@@ -117,7 +125,7 @@ func askDesired(t *testing.T, client *fleetdtest.Client, did string) *paho.Publi
 			t.Fatalf("the response is on %s for the request %x, want on fleet/%s for %x", p.Topic, p.Properties.CorrelationData, did, id[:])
 		}
 		for key, want := range map[string]string{
-			"uP": "1", "3": "//fleet/1/1/1", "4": "//" + did + "/2/1/0", "5": "CS4",
+			"uP": "1", "3": method, "4": "//" + did + "/2/1/0", "5": "CS4",
 		} {
 			if got := fleetdtest.UserProperty(p, key); got != want {
 				t.Errorf("the response's property %s is %q, want %q", key, got, want)
@@ -156,7 +164,7 @@ func TestAnswersADevicesRequestWithItsDesiredStateTheOSImageAndEachAppsRevision(
 
 	state, raw := desiredOf(t, device, firstApproved)
 
-	if got, want := keysOf(t, raw), []string{"approvals", "apps", "change", "os_image", "release", "update_mode"}; !reflect.DeepEqual(got, want) {
+	if got, want := keysOf(t, raw), []string{"approvals", "apps", "available_features", "change", "features", "os_image", "release", "update_mode"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("the desired state has the keys %v, want %v: %s", got, want, raw)
 	}
 	var stored struct {
@@ -255,7 +263,7 @@ func TestAnswersADeviceWithoutAReleaseNoOSImageAndNoAppsAndADIDNoDeviceHasThatTh
 		Change int64 `json:"change"`
 	}
 	fleetdtest.Decode(t, showDevice(t, svc, secondApproved).Desired, &shown)
-	if want := fmt.Sprintf(`{"change":%d,"release":null,"update_mode":"automatic","os_image":null,"apps":[],"approvals":[]}`, shown.Change); string(rawBare) != want || bare.Change == 0 {
+	if want := fmt.Sprintf(`{"change":%d,"release":null,"update_mode":"automatic","os_image":null,"apps":[],"features":[],"available_features":[],"approvals":[]}`, shown.Change); string(rawBare) != want || bare.Change == 0 {
 		t.Errorf("a device without a release is answered %s, want %s", rawBare, want)
 	}
 

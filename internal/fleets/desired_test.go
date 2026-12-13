@@ -671,7 +671,97 @@ func TestADeviceIsGivenItsDesiredStateWithTheOSImageAsOneReferenceAndEachAppsRev
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	if want := `{"change":3,"release":null,"update_mode":"automatic","os_image":null,"apps":[],"approvals":[]}`; string(raw) != want {
+	if want := `{"change":3,"release":null,"update_mode":"automatic","os_image":null,"apps":[],"features":[],"available_features":[],"approvals":[]}`; string(raw) != want {
 		t.Errorf("a desired state without a release is delivered as %s, want %s", raw, want)
+	}
+}
+
+func TestWorkOutGivesADeviceTheFeaturesAddedToItOrItsFleetOrGrantedAndNamesTheRest(t *testing.T) {
+	t.Parallel()
+	feature := func(name, content string, signal *string) catalog.App {
+		a := configApp(name, "/etc/"+name+".conf", content)
+		a.Class, a.Signal = catalog.ClassFeatureOnDemand, signal
+		return a
+	}
+	signal := "door=open"
+	release := "r1"
+	in := fleets.Inputs{
+		DeviceTypes: []catalog.DeviceType{{Name: "demo-a"}},
+		Releases: []catalog.Release{{Name: "r1", DeviceType: "demo-a", Apps: []catalog.App{
+			feature("zebra", "z\n", nil),
+			configApp("base", "/etc/base.conf", "b\n"),
+			feature("alarm", "zone={{.labels.zone}}\n", &signal),
+			// No device has the value this file needs.
+			feature("broken", "{{.values.missing}}\n", nil),
+		}}},
+		Fleets: []fleets.Fleet{{Name: "north", DeviceType: "demo-a", Selector: map[string]string{"zone": "n"}, Release: &release}},
+		FeatureAdds: []fleets.FeatureAdd{
+			{Fleet: "north", Feature: "alarm"},
+			{DID: "d1", Feature: "alarm", Prestage: true},
+			{Fleet: "south", Feature: "zebra"},
+			{DID: "d2", Feature: "zebra"},
+			{DID: "d1", Feature: "gone"},
+		},
+		Entitlements: []fleets.FeatureEntitlement{{DID: "d1", Feature: "zebra"}, {DID: "d1", Feature: "later"}, {DID: "d2", Feature: "alarm"}},
+	}
+
+	got := fleets.WorkOut(fleets.Device{DID: "d1", DeviceType: "demo-a", Labels: map[string]string{"zone": "n"}}, in, 9)
+	if len(got.Desired.Apps) != 1 || got.Desired.Apps[0].Name != "base" {
+		t.Errorf("the apps are %+v, want base alone", got.Desired.Apps)
+	}
+	if fs := got.Desired.Features; len(fs) != 2 || fs[0].Name != "alarm" || !fs[0].Prestage || fs[0].Entitled ||
+		fs[1].Name != "zebra" || fs[1].Prestage || !fs[1].Entitled {
+		t.Fatalf("the features are %+v, want alarm, pre-staged, and zebra, entitled", fs)
+	}
+	alarm := got.Desired.Features[0]
+	if revision, configured := fleets.AppRevision(alarm.App); alarm.ConfigFiles[0].Content != "zone=n\n" || alarm.Revision != revision || alarm.ConfigDigest != configured || revision == "" {
+		t.Errorf("alarm is %+v, want its file rendered and the revision and the config digest of that", alarm)
+	}
+	if want := []fleets.AvailableFeature{{Name: "broken"}}; !reflect.DeepEqual(got.Desired.AvailableFeatures, want) {
+		t.Errorf("the available features are %+v, want %+v", got.Desired.AvailableFeatures, want)
+	}
+	if cs := got.Conditions; len(cs) != 1 || cs[0].Type != fleets.ConditionUnknownFeature || !strings.Contains(cs[0].Message, `"gone"`) || !strings.Contains(cs[0].Message, `"r1"`) {
+		t.Errorf("the conditions are %+v, want one of the type UnknownFeature naming gone and r1", cs)
+	}
+
+	// A feature is written with its signal, null for none, and what the
+	// desired state adds to it; an app of another class has no such key.
+	raw, err := json.Marshal(fleets.Deliver(got.Desired, "quay.io/ns/os", digest))
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	var delivered struct {
+		Apps     []map[string]any `json:"apps"`
+		Features []map[string]any `json:"features"`
+	}
+	if err := json.Unmarshal(raw, &delivered); err != nil {
+		t.Fatalf("decode %s: %v", raw, err)
+	}
+	if _, has := delivered.Apps[0]["signal"]; has || delivered.Apps[0]["revision"] == "" || len(delivered.Apps[0]) != 8 {
+		t.Errorf("the app is delivered as %v, want its six fields, its revision and its config digest", delivered.Apps[0])
+	}
+	if f := delivered.Features; f[0]["signal"] != "door=open" || f[0]["prestage"] != true || f[0]["revision"] != alarm.Revision || len(f[0]) != 11 {
+		t.Errorf("alarm is delivered as %v, want the app with signal, revision, config_digest, prestage and entitled", f[0])
+	} else if signal, has := f[1]["signal"]; !has || signal != nil {
+		t.Errorf("zebra is delivered as %v, want its signal null", f[1])
+	}
+	// What is stored reads back as it was worked out.
+	stored, err := json.Marshal(got.Desired)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	var back fleets.Desired
+	if err := json.Unmarshal(stored, &back); err != nil || !reflect.DeepEqual(back, got.Desired) {
+		t.Errorf("the desired state reads back as %+v (%v), want %+v", back, err, got.Desired)
+	}
+
+	// A device without a release has no feature to get or to ask for, and
+	// an add for it is named; so is none of another device's.
+	bare := fleets.WorkOut(fleets.Device{DID: "d2", DeviceType: "demo-a", Labels: map[string]string{}}, in, 9)
+	if len(bare.Desired.Features) != 0 || len(bare.Desired.AvailableFeatures) != 0 || bare.Desired.Features == nil || bare.Desired.AvailableFeatures == nil {
+		t.Errorf("a device without a release has the features %+v and the available ones %+v, want none of either, as empty lists", bare.Desired.Features, bare.Desired.AvailableFeatures)
+	}
+	if cs := bare.Conditions; len(cs) != 1 || cs[0].Type != fleets.ConditionUnknownFeature || !strings.Contains(cs[0].Message, `"zebra"`) || !strings.Contains(cs[0].Message, "no release") {
+		t.Errorf("the conditions are %+v, want one of the type UnknownFeature naming zebra and that there is no release", cs)
 	}
 }

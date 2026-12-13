@@ -42,7 +42,8 @@ type DeviceFilter struct {
 }
 
 // ListFleets returns at most limit fleets whose names come after after, in
-// the order of their names; an empty after starts at the first.
+// the order of their names; an empty after starts at the first. It waits for
+// no change that is being written.
 func (s *Store) ListFleets(ctx context.Context, after string, limit int) ([]Fleet, error) {
 	rows, err := s.db.SqlDB.QueryContext(ctx,
 		`SELECT `+fleetColumns+` FROM fleets WHERE name > ? ORDER BY name LIMIT ?`, after, limit)
@@ -61,13 +62,24 @@ func (s *Store) ListFleets(ctx context.Context, after string, limit int) ([]Flee
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("listing fleets: %w", err)
 	}
+	// The rows are closed before the next read, which a database of one
+	// connection could not make beside them.
+	rows.Close()
+	shown := make([]*Fleet, len(fleets))
+	for i := range fleets {
+		shown[i] = &fleets[i]
+	}
+	if err := s.fleetFeatures(ctx, s.db.SqlDB, shown...); err != nil {
+		return nil, err
+	}
 	return fleets, nil
 }
 
 // ListDevices returns at most limit devices that filter chooses and whose
 // DIDs come after after, in the order of their DIDs; an empty after starts
 // at the first. The devices' states, and those a state filter chooses by,
-// are the ones at the clock's time when the list is read.
+// are the ones at the clock's time when the list is read. It waits for no
+// change that is being written.
 func (s *Store) ListDevices(ctx context.Context, filter DeviceFilter, after string, limit int) ([]Device, error) {
 	now := s.now()
 	where, args, some := devicesWhere(filter, after, now)
@@ -90,6 +102,14 @@ func (s *Store) ListDevices(ctx context.Context, filter DeviceFilter, after stri
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("listing devices: %w", err)
+	}
+	rows.Close()
+	shown := make([]*Device, len(devices))
+	for i := range devices {
+		shown[i] = &devices[i]
+	}
+	if err := s.deviceFeatures(ctx, s.db.SqlDB, shown...); err != nil {
+		return nil, err
 	}
 	return devices, nil
 }

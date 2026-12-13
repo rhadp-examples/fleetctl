@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -129,12 +130,33 @@ func render(f catalog.ConfigFile, data map[string]map[string]string) (string, *R
 }
 
 // Inputs is everything a device's working-out rests on besides the device
-// itself: the device types, with their default releases, the releases, and
-// the fleets. Their order does not matter.
+// itself: the device types, with their default releases, the releases, the
+// fleets, the features operators added to fleets and to devices, and the
+// entitlements in force. Their order does not matter.
 type Inputs struct {
-	DeviceTypes []catalog.DeviceType
-	Releases    []catalog.Release
-	Fleets      []Fleet
+	DeviceTypes  []catalog.DeviceType
+	Releases     []catalog.Release
+	Fleets       []Fleet
+	FeatureAdds  []FeatureAdd
+	Entitlements []FeatureEntitlement
+}
+
+// FeatureAdd is a feature an operator added to a fleet, for its members, or
+// to one device: exactly one of Fleet and DID names which. Prestage asks for
+// a feature with a signal to be installed before its signal turns on.
+type FeatureAdd struct {
+	Fleet    string
+	DID      string
+	Feature  string
+	Prestage bool
+}
+
+// FeatureEntitlement is the right of the device DID to the feature Feature,
+// in force when the device is worked out: whoever keeps the entitlements
+// takes one that ended out of a working-out's inputs.
+type FeatureEntitlement struct {
+	DID     string
+	Feature string
 }
 
 // WorkOut returns d with its fleet, its conditions and its desired state
@@ -148,6 +170,17 @@ type Inputs struct {
 // state is its desired release (DesiredRelease) with that release's apps,
 // their config files rendered (RenderApps), none without a release, and its
 // update mode (DesiredUpdateMode), under change.
+//
+// The release's apps of the class feature-on-demand are not among the
+// desired state's apps. Its features are those of them that an add for the
+// device or for its fleet names, or an entitlement of the device does, in the
+// order of their names: Prestage is true when one of those adds asked for
+// it, and Entitled when an entitlement names the feature. Every other
+// feature of the release is among its available features, by name and
+// signal, and its config files are not rendered. An added feature the release does not list, or any without a
+// release, is left out and named in a condition of the type
+// ConditionUnknownFeature; an entitlement for one is no fault, since it may
+// come before the release that lists the feature.
 func WorkOut(d Device, in Inputs, change int64) Device {
 	fleet, conditions := Membership(d, in.Fleets)
 	d.Fleet = nil
@@ -168,11 +201,14 @@ func WorkOut(d Device, in Inputs, change int64) Device {
 		}
 	}
 	desired := Desired{
-		Release:    DesiredRelease(d.Override, fleet, defaultRelease),
-		UpdateMode: DesiredUpdateMode(d.Override, fleet),
-		Apps:       []catalog.App{},
-		Change:     change,
+		Release:           DesiredRelease(d.Override, fleet, defaultRelease),
+		UpdateMode:        DesiredUpdateMode(d.Override, fleet),
+		Apps:              []catalog.App{},
+		Features:          []Feature{},
+		AvailableFeatures: []AvailableFeature{},
+		Change:            change,
 	}
+	wanted := wantedFeatures(d, in)
 	if desired.Release != nil {
 		release, ok := findRelease(in.Releases, *desired.Release)
 		if !ok {
@@ -189,7 +225,18 @@ func WorkOut(d Device, in Inputs, change int64) Device {
 		if fleet != nil {
 			values = fleet.ConfigValues
 		}
-		apps, failures := RenderApps(release.Apps, d.Labels, values)
+		// A feature the device does not get is named and not rendered: a
+		// config file of it that cannot be rendered for this device is no
+		// fault of the device's desired state.
+		var delivered []catalog.App
+		for _, a := range release.Apps {
+			if _, ok := wanted[a.Name]; ok || a.Class != catalog.ClassFeatureOnDemand {
+				delivered = append(delivered, a)
+				continue
+			}
+			desired.AvailableFeatures = append(desired.AvailableFeatures, AvailableFeature{Name: a.Name, Signal: a.Signal})
+		}
+		apps, failures := RenderApps(delivered, d.Labels, values)
 		if len(failures) > 0 {
 			for _, f := range failures {
 				d.Conditions = append(d.Conditions, Condition{
@@ -199,10 +246,66 @@ func WorkOut(d Device, in Inputs, change int64) Device {
 			}
 			return d
 		}
-		desired.Apps = apps
+		for _, a := range apps {
+			if a.Class != catalog.ClassFeatureOnDemand {
+				desired.Apps = append(desired.Apps, a)
+				continue
+			}
+			w := wanted[a.Name]
+			delete(wanted, a.Name)
+			revision, configDigest := AppRevision(a)
+			desired.Features = append(desired.Features, Feature{
+				App: a, Revision: revision, ConfigDigest: configDigest, Prestage: w.prestage, Entitled: w.entitled,
+			})
+		}
+		slices.SortFunc(desired.Features, func(a, b Feature) int { return strings.Compare(a.Name, b.Name) })
+		slices.SortFunc(desired.AvailableFeatures, func(a, b AvailableFeature) int { return strings.Compare(a.Name, b.Name) })
+	}
+	// What is still wanted is listed by no release of the device.
+	for _, name := range slices.Sorted(maps.Keys(wanted)) {
+		if !wanted[name].added {
+			continue
+		}
+		message := fmt.Sprintf("the feature %q was added, and the device has no release; it is left out", name)
+		if desired.Release != nil {
+			message = fmt.Sprintf("the feature %q was added, and the release %q does not list it; it is left out", name, *desired.Release)
+		}
+		d.Conditions = append(d.Conditions, Condition{Type: ConditionUnknownFeature, Message: message})
 	}
 	d.Desired = desired
 	return d
+}
+
+// want is why a device should have a feature: an operator added it, to the
+// device or to its fleet, one of those adds asked for it to be pre-staged,
+// or the device is entitled to it.
+type want struct {
+	added, prestage, entitled bool
+}
+
+// wantedFeatures returns, by name, the features the inputs give the device
+// d, whose fleet is worked out: those added to it or to its fleet, and those
+// it is entitled to.
+func wantedFeatures(d Device, in Inputs) map[string]want {
+	wanted := map[string]want{}
+	for _, add := range in.FeatureAdds {
+		if (add.DID == "" || add.DID != d.DID) && (add.Fleet == "" || d.Fleet == nil || add.Fleet != *d.Fleet) {
+			continue
+		}
+		w := wanted[add.Feature]
+		w.added = true
+		w.prestage = w.prestage || add.Prestage
+		wanted[add.Feature] = w
+	}
+	for _, e := range in.Entitlements {
+		if e.DID != d.DID {
+			continue
+		}
+		w := wanted[e.Feature]
+		w.entitled = true
+		wanted[e.Feature] = w
+	}
+	return wanted
 }
 
 // findRelease returns the release name among releases.
@@ -235,6 +338,65 @@ type DeliveredApp struct {
 	ConfigDigest string `json:"config_digest"`
 }
 
+// MarshalJSON writes the app as catalog.App writes itself, with the revision
+// and the config digest after it.
+func (a DeliveredApp) MarshalJSON() ([]byte, error) {
+	return appWith(a.App, struct {
+		Revision     string `json:"revision"`
+		ConfigDigest string `json:"config_digest"`
+	}{a.Revision, a.ConfigDigest})
+}
+
+// Feature is a feature of a device's desired state, stored and given to the
+// device alike: the app as its release holds it, its config files rendered,
+// with its signal (nil for none), its revision and the digest of its config
+// files (AppRevision). Prestage says that an operator who added it asked for
+// it to be installed before its signal turns on, and Entitled that the
+// device holds an entitlement for it.
+type Feature struct {
+	catalog.App
+	Revision     string `json:"revision"`
+	ConfigDigest string `json:"config_digest"`
+	Prestage     bool   `json:"prestage"`
+	Entitled     bool   `json:"entitled"`
+}
+
+// MarshalJSON writes the app as catalog.App writes itself, with what a
+// feature adds to it after it.
+func (f Feature) MarshalJSON() ([]byte, error) {
+	return appWith(f.App, struct {
+		Revision     string `json:"revision"`
+		ConfigDigest string `json:"config_digest"`
+		Prestage     bool   `json:"prestage"`
+		Entitled     bool   `json:"entitled"`
+	}{f.Revision, f.ConfigDigest, f.Prestage, f.Entitled})
+}
+
+// appWith returns the JSON object a is written as, with the keys of more, a
+// struct that has one or more, after its own.
+func appWith(a catalog.App, more any) ([]byte, error) {
+	app, err := json.Marshal(a)
+	if err != nil {
+		return nil, err
+	}
+	rest, err := json.Marshal(more)
+	if err != nil {
+		return nil, err
+	}
+	// An app is an object with keys of its own, and so is more: the one's
+	// closing brace and the other's opening one make way for a comma.
+	out := append(app[:len(app)-1:len(app)-1], ',')
+	return append(out, rest[1:]...), nil
+}
+
+// AvailableFeature is a feature of a device's release that is not in its
+// desired state, which the device may ask for when its signal turns on: its
+// name and its signal, nil for none.
+type AvailableFeature struct {
+	Name   string  `json:"name"`
+	Signal *string `json:"signal"`
+}
+
 // DeliveredApproval is an operator's decision on a change the device holds
 // back, as the device is given it: the id the device gave the change, and
 // approved or denied.
@@ -245,7 +407,8 @@ type DeliveredApproval struct {
 
 // Delivered is the desired state as a device is given it: the stored one,
 // with the OS image of its release as one reference, nil without a release,
-// and each app with its revision and its config digest. Nothing of it is
+// and each app with its revision and its config digest; the features and the
+// available features are the stored ones, [] for none. Nothing of it is
 // stored: it is worked out when a device asks.
 //
 // Approvals are the operator's decisions on the changes the device holds
@@ -259,13 +422,15 @@ type DeliveredApproval struct {
 // the stored desired state either: whoever answers the device sets it while
 // an operator's forced update is for this change number.
 type Delivered struct {
-	Change     int64               `json:"change"`
-	Release    *string             `json:"release"`
-	UpdateMode string              `json:"update_mode"`
-	OSImage    *string             `json:"os_image"`
-	Apps       []DeliveredApp      `json:"apps"`
-	Approvals  []DeliveredApproval `json:"approvals"`
-	Force      bool                `json:"force,omitempty"`
+	Change            int64               `json:"change"`
+	Release           *string             `json:"release"`
+	UpdateMode        string              `json:"update_mode"`
+	OSImage           *string             `json:"os_image"`
+	Apps              []DeliveredApp      `json:"apps"`
+	Features          []Feature           `json:"features"`
+	AvailableFeatures []AvailableFeature  `json:"available_features"`
+	Approvals         []DeliveredApproval `json:"approvals"`
+	Force             bool                `json:"force,omitempty"`
 }
 
 // revised is what an app's revision is the digest of: its image, nil for an
@@ -325,7 +490,11 @@ func Deliver(d Desired, repository, osImageDigest string) Delivered {
 		Release:    d.Release,
 		UpdateMode: d.UpdateMode,
 		Apps:       make([]DeliveredApp, 0, len(d.Apps)),
-		Approvals:  []DeliveredApproval{},
+		// A desired state that was not read from the store may hold nil for
+		// none; a device is given [] all the same.
+		Features:          append([]Feature{}, d.Features...),
+		AvailableFeatures: append([]AvailableFeature{}, d.AvailableFeatures...),
+		Approvals:         []DeliveredApproval{},
 	}
 	if d.Release != nil {
 		image := repository + "@" + osImageDigest
@@ -369,6 +538,34 @@ func (s *Store) Delivered(ctx context.Context, did string) (Delivered, error) {
 		return Delivered{}, err
 	}
 	return out, nil
+}
+
+// DesiredFeature reports whether the desired state of the device did names
+// the feature among its features. Like DesiredChange it reads the desired
+// state alone. A device that does not exist is ErrUnknownDevice.
+func (s *Store) DesiredFeature(ctx context.Context, did, feature string) (bool, error) {
+	var stored string
+	err := s.db.SqlDB.QueryRowContext(ctx, `SELECT desired FROM devices WHERE did = ?`, did).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrUnknownDevice
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading the desired state of device %s: %w", did, err)
+	}
+	var desired struct {
+		Features []struct {
+			Name string `json:"name"`
+		} `json:"features"`
+	}
+	if err := json.Unmarshal([]byte(stored), &desired); err != nil {
+		return false, fmt.Errorf("decoding the desired state of device %s: %w", did, err)
+	}
+	for _, f := range desired.Features {
+		if f.Name == feature {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // DesiredChange returns the number of the change that made the desired state

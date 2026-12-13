@@ -9,7 +9,8 @@
 //! was taken in is kept in memory and, as it was answered, in the file
 //! [`DESIRED`] of the state directory; from then on the inventory names its
 //! change number and its update mode, and the agent brings the apps to the
-//! revisions it names (see [`crate::apps`]) and asks the host agent for the
+//! revisions it names and installs the features it names (see
+//! [`crate::apps`] and [`crate::features`]) and asks the host agent for the
 //! OS image it names (see [`crate::os`]).
 //!
 //! An answer that is no desired state of the whole shape is taken in in no
@@ -27,6 +28,15 @@
 //! service sends it, and tells the responses to its own requests from the
 //! nudges itself. The listener is registered again on every connection:
 //! each is a new transport.
+//!
+//! The same listener hears the answer to a request for a feature, so those
+//! requests are sent from here too: whoever decides of the features hands
+//! them in through an [`Asker`] (see [`crate::features`]). The fleet
+//! service's method [`FEATURE`] takes `{"feature": <name>}` and answers
+//! `{"state": "granted"}` for a feature of the device's desired state, and
+//! fails with the status PERMISSION_DENIED for any other. After a grant the
+//! agent asks for its desired state at once: that is where the feature is
+//! named.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -35,12 +45,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{timeout_at, Instant};
-use up_rust::{UCode, UListener, UMessage, UMessageBuilder, UUri, UUID};
+use up_rust::{UCode, UListener, UMessage, UMessageBuilder, UPayloadFormat, UUri, UUID};
 
 use crate::approval::Approval;
 use crate::broker::{self, Unsent, Uplink};
+use crate::features;
 use crate::inventory::{self, at, changed};
 use crate::state::State;
 
@@ -51,13 +62,17 @@ pub const DESIRED: &str = "desired.json";
 /// The fleet service's method that answers a device's desired state.
 pub const DESIRED_STATE: u16 = 1;
 
+/// The fleet service's method a device asks for a feature.
+pub const FEATURE: u16 = 2;
+
 /// The device's method the fleet service nudges.
 pub const RECONCILE: u16 = 1;
 
 /// The device's resource its requests come from and their responses go to.
 const REPLIES: u16 = 0;
 
-/// How long the fleet service has to answer a request for the desired state.
+/// How long the fleet service has to answer a request, for the desired state
+/// or for a feature.
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
 /// The pause before a connection the agent could not listen on is tried
@@ -101,6 +116,13 @@ pub struct DesiredState {
     /// that disturbs the device is activated without an approval, except
     /// one an operator denied. False in an answer without the key.
     pub force: bool,
+    /// The features the device should have, in the order the fleet service
+    /// names them; none in an answer without the key. None of them is among
+    /// `apps`.
+    pub features: Vec<Feature>,
+    /// The other features of the device's release, which it could ask for;
+    /// none in an answer without the key.
+    pub available_features: Vec<AvailableFeature>,
 }
 
 impl DesiredState {
@@ -133,6 +155,13 @@ struct Answer {
     /// does a desired state the device kept from one.
     #[serde(default)]
     approvals: Vec<Approval>,
+    /// The features the device should have and those it could ask for. A
+    /// fleet service from before there were features names neither, and
+    /// neither does a desired state the device kept from one.
+    #[serde(default)]
+    features: Vec<Feature>,
+    #[serde(default)]
+    available_features: Vec<AvailableFeature>,
     /// The fleet service names the key only while it is true, for the
     /// change number an operator forced.
     #[serde(default)]
@@ -159,6 +188,76 @@ pub struct App {
     /// The name of the image together with the config files.
     pub revision: String,
     pub config_digest: String,
+}
+
+/// A feature of the desired state: an app the device gets when something
+/// calls for it. An entry with a key that is not an app's or one of the
+/// three below, or without one of them, is none.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(from = "FeatureAnswer")]
+pub struct Feature {
+    /// What is installed, as an app of the desired state is named.
+    pub app: App,
+    /// The signal that starts the feature, `<name>=<value>`: it runs while
+    /// the device holds that name with that value. None for a feature that
+    /// runs whenever it is installed.
+    pub signal: Option<String>,
+    /// Whether an operator asked for the feature to be installed before its
+    /// signal turns on.
+    pub prestage: bool,
+    /// Whether the device holds an entitlement for the feature.
+    pub entitled: bool,
+}
+
+/// A feature as the fleet service answers it: the keys of an app, and
+/// among them those of a feature.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeatureAnswer {
+    name: String,
+    class: String,
+    #[serde(deserialize_with = "nullable")]
+    image: Option<String>,
+    config_files: Vec<ConfigFile>,
+    activation: String,
+    #[serde(deserialize_with = "nullable")]
+    min_os_version: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    signal: Option<String>,
+    revision: String,
+    config_digest: String,
+    prestage: bool,
+    entitled: bool,
+}
+
+impl From<FeatureAnswer> for Feature {
+    fn from(answer: FeatureAnswer) -> Feature {
+        Feature {
+            app: App {
+                name: answer.name,
+                class: answer.class,
+                image: answer.image,
+                config_files: answer.config_files,
+                activation: answer.activation,
+                min_os_version: answer.min_os_version,
+                revision: answer.revision,
+                config_digest: answer.config_digest,
+            },
+            signal: answer.signal,
+            prestage: answer.prestage,
+            entitled: answer.entitled,
+        }
+    }
+}
+
+/// A feature of the device's release that is not in its desired state: its
+/// name and the signal that would call for it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AvailableFeature {
+    pub name: String,
+    #[serde(deserialize_with = "nullable")]
+    pub signal: Option<String>,
 }
 
 /// A config file of an app.
@@ -194,6 +293,8 @@ pub fn parse(payload: &[u8]) -> Result<DesiredState, String> {
         apps: answer.apps,
         approvals: answer.approvals,
         force: answer.force,
+        features: answer.features,
+        available_features: answer.available_features,
     })
 }
 
@@ -211,6 +312,18 @@ pub fn held(state_dir: &Path) -> inventory::Desired {
     kept(state_dir).map_or_else(inventory::Desired::default, |state| state.named())
 }
 
+/// What the fleet service answered a request for a feature with, when the
+/// response did not fail: granted, for the payload `{"state": "granted"}`.
+fn granted(payload: &[u8]) -> Result<features::Answer, Unanswered> {
+    let answer: serde_json::Value = serde_json::from_slice(payload)
+        .map_err(|err| Unanswered::Unavailable(format!("invalid-answer: {err}")))?;
+    if answer["state"] == "granted" {
+        Ok(features::Answer::Granted)
+    } else {
+        Err(Unanswered::Unavailable(format!("invalid-answer: {answer}")))
+    }
+}
+
 /// Hands what the fleet service sends the device to [`run`]. It is called
 /// where the transport reads, and does nothing else there.
 struct Inbox(mpsc::UnboundedSender<UMessage>);
@@ -223,12 +336,69 @@ impl UListener for Inbox {
     }
 }
 
+/// A request for a feature, and where its answer goes.
+pub(crate) struct Ask {
+    feature: String,
+    answer: oneshot::Sender<Result<features::Answer, String>>,
+}
+
+/// The fleet side as the features ask it: over the agent's connection to
+/// the broker, through [`run`], which sends the requests and hears their
+/// answers.
+pub(crate) struct Asker {
+    uplink: Uplink,
+    asks: mpsc::UnboundedSender<Ask>,
+}
+
+/// The fleet side over `uplink`, and where [`run`] takes its requests.
+pub(crate) fn asker(uplink: &Uplink) -> (Asker, mpsc::UnboundedReceiver<Ask>) {
+    let (asks, taken) = mpsc::unbounded_channel();
+    let asker = Asker {
+        uplink: uplink.clone(),
+        asks,
+    };
+    (asker, taken)
+}
+
+#[async_trait]
+impl features::Fleet for Asker {
+    fn connected(&self) -> bool {
+        self.uplink.connected()
+    }
+
+    fn connections(&self) -> watch::Receiver<u64> {
+        self.uplink.connections()
+    }
+
+    async fn request(&self, feature: &str) -> Result<features::Answer, String> {
+        let (answer, answered) = oneshot::channel();
+        let ask = Ask {
+            feature: feature.into(),
+            answer,
+        };
+        // Nobody takes a request, or answers one, only while the agent ends.
+        let ended = || "the agent ends".to_string();
+        self.asks.send(ask).map_err(|_| ended())?;
+        answered.await.map_err(|_| ended())?
+    }
+}
+
 /// Why a request for the desired state brought none.
 enum Unanswered {
     /// The agent holds no connection: the next one begins with a request.
     NotConnected,
     /// The request failed or was not answered: the reason for the log.
     Unavailable(String),
+}
+
+impl Unanswered {
+    /// The reason as a line of the log, or whoever asked, takes it.
+    fn reason(self) -> String {
+        match self {
+            Unanswered::NotConnected => "not-connected".into(),
+            Unanswered::Unavailable(reason) => reason,
+        }
+    }
 }
 
 impl From<Unsent> for Unanswered {
@@ -240,10 +410,52 @@ impl From<Unsent> for Unanswered {
     }
 }
 
+/// The way to the fleet service as the desired state needs it: the agent's
+/// connection to the broker, and in a test whatever stands in for it.
+#[async_trait]
+pub(crate) trait Way: Clone + Send + Sync + 'static {
+    /// A number that changes whenever a connection begins.
+    fn connections(&self) -> watch::Receiver<u64>;
+
+    /// Sends a message over the connection of the moment.
+    async fn send(&self, message: UMessage) -> Result<(), Unsent>;
+
+    /// Registers `listener` on the connection of the moment for the
+    /// messages from `source` to `sink`.
+    async fn listen(
+        &self,
+        source: UUri,
+        sink: UUri,
+        listener: Arc<dyn UListener>,
+    ) -> Result<(), Unsent>;
+}
+
+#[async_trait]
+impl Way for Uplink {
+    fn connections(&self) -> watch::Receiver<u64> {
+        Uplink::connections(self)
+    }
+
+    async fn send(&self, message: UMessage) -> Result<(), Unsent> {
+        Uplink::send(self, message).await
+    }
+
+    async fn listen(
+        &self,
+        source: UUri,
+        sink: UUri,
+        listener: Arc<dyn UListener>,
+    ) -> Result<(), Unsent> {
+        Uplink::listen(self, source, sink, listener).await
+    }
+}
+
 /// The agent's side of the desired state.
-struct Reconciler<'a> {
+struct Reconciler<'a, W: Way> {
     did: &'a str,
-    uplink: &'a Uplink,
+    uplink: &'a W,
+    /// How long the device waits before it asks without being told to.
+    interval: Duration,
     state: State,
     /// Where the inventory reads what the device took in.
     taken_in: &'a watch::Sender<inventory::Desired>,
@@ -251,6 +463,17 @@ struct Reconciler<'a> {
     wanted: &'a watch::Sender<Option<DesiredState>>,
     /// What the fleet service sent the device and nothing has looked at.
     received: mpsc::UnboundedReceiver<UMessage>,
+    /// The one listener for every connection: a transport that is told of
+    /// it twice has it once.
+    listener: Arc<dyn UListener>,
+    connections: watch::Receiver<u64>,
+    /// Whether the connection of now has the listener.
+    listening: bool,
+    /// When the device asks next without being told to: never while it has
+    /// no connection.
+    again: Option<Instant>,
+    /// Why the device asks at `again` when that is a try it still owes.
+    owed: Option<&'static str>,
 }
 
 /// Keeps the desired state of the device `did` for as long as the agent
@@ -258,91 +481,162 @@ struct Reconciler<'a> {
 /// sends, answers its nudges, and asks for the desired state when a
 /// connection begins, on a nudge, and when `interval` has passed since it
 /// last asked. What it takes in it keeps in `state_dir` and tells
-/// `taken_in` and, whole, `wanted`.
-pub async fn run(
+/// `taken_in` and, whole, `wanted`. It sends the requests for features that
+/// `asks` hands it, one after the other, tells each what the fleet service
+/// answered, and asks for the desired state after one that was granted.
+pub(crate) async fn run<W: Way>(
     did: &str,
     interval: Duration,
     state_dir: &Path,
-    uplink: &Uplink,
+    uplink: &W,
     taken_in: &watch::Sender<inventory::Desired>,
     wanted: &watch::Sender<Option<DesiredState>>,
+    mut asks: mpsc::UnboundedReceiver<Ask>,
 ) {
-    let (inbox, received) = mpsc::unbounded_channel();
-    // One listener for every connection: a transport that is told of it
-    // twice has it once.
-    let listener: Arc<dyn UListener> = Arc::new(Inbox(inbox));
-    let mut reconciler = Reconciler {
-        did,
-        uplink,
-        state: State::new(state_dir),
-        taken_in,
-        wanted,
-        received,
-    };
-    let mut connections = uplink.connections();
-    // Whether the connection of now has the listener, and when the device
-    // asks next without being told to: never while it has no connection.
-    let mut listening = false;
-    let mut again: Option<Instant> = None;
-    // Why the device asks at `again` when that is a try it still owes.
-    let mut owed: Option<&'static str> = None;
+    let mut reconciler = Reconciler::new(did, interval, state_dir, uplink, taken_in, wanted);
     loop {
-        let why = tokio::select! {
-            () = changed(&mut connections) => {
-                listening = false;
-                "connected"
+        let (why, ask) = tokio::select! {
+            () = changed(&mut reconciler.connections) => {
+                reconciler.listening = false;
+                ("connected", None)
             }
             Some(message) = reconciler.received.recv() => {
                 if !reconciler.nudged(message) {
                     continue;
                 }
-                "nudge"
+                ("nudge", None)
             }
-            () = at(again) => owed.unwrap_or("interval"),
+            Some(ask) = asks.recv() => ("feature-request", Some(ask)),
+            () = at(reconciler.again) => (reconciler.owed.unwrap_or("interval"), None),
         };
-        owed = None;
+        reconciler.round(why, ask).await;
+    }
+}
+
+/// Tells whoever asked for a feature, if `ask` is such a request, that it
+/// was not sent, for `reason`.
+fn refuse(ask: Option<Ask>, reason: &str) {
+    if let Some(ask) = ask {
+        // Whoever asked may have ended.
+        let _ = ask.answer.send(Err(reason.into()));
+    }
+}
+
+impl<'a, W: Way> Reconciler<'a, W> {
+    /// The agent's side of the desired state of the device `did`, which has
+    /// asked for nothing yet and listens on no connection.
+    fn new(
+        did: &'a str,
+        interval: Duration,
+        state_dir: &Path,
+        uplink: &'a W,
+        taken_in: &'a watch::Sender<inventory::Desired>,
+        wanted: &'a watch::Sender<Option<DesiredState>>,
+    ) -> Reconciler<'a, W> {
+        let (inbox, received) = mpsc::unbounded_channel();
+        Reconciler {
+            did,
+            uplink,
+            interval,
+            state: State::new(state_dir),
+            taken_in,
+            wanted,
+            received,
+            listener: Arc::new(Inbox(inbox)),
+            connections: uplink.connections(),
+            listening: false,
+            again: None,
+            owed: None,
+        }
+    }
+
+    /// Does what the device was woken for, `why`: sends the request for a
+    /// feature, if `ask` is one, and tells whoever asked what the fleet
+    /// service answered, and asks for the desired state, for every reason
+    /// but a request for a feature that neither was granted, nor had a nudge
+    /// arrive while it waited, nor was the first to use a connection. It
+    /// registers the listener first on a connection that has none; when
+    /// that cannot be done nothing is asked, and a request for a feature is
+    /// answered with the reason.
+    async fn round(&mut self, why: &'static str, mut ask: Option<Ask>) {
+        // A request for a feature leaves the next try for the desired state
+        // where it was.
+        let unasked = self.again;
+        if ask.is_none() {
+            self.owed = None;
+        }
         let mut why = why;
-        again = loop {
+        // Whether this round is the first to see a connection that began.
+        let mut began = false;
+        self.again = loop {
             // A connection that began while the agent was busy has no
             // listener either, whatever it is that asks now: the wait for
             // an answer outlasts the connection it began on.
-            if connections.has_changed().unwrap_or(false) {
-                connections.borrow_and_update();
-                listening = false;
+            if self.connections.has_changed().unwrap_or(false) {
+                self.connections.borrow_and_update();
+                self.listening = false;
+                began = true;
             }
-            if !listening {
+            if !self.listening {
                 // Before anything is asked: the answer comes where the
                 // listener listens.
-                match reconciler.listen(&listener).await {
-                    Ok(()) => listening = true,
-                    Err(Unanswered::NotConnected) => break None,
-                    Err(Unanswered::Unavailable(reason)) => {
-                        reconciler.unavailable(why, &reason);
-                        owed = Some(why);
-                        break Some(Instant::now() + LISTEN_AGAIN.min(interval));
+                match self.listen().await {
+                    Ok(()) => self.listening = true,
+                    Err(Unanswered::NotConnected) => {
+                        refuse(ask.take(), "not-connected");
+                        break None;
                     }
+                    Err(Unanswered::Unavailable(reason)) => {
+                        self.unavailable(why, &reason);
+                        // A request for a feature owes no try for the
+                        // desired state, but the connection it found does.
+                        if ask.is_none() {
+                            self.owed = Some(why);
+                        } else if began {
+                            self.owed = Some("connected");
+                        }
+                        refuse(ask.take(), &reason);
+                        break Some(Instant::now() + LISTEN_AGAIN.min(self.interval));
+                    }
+                }
+            }
+            if let Some(Ask { feature, answer }) = ask.take() {
+                let mut nudged = false;
+                let answered = self.request(&feature, &mut nudged).await;
+                let granted = matches!(answered, Ok(features::Answer::Granted));
+                // Whoever asked may have ended.
+                let _ = answer.send(answered.map_err(Unanswered::reason));
+                // The desired state names what was granted; a nudge that
+                // arrived meanwhile asks for it as well, and so does a
+                // connection that this request was the first to use.
+                if granted {
+                    why = "feature-granted";
+                } else if nudged {
+                    why = "nudge";
+                } else if began {
+                    why = "connected";
+                } else {
+                    break unasked;
                 }
             }
             // A nudge that arrives while the device waits for an answer may
             // be for a change the answer does not hold yet: another round.
-            if !reconciler.reconcile(why).await {
-                break Some(Instant::now() + interval);
+            if !self.reconcile(why).await {
+                break Some(Instant::now() + self.interval);
             }
             why = "nudge";
         };
     }
-}
 
-impl Reconciler<'_> {
     /// Registers the listener for everything the fleet service sends this
     /// device, on the connection of now.
-    async fn listen(&self, listener: &Arc<dyn UListener>) -> Result<(), Unanswered> {
+    async fn listen(&self) -> Result<(), Unanswered> {
         let unavailable = |err: &dyn std::fmt::Display| Unanswered::Unavailable(err.to_string());
         let from = UUri::try_from_parts(broker::FLEET_AUTHORITY, 0xFFFF_FFFF, 0xFF, 0xFFFF)
             .map_err(|err| unavailable(&err))?;
         let to = UUri::try_from_parts(self.did, 0xFFFF_FFFF, 0xFF, 0xFFFF)
             .map_err(|err| unavailable(&err))?;
-        Ok(self.uplink.listen(from, to, listener.clone()).await?)
+        Ok(self.uplink.listen(from, to, self.listener.clone()).await?)
     }
 
     /// Looks at a message the fleet service sent while the device waits for
@@ -423,12 +717,65 @@ impl Reconciler<'_> {
     /// the payload of its answer. A nudge that arrives meanwhile is
     /// answered, and sets `nudged`.
     async fn ask(&mut self, nudged: &mut bool) -> Result<Vec<u8>, Unanswered> {
+        match self.call(DESIRED_STATE, None, nudged).await? {
+            (UCode::OK, payload) => Ok(payload),
+            (code, _) => Err(Unanswered::Unavailable(format!("status-{code:?}"))),
+        }
+    }
+
+    /// Asks the fleet service for the feature `feature` and returns its
+    /// answer: granted, or not entitled when the request failed with the
+    /// status PERMISSION_DENIED. A nudge that arrives meanwhile is
+    /// answered, and sets `nudged`.
+    async fn request(
+        &mut self,
+        feature: &str,
+        nudged: &mut bool,
+    ) -> Result<features::Answer, Unanswered> {
+        let asked = json!({"feature": feature}).to_string();
+        let answered = self.call(FEATURE, Some(asked), nudged).await;
+        let answer = match answered {
+            Ok((UCode::OK, payload)) => granted(&payload),
+            Ok((UCode::PERMISSION_DENIED, _)) => Ok(features::Answer::NotEntitled),
+            Ok((code, _)) => Err(Unanswered::Unavailable(format!("status-{code:?}"))),
+            Err(unanswered) => Err(unanswered),
+        };
+        let said = match &answer {
+            Ok(features::Answer::Granted) => "granted",
+            Ok(features::Answer::NotEntitled) => "not-entitled",
+            Err(Unanswered::NotConnected) => "not-connected",
+            Err(Unanswered::Unavailable(reason)) => reason.as_str(),
+        };
+        hostlink::log(
+            if answer.is_ok() { "info" } else { "warn" },
+            "feature-answered",
+            json!({"did": self.did, "feature": feature, "answer": said}),
+        );
+        answer
+    }
+
+    /// Sends a request to the fleet service's method `method`, with the
+    /// JSON `payload` if there is one, and returns the status and the
+    /// payload of its response, which it tells from everything else the
+    /// fleet service sends by the request's id. A nudge that arrives
+    /// meanwhile is answered, and sets `nudged`.
+    async fn call(
+        &mut self,
+        method: u16,
+        payload: Option<String>,
+        nudged: &mut bool,
+    ) -> Result<(UCode, Vec<u8>), Unanswered> {
         let unavailable = |err: &dyn std::fmt::Display| Unanswered::Unavailable(err.to_string());
         let reply_to = broker::device_uri(self.did, REPLIES).map_err(|err| unavailable(&err))?;
         let limit = u32::try_from(ANSWER_LIMIT.as_millis()).unwrap_or(u32::MAX);
-        let request = UMessageBuilder::request(broker::fleet_uri(DESIRED_STATE), reply_to, limit)
-            .build()
-            .map_err(|err| unavailable(&err))?;
+        let mut builder = UMessageBuilder::request(broker::fleet_uri(method), reply_to, limit);
+        let request = match payload {
+            Some(payload) => {
+                builder.build_with_payload(payload, UPayloadFormat::UPAYLOAD_FORMAT_JSON)
+            }
+            None => builder.build(),
+        }
+        .map_err(|err| unavailable(&err))?;
         let id: Option<UUID> = request.id().cloned();
         self.uplink.send(request).await?;
         // The limit is the fleet service's, from when the broker has the
@@ -442,13 +789,12 @@ impl Reconciler<'_> {
                 Err(_) => return Err(Unanswered::Unavailable("no-answer".into())),
             };
             if message.is_response() && message.request_id() == id.as_ref() {
-                return match message.commstatus() {
-                    None | Some(UCode::OK) => Ok(message
-                        .payload
-                        .map(|payload| payload.to_vec())
-                        .unwrap_or_default()),
-                    Some(code) => Err(Unanswered::Unavailable(format!("status-{code:?}"))),
-                };
+                let status = message.commstatus().unwrap_or(UCode::OK);
+                let payload = message
+                    .payload
+                    .map(|payload| payload.to_vec())
+                    .unwrap_or_default();
+                return Ok((status, payload));
             }
             *nudged |= self.nudged(message);
         }
@@ -542,6 +888,46 @@ mod tests {
         whole
     }
 
+    /// `answered` with one feature and one feature the device could ask
+    /// for.
+    fn with_features() -> Value {
+        let mut whole = answered();
+        whole["features"] = json!([{
+            "name": "radio",
+            "class": "feature-on-demand",
+            "image": format!("quay.io/ns/radio@sha256:{}", "e".repeat(64)),
+            "config_files": [],
+            "activation": "restart",
+            "min_os_version": null,
+            "signal": "band=fm",
+            "revision": format!("sha256:{}", "f".repeat(64)),
+            "config_digest": format!("sha256:{}", "0".repeat(64)),
+            "prestage": true,
+            "entitled": false,
+        }]);
+        whole["available_features"] = json!([{"name": "parking", "signal": null}]);
+        whole
+    }
+
+    /// `with_features` with the key `key` of its feature replaced, or
+    /// removed for `None`.
+    fn with_feature(key: &str, value: Option<Value>) -> Value {
+        let mut whole = with_features();
+        let feature = whole["features"][0].as_object_mut().expect("an object");
+        match value {
+            Some(value) => feature.insert(key.to_string(), value),
+            None => feature.remove(key),
+        };
+        whole
+    }
+
+    /// `with_features` with these features the device could ask for.
+    fn with_available(available: Value) -> Value {
+        let mut whole = with_features();
+        whole["available_features"] = available;
+        whole
+    }
+
     fn read(value: &Value) -> Result<DesiredState, String> {
         parse(value.to_string().as_bytes())
     }
@@ -593,6 +979,8 @@ mod tests {
                 }],
                 approvals: vec![],
                 force: false,
+                features: vec![],
+                available_features: vec![],
             })
         );
         // An operator's decisions come as a list, each for the id of a
@@ -630,6 +1018,46 @@ mod tests {
         assert_eq!(
             read(&with(&["force"], Some(json!(false)))),
             read(&answered())
+        );
+        // The features of a desired state and those the device could ask
+        // for are taken with it; without the keys, and with empty lists,
+        // there are none.
+        let taken = read(&with_features()).expect("a desired state");
+        assert_eq!(
+            taken.features,
+            vec![Feature {
+                app: App {
+                    name: "radio".into(),
+                    class: "feature-on-demand".into(),
+                    image: Some(format!("quay.io/ns/radio@sha256:{}", "e".repeat(64))),
+                    config_files: vec![],
+                    activation: "restart".into(),
+                    min_os_version: None,
+                    revision: format!("sha256:{}", "f".repeat(64)),
+                    config_digest: format!("sha256:{}", "0".repeat(64)),
+                },
+                signal: Some("band=fm".into()),
+                prestage: true,
+                entitled: false,
+            }]
+        );
+        assert_eq!(
+            taken.available_features,
+            vec![AvailableFeature {
+                name: "parking".into(),
+                signal: None,
+            }]
+        );
+        assert_eq!(read(&answered()).map(|state| state.features), Ok(vec![]));
+        let mut without = with_features();
+        without["features"] = json!([]);
+        without["available_features"] = json!([]);
+        assert_eq!(read(&without), read(&answered()));
+        let mut unsignalled = with_features();
+        unsignalled["features"][0]["signal"] = Value::Null;
+        assert_eq!(
+            read(&unsignalled).map(|state| state.features[0].signal.clone()),
+            Ok(None)
         );
         // A device without a release has no OS image and no apps, and an
         // app that comes with the OS image has no image of its own.
@@ -675,6 +1103,79 @@ mod tests {
             ("no apps", with(&["apps"], None)),
             ("apps that are null", with(&["apps"], Some(Value::Null))),
             ("a key nobody knows", with(&["forced"], Some(json!(true)))),
+            (
+                "features that are no list",
+                with(&["features"], Some(json!({}))),
+            ),
+            (
+                "available features that are null",
+                with(&["available_features"], Some(Value::Null)),
+            ),
+            (
+                "a feature that is a text",
+                with(&["features"], Some(json!(["radio"]))),
+            ),
+            (
+                "a feature that is an app alone",
+                with(&["features"], Some(json!([answered()["apps"][0]]))),
+            ),
+            ("a feature without a name", with_feature("name", None)),
+            (
+                "a feature without the image key",
+                with_feature("image", None),
+            ),
+            (
+                "a feature without the signal key",
+                with_feature("signal", None),
+            ),
+            (
+                "a feature whose signal is a number",
+                with_feature("signal", Some(json!(1))),
+            ),
+            (
+                "a feature without a revision",
+                with_feature("revision", None),
+            ),
+            (
+                "a feature without a config digest",
+                with_feature("config_digest", None),
+            ),
+            (
+                "a feature that does not say whether it is pre-staged",
+                with_feature("prestage", None),
+            ),
+            (
+                "a feature whose pre-staging is a text",
+                with_feature("prestage", Some("true".into())),
+            ),
+            (
+                "a feature that does not say whether the device is entitled",
+                with_feature("entitled", None),
+            ),
+            (
+                "a feature whose entitlement is null",
+                with_feature("entitled", Some(Value::Null)),
+            ),
+            (
+                "a feature with a key nobody knows",
+                with_feature("until", Some("2030-01-31".into())),
+            ),
+            (
+                "an available feature that is a text",
+                with_available(json!(["parking"])),
+            ),
+            (
+                "an available feature without a name",
+                with_available(json!([{"signal": null}])),
+            ),
+            (
+                "an available feature without the signal key",
+                with_available(json!([{"name": "parking"}])),
+            ),
+            (
+                "an available feature with a key nobody knows",
+                with_available(json!([{"name": "parking", "signal": null, "revision": "r"}])),
+            ),
             (
                 "a force that is a text",
                 with(&["force"], Some("true".into())),
@@ -790,5 +1291,314 @@ mod tests {
         assert!(parse(b"").is_err(), "took an empty payload");
         assert!(parse(b"{\"change\": 1").is_err(), "took half an object");
         assert!(parse(&[0xff, 0xfe]).is_err(), "took what is no text");
+    }
+
+    /// The device of the tests of the rounds.
+    const DID: &str = "0123456789abcdef0123456789abcdef";
+
+    /// What the fleet service sends when it is sent a request: the messages
+    /// the device receives then, in their order.
+    type Script = Box<dyn FnMut(&UMessage) -> Vec<UMessage> + Send>;
+
+    /// The way to the fleet service as a test plays it: it records what the
+    /// device sends, has the fleet service's script answer each request,
+    /// and takes or refuses the listener as the test says.
+    #[derive(Clone)]
+    struct Played(Arc<Play>);
+
+    struct Play {
+        connections: watch::Sender<u64>,
+        /// Why no listener can be registered, if none can.
+        deaf: std::sync::Mutex<Option<fn() -> Unsent>>,
+        listened: std::sync::Mutex<Vec<Arc<dyn UListener>>>,
+        sent: std::sync::Mutex<Vec<UMessage>>,
+        script: std::sync::Mutex<Script>,
+    }
+
+    impl Played {
+        /// A way on which the fleet service answers as `script` says.
+        fn new(script: impl FnMut(&UMessage) -> Vec<UMessage> + Send + 'static) -> Played {
+            Played(Arc::new(Play {
+                connections: watch::Sender::new(0),
+                deaf: std::sync::Mutex::new(None),
+                listened: std::sync::Mutex::new(Vec::new()),
+                sent: std::sync::Mutex::new(Vec::new()),
+                script: std::sync::Mutex::new(Box::new(script)),
+            }))
+        }
+
+        /// Begins a connection.
+        fn connect(&self) {
+            self.0.connections.send_modify(|count| *count += 1);
+        }
+
+        /// Has every registration of a listener fail with what `why` makes,
+        /// or succeed again for `None`.
+        fn deafen(&self, why: Option<fn() -> Unsent>) {
+            *self.0.deaf.lock().expect("the refusal") = why;
+        }
+
+        /// How often a listener was registered.
+        fn listeners(&self) -> usize {
+            self.0.listened.lock().expect("the listeners").len()
+        }
+
+        /// The methods of the fleet service the device sent requests to, in
+        /// the order of the requests.
+        fn asked(&self) -> Vec<u16> {
+            let sent = self.0.sent.lock().expect("what was sent");
+            sent.iter()
+                .filter(|message| message.is_request())
+                .filter_map(|message| u16::try_from(message.sink()?.resource_id).ok())
+                .collect()
+        }
+    }
+
+    #[async_trait]
+    impl Way for Played {
+        fn connections(&self) -> watch::Receiver<u64> {
+            self.0.connections.subscribe()
+        }
+
+        async fn send(&self, message: UMessage) -> Result<(), Unsent> {
+            let answers = if message.is_request() {
+                (self.0.script.lock().expect("the script"))(&message)
+            } else {
+                Vec::new()
+            };
+            self.0.sent.lock().expect("what was sent").push(message);
+            let listener = self
+                .0
+                .listened
+                .lock()
+                .expect("the listeners")
+                .last()
+                .cloned();
+            for answer in answers {
+                listener
+                    .as_ref()
+                    .expect("a listener before a request")
+                    .on_receive(answer)
+                    .await;
+            }
+            Ok(())
+        }
+
+        async fn listen(
+            &self,
+            _source: UUri,
+            _sink: UUri,
+            listener: Arc<dyn UListener>,
+        ) -> Result<(), Unsent> {
+            if let Some(why) = *self.0.deaf.lock().expect("the refusal") {
+                return Err(why());
+            }
+            self.0
+                .listened
+                .lock()
+                .expect("the listeners")
+                .push(listener);
+            Ok(())
+        }
+    }
+
+    /// The fleet service's response to `request` with the status `code` and
+    /// the JSON `payload`.
+    fn response(request: &UMessage, code: UCode, payload: &Value) -> UMessage {
+        UMessageBuilder::response_for_request(request.attributes().expect("attributes"))
+            .with_comm_status(code)
+            .build_with_payload(payload.to_string(), UPayloadFormat::UPAYLOAD_FORMAT_JSON)
+            .expect("a response")
+    }
+
+    /// A nudge of the fleet service for the device.
+    fn nudge() -> UMessage {
+        let to = broker::device_uri(DID, RECONCILE).expect("the device's method");
+        UMessageBuilder::request(to, broker::fleet_uri(0), 1000)
+            .build()
+            .expect("a nudge")
+    }
+
+    /// A fleet service that answers the desired state of [`answered`], and a
+    /// request for a feature with what `feature` makes of it.
+    fn fleet_service(
+        mut feature: impl FnMut(&UMessage) -> Vec<UMessage> + Send + 'static,
+    ) -> Played {
+        Played::new(move |request| {
+            let method = request.sink().map(|sink| sink.resource_id);
+            if method == Some(u32::from(FEATURE)) {
+                feature(request)
+            } else {
+                vec![response(request, UCode::OK, &answered())]
+            }
+        })
+    }
+
+    /// The refusal of a request for a feature.
+    fn not_entitled(request: &UMessage) -> UMessage {
+        response(
+            request,
+            UCode::PERMISSION_DENIED,
+            &json!({"message": "not-entitled"}),
+        )
+    }
+
+    /// A request for the feature `radio`, and where its answer is read.
+    fn ask() -> (
+        Option<Ask>,
+        oneshot::Receiver<Result<features::Answer, String>>,
+    ) {
+        let (answer, answered) = oneshot::channel();
+        let ask = Ask {
+            feature: "radio".into(),
+            answer,
+        };
+        (Some(ask), answered)
+    }
+
+    /// What a round is run on: a state directory, and where the desired
+    /// state that was taken in is told.
+    struct Bench {
+        dir: tempfile::TempDir,
+        taken_in: watch::Sender<inventory::Desired>,
+        wanted: watch::Sender<Option<DesiredState>>,
+    }
+
+    impl Bench {
+        fn new() -> Bench {
+            Bench {
+                dir: tempfile::tempdir().expect("a directory"),
+                taken_in: watch::Sender::new(inventory::Desired::default()),
+                wanted: watch::Sender::new(None),
+            }
+        }
+
+        /// The device's side on `way`, asking every hour unasked.
+        fn reconciler<'a>(&'a self, way: &'a Played) -> Reconciler<'a, Played> {
+            let hour = Duration::from_secs(3600);
+            Reconciler::new(
+                DID,
+                hour,
+                self.dir.path(),
+                way,
+                &self.taken_in,
+                &self.wanted,
+            )
+        }
+
+        /// The change of the desired state that was taken in, if one was.
+        fn taken(&self) -> Option<u64> {
+            self.wanted.borrow().as_ref().map(|state| state.change)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_feature_request_that_is_the_first_on_a_connection_asks_for_the_desired_state_too() {
+        let way = fleet_service(|request| vec![not_entitled(request)]);
+        let bench = Bench::new();
+        let mut reconciler = bench.reconciler(&way);
+        way.connect();
+
+        let (first, answered) = ask();
+        reconciler.round("feature-request", first).await;
+
+        assert_eq!(answered.await, Ok(Ok(features::Answer::NotEntitled)));
+        assert_eq!(way.listeners(), 1);
+        assert_eq!(way.asked(), [FEATURE, DESIRED_STATE]);
+        assert!(bench.taken().is_some(), "no desired state was taken in");
+        let next = reconciler.again;
+        assert!(next.is_some(), "the device asks no more unasked");
+
+        // A refused request on a connection that was used before asks for
+        // nothing else, and leaves the next try where it was.
+        let (second, answered) = ask();
+        reconciler.round("feature-request", second).await;
+
+        assert_eq!(answered.await, Ok(Ok(features::Answer::NotEntitled)));
+        assert_eq!(way.listeners(), 1);
+        assert_eq!(way.asked(), [FEATURE, DESIRED_STATE, FEATURE]);
+        assert_eq!(reconciler.again, next);
+    }
+
+    #[tokio::test]
+    async fn a_granted_feature_and_a_nudge_while_a_request_waits_ask_for_the_desired_state() {
+        for (case, granted) in [("granted", true), ("nudged", false)] {
+            let way = fleet_service(move |request| {
+                if granted {
+                    vec![response(request, UCode::OK, &json!({"state": "granted"}))]
+                } else {
+                    // The nudge arrives before the refusal.
+                    vec![nudge(), not_entitled(request)]
+                }
+            });
+            let bench = Bench::new();
+            let mut reconciler = bench.reconciler(&way);
+            way.connect();
+            reconciler.round("connected", None).await;
+            assert_eq!(way.asked(), [DESIRED_STATE], "{case}");
+            bench.wanted.send_replace(None);
+
+            let (ask, answered) = ask();
+            reconciler.round("feature-request", ask).await;
+
+            let want = if granted {
+                features::Answer::Granted
+            } else {
+                features::Answer::NotEntitled
+            };
+            assert_eq!(answered.await, Ok(Ok(want)), "{case}");
+            assert_eq!(
+                way.asked(),
+                [DESIRED_STATE, FEATURE, DESIRED_STATE],
+                "{case}"
+            );
+            assert!(
+                bench.taken().is_some(),
+                "{case}: no desired state was taken in"
+            );
+            assert_eq!(way.listeners(), 1, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_feature_request_is_refused_when_the_listener_cannot_be_registered() {
+        let way = fleet_service(|request| vec![not_entitled(request)]);
+        let bench = Bench::new();
+        let mut reconciler = bench.reconciler(&way);
+
+        // Without a connection there is nobody to ask, and no try is owed:
+        // the next connection begins with one.
+        way.deafen(Some(|| Unsent::NotConnected));
+        let (first, answered) = ask();
+        reconciler.round("feature-request", first).await;
+        assert_eq!(answered.await, Ok(Err("not-connected".into())));
+        assert_eq!((reconciler.again, reconciler.owed), (None, None));
+
+        // A broker that does not take the listener on a connection the
+        // request was the first to use: the request is refused with the
+        // reason, and the connection's try for the desired state is owed.
+        way.deafen(Some(|| Unsent::Failed("subscription refused".into())));
+        way.connect();
+        let (second, answered) = ask();
+        reconciler.round("feature-request", second).await;
+        assert_eq!(answered.await, Ok(Err("subscription refused".into())));
+        assert!(reconciler.again.is_some(), "the device does not try again");
+        assert_eq!(reconciler.owed, Some("connected"));
+
+        // On a connection that is not new, a request owes no try of its own
+        // and takes none away.
+        reconciler.owed = None;
+        let (third, answered) = ask();
+        reconciler.round("feature-request", third).await;
+        assert_eq!(answered.await, Ok(Err("subscription refused".into())));
+        assert_eq!(reconciler.owed, None);
+        assert_eq!(way.asked(), [0u16; 0]);
+        assert_eq!(bench.taken(), None);
+
+        // The try that is owed registers the listener and asks.
+        way.deafen(None);
+        reconciler.round("connected", None).await;
+        assert_eq!(way.asked(), [DESIRED_STATE]);
+        assert!(bench.taken().is_some(), "no desired state was taken in");
     }
 }

@@ -26,10 +26,11 @@ var changeArg = Arg{Name: "change", Kind: KindString, Required: true,
 
 // readActions are the actions that only read: the CA, the status, the audit log, and
 // the list and show of device types, releases, fleets, devices, enrollment
-// tokens and enrollment requests, and the list of the held changes.
+// tokens and enrollment requests, and the lists of the held changes and of
+// the entitlements.
 func readActions() []Action {
 	return slices.Concat(serviceReadActions(), deviceTypeReadActions(), releaseReadActions(),
-		fleetReadActions(), deviceReadActions(), enrollmentReadActions(), approvalReadActions())
+		fleetReadActions(), deviceReadActions(), enrollmentReadActions(), approvalReadActions(), entitlementReadActions())
 }
 
 // serviceReadActions read the fleet service's own: its CA, its status and
@@ -181,8 +182,9 @@ func approvalReadActions() []Action {
 		{
 			Name: "approval_list",
 			Description: "List the changes devices in safe mode hold back, in the order of their DIDs and then the changes' ids: " +
-				"each an app restart, an app removal or a reboot into an OS image that waits for the operator's approval and " +
-				"the device's own. Returns approvals, each with did, id, kind (app or os), target, summary, state " +
+				"each an app restart, an app removal, the stop of a running feature the device is to have no more or a reboot " +
+				"into an OS image that waits for the operator's approval and the device's own. Returns approvals, each with " +
+				"did, id, kind (app, os or feature), target, summary, state " +
 				"(AwaitingApproval or Denied), reason (why it waits: device-state-unavailable, device-not-safe, " +
 				"operator-approval-missing or operator-denied), and the operator's decision (approved, denied or null) with " +
 				"decided_by and decided_at; and next_cursor when more remain. Needs approvals:read.",
@@ -190,6 +192,25 @@ func approvalReadActions() []Action {
 			Path:   "/approvals",
 			Args: []Arg{
 				{Name: "did", Kind: KindString, Description: "Only the changes of the device with this DID."},
+				limitArg, cursorArg,
+			},
+		},
+	}
+}
+
+// entitlementReadActions list the devices' entitlements to features on
+// demand.
+func entitlementReadActions() []Action {
+	return []Action{
+		{
+			Name: "entitlement_list",
+			Description: "List the entitlements in force, in the order of their DIDs and then their features: each a device's right to " +
+				"a feature on demand, without those that have ended. Returns entitlements, each with did, feature, until (null for " +
+				"no end), granted_by and granted_at; and next_cursor when more remain. Needs entitlements:read.",
+			Method: http.MethodGet,
+			Path:   "/entitlements",
+			Args: []Arg{
+				{Name: "did", Kind: KindString, Description: "Only the entitlements of the device with this DID."},
 				limitArg, cursorArg,
 			},
 		},

@@ -3,218 +3,19 @@
 //! and restarts for a desired state, and what it says of each app. And the
 //! agent as a program, which runs it.
 
-use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use qm_agent::approval;
-use qm_agent::apps::{Config, Entry, Observer, Reconciler, Update, UpdateState};
+use qm_agent::apps::{Entry, Observer, Update, UpdateState};
 use qm_agent::desired::{self, DesiredState};
 use serde_json::{json, Value};
-use testkit::{event, Device, StandIns};
+use testkit::{event, Device};
 
-/// The config file of the demo workload, as the app reads it.
-const CONFIG_PATH: &str = "/etc/ticker/config.toml";
-
-/// The version of the OS image the device has booted.
-const BOOTED: &str = "2.0";
-
-/// QM as one test has it: the agent's state directory, the units directory,
-/// the stand-ins, and a reconciler on them.
-struct Qm {
-    dir: tempfile::TempDir,
-    stand_ins: StandIns,
-    config: Config,
-    reconciler: Reconciler,
-}
-
-impl Qm {
-    /// A QM without any app the agent brought, whose reconciler waits
-    /// `pull_retry` before it pulls an image again.
-    fn new(pull_retry: Duration) -> Qm {
-        let dir = tempfile::tempdir().expect("a directory");
-        let stand_ins = StandIns::new(&dir.path().join("bin"));
-        let mut config = Config::new(&dir.path().join("state"), &dir.path().join("units"));
-        config.programs.podman = stand_ins.program("podman");
-        config.programs.systemctl = stand_ins.program("systemctl");
-        config.pull_retry = pull_retry;
-        config.health_timeout = Duration::from_secs(2);
-        std::fs::create_dir_all(&config.units_dir).expect("the units directory");
-        Qm {
-            dir,
-            stand_ins,
-            reconciler: Reconciler::new(config.clone()),
-            config,
-        }
-    }
-
-    /// A QM whose reconciler gives an activated revision `health_timeout`
-    /// to be running and healthy.
-    fn patient(health_timeout: Duration) -> Qm {
-        Qm::configured(|config| config.health_timeout = health_timeout)
-    }
-
-    /// A QM whose failed pulls cost a test no time, with a reconciler on
-    /// the config that `change` has changed.
-    fn configured(change: impl FnOnce(&mut Config)) -> Qm {
-        let mut qm = Qm::quick();
-        change(&mut qm.config);
-        qm.restart();
-        qm
-    }
-
-    /// Has a new reconciler go on with the directories, as an agent that
-    /// started again does.
-    fn restart(&mut self) {
-        self.reconciler = Reconciler::new(self.config.clone());
-    }
-
-    /// A QM whose failed pulls cost a test no time.
-    fn quick() -> Qm {
-        Qm::new(Duration::from_millis(20))
-    }
-
-    /// Reconciles on a device that has booted [`BOOTED`].
-    fn reconcile(&mut self, desired: &DesiredState) -> Vec<Entry> {
-        self.reconciler
-            .reconcile(desired, Some(BOOTED), &|| approval::Device::Unavailable)
-    }
-
-    /// Reconciles, and runs `check` while the stand-ins answer the first
-    /// call that begins with `call`, which this gives a delay for it.
-    fn reconcile_and_check_during(
-        &mut self,
-        desired: &DesiredState,
-        call: &str,
-        check: impl FnOnce(&StandIns),
-    ) -> Vec<Entry> {
-        self.reconcile_and_check_during_the(1, desired, call, check)
-    }
-
-    /// Reconciles, and runs `check` while the stand-ins answer call number
-    /// `nth` of those that begin with `call`, which this gives a delay for
-    /// it.
-    fn reconcile_and_check_during_the(
-        &mut self,
-        nth: usize,
-        desired: &DesiredState,
-        call: &str,
-        check: impl FnOnce(&StandIns),
-    ) -> Vec<Entry> {
-        self.stand_ins
-            .answer_after(call, Duration::from_millis(500), 0, "");
-        let stand_ins = self.stand_ins.clone();
-        let reconciler = &mut self.reconciler;
-        thread::scope(|scope| {
-            let run = scope.spawn(move || {
-                reconciler.reconcile(desired, Some(BOOTED), &|| approval::Device::Unavailable)
-            });
-            loop {
-                let made = calls_of(&stand_ins, call).len();
-                if made >= nth {
-                    check(&stand_ins);
-                    break;
-                }
-                assert!(
-                    !run.is_finished(),
-                    "the reconcile ended with {made} of {nth} {call:?}"
-                );
-                thread::sleep(Duration::from_millis(5));
-            }
-            run.join().expect("the reconcile")
-        })
-    }
-
-    /// The unit of the app `name` in the units directory.
-    fn unit(&self, name: &str) -> PathBuf {
-        self.dir.path().join(format!("units/{name}.container"))
-    }
-
-    /// The drop-in the agent writes for the unit of the app `name`.
-    fn drop_in(&self, name: &str) -> PathBuf {
-        self.dir
-            .path()
-            .join(format!("units/{name}.container.d/10-fleet.conf"))
-    }
-
-    /// Where the app `name` is shown its config file `path` from.
-    fn config_file(&self, name: &str, path: &str) -> PathBuf {
-        self.dir.path().join(format!(
-            "state/apps/{name}/config/{}",
-            path.trim_start_matches('/')
-        ))
-    }
-
-    /// The content of each kept revision's file `path` of the app `name`,
-    /// sorted.
-    fn kept_configs(&self, name: &str, path: &str) -> Vec<String> {
-        let revisions = self.dir.path().join(format!("state/apps/{name}/revisions"));
-        let mut kept: Vec<String> = std::fs::read_dir(&revisions)
-            .unwrap_or_else(|err| panic!("{}: {err}", revisions.display()))
-            .map(|revision| {
-                let file = revision
-                    .expect("an entry")
-                    .path()
-                    .join(path.trim_start_matches('/'));
-                read(&file)
-            })
-            .collect();
-        kept.sort();
-        kept
-    }
-
-    /// The directory the agent keeps what it knows of the app `name` in.
-    fn app_dir(&self, name: &str) -> PathBuf {
-        self.dir.path().join(format!("state/apps/{name}"))
-    }
-
-    /// The calls of the stand-ins so far that begin with `call`.
-    fn calls(&self, call: &str) -> Vec<String> {
-        calls_of(&self.stand_ins, call)
-    }
-
-    /// The calls so far that change what runs: those of `systemctl` that
-    /// ask nothing, and a signal `podman` sends a container.
-    fn changes(&self) -> Vec<String> {
-        self.stand_ins
-            .calls()
-            .into_iter()
-            .filter(|made| {
-                made.starts_with("podman kill ")
-                    || made.starts_with("systemctl ") && !made.contains(" is-active ")
-            })
-            .collect()
-    }
-}
-
-/// The calls of `stand_ins` so far that begin with `call`.
-fn calls_of(stand_ins: &StandIns, call: &str) -> Vec<String> {
-    stand_ins
-        .calls()
-        .into_iter()
-        .filter(|made| made.starts_with(call))
-        .collect()
-}
-
-fn read(path: &std::path::Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
-}
-
-/// An image by the digest of the one letter `letter`.
-fn image(name: &str, letter: char) -> String {
-    format!("quay.io/ns/{name}@{}", sha256(letter))
-}
-
-/// A SHA-256 of the one letter `letter`, as the fleet service names a
-/// revision and a registry an image.
-fn sha256(letter: char) -> String {
-    format!("sha256:{}", letter.to_string().repeat(64))
-}
-
-/// The digest [`app`] gives the config files of the revision `letter`.
-fn config_digest(letter: char) -> String {
-    format!("sha256:{}0", letter.to_string().repeat(63))
-}
+mod common;
+use common::{
+    calls_of, config_digest, first, health_check, image, read, sha256, Qm, BOOTED, CONFIG_PATH,
+};
 
 /// An app of a desired state: the independent `ticker-extra` with an image
 /// or the platform-bound `ticker` without one, with one config file of this
@@ -345,16 +146,6 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
             std::fs::copy(&path, &copy).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
         }
     }
-}
-
-/// What `podman` is asked for the health of the app `name` with.
-fn health_check(name: &str) -> String {
-    format!("podman healthcheck run {name}")
-}
-
-/// The index of the first call that begins with `call`.
-fn first(calls: &[String], call: &str) -> Option<usize> {
-    calls.iter().position(|made| made.starts_with(call))
 }
 
 #[test]

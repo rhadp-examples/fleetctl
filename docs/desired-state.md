@@ -46,6 +46,8 @@ A fleet has one device type and a selector, a set of `key=value` pairs.
       "min_os_version": null
     }
   ],
+  "features": [],
+  "available_features": [],
   "change": 42
 }
 ```
@@ -55,8 +57,12 @@ A fleet has one device type and a selector, a set of `key=value` pairs.
   release, else `null`.
 - **update_mode**: the override's where it names one, else its fleet's, else
   `automatic`.
-- **apps**: the apps of the desired release, every field as the release has
-  it, with each config file filled in. With no release, `[]`.
+- **apps**: the apps of the desired release that are not of class
+  `feature-on-demand`, every field as the release has it, with each config
+  file filled in. With no release, `[]`.
+- **features**, **available_features**: the features of the desired release
+  the device gets, and the names and signals of the others
+  ([Features](#features)). `[]` for none.
 - **change**: the number of the change this desired state was worked out by
   (see [Change numbers](#change-numbers)); `0` for a device whose desired
   state was never worked out.
@@ -86,6 +92,42 @@ release "r2": app "ticker", file "/etc/ticker.conf": cannot render .labels.zone:
 A file that does not parse is named `…: not a valid template: <reason>`. The
 condition goes when a later working-out succeeds.
 
+## Features
+
+A feature is an app of class `feature-on-demand` of the desired release. It
+is in a device's `features` when an operator added it to the device or to
+the fleet the device is a member of, or when the device holds an entitlement
+for it that is in force ([api.md](api.md#features-and-entitlements)), and in
+no other case:
+
+```json
+"features": [
+  {"name": "ticker-ondemand", "class": "feature-on-demand",
+   "image": "quay.io/example/ticker@sha256:<64 hexadecimal characters>",
+   "config_files": [], "activation": "restart", "min_os_version": null,
+   "signal": "accessory=connected",
+   "revision": "sha256:…", "config_digest": "sha256:…",
+   "prestage": false, "entitled": true}
+],
+"available_features": [{"name": "trailer-view", "signal": "trailer=attached"}]
+```
+
+An entry of `features` is the app as the release holds it, its config files
+filled in as an app's are, with its `signal` (null for none), its `revision`
+and `config_digest` ([below](#delivering-it-to-the-device)), `prestage`,
+true when any add that gives the device the feature asked for it, and
+`entitled`, true while an entitlement holds. `available_features` names
+every other feature of the release with its signal: the device has to know
+which signal belongs to a feature it does not have, to ask for it. Both
+lists are in the order of the names. A feature is never among `apps`.
+
+A feature that was added and that the device's desired release does not
+list, or added while the device has no release, is left out and named in a
+condition of the type `UnknownFeature`. An entitlement for a feature the
+release does not list is no fault: it takes effect once a release lists it.
+A config file of a feature the device does not get is not filled in, so it
+cannot hold the device's desired state back.
+
 ## Conditions
 
 `conditions` on the device object is a list of `{type, message}`, `[]` when
@@ -96,6 +138,7 @@ there is none:
 | `fleet-conflict` | two or more fleets of the device's type match it | kept as it was |
 | `type-mismatch` | a fleet of another type with a non-empty selector matches it | worked out as usual |
 | `render-error` | a config file of the desired release cannot be rendered, or the release no longer exists | kept as it was |
+| `UnknownFeature` | a feature was added to the device or to its fleet that the desired release does not list, or there is no release | worked out as usual, without that feature |
 
 ## When it is worked out
 
@@ -110,6 +153,7 @@ same database transaction as the change:
 | a device's override set or cleared | that device |
 | a device added | that device |
 | a device type's default release set or cleared | every device of that type |
+| a feature added to or removed from a fleet or a device, an entitlement granted, revoked or ended | every device, of which those whose desired state comes out different get the change's number |
 
 A device type's default release is changed by the catalog, which calls the
 fleets inside its own transaction (`catalog.Store.OnDefaultReleaseChange`);
@@ -122,6 +166,13 @@ change number it shows. A device that comes out different, because what it
 rests on changed without being worked in (a database changed by hand, or a
 fleet service of an earlier version), is worked out again under one new
 change number; when none does, no number is taken.
+
+A change of the features and the entitlements
+([api.md](api.md#features-and-entitlements)) takes a change number only
+when a device comes out different: an add that changes nothing, as one of a
+feature the device already gets, leaves every number as it is. The fleet
+service looks once a minute for entitlements that have ended and works
+their devices out the same way.
 
 Working out a desired state is not an operator's change and makes no audit
 entry.
@@ -145,6 +196,9 @@ vouches for. A device cannot ask for another's.
            "revision": "sha256:…", "config_digest": "sha256:…"}],
  "approvals": [{"id": "app-radio-5c0f1e2d3a4b", "decision": "approved"}]}
 ```
+
+It carries `features` and `available_features` as the stored desired state
+holds them, each `[]` for none ([Features](#features)).
 
 It is the stored desired state, worked out for the answer and stored
 nowhere, with four additions. `approvals` holds the operator's decision,

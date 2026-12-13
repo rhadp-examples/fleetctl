@@ -113,6 +113,14 @@ type Action struct {
 	Method string
 	// Path is the action's path below /api/v1, such as /devices/:did.
 	Path string
+	// OrPath, when not empty, is the path of the action's other endpoint,
+	// for an action that is one tool over two endpoints, as its fleetctl
+	// command is one command over them: such as /devices/:device/features/:feature
+	// beside the Path /fleets/:fleet/features/:feature. Each of the two
+	// paths has exactly one segment the other lacks, an optional string
+	// argument; a call carries exactly one of the two, which chooses the
+	// endpoint.
+	OrPath string
 	// Args are the action's arguments.
 	Args []Arg
 	// Confirms is the kind of object the action deletes, such as "device
@@ -202,7 +210,9 @@ func checkActions(actions []Action, commands []string) error {
 
 // checkSendable reports an error when the action's REST request cannot carry
 // its arguments as request sends them: a segment ":name" of its path needs a
-// required string argument of that name; a GET carries its other arguments
+// required string argument of that name, and of an action over two paths
+// each needs one segment of its own, an optional string argument, beside
+// those they share; a GET carries its other arguments
 // in the query, which holds strings, integers and lists of strings alone; a
 // DELETE carries none but those of its path; a POST, PUT or PATCH carries
 // them in its JSON body, where an argument that is the whole body leaves no
@@ -214,22 +224,34 @@ func (a Action) checkSendable() error {
 		return fmt.Errorf("the method %q is not one a tool sends: GET, POST, PUT, PATCH or DELETE", a.Method)
 	}
 	inPath := map[string]bool{}
-	for _, seg := range strings.Split(a.Path, "/") {
-		if name, ok := strings.CutPrefix(seg, ":"); ok {
-			inPath[name] = true
-		}
+	for _, name := range append(segments(a.Path), segments(a.OrPath)...) {
+		inPath[name] = true
 	}
 	byName := map[string]Arg{}
 	for _, ar := range a.Args {
 		byName[ar.Name] = ar
 	}
 	var errs []error
+	// own are the segments only one of the two paths of the action has,
+	// which choose between them.
+	own := map[string]bool{}
+	if a.OrPath != "" {
+		first, second := a.ownSegments()
+		if len(first) != 1 || len(second) != 1 {
+			errs = append(errs, fmt.Errorf("the paths %s and %s must each have exactly one segment the other lacks", a.Path, a.OrPath))
+		}
+		for _, name := range append(first, second...) {
+			own[name] = true
+		}
+	}
 	for name := range inPath {
 		ar, ok := byName[name]
 		switch {
 		case !ok:
 			errs = append(errs, fmt.Errorf("no argument names the path segment :%s", name))
-		case !ar.Required || ar.Kind != KindString:
+		case own[name] && (ar.Required || ar.Kind != KindString):
+			errs = append(errs, fmt.Errorf("the path argument %q, of one of the two paths, must be an optional string", name))
+		case !own[name] && (!ar.Required || ar.Kind != KindString):
 			errs = append(errs, fmt.Errorf("the path argument %q must be a required string", name))
 		}
 	}
@@ -257,6 +279,61 @@ func (a Action) checkSendable() error {
 	}
 	sort.Slice(errs, func(i, j int) bool { return errs[i].Error() < errs[j].Error() })
 	return errors.Join(errs...)
+}
+
+// segments returns the names of the segments ":name" of path, in their
+// order.
+func segments(path string) []string {
+	var names []string
+	for _, seg := range strings.Split(path, "/") {
+		if name, ok := strings.CutPrefix(seg, ":"); ok {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// ownSegments returns the segments of the action's Path that its OrPath
+// lacks, and those of its OrPath that its Path lacks.
+func (a Action) ownSegments() (first, second []string) {
+	inFirst, inSecond := segments(a.Path), segments(a.OrPath)
+	for _, name := range inFirst {
+		if !slices.Contains(inSecond, name) {
+			first = append(first, name)
+		}
+	}
+	for _, name := range inSecond {
+		if !slices.Contains(inFirst, name) {
+			second = append(second, name)
+		}
+	}
+	return first, second
+}
+
+// chosen returns the action as args, checked by checkArguments, send it: an
+// action over one path as it is, and an action over two with the path whose
+// own argument args carry as its only one. Neither or both of the two
+// arguments is an *argumentError naming them. An action whose two paths do
+// not each have exactly one segment of their own, which the registry refuses,
+// is an error that is none of the caller's.
+func (a Action) chosen(args map[string]json.RawMessage) (Action, error) {
+	if a.OrPath == "" {
+		return a, nil
+	}
+	first, second := a.ownSegments()
+	if len(first) != 1 || len(second) != 1 {
+		return Action{}, fmt.Errorf("%s: the paths %s and %s do not each have exactly one segment the other lacks", a.Name, a.Path, a.OrPath)
+	}
+	_, hasFirst := args[first[0]]
+	_, hasSecond := args[second[0]]
+	if hasFirst == hasSecond {
+		return Action{}, &argumentError{fmt.Sprintf("%s needs exactly one of the arguments %q and %q; nothing was sent", a.Name, first[0], second[0])}
+	}
+	if hasSecond {
+		a.Path = a.OrPath
+	}
+	a.OrPath = ""
+	return a, nil
 }
 
 // arguments are every argument of the action's tool: the action's own,

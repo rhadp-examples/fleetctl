@@ -6,12 +6,13 @@
 //! desired state where the fleet service's answer would, and reads what an
 //! inventory made at that moment says.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use qm_agent::apps::{self, Observer, Reconciler};
 use qm_agent::desired::{self, DesiredState};
 use qm_agent::host::{self, Reading};
-use qm_agent::{inventory, os};
+use qm_agent::{features, inventory, os};
 use serde_json::{json, Value};
 use testkit::{calls, demo_a_device, digest, pinned, Device, Program, StandIns, DID};
 use tokio::sync::{oneshot, watch};
@@ -104,7 +105,9 @@ impl Agent {
             let (told, _status) = oneshot::channel();
             host::run(&socket, &options, told, &kept, qm).await;
         });
-        let reconciling = tokio::spawn(apps::run(reconciler, desired, reading.clone()));
+        // Nothing here asks the fleet service for a feature.
+        let fleet = features::Link::new(Arc::new(features::NoFleet));
+        let reconciling = tokio::spawn(apps::run(reconciler, desired, reading.clone(), fleet));
         Agent {
             wanted,
             reading,
@@ -140,6 +143,7 @@ impl Agent {
             &self.reading.borrow().clone(),
             os.os_update.as_ref(),
             &self.observer.list(&apps.apps),
+            &self.observer.features(&apps.features),
             &inventory::pending(&apps, &os),
         )
     }

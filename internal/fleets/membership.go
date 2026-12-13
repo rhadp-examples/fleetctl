@@ -21,6 +21,10 @@ const (
 	// ConditionRenderError is a device a config file of whose desired
 	// release cannot be rendered; it keeps its last desired state.
 	ConditionRenderError = "render-error"
+	// ConditionUnknownFeature is a device that a feature was added to, or to
+	// whose fleet, which its desired release does not list; the feature is
+	// left out of its desired state.
+	ConditionUnknownFeature = "UnknownFeature"
 )
 
 // Membership returns the fleet among fleets the device d belongs to, nil for
