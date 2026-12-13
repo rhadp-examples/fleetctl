@@ -770,6 +770,104 @@ fn deletes_the_oldest_archives_down_to_the_limit_less_10_mb_and_never_holds_more
         .all(|line| !line.text.contains("metrics-prune-failed")));
 }
 
+#[test]
+fn the_agent_and_the_hosts_metrics_keeper_each_keep_their_own_directory_and_touch_nothing_of_the_other(
+) {
+    let device = Device::new();
+    let (qm_dir, host_dir) = (device.archive_dir(), device.path("host-archives"));
+    let hour = Duration::from_secs(3600);
+    // QM's limits are 12 MB and an hour, the host's 50 MB and 30 s: each
+    // directory holds an archive past its own limits, and one within them
+    // that the limits of the other would delete.
+    let (qm_stale, qm_minute) = ("20261213.08.00", "20261213.09.00");
+    write_archive(&qm_dir, qm_stale, 1000);
+    age_archive(&qm_dir, qm_stale, 2 * hour);
+    write_archive(&qm_dir, qm_minute, 1000);
+    age_archive(&qm_dir, qm_minute, Duration::from_secs(60));
+    let host_stale = "20261213.07.00";
+    write_archive(&host_dir, host_stale, 1000);
+    age_archive(&host_dir, host_stale, Duration::from_secs(60));
+    let host_five: Vec<String> = (0..5).map(|n| format!("20261213.10.0{n}")).collect();
+    for (base, age) in host_five.iter().zip([5, 4, 3, 2, 1]) {
+        write_archive(&host_dir, base, 1_000_000);
+        age_archive(&host_dir, base, Duration::from_secs(age));
+    }
+    let qm_kept = files_of(&qm_dir, qm_minute);
+    let host_kept: Vec<_> = host_five
+        .iter()
+        .map(|base| files_of(&host_dir, base))
+        .collect();
+    let host_stand_ins = StandIns::of(&device.path("host-bin"), &["systemctl"]);
+    let _host = device.host_agent();
+
+    let qm = qm_agent_looking_every_second_with(
+        &device,
+        &[
+            "--metrics-max-megabytes",
+            "12",
+            "--metrics-max-age-seconds",
+            "3600",
+        ],
+    );
+    let keeper = Program::start(
+        testkit::program("metrics-keeper", "metrics-keeper"),
+        [
+            "--dir".into(),
+            host_dir.clone().into_os_string(),
+            "--look-seconds".into(),
+            "1".into(),
+            "--max-age-seconds".into(),
+            "30".into(),
+            "--systemctl".into(),
+            host_stand_ins.program("systemctl").into_os_string(),
+        ],
+        &[],
+    );
+
+    let (_, qm_pruned) = event(&qm, "metrics-pruned", Duration::from_secs(3))
+        .unwrap_or_else(|| panic!("no metrics-pruned of QM within 3 s: {:?}", qm.stderr()));
+    let (_, host_pruned) =
+        event(&keeper, "metrics-pruned", Duration::from_secs(3)).unwrap_or_else(|| {
+            panic!(
+                "no metrics-pruned of the host within 3 s: {:?}",
+                keeper.stderr()
+            )
+        });
+    assert_eq!(pruned_archives(&qm_pruned), [qm_stale], "{qm_pruned}");
+    assert_eq!(pruned_archives(&host_pruned), [host_stale], "{host_pruned}");
+    assert!(files_of(&qm_dir, qm_stale).is_empty(), "{qm_stale} is left");
+    assert!(
+        files_of(&host_dir, host_stale).is_empty(),
+        "{host_stale} is left"
+    );
+
+    // Two looks more of each leave what is within each one's own limits.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(
+        files_of(&qm_dir, qm_minute),
+        qm_kept,
+        "QM's archive of a minute"
+    );
+    for (base, files) in host_five.iter().zip(&host_kept) {
+        assert_eq!(&files_of(&host_dir, base), files, "the host's {base}");
+    }
+    for (program, name) in [(&qm, "QM agent"), (&keeper, "metrics-keeper")] {
+        let pruned: Vec<_> = program
+            .stderr()
+            .into_iter()
+            .filter(|line| line.text.contains("metrics-pruned"))
+            .collect();
+        assert_eq!(pruned.len(), 1, "{name}: {pruned:?}");
+    }
+    // No archive reached 5 MB: neither asks its systemctl for a new one.
+    assert!(
+        host_stand_ins.calls().is_empty(),
+        "{:?}",
+        host_stand_ins.calls()
+    );
+    assert!(rolls(&device.stand_ins().calls()).is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn goes_on_looking_while_collection_is_off_and_deletes_an_archive_once_it_passes_the_age() {
     let collection = Collection::starting(UNITS_KEEP_THEIR_STATES, |config| {

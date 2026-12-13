@@ -3,7 +3,7 @@
   "spec_id": "19",
   "spec_name": "host_metrics_image_option",
   "schema_version": 3,
-  "updated_at": "2026-12-13T22:07:04Z",
+  "updated_at": "2026-12-13T22:22:16Z",
   "tasks": [
     {
       "id": 1,
@@ -154,7 +154,172 @@
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "cargo:metrics-keeper:keeper:deletes_an_archive_past_the_age_with_all_its_files_and_keeps_a_younger_one_whole",
+              "failed": {
+                "at": "2026-12-13T22:12:27Z",
+                "tree": "6556b628f470afdc82c6591efd7131190c4d9f77"
+              },
+              "passed": {
+                "at": "2026-12-13T22:21:49Z",
+                "tree": "d79f91f1c8f9d8e91fdda23895f2a5005cc1c7c2"
+              }
+            },
+            {
+              "test": "cargo:metrics-keeper:keeper:deletes_the_oldest_archives_down_to_the_limit_less_10_mb",
+              "failed": {
+                "at": "2026-12-13T22:12:27Z",
+                "tree": "6556b628f470afdc82c6591efd7131190c4d9f77"
+              },
+              "passed": {
+                "at": "2026-12-13T22:21:49Z",
+                "tree": "d79f91f1c8f9d8e91fdda23895f2a5005cc1c7c2"
+              }
+            },
+            {
+              "test": "cargo:metrics-keeper:keeper:asks_the_logger_once_for_a_new_archive_when_the_one_being_written_passes_5_mb",
+              "failed": {
+                "at": "2026-12-13T22:12:27Z",
+                "tree": "6556b628f470afdc82c6591efd7131190c4d9f77"
+              },
+              "passed": {
+                "at": "2026-12-13T22:21:49Z",
+                "tree": "d79f91f1c8f9d8e91fdda23895f2a5005cc1c7c2"
+              }
+            },
+            {
+              "test": "cargo:metrics-keeper:keeper:asks_for_a_new_archive_again_at_the_next_look_when_the_request_failed",
+              "failed": {
+                "at": "2026-12-13T22:12:27Z",
+                "tree": "6556b628f470afdc82c6591efd7131190c4d9f77"
+              },
+              "passed": {
+                "at": "2026-12-13T22:21:49Z",
+                "tree": "d79f91f1c8f9d8e91fdda23895f2a5005cc1c7c2"
+              }
+            },
+            {
+              "test": "cargo:metrics-keeper:keeper:deletes_only_the_files_of_archives_directly_in_its_directory_and_follows_no_link",
+              "failed": {
+                "at": "2026-12-13T22:12:27Z",
+                "tree": "6556b628f470afdc82c6591efd7131190c4d9f77"
+              },
+              "passed": {
+                "at": "2026-12-13T22:21:49Z",
+                "tree": "d79f91f1c8f9d8e91fdda23895f2a5005cc1c7c2"
+              }
+            },
+            {
+              "test": "cargo:metrics-keeper:keeper:logs_a_file_it_cannot_delete_and_deletes_it_at_a_later_look",
+              "failed": {
+                "at": "2026-12-13T22:12:27Z",
+                "tree": "6556b628f470afdc82c6591efd7131190c4d9f77"
+              },
+              "passed": {
+                "at": "2026-12-13T22:21:49Z",
+                "tree": "d79f91f1c8f9d8e91fdda23895f2a5005cc1c7c2"
+              }
+            },
+            {
+              "test": "cargo:metrics-keeper:bin:tests::looks_at_the_hosts_recording_every_30_s_within_50_mb_and_a_day_unless_told_otherwise",
+              "failed": {
+                "at": "2026-12-13T22:12:27Z",
+                "tree": "6556b628f470afdc82c6591efd7131190c4d9f77"
+              },
+              "passed": {
+                "at": "2026-12-13T22:21:49Z",
+                "tree": "d79f91f1c8f9d8e91fdda23895f2a5005cc1c7c2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:the_agent_and_the_hosts_metrics_keeper_each_keep_their_own_directory_and_touch_nothing_of_the_other",
+              "failed": {
+                "at": "2026-12-13T22:13:57Z",
+                "tree": "4b77b269bfd07033f159866731b733b570ebea33"
+              },
+              "passed": {
+                "at": "2026-12-13T22:21:49Z",
+                "tree": "d79f91f1c8f9d8e91fdda23895f2a5005cc1c7c2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "cargo:metrics-keeper:keeper:logs_a_directory_that_is_not_there_at_every_look_runs_on_and_prunes_once_it_holds_an_old_archive",
+              "failed": {
+                "at": "2026-12-13T22:12:27Z",
+                "tree": "6556b628f470afdc82c6591efd7131190c4d9f77"
+              },
+              "passed": {
+                "at": "2026-12-13T22:21:49Z",
+                "tree": "d79f91f1c8f9d8e91fdda23895f2a5005cc1c7c2"
+              }
+            },
+            {
+              "test": "cargo:metrics-keeper:keeper:logs_a_directory_it_cannot_read_and_runs_on",
+              "failed": {
+                "at": "2026-12-13T22:12:27Z",
+                "tree": "6556b628f470afdc82c6591efd7131190c4d9f77"
+              },
+              "passed": {
+                "at": "2026-12-13T22:21:49Z",
+                "tree": "d79f91f1c8f9d8e91fdda23895f2a5005cc1c7c2"
+              }
+            },
+            {
+              "test": "cargo:metrics-keeper:keeper:refuses_an_unknown_option_and_a_look_interval_of_zero_with_exit_code_2_and_a_usage_line",
+              "failed": {
+                "at": "2026-12-13T22:12:27Z",
+                "tree": "6556b628f470afdc82c6591efd7131190c4d9f77"
+              },
+              "passed": {
+                "at": "2026-12-13T22:21:49Z",
+                "tree": "d79f91f1c8f9d8e91fdda23895f2a5005cc1c7c2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.4",
+          "tests": [
+            {
+              "test": "cargo:metrics-keeper:keeper:ends_with_exit_code_0_within_5_s_on_sigterm_and_on_sigint",
+              "failed": {
+                "at": "2026-12-13T22:12:27Z",
+                "tree": "6556b628f470afdc82c6591efd7131190c4d9f77"
+              },
+              "passed": {
+                "at": "2026-12-13T22:21:49Z",
+                "tree": "d79f91f1c8f9d8e91fdda23895f2a5005cc1c7c2"
+              }
+            },
+            {
+              "test": "cargo:metrics-keeper:keeper:ends_on_sigterm_during_a_look_without_leaving_an_archive_deleted_in_part",
+              "failed": {
+                "at": "2026-12-13T22:12:27Z",
+                "tree": "6556b628f470afdc82c6591efd7131190c4d9f77"
+              },
+              "passed": {
+                "at": "2026-12-13T22:21:49Z",
+                "tree": "d79f91f1c8f9d8e91fdda23895f2a5005cc1c7c2"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,
