@@ -24,7 +24,7 @@
 //! it is the change of the desired state the device took in only once the
 //! apps listed, the OS update and the collection's entry are those worked
 //! out for that desired state, and the earliest of the changes they were
-//! worked out for until then (see [`Desired::reached`]). Whoever reads an
+//! worked out for until then (see [`Desired::reached_by`]). Whoever reads an
 //! inventory that names a change reads where the apps, the OS image and the
 //! collection of that change stand.
 //!
@@ -89,6 +89,15 @@ impl Desired {
             change: self.change.min(change),
             ..self.clone()
         }
+    }
+
+    /// What an inventory says of this desired state when it lists the apps
+    /// and the changes of `apps`, the OS update of `os` and the collection's
+    /// entry of `metrics`: [`Desired::reached`] at the earliest of the
+    /// changes the three were worked out for.
+    #[must_use]
+    pub fn reached_by(&self, apps: &Report, os: &os::Report, metrics: &metrics::Report) -> Desired {
+        self.reached(apps.change.min(os.change).min(metrics.change))
     }
 }
 
@@ -319,13 +328,9 @@ async fn over(
         };
         let now = content(
             did,
-            &inputs.desired.reached(
-                inputs
-                    .report
-                    .change
-                    .min(inputs.os.change)
-                    .min(inputs.metrics.change),
-            ),
+            &inputs
+                .desired
+                .reached_by(&inputs.report, &inputs.os, &inputs.metrics),
             &inputs.host,
             inputs.os.os_update.as_ref(),
             &listed,
@@ -640,6 +645,34 @@ mod tests {
         // apps were last worked out for.
         assert_eq!(taken.reached(9), taken);
         assert_eq!(Desired::default().reached(9), Desired::default());
+    }
+
+    #[test]
+    fn an_inventory_names_the_earliest_change_the_apps_the_os_update_and_the_collection_tell_of() {
+        let taken = Desired {
+            change: 9,
+            ..Desired::default()
+        };
+        let apps = |change| Report {
+            change,
+            ..Report::default()
+        };
+        let os = |change| os::Report {
+            change,
+            ..os::Report::default()
+        };
+        let collection = |change| metrics::Report {
+            change,
+            ..metrics::Report::default()
+        };
+        for (each, earliest) in [((7, 9, 9), 7), ((9, 6, 8), 6), ((8, 9, 5), 5)] {
+            let (a, o, m) = each;
+            let named = taken.reached_by(&apps(a), &os(o), &collection(m));
+            assert_eq!(named.change, earliest, "{each:?}");
+        }
+        assert_eq!(taken.reached_by(&apps(9), &os(9), &collection(9)), taken);
+        // None runs ahead of the desired state taken in.
+        assert_eq!(taken.reached_by(&apps(10), &os(11), &collection(12)), taken);
     }
 
     #[test]

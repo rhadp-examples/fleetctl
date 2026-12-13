@@ -543,7 +543,8 @@ host agent's status and signals and holds no network socket.
 The agent keeps what it got in `--state-dir` (default `/var/lib/qm-agent`,
 mode 0711, so that Performance Co-Pilot's logger can reach the
 configuration the agent writes under `metrics/`, see [Metrics](#metrics)),
-each file with mode 0600:
+each file with mode 0600 but that configuration, `metrics/pmlogger.config`,
+which has mode 0644 in a directory of mode 0755:
 
 | File | Content |
 |---|---|
@@ -1116,24 +1117,30 @@ hangs for it holds no app or OS update up
 The image's QM content holds PCP stopped and disabled
 ([The device image](#the-device-image)). Whenever the agent takes in a
 desired state, at its start from the one it kept, also without a
-connection, and whenever the host agent names another booted OS image, it
-compares `metrics` with QM's `systemctl is-active pmlogger.service` and the
-interval of the configuration it wrote:
+connection, it compares `metrics` with QM's `systemctl is-active
+pmlogger.service` and the interval of the configuration it wrote; on an
+image whose QM it found without PCP (`metrics-unavailable` below) it does so
+again, without a desired state, as soon as the host agent names another
+booted OS image:
 
 | Desired | Found | What the agent does |
 |---|---|---|
 | on at `<n>` | the logger not active | writes the configuration, then `systemctl start --no-block pmcd.service` and `pmlogger.service`; logs `metrics-started` |
-| on at `<n>` | the logger active at another interval | writes the configuration, then `systemctl restart --no-block pmlogger.service` alone; logs `metrics-started` |
+| on at `<n>` | the logger active at another interval | asks `systemctl show --property=InvocationID --value pmlogger.service`, the id of the logger's run, writes the configuration, then `systemctl restart --no-block pmlogger.service` alone; logs `metrics-started` |
 | on at `<n>` | the logger active at `<n>` | nothing |
 | off | `pmlogger.service` or `pmcd.service` active | `systemctl stop pmlogger.service`, then `pmcd.service`; logs `metrics-stopped`. No file of the recording is deleted |
 | off | neither active | nothing |
 
 Before the first start on a booted OS image it asks
 `systemctl show --property=LoadState --value pmlogger.service`; anything
-but `loaded` means the image's QM has no PCP.
+but `loaded` means the image's QM has no PCP. That image is the booted
+digest the host agent named when the agent asked; while the host agent
+names none, the image counts as the one asked on, and a digest named after
+none counts as another image.
 
 The configuration is `<state-dir>/metrics/pmlogger.config` (directory mode
-0755, file 0644, written whole and renamed into place), which QM's logger
+0755, file 0644, set on both before every start and restart whatever modes
+they had; written whole and renamed into place), which QM's logger
 reads through the control file `/etc/pcp/pmlogger/control.d/local`. It logs
 every instance of these metrics `every <n> sec`; QM's root control group is
 QM as a whole, the others are its units (`/system.slice/ticker.service`):
@@ -1155,23 +1162,31 @@ Where the collection stands is the inventory's `metrics.qm`:
 |---|---|---|---|
 | `Active` | the interval | null | `pmlogger.service` is active and the configuration has the desired interval |
 | `Inactive` | null | null | `metrics` is off and neither unit is active, or the image has no PCP and `metrics` is off |
-| `Failed` | null | `metrics-start-failed` | the configuration cannot be written, a start exits non-zero, or `pmlogger.service` is `failed` or not active 60 s after the start was asked for; the start is asked for again at the next desired state |
+| `Failed` | null | `metrics-start-failed` | the configuration cannot be written or given its modes, a start exits non-zero, or `pmlogger.service` is `failed` or not active 60 s after the start was asked for, or a switch on or a look after a start panicked; a configuration written for a start or restart that exits non-zero, or that cannot be given its modes, is replaced by the one there before (or removed when there was none), so that a logger running on at the interval before is not taken for one at the new interval; the start is asked for again at the next desired state |
 | `Failed` | null | `metrics-unavailable` | `metrics` is on and QM's systemd has no `pmlogger.service` loaded; nothing of PCP is asked again until the host agent names another booted OS image |
-| `Failed` | null | `metrics-stop-failed` | `metrics` is off and a stop exits non-zero or a unit is still active after it; the stop is tried again at the next desired state |
+| `Failed` | null | `metrics-stop-failed` | `metrics` is off and a stop exits non-zero or a unit is still active after it, or the switch off panicked; the stop is tried again at the next desired state |
 
 A start is asked for without waiting for it. While its outcome is open the
 entry stays as it was and the inventory names the change before
 (`desired_change`, [The inventory](#the-inventory)); the agent looks at
-`pmlogger.service` every 5 s until it is active, and for 60 s at most. Every
-call for PCP is ended after 30 s, with what it started, and fails the step
-it was made for.
+`pmlogger.service` every 5 s until it is active, and for 60 s at most.
+After a restart the logger counts as active only once
+`systemctl show --property=InvocationID --value pmlogger.service` names
+another run than the one before the restart: until systemd has taken the
+restart up, the run from before it is still active. A desired state with
+the same setting that arrives while a start is open asks for no new start:
+the agent looks at the logger at once, for that desired state's change,
+and the 60 s still count from the start, so that reconciles that come more
+often hold no change back for longer. One with another setting is switched
+to at once. Every call for PCP is ended after 30 s, with what it started,
+and fails the step it was made for.
 
 | Event | Level | When | Fields |
 |---|---|---|---|
 | `metrics-started` | info | a start or a restart for another interval was asked for | `interval_seconds` |
 | `metrics-stopped` | info | the units were stopped | `interval_seconds`, of the configuration on disk |
 | `metrics-failed` | warn | the collection is `Failed` | `reason`, `output` (what the program printed, or why the call could not run or did not end) |
-| `metrics-not-switched` | error | a switch panicked; the next desired state switches again | `reason` |
+| `metrics-not-switched` | error | a switch or a look at the logger after a start panicked; the entry is then `Failed` for the desired state's change, with `metrics-start-failed` while `metrics` is on and `metrics-stop-failed` while it is off (logged as `metrics-failed` too), and the next desired state switches again | `reason` |
 
 `test/device/metrics_test.go` switches collection on, to another interval
 and off with the built `fleetctl` and its waits, against a `systemctl`

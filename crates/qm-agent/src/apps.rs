@@ -364,6 +364,12 @@ pub(crate) mod call {
         args(&["show", "--property=LoadState", "--value", unit])
     }
 
+    /// Prints the id systemd gave the unit's current run, a new one at each
+    /// start and restart, and nothing for a unit it never ran.
+    pub fn invocation(unit: &str) -> Vec<String> {
+        args(&["show", "--property=InvocationID", "--value", unit])
+    }
+
     /// Runs the health check of a container: exits 0 when it is healthy
     /// and 1 when it is not.
     pub fn health_check(container: &str) -> Vec<String> {

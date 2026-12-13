@@ -29,6 +29,9 @@ use testkit::{
 use up_rust::{UCode, UListener, UMessage, UMessageBuilder, UPayloadFormat, UStatus, UTransport};
 use up_transport_zenoh::UPTransportZenoh;
 
+mod common;
+use common::keep;
+
 /// How often a wait looks again.
 const POLL: Duration = Duration::from_millis(50);
 
@@ -1090,13 +1093,6 @@ fn qm_agent_asking_every_second(device: &Device) -> Program {
         args,
         &[("PATH", &device.qm_agent_path())],
     )
-}
-
-/// Writes `kept` as the desired state the agent of `device` kept.
-fn keep(device: &Device, kept: &Value) {
-    std::fs::create_dir_all(device.state_dir()).expect("the state directory");
-    std::fs::write(device.state_dir().join("desired.json"), kept.to_string())
-        .expect("the kept desired state");
 }
 
 #[test]

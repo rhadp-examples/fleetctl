@@ -23,16 +23,31 @@ import (
 // answers from its table: it keeps the state of each unit of Performance
 // Co-Pilot in a file beside it, active after a start or a restart and
 // inactive after a stop, and answers is-active from it, as QM's systemd
-// does for a unit that starts at once. Every call is recorded as any other.
+// does for a unit that starts at once. Each start of a unit that is not
+// active, and each restart, gives the unit's run a new id, which it answers
+// the question for the unit's InvocationID with. Every call is recorded as
+// any other.
 const keptUnitStates = `dir=$(dirname "$0")
 case "$1" in
-start | restart | stop | is-active)
+start | restart | stop | is-active | show)
     for unit; do :; done
     case "$unit" in
     pmcd.service | pmlogger.service)
         case "$1" in
-        start | restart) echo active >"$dir/.state-$unit" ;;
+        start | restart)
+            if [ "$1" = restart ] || [ "$(cat "$dir/.state-$unit" 2>/dev/null)" != active ]; then
+                echo $(($(cat "$dir/.invocation-$unit" 2>/dev/null || echo 0) + 1)) >"$dir/.invocation-$unit"
+            fi
+            echo active >"$dir/.state-$unit"
+            ;;
         stop) echo inactive >"$dir/.state-$unit" ;;
+        show)
+            if [ "$2" = --property=InvocationID ]; then
+                printf '%s\n' "systemctl $*" >>"$dir/.calls"
+                cat "$dir/.invocation-$unit" 2>/dev/null
+                exit 0
+            fi
+            ;;
         is-active)
             printf '%s\n' "systemctl $*" >>"$dir/.calls"
             state=$(cat "$dir/.state-$unit" 2>/dev/null || echo inactive)

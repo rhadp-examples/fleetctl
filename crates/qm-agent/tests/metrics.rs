@@ -12,17 +12,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use qm_agent::apps::{self, Listed, Observer, Reconciler};
+use qm_agent::apps::{self, Listed};
 use qm_agent::desired::{self, DesiredState};
-use qm_agent::host::{self, Reading};
-use qm_agent::{features, inventory, metrics, os};
+use qm_agent::host::Reading;
+use qm_agent::{inventory, metrics, os};
 use serde_json::{json, Value};
 use testkit::{
     bootc_slot, bootc_status, calls, demo_a_device, digest, event, pinned, Device, Program,
     StandIns, BOOTED_DIGEST, BOOTED_IMAGE, DID, ROLLBACK_DIGEST, ROLLBACK_IMAGE, ROLLBACK_VERSION,
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
+
+mod common;
+use common::{keep, read, update, Agent, CONFIG_PATH, EXTRA};
 
 /// How often a wait looks again.
 const POLL: Duration = Duration::from_millis(20);
@@ -46,12 +49,6 @@ const METRICS: [&str; 7] = [
     "network.interface.out.bytes",
     "cgroup.cpu.stat.usage",
 ];
-
-/// The app the test of the update mode `safe` runs.
-const EXTRA: &str = "ticker-extra";
-
-/// The config file of the demo workload, as the app reads it.
-const CONFIG_PATH: &str = "/etc/ticker/config.toml";
 
 /// The fleet service's answer to a device that asks for its desired state,
 /// with this metrics setting, or without the key for none.
@@ -188,17 +185,32 @@ fi
 /// it keeps the state of each unit of Performance Co-Pilot in a file beside
 /// it, active after a start or a restart and inactive after a stop, as
 /// QM's systemd does for a unit that starts at once, and answers
-/// `is-active` from it. While the file `.stop-fails` is beside it, a stop
-/// leaves the unit as it was. Every call is recorded as any other.
+/// `is-active` from it. Each start of a unit that is not active, and each
+/// restart, gives the unit's run a new id, which it answers the question
+/// for the unit's `InvocationID` with. While the file `.stop-fails` is
+/// beside it, a stop leaves the unit as it was. Every call is recorded as
+/// any other.
 const UNITS_KEEP_THEIR_STATES: &str = r#"dir=$(dirname "$0")
 case "$1" in
-start | restart | stop | is-active)
+start | restart | stop | is-active | show)
     for unit; do :; done
     case "$unit" in
     pmcd.service | pmlogger.service)
         case "$1" in
-        start | restart) touch "$dir/.active-$unit" ;;
+        start | restart)
+            if [ "$1" = restart ] || [ ! -f "$dir/.active-$unit" ]; then
+                echo $(($(cat "$dir/.invocation-$unit" 2>/dev/null || echo 0) + 1)) >"$dir/.invocation-$unit"
+            fi
+            touch "$dir/.active-$unit"
+            ;;
         stop) [ -f "$dir/.stop-fails" ] || rm -f "$dir/.active-$unit" ;;
+        show)
+            if [ "$2" = --property=InvocationID ]; then
+                printf '%s\n' "systemctl $*" >>"$dir/.calls"
+                cat "$dir/.invocation-$unit" 2>/dev/null
+                exit 0
+            fi
+            ;;
         is-active)
             printf '%s\n' "systemctl $*" >>"$dir/.calls"
             if [ -f "$dir/.active-$unit" ]; then
@@ -217,7 +229,7 @@ esac
 
 /// Has the stand-in for `systemctl` of `stand_ins` keep the states of the
 /// units of Performance Co-Pilot ([`UNITS_KEEP_THEIR_STATES`]), both of
-/// them active from the start or both inactive.
+/// them active, each in its first run, from the start or both inactive.
 fn units_keep_their_states(stand_ins: &StandIns, active: bool) {
     systemctl_runs_first(stand_ins, UNITS_KEEP_THEIR_STATES);
     if active {
@@ -225,6 +237,7 @@ fn units_keep_their_states(stand_ins: &StandIns, active: bool) {
         let dir = dir.parent().expect("the stand-ins' directory");
         for unit in [PMCD, PMLOGGER] {
             std::fs::write(dir.join(format!(".active-{unit}")), "").expect("the unit's state");
+            std::fs::write(dir.join(format!(".invocation-{unit}")), "1\n").expect("the unit's run");
         }
     }
 }
@@ -246,11 +259,19 @@ fn systemctl_runs_first(stand_ins: &StandIns, lines: &str) {
 /// the time, on a device that took in the desired state of the change
 /// `taken` and whose apps and OS image are worked out for it.
 fn inventory_of(taken: u64, report: &metrics::Report) -> Value {
+    let apps = apps::Report {
+        change: taken,
+        ..apps::Report::default()
+    };
+    let os = os::Report {
+        change: taken,
+        ..os::Report::default()
+    };
     let desired = inventory::Desired {
         change: taken,
         ..inventory::Desired::default()
     }
-    .reached(report.change);
+    .reached_by(&apps, &os, report);
     inventory::content(
         DID,
         &desired,
@@ -465,6 +486,36 @@ async fn writes_the_configuration_and_then_starts_both_units_when_metrics_go_on(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn writes_the_configuration_readable_by_the_logger_whatever_modes_it_and_its_directory_had() {
+    // A configuration already as wanted, and one of another interval.
+    for before in [5, 2] {
+        let collection = Collection::start();
+        let file = collection.configuration();
+        let dir = file.parent().expect("its directory");
+        std::fs::create_dir_all(dir).expect("the directory");
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .expect("the directory's mode");
+        std::fs::write(&file, metrics::configuration(before)).expect("the configuration");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+            .expect("the file's mode");
+
+        collection.take_in(on(1, 5));
+
+        collection
+            .until("both units are started", |calls| {
+                !asked(calls, "start", PMCD).is_empty()
+                    && !asked(calls, "start", PMLOGGER).is_empty()
+            })
+            .await;
+        let mode =
+            |path: &Path| std::fs::metadata(path).expect("there").permissions().mode() & 0o777;
+        assert_eq!(mode(&file), 0o644, "a configuration at {before} s before");
+        assert_eq!(mode(dir), 0o755, "a configuration at {before} s before");
+        assert_logs_every(&read(&file), 5);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn restarts_pmlogger_alone_when_the_interval_changes_while_it_runs() {
     let collection = Collection::start();
     collection.collects_at(5).await;
@@ -489,6 +540,129 @@ async fn restarts_pmlogger_alone_when_the_interval_changes_while_it_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn counts_a_restarted_logger_only_once_systemd_runs_it_anew() {
+    let collection = Collection::starting("", |config| {
+        config.look_interval = Duration::from_millis(200);
+    });
+    collection.collects_at(5).await;
+    collection
+        .inventory_until(1, SOON, "the collection is active", |inventory| {
+            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+        })
+        .await;
+    let invocation = format!("systemctl show --property=InvocationID --value {PMLOGGER}");
+    collection
+        .stand_ins
+        .answer(&invocation, 0, "5a0d6c1e0a8b4f7c9d3e2f1a0b9c8d7e");
+
+    collection.take_in(on(2, 2));
+    collection
+        .until("pmlogger is restarted", |calls| {
+            !asked(calls, "restart", PMLOGGER).is_empty()
+        })
+        .await;
+
+    // Systemd has not run the restart yet: the logger from before it is
+    // still active, while the configuration on disk is already the new one.
+    let held = Instant::now();
+    while held.elapsed() < Duration::from_secs(1) {
+        let inventory = collection.inventory(2);
+        assert_eq!(inventory["desired_change"], 1, "{inventory:#}");
+        assert_eq!(
+            inventory["metrics"]["qm"],
+            entry("Active", Some(5), None),
+            "{inventory:#}"
+        );
+        tokio::time::sleep(POLL).await;
+    }
+    // Systemd runs the logger anew.
+    collection
+        .stand_ins
+        .answer(&invocation, 0, "c3b2a1f0e9d84c7b6a5f4e3d2c1b0a9f");
+    let inventory = collection
+        .inventory_until(2, SOON, "the inventory of change 2", |inventory| {
+            inventory["desired_change"] == 2
+        })
+        .await;
+    assert_eq!(
+        inventory["metrics"]["qm"],
+        entry("Active", Some(2), None),
+        "{inventory:#}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_no_logger_active_at_an_interval_whose_restart_failed_and_asks_for_the_restart_again(
+) {
+    let collection = Collection::starting("", |config| {
+        config.look_interval = Duration::from_millis(200);
+    });
+    collection.collects_at(5).await;
+    collection
+        .inventory_until(1, SOON, "the collection is active", |inventory| {
+            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+        })
+        .await;
+    let restart = format!("systemctl restart --no-block {PMLOGGER}");
+    collection.stand_ins.answer(
+        &restart,
+        1,
+        "Job for pmlogger.service failed because the control process exited with error code.",
+    );
+    let restarts = || asked(&collection.stand_ins.calls(), "restart", PMLOGGER).len();
+    let failed = entry("Failed", None, Some(START_FAILED));
+
+    // The restart for another interval fails, and so does the one the next
+    // desired state with the same setting asks for: the logger that runs
+    // still records at the interval before.
+    for change in [2, 3] {
+        collection.take_in(on(change, 2));
+        let inventory = collection
+            .inventory_until(
+                change,
+                SOON,
+                &format!("the inventory of change {change}"),
+                |inventory| inventory["desired_change"] == change,
+            )
+            .await;
+        assert_eq!(inventory["metrics"]["qm"], failed, "{inventory:#}");
+        assert_eq!(restarts(), usize::try_from(change - 1).expect("a count"));
+    }
+
+    // The restart succeeds, and systemd takes it up a while later.
+    let invocation = format!("systemctl show --property=InvocationID --value {PMLOGGER}");
+    collection.stand_ins.answer(&restart, 0, "");
+    collection
+        .stand_ins
+        .answer(&invocation, 0, "5a0d6c1e0a8b4f7c9d3e2f1a0b9c8d7e");
+    collection.take_in(on(4, 2));
+    collection
+        .until("pmlogger is restarted again", |calls| {
+            asked(calls, "restart", PMLOGGER).len() == 3
+        })
+        .await;
+    let held = Instant::now();
+    while held.elapsed() < Duration::from_secs(1) {
+        let inventory = collection.inventory(4);
+        assert_eq!(inventory["desired_change"], 3, "{inventory:#}");
+        tokio::time::sleep(POLL).await;
+    }
+    collection
+        .stand_ins
+        .answer(&invocation, 0, "c3b2a1f0e9d84c7b6a5f4e3d2c1b0a9f");
+    let inventory = collection
+        .inventory_until(4, SOON, "the inventory of change 4", |inventory| {
+            inventory["desired_change"] == 4
+        })
+        .await;
+    assert_eq!(
+        inventory["metrics"]["qm"],
+        entry("Active", Some(2), None),
+        "{inventory:#}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn stops_both_units_and_leaves_the_recording_when_metrics_go_off() {
     let collection = Collection::start();
     collection.collects_at(5).await;
@@ -496,24 +670,67 @@ async fn stops_both_units_and_leaves_the_recording_when_metrics_go_off() {
     std::fs::create_dir_all(&archive).expect("the archive directory");
     let recorded = archive.join("20261213.10.00.0");
     std::fs::write(&recorded, "a volume of the recording").expect("a file of the recording");
+    // The agent's own directory of the collection holds, beside the
+    // configuration, a file it did not write.
+    let own = collection
+        .configuration()
+        .parent()
+        .expect("its directory")
+        .to_path_buf();
+    std::fs::write(own.join("pmlogger.log"), "what the logger logged").expect("a file");
+    let before = files_below(&own);
 
     collection.take_in(off(2));
 
-    let calls = collection
+    collection
         .until("both units are stopped", |calls| {
             !asked(calls, "stop", PMCD).is_empty() && !asked(calls, "stop", PMLOGGER).is_empty()
         })
         .await;
+    // Whatever the switch does after the stops.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let calls = collection.stand_ins.calls();
     assert!(recorded.exists(), "the recording is gone");
     assert!(
         collection.configuration().exists(),
         "the configuration is gone"
     );
+    assert_eq!(files_below(&own), before);
     for verb in ["start", "restart"] {
         for unit in [PMCD, PMLOGGER] {
             assert!(asked(&calls, verb, unit).is_empty(), "{calls:?}");
         }
     }
+    // Nothing but questions of QM's systemd and the two stops.
+    for unit in [PMCD, PMLOGGER] {
+        assert_eq!(asked(&calls, "stop", unit).len(), 1, "{calls:?}");
+    }
+    let other: Vec<&String> = calls
+        .iter()
+        .filter(|call| {
+            !asks_whether_active(call)
+                && **call != load_state(PMLOGGER)
+                && **call != format!("systemctl stop {PMLOGGER}")
+                && **call != format!("systemctl stop {PMCD}")
+        })
+        .collect();
+    assert!(other.is_empty(), "{calls:?}");
+}
+
+/// Every file below `dir`, with its content, in the order of their paths.
+fn files_below(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|err| panic!("{}: {err}", dir.display())) {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() {
+            files.extend(files_below(&path));
+        } else {
+            let content = read(&path);
+            files.push((path, content));
+        }
+    }
+    files.sort();
+    files
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -561,132 +778,16 @@ async fn asks_only_whether_the_units_are_active_while_collection_is_as_the_desir
     assert_eq!(modified(&file), written);
 }
 
-/// The agent without its way into the fleet: its rounds with the host agent
-/// of a device, its app reconciler and its collection of metrics, all on
-/// the desired state the test hands them.
-struct Agent {
-    wanted: watch::Sender<Option<DesiredState>>,
-    reading: watch::Receiver<Reading>,
-    apps: watch::Receiver<apps::Report>,
-    os: watch::Receiver<os::Report>,
-    collection: watch::Receiver<metrics::Report>,
-    stand_ins: StandIns,
-    tasks: Vec<JoinHandle<()>>,
-}
-
-impl Drop for Agent {
-    fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
-    }
-}
-
 impl Agent {
-    /// Starts the agent's loops on `device`, with a second between two
-    /// rounds with the host agent and between two looks at a logger that
-    /// was started.
-    fn start(device: &Device) -> Agent {
-        Agent::starting(device, |_| {})
-    }
-
-    /// As [`Agent::start`], with the collection's config as `config` leaves
-    /// it.
-    fn starting(device: &Device, collection: impl FnOnce(&mut metrics::Config)) -> Agent {
-        let args: Vec<String> = [
-            "--poll-interval-seconds",
-            "1",
-            "--answer-limit-seconds",
-            "1",
-            "--ask-again-seconds",
-            "1",
-            "--health-timeout-seconds",
-            "2",
-            "--pull-retry-seconds",
-            "1",
-            "--state-dir",
-            device.state_dir().to_str().expect("a path"),
-            "--units-dir",
-            device.units_dir().to_str().expect("a path"),
-        ]
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-        let options = qm_agent::parse_args(&args).expect("the agent's options");
-        let mut config = apps::Config::new(&options.state_dir, &options.units_dir);
-        config.programs.podman = device.stand_ins().program("podman");
-        config.programs.systemctl = device.stand_ins().program("systemctl");
-        config.health_timeout = options.health_timeout;
-        config.pull_retry = options.pull_retry;
-        let observer = Observer::new(config.clone());
-        let reconciler = Reconciler::new(config);
-        let mut collecting = metrics::Config::new(&options.state_dir);
-        collecting.systemctl = device.stand_ins().program("systemctl");
-        collecting.look_interval = Duration::from_secs(1);
-        collection(&mut collecting);
-        let collector = metrics::Collector::new(collecting);
-        let collection = collector.reports();
-        let driver = os::Driver::new();
-        let (wanted, desired) = watch::channel(None);
-        let (kept, reading) = watch::channel(Reading::unreachable());
-        let (apps, os) = (reconciler.reports(), driver.reports());
-        let qm = host::Qm {
-            driver,
-            desired: desired.clone(),
-            apps: apps.clone(),
-            observer,
-            told_apps: watch::Sender::new(Vec::new()),
-        };
-        let socket = device.socket();
-        let rounds = tokio::spawn(async move {
-            // Nobody enrolls the device: the first status goes nowhere.
-            let (told, _status) = oneshot::channel();
-            host::run(&socket, &options, told, &kept, qm).await;
-        });
-        // Nothing here asks the fleet service for a feature.
-        let fleet = features::Link::new(Arc::new(features::NoFleet));
-        let reconciling = tokio::spawn(apps::run(
-            reconciler,
-            desired.clone(),
-            reading.clone(),
-            fleet,
-        ));
-        let collecting = tokio::spawn(metrics::run(collector, desired, reading.clone()));
-        Agent {
-            wanted,
-            reading,
-            apps,
-            os,
-            collection,
-            stand_ins: device.stand_ins().clone(),
-            tasks: vec![rounds, reconciling, collecting],
-        }
-    }
-
-    /// Hands the agent a desired state, as when it takes one in.
-    fn take_in(&self, desired: DesiredState) {
-        self.wanted.send_replace(Some(desired));
-    }
-
     /// The inventory as the agent would make it now, without the time, and
     /// without asking QM anything of the apps for it.
     fn inventory(&self) -> Value {
         let (apps, os) = (self.apps.borrow().clone(), self.os.borrow().clone());
         let collection = self.collection.borrow().clone();
-        let desired = inventory::Desired {
-            change: apps.change.min(os.change).min(collection.change),
-            update_mode: self
-                .wanted
-                .borrow()
-                .as_ref()
-                .map_or("automatic", |desired| desired.update_mode.name())
-                .into(),
-            invalid: false,
-        };
         let listed: Vec<Listed> = apps.apps.iter().cloned().map(Listed::unobserved).collect();
         inventory::content(
             DID,
-            &desired,
+            &self.desired(&apps, &os, &collection),
             &self.reading.borrow().clone(),
             os.os_update.as_ref(),
             &listed,
@@ -728,14 +829,6 @@ fn extra() -> Value {
         "revision": digest('1'),
         "config_digest": digest('c'),
     })
-}
-
-/// What the inventory says of the update of [`EXTRA`].
-fn update(inventory: &Value) -> &Value {
-    inventory["apps"]
-        .as_array()
-        .and_then(|apps| apps.iter().find(|app| app["name"] == EXTRA))
-        .map_or(&Value::Null, |app| &app["update"])
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -801,14 +894,6 @@ async fn switches_collection_in_the_update_mode_safe_without_touching_an_app_or_
     let calls = agent.stand_ins.calls();
     let of_the_app: Vec<&String> = calls.iter().filter(|call| call.contains(EXTRA)).collect();
     assert!(of_the_app.is_empty(), "{calls:?}");
-}
-
-/// Writes a desired state into the state directory of `device`, as the agent
-/// keeps the last one it took in.
-fn keep(device: &Device, answer: &Value) {
-    std::fs::create_dir_all(device.state_dir()).expect("the state directory");
-    std::fs::write(device.state_dir().join("desired.json"), answer.to_string())
-        .expect("the kept desired state");
 }
 
 /// Waits until the agent `qm` has logged `name`, for at most [`SOON`], and
@@ -1075,6 +1160,66 @@ async fn stops_looking_at_the_logger_once_the_start_limit_has_passed() {
     assert_eq!(
         asked(&collection.stand_ins.calls(), "start", PMLOGGER).len(),
         1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_a_start_that_never_runs_failed_at_its_limit_however_often_the_same_setting_comes_again(
+) {
+    let limit = Duration::from_secs(1);
+    let collection = Collection::starting("", |config| {
+        config.look_interval = Duration::from_millis(200);
+        config.start_limit = limit;
+    });
+    collection
+        .stand_ins
+        .answer(&format!("systemctl is-active {PMLOGGER}"), 3, "activating");
+    let failed = metrics::Entry::failed(START_FAILED);
+
+    // The same setting again every 300 ms, as reconciles that come more
+    // often than the start limit.
+    let began = Instant::now();
+    let mut change = 0;
+    let mut failed_at = None;
+    while began.elapsed() < limit * 3 {
+        change += 1;
+        collection.take_in(on(change, 5));
+        let sent = Instant::now();
+        while sent.elapsed() < Duration::from_millis(300) {
+            let report = collection.reports.borrow().clone();
+            if failed_at.is_none() && report.entry == failed {
+                assert!(report.change >= 1, "{report:?}");
+                failed_at = Some(began.elapsed());
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+    let failed_at = failed_at.unwrap_or_else(|| {
+        panic!(
+            "never Failed in {:?}; the report is {:?}, and QM was told {:?}",
+            limit * 3,
+            collection.reports.borrow(),
+            collection.stand_ins.calls()
+        )
+    });
+    assert!(
+        failed_at < limit + Duration::from_secs(1),
+        "Failed {failed_at:?} after the first start"
+    );
+
+    // Once no other desired state comes, the inventory names the last one.
+    let inventory = collection
+        .inventory_until(
+            change,
+            limit + Duration::from_secs(1),
+            &format!("the inventory of change {change}"),
+            |inventory| inventory["desired_change"] == change,
+        )
+        .await;
+    assert_eq!(
+        inventory["metrics"]["qm"],
+        entry("Failed", None, Some(START_FAILED)),
+        "{inventory:#}"
     );
 }
 
@@ -1468,9 +1613,10 @@ async fn ends_a_call_that_hangs_after_its_limit_reports_the_start_failed_and_bri
 }
 
 /// Every call of `systemctl` that names a unit of Performance Co-Pilot.
-const PCP_CALLS: [&str; 5] = [
+const PCP_CALLS: [&str; 6] = [
     "is-active",
-    "cat",
+    "show --property=LoadState --value",
+    "show --property=InvocationID --value",
     "start --no-block",
     "restart --no-block",
     "stop",
