@@ -1,0 +1,312 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "16",
+  "spec_name": "metrics_desired_state",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "The metrics setting of a fleet and of a device",
+      "rationale": "Collection is switched as every other change is: an operator says what a device should do, and the fleet service works it into the desired state.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "ubiquitous",
+          "action": "put into every device's desired state, as `metrics`, the device's metrics override when it has one, else the metrics setting of its fleet, else `enabled` false with `interval_seconds` 10",
+          "contract": "`desired.metrics` is `{\"enabled\": <bool>, \"interval_seconds\": <1..10>}`; a fleet shows its setting as `metrics`, `{\"enabled\": false, \"interval_seconds\": 10}` for a new fleet and for one created before this package; a device shows its override as `metrics_override`, null for none",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/desired_test.go, a table over WorkOut: {no fleet, no override -> false/10}, {fleet on at 5 -> true/5}, {fleet on at 5, override off -> false/10}, {fleet off, override on at 2 -> true/2}; assert Desired.Metrics, and that the desired state encodes and reads back with it"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "event_driven",
+          "condition": "a client with `fleets:write` sends `PUT /api/v1/fleets/{name}/metrics` with `enabled` and, optionally, `interval_seconds`",
+          "action": "store the setting on the fleet under a new change number and work it into the desired state of every member under that number",
+          "contract": "200 with the fleet as `GET /api/v1/fleets/{name}` shows it, its `metrics` the new setting and its `change` the new number; `interval_seconds` is 10 when the body names none; each member whose desired state changed is nudged; the request is in the audit log",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/metrics_test.go (new), with the helpers of internal/fleetd/features_test.go: a fleet with two members and a broker client subscribed to their nudges; PUT {enabled true, interval_seconds 5}; assert 200, fleet.metrics and a change above the one before; GET each member shows desired.metrics {true, 5} and desired.change >= that change; one nudge per member; PUT {enabled true} afterwards gives interval_seconds 10; PUT the same body again answers 200 with a higher change"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "event_driven",
+          "condition": "a client with `devices:write` sends `PUT /api/v1/devices/{did}/metrics` with `enabled` and, optionally, `interval_seconds`",
+          "action": "store the setting as the device's metrics override under a new change number and work it into the device's desired state under that number",
+          "contract": "200 with the device as `GET /api/v1/devices/{did}` shows it, its `metrics_override` the new setting and its `change` the new number; the device's `override` of release and update mode is as it was",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/metrics_test.go: a member of a fleet whose metrics are on at 5; PUT /devices/<did>/metrics {enabled false}; assert 200, metrics_override {false, 10}, desired.metrics {false, 10}, desired.change >= the answer's change and a nudge; the other member still shows {true, 5}; a later PUT of the fleet's metrics leaves this device's desired.metrics as its override says"
+          }
+        },
+        {
+          "id": "REQ-1.4",
+          "pattern": "event_driven",
+          "condition": "a client with `devices:write` sends `DELETE /api/v1/devices/{did}/metrics`",
+          "action": "remove the device's metrics override under a new change number, so that its desired state follows its fleet's setting again",
+          "contract": "200 with the device, its `metrics_override` null; a device without an override is answered the same way",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/metrics_test.go: after the override of the test above, DELETE /devices/<did>/metrics; assert 200, metrics_override null and desired.metrics {true, 5}; DELETE again answers 200 the same way; DELETE /devices/<did>/override leaves a metrics override in place, and DELETE /devices/<did>/metrics leaves a release override in place"
+          }
+        },
+        {
+          "id": "REQ-1.5",
+          "pattern": "unwanted",
+          "condition": "the body of a metrics `PUT` has an `interval_seconds` that is not a whole number from 1 to 10, has no boolean `enabled`, has another key, or is not a JSON object",
+          "action": "refuse the request and leave the setting, the desired states and the change numbers as they were",
+          "contract": "400 with the error type `invalid-request` and a message naming `interval_seconds`, `enabled` or the unknown key; no change number is taken and no device is nudged",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/metrics_test.go, a table over both PUT endpoints and the bodies {interval_seconds 0}, {11}, {2.5}, {\"5\"}, {null}, {enabled missing}, {enabled \"yes\"}, {enabled true, extra key}, not JSON: assert 400, error_type invalid-request, the field's name in the message, and that GET of the fleet and of the device answers as before with the same change"
+          }
+        },
+        {
+          "id": "REQ-1.6",
+          "pattern": "unwanted",
+          "condition": "a metrics request names a fleet or a device that does not exist, or comes from a credential without `fleets:write` for a fleet or `devices:write` for a device",
+          "action": "refuse the request and change nothing",
+          "contract": "404 with the error type `not-found` for the unknown fleet or device, 403 with `forbidden` for the missing permission; nothing is stored",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/metrics_test.go, a table: PUT /fleets/nope/metrics -> 404 not-found; PUT and DELETE /devices/<32 hex nobody has>/metrics -> 404 not-found; PUT of a fleet with a token holding devices:write only -> 403 forbidden; PUT and DELETE of a device with fleets:write only -> 403 forbidden; assert the audit log holds none of them as a change"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "The setting reaches the device",
+      "rationale": "A setting the device is not given switches nothing, and an agent that refuses the new key would lose its whole desired state.",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "ubiquitous",
+          "system": "fleet service",
+          "action": "answer a device's request for its desired state with `metrics` as the device's desired state holds it",
+          "contract": "the answer's payload carries `\"metrics\": {\"enabled\": <bool>, \"interval_seconds\": <n>}` beside `change`, `release`, `update_mode`, `os_image`, `apps` and `features`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/desired_test.go, extending TestAnswersADevicesRequestWithItsDesiredStateTheOSImageAndEachAppsRevision: with the fleet's metrics on at 5, assert the answer's payload has metrics {enabled true, interval_seconds 5}; in the test of a device without a release, assert metrics {false, 10}"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "event_driven",
+          "condition": "the fleet service answers with a desired state that carries `metrics`",
+          "system": "QM agent",
+          "action": "take the desired state in, keep `metrics` with it in its state directory, and name its change number in the next inventory",
+          "contract": "the agent's kept desired state holds the setting; an answer without `metrics`, as a desired state kept from before this package, reads as `enabled` false, `interval_seconds` 10; no app is restarted and nothing is held for an approval because of the key",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in crates/qm-agent/src/desired.rs, extending takes_a_desired_state_of_the_whole_shape_and_nothing_else: an answer with metrics {enabled true, interval_seconds 5} is taken in and read back from the kept file with them; an answer without the key reads as off at 10"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "unwanted",
+          "condition": "the answer's `metrics` is not an object of a boolean `enabled` and a whole `interval_seconds` from 1 to 10 and nothing else",
+          "system": "QM agent",
+          "action": "treat the answer as no desired state, as for any answer that is not of the whole shape",
+          "contract": "the agent keeps the desired state it had and its inventory lists the change `{\"kind\": \"desired-state\", \"state\": \"Failed\", \"reason\": \"invalid-desired-state\"}`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in crates/qm-agent/src/desired.rs beside the test above, a table over metrics {enabled \"on\"}, {enabled true, interval_seconds 0}, {interval_seconds 11}, {interval_seconds 2.5}, {enabled true, interval_seconds 5, extra 1}, null: assert each is refused as the existing malformed answers are"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "The fleetctl commands",
+      "rationale": "An operator switches collection from the shell with one command.",
+      "system": "fleetctl",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "event_driven",
+          "condition": "an operator runs `fleetctl fleet metrics enable <fleet> [--interval <seconds>]` or `fleetctl fleet metrics disable <fleet>`",
+          "action": "send one `PUT /api/v1/fleets/{fleet}/metrics`, with `enabled` true and the interval when `--interval` is given for `enable`, with `enabled` false for `disable`, and print the fleet",
+          "contract": "exit code 0 and the fleet as the fleet service answered it on stdout; a refusal of the fleet service is printed as it came with exit code 1",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/fleets_test.go, adding rows to TestFleetAndDeviceCommandsSendOneRequestAndPrintTheAnswer: `fleet metrics enable f1 --interval 5` sends PUT /api/v1/fleets/f1/metrics {enabled true, interval_seconds 5}; `fleet metrics enable f1` sends {enabled true}; `fleet metrics disable f1` sends {enabled false}; each prints the answer and exits 0"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "event_driven",
+          "condition": "an operator runs `fleetctl device metrics enable <did> [--interval <seconds>]`, `fleetctl device metrics disable <did>` or `fleetctl device metrics clear <did>`",
+          "action": "send the one request of the action to `/api/v1/devices/{did}/metrics`, a `PUT` for `enable` and `disable` and a `DELETE` for `clear`, and print the device",
+          "contract": "exit code 0 and the device as the fleet service answered it on stdout",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/fleets_test.go, more rows of the same table: `device metrics enable <did> --interval 2` -> PUT {enabled true, interval_seconds 2}; `device metrics disable <did>` -> PUT {enabled false}; `device metrics clear <did>` -> DELETE without a body; and a 404 not-found of the fleet service printed with exit code 1"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "unwanted",
+          "condition": "`--interval` is not a whole number from 1 to 10, is given to `disable` or `clear`, or the command has not exactly one fleet or DID",
+          "action": "send no request",
+          "contract": "exit code 2 and the error type `usage` naming `--interval` or the argument; nothing is sent",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/fleets_test.go, adding rows to TestFleetAndDeviceCommandsThatCannotBeSentSendNoRequest: `fleet metrics enable f1 --interval 0`, `--interval 11`, `--interval 2.5`, `--interval x`, `fleet metrics disable f1 --interval 5`, `device metrics clear <did> --interval 5`, `fleet metrics enable`, `device metrics enable <did> extra`: assert exit code 2, error_type usage and no request at the stand-in"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "The MCP tools",
+      "rationale": "An agent that manages the fleet through MCP switches collection with the same permissions and the same refusals.",
+      "system": "MCP server",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "event_driven",
+          "condition": "a client calls the tool `metrics_set` with exactly one of `fleet` and `device`, a boolean `enabled` and, optionally, an integer `interval_seconds`",
+          "action": "send the `PUT` of the fleet's or of the device's metrics with `enabled` and, when given, `interval_seconds`, and return the fleet or the device",
+          "contract": "the tool's result is the REST answer; it needs `fleets:write` for a fleet and `devices:write` for a device, and a refusal of the REST API is the tool error as it came",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver/calls_test.go, beside the calls of feature_add: call metrics_set {fleet f1, enabled true, interval_seconds 5} and assert the fleet's metrics in the result and in GET /fleets/f1; call {device <did>, enabled false} and assert metrics_override; assert tools/list offers metrics_set with enabled required and interval_seconds an integer from 1 to 10, and that internal/mcpserver/parity_test.go holds with the two tools for the three routes"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "event_driven",
+          "condition": "a client calls the tool `metrics_clear` with `did`",
+          "action": "send `DELETE /api/v1/devices/{did}/metrics` and return the device",
+          "contract": "the tool's result is the device with `metrics_override` null; it needs `devices:write` and no confirmation",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver/calls_test.go: after an override, call metrics_clear {did} and assert metrics_override null in the result; call it again and assert the same result; with a token without devices:write assert the tool error forbidden"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "unwanted",
+          "condition": "a call of `metrics_set` names both `fleet` and `device` or neither, has no boolean `enabled`, or an `interval_seconds` that is not an integer from 1 to 10",
+          "action": "return a tool error and send nothing to the REST API",
+          "contract": "a tool error with the error type `invalid-request` naming the argument; nothing changes",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver/calls_test.go, a table over metrics_set {fleet and device both}, {neither}, {fleet f1 without enabled}, {fleet f1, enabled true, interval_seconds 0}, {11}, {2.5}: assert the tool error invalid-request naming the argument and that the fleet's change is as before"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "Waiting for the devices",
+      "rationale": "An operator who switches collection on wants to know when it records, and when it could not be started.",
+      "criteria": [
+        {
+          "id": "REQ-5.1",
+          "pattern": "optional",
+          "condition": "one of the five metrics commands is given `--wait <seconds>`, a whole number from 1 to 3600",
+          "system": "fleetctl",
+          "action": "list the devices concerned once a second, after the fleet service accepted the change, until every one of them is done or the seconds run out, and print the fleet or the device with those devices",
+          "contract": "exit code 0 and `{\"fleet\": {…}, \"devices\": [{\"did\", \"state\", \"done\": true, \"metrics\": {\"state\", \"interval_seconds\", \"reason\"}}]}` for a fleet's command, `{\"device\": {…}, \"devices\": [the one device]}` for a device's; the devices concerned are the fleet's members or the one device; a `--wait` outside 1 to 3600 is a usage error with exit code 2 and nothing sent",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/fleets_test.go, modelled on TestFleetSetWaitsUntilEveryMemberHasReachedTheChange with its stand-in fleet service: `fleet metrics enable f1 --wait 10` returns only once both members' reports name the change and carry metrics.qm Active; the output lists both with done true and their metrics; `device metrics clear <did> --wait 10` waits for the one device; a fleet without members returns at once; `--wait 0` and `--wait 3601` are usage errors that send nothing"
+          }
+        },
+        {
+          "id": "REQ-5.2",
+          "pattern": "ubiquitous",
+          "system": "fleetctl",
+          "action": "count a device as done when its desired state shows the change's number or a later one and either its state is `Enrolled` or `Offline`, or its last report names the change of its desired state or a later one and carries `metrics.qm.state` `Active`, `Inactive` or `Failed`",
+          "contract": "a device's `metrics` in the output is the `metrics.qm` of its last report, null when the report has none; the updates of apps and of the OS image do not keep the wait going",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/fleets_test.go, modelled on TestFleetSetWaitGoesOnWhileADevicesReportLagsTheChangeOrAnAppIsOnItsWay, a table over what the stand-in fleet service lists for the one device of `device metrics enable <did> --wait 2`: {desired.change below the change -> not done}, {Enrolled -> done, metrics null}, {Offline with an old report -> done}, {Online, report's desired_change behind -> not done}, {Online, report current, no metrics key -> not done}, {metrics.qm.state Active/Inactive/Failed -> done with the entry}, {state \"Starting\" -> not done}, {an app Staging and metrics Active -> done}, {actual not an object -> not done}"
+          }
+        },
+        {
+          "id": "REQ-5.3",
+          "pattern": "unwanted",
+          "condition": "the seconds of a `--wait` run out before every device concerned is done",
+          "system": "fleetctl",
+          "action": "stop waiting and leave the change accepted",
+          "contract": "exit code 1 and `{\"error\": {\"code\": 1, \"message\", \"error_type\": \"timeout\"}, \"devices\": […]}` with the devices of the last complete pass; the setting stays as the request made it",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in cmd/fleetctl/fleets_test.go, modelled on TestFleetSetWaitThatRunsOutPrintsTheDevicesReachedAndExitsOne: one member reports Active and the other never names the change; `fleet metrics enable f1 --wait 2` exits 1 after about 2 s with error_type timeout, both devices listed with done true and false, and the stand-in holds the one PUT"
+          }
+        },
+        {
+          "id": "REQ-5.4",
+          "pattern": "optional",
+          "condition": "a call of `metrics_set` or `metrics_clear` carries `wait_seconds`, an integer from 1 to 300",
+          "system": "MCP server",
+          "action": "wait as `fleetctl` does, by the same rule for a device that is done, and return the fleet or the device with the devices concerned",
+          "contract": "the result is `{\"fleet\"|\"device\": {…}, \"devices\": […]}`; when the seconds run out, a tool error with the error type `timeout`, code 504, and the devices as last listed, the change staying accepted; a `wait_seconds` outside 1 to 300 is a tool error `invalid-request` naming it, and nothing changes; waiting needs `devices:read`, and `fleets:read` for a fleet, besides the permission of the change",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/mcpserver/wait_test.go, modelled on TestFleetSetWithWaitSecondsReturnsOnceEveryMemberHasTakenTheNewReleaseIn and TestFleetSetWhoseWaitRunsOutReturnsTheTimeoutWithTheDevicesReachedSoFar: metrics_set {fleet, enabled true, wait_seconds 10} returns once the members report metrics.qm Active; with a member that never reports it the result is the timeout with the devices; wait_seconds 0, 301 and 1.5 are invalid-request and change nothing; a token without devices:read is refused before the change"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "An operator switches collection on for a fleet, off for one device, and clears that override",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl fleet metrics enable <fleet> --interval 5`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "stores the setting, works it into every member's desired state under a new change number and nudges the members"
+        },
+        {
+          "actor": "QM agent",
+          "action": "asks for its desired state, takes it in with `metrics` on at 5 s and names the change in its next inventory"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl device metrics disable <did>` and sees the device's desired state with `metrics` off"
+        },
+        {
+          "actor": "QM agent",
+          "action": "takes the desired state with `metrics` off in"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl device metrics clear <did>`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "removes the override and gives the device its fleet's setting again"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the fleet service with its database, the broker and the built fleetctl",
+          "the built qm-agent and host-agent, connected through the broker"
+        ],
+        "setup": [
+          "the set-up of the device tests in test/device: an enrolled, connected device that is a member of a fleet",
+          "a credential with fleets:write, devices:write and devices:read"
+        ],
+        "end_state": [
+          "within 30 s of the enable, `fleetctl device show <did>` shows desired.metrics {enabled true, interval_seconds 5} and actual.desired_change at or above desired.change, with no change of the kind desired-state in actual.changes",
+          "after the disable, device show shows metrics_override {enabled false, interval_seconds 10} and desired.metrics off, and within 30 s the inventory names that change",
+          "after the clear, device show shows metrics_override null and desired.metrics {enabled true, interval_seconds 5}",
+          "the stand-ins' record of podman and systemctl holds no stop, start or restart of an app from the first command to the last"
+        ],
+        "pseudocode": "in test/device, a new metrics_test.go with the helpers of features_test.go (startCloud, a fleet, a device behind the broker): run the three commands with the built fleetctl and assert device show after each, polling for the inventory's desired_change"
+      }
+    }
+  ]
+}

@@ -1,0 +1,376 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "17",
+  "spec_name": "qm_metrics_collection",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Performance Co-Pilot in the image's QM content",
+      "rationale": "QM's root filesystem is part of the OS image: a collector can be switched over the air only if the image already holds it.",
+      "system": "device image",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "ubiquitous",
+          "action": "hold Performance Co-Pilot's collector and logger in QM, with `pmcd.service` and `pmlogger.service` neither enabled nor active after a boot, and no timer of Performance Co-Pilot enabled",
+          "contract": "in QM of a device booted from the image, `systemctl cat pmcd.service pmlogger.service` succeeds, `systemctl is-enabled` of each says `disabled`, and `systemctl is-active` of each says `inactive` until a desired state switches collection on",
+          "check": {
+            "same_as": "PATH-2"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "ubiquitous",
+          "action": "show the QM agent's container the files it needs to configure and judge the collection, and Performance Co-Pilot the configuration the agent writes",
+          "contract": "the logger QM's systemd starts reads the configuration `/var/lib/qm-agent/metrics/pmlogger.config` and writes its archive files to `/var/log/pcp/pmlogger/fleet` in QM",
+          "check": {
+            "same_as": "PATH-2"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "Switching collection",
+      "rationale": "The desired state is the one way a device is told what to do; collection follows it like an app does, and disturbs nothing.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "a desired state with `metrics` on is taken in, or a reconcile finds it on, and `pmlogger.service` is not active",
+          "action": "write the logger's configuration with the desired interval and ask QM's systemd to start `pmcd.service` and `pmlogger.service`, in the reconcile of that desired state",
+          "contract": "within 60 s of the desired state arriving the stand-in's record holds `systemctl start` of both units; the configuration names, each `every <interval> sec`: for QM as a whole `cgroup.cpu.stat` and `cgroup.memory.current` of QM's own control group, the I/O of that group and `network.interface` in and out bytes; and, for every control group in QM, `cgroup.cpu.stat.usage` and `cgroup.memory.current`; the event `metrics-started` is logged with the interval",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs (new), with the helpers of crates/qm-agent/tests/apps.rs and its stand-in for systemctl: is-active answers inactive; give the agent a desired state with metrics on at 5; assert within 10 s the file <state dir>/metrics/pmlogger.config holds `every 5 sec` and the metric names of the contract, and the stand-in's record holds one start of pmcd.service and of pmlogger.service after the file was written"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "event_driven",
+          "condition": "the desired state names `metrics` on with an interval other than the one of the configuration on disk while `pmlogger.service` is active",
+          "action": "write the configuration with the new interval and restart `pmlogger.service` alone",
+          "contract": "within 60 s recording goes on at the new interval; `pmcd.service` is neither stopped nor restarted",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: with collection active at 5 (is-active answers active), give a desired state with metrics on at 2; assert the configuration holds `every 2 sec`, the record gains one restart of pmlogger.service and no call that names pmcd.service or an app's unit"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "event_driven",
+          "condition": "a desired state with `metrics` off is taken in, or a reconcile finds it off, and `pmlogger.service` or `pmcd.service` is active",
+          "action": "ask QM's systemd to stop `pmlogger.service` and `pmcd.service`, and leave every file of the recording where it is",
+          "contract": "within 60 s of the desired state arriving both units are stopped; no archive file is deleted",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: with collection active and a file in a directory the test gives as the archive directory, give a desired state with metrics off; assert the record holds a stop of both units, the file is still there, and the event metrics-stopped is logged"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "state_driven",
+          "condition": "collection is as the desired state says: on, active and at the desired interval, or off and not active",
+          "action": "make no call that starts, stops or restarts a unit of Performance Co-Pilot and not write its configuration",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: with metrics on at 5, the configuration at 5 and is-active answering active, run three reconciles (--reconcile-interval-seconds 1); assert the record gains only is-active calls for Performance Co-Pilot's units and the configuration's modification time is unchanged; the same with metrics off and is-active answering inactive"
+          }
+        },
+        {
+          "id": "REQ-2.5",
+          "pattern": "ubiquitous",
+          "action": "switch collection without stopping, starting or restarting any app or feature, and without holding the switch for an approval in update mode `safe`",
+          "contract": "the inventory's `changes` gains no entry for a switch of collection, and the stand-ins' record holds no call that names an app's unit or container because of one",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: a device in update mode safe with the app ticker-extra running and the signal safe-to-update false; switch metrics on, to another interval and off; assert the inventory's `changes` stays empty, each switch happened, and the record holds no systemctl or podman call that names ticker-extra"
+          }
+        },
+        {
+          "id": "REQ-2.6",
+          "pattern": "event_driven",
+          "condition": "the QM agent starts",
+          "action": "bring collection in line with the desired state it kept, as in a reconcile",
+          "contract": "after a reboot, in which QM's systemd starts neither unit, a device whose desired state has `metrics` on records again within 60 s of the agent's start, with or without a connection; an agent with no desired state treats `metrics` as off",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: stop the agent with metrics on in its kept desired state, make is-active answer inactive, start the agent without a connection to the fleet service; assert the record holds the two starts within 10 s; with a kept desired state without the key or with none at all, assert a stop of a unit that is-active says is active and no start"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "The inventory's entry",
+      "rationale": "The fleet service knows only whether collection is on; the entry is how an operator and a wait learn that it is.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "ubiquitous",
+          "action": "name in every inventory, as `metrics.qm`, where collection in QM stands",
+          "contract": "`{\"state\": \"Active\", \"interval_seconds\": <n>, \"reason\": null}` while `pmlogger.service` is active with the desired interval; `{\"state\": \"Inactive\", \"interval_seconds\": null, \"reason\": null}` while `metrics` is off and it is not active; `{\"state\": \"Failed\", \"interval_seconds\": null, \"reason\": <reason>}` otherwise; no metric value is in the inventory",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: read the inventories the test's broker client receives; with metrics off assert metrics.qm == {state Inactive, interval_seconds null, reason null}; after switching on at 5 with is-active answering active assert {Active, 5, null}; an inventory is sent within 5 s of the entry changing, as for any change of its content"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "ubiquitous",
+          "action": "name a desired state's change number in an inventory only once the entry tells of that desired state's setting",
+          "contract": "an inventory with `desired_change` N has `metrics.qm` `Active` or `Failed` when N's `metrics` is on, and `Inactive` or `Failed` when it is off; while a start is asked for and its outcome is open, the inventory names the change before",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: make the stand-in's is-active answer inactive for 3 s after the start and active afterwards; switch on under change N; assert no inventory carries desired_change >= N with metrics.qm other than Active or Failed, and that one with N and Active arrives within 15 s"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "event_driven",
+          "condition": "a start of collection was asked for and `pmlogger.service` is not yet active",
+          "action": "look at `pmlogger.service` again every 5 s until it is active or 60 s have passed",
+          "contract": "the entry is `Active` within 10 s of the unit becoming active",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: is-active answers activating, then active from the third call on; assert the entry becomes Active within 20 s without another desired state, and that the record holds is-active calls about 5 s apart and one start"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Failures",
+      "rationale": "A diagnostic aid that cannot start must say so and must not cost the device an update.",
+      "system": "QM agent",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "unwanted",
+          "condition": "the configuration cannot be written, `systemctl start` of either unit fails, or `pmlogger.service` is `failed` or not active 60 s after its start was asked for",
+          "action": "report the entry `Failed` with the reason `metrics-start-failed`, log it, and try again at every reconcile while `metrics` is on",
+          "contract": "`metrics.qm` is `{\"state\": \"Failed\", \"interval_seconds\": null, \"reason\": \"metrics-start-failed\"}`; the event `metrics-failed` is logged at level warn with the reason and the program's output; the next reconcile asks for the start again",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs, a table over {systemctl start exits 1}, {is-active answers failed}, {is-active answers activating for longer than the test's start limit}, {the metrics directory is a file}: assert the entry {Failed, null, metrics-start-failed} and the event metrics-failed; with --reconcile-interval-seconds 2 assert a second start in the record; then let start succeed and is-active answer active and assert the entry Active"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "unwanted",
+          "condition": "`metrics` is on and `systemctl cat pmlogger.service` fails in QM",
+          "action": "report the entry `Failed` with the reason `metrics-unavailable` and ask QM's systemd for nothing of Performance Co-Pilot again until the host agent names another booted OS image",
+          "contract": "`metrics.qm` is `{\"state\": \"Failed\", \"interval_seconds\": null, \"reason\": \"metrics-unavailable\"}`; the record holds no `start` of a unit of Performance Co-Pilot; with `metrics` off the entry of such a device is `Inactive`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: systemctl cat pmlogger.service exits 1; switch metrics on; assert the entry {Failed, null, metrics-unavailable} and, over three reconciles, no further call that names a unit of Performance Co-Pilot; then have the host agent's stand-in name another booted digest and let cat succeed: assert the start is asked for and the entry becomes Active"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "unwanted",
+          "condition": "`metrics` is off and `systemctl stop` of a unit of Performance Co-Pilot fails or the unit is still active after it",
+          "action": "report the entry `Failed` with the reason `metrics-stop-failed` and try the stop again at the next reconcile",
+          "contract": "`metrics.qm` is `{\"state\": \"Failed\", \"interval_seconds\": null, \"reason\": \"metrics-stop-failed\"}` until a stop succeeds",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: with collection active, systemctl stop pmlogger.service exits 1; switch metrics off; assert the entry {Failed, null, metrics-stop-failed}; let stop succeed and is-active answer inactive at the next reconcile and assert Inactive"
+          }
+        },
+        {
+          "id": "REQ-4.4",
+          "pattern": "unwanted",
+          "condition": "a call of `systemctl` for Performance Co-Pilot has not returned after 30 s",
+          "action": "end the call, count it as failed, and go on with the reconcile",
+          "contract": "the program is killed; the entry is `Failed` with the reason of the step that was running; the apps of the same reconcile are brought to their revisions",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: the stand-in's start of pmlogger.service sleeps longer than the limit the test gives the agent; assert the stand-in's process is gone after the limit, the entry is Failed with metrics-start-failed, and an app of the same desired state reaches Updated"
+          }
+        },
+        {
+          "id": "REQ-4.5",
+          "pattern": "ubiquitous",
+          "action": "bring apps, features and the OS image to the desired state whatever collection does, and keep collection out of every health check and of the post-boot check",
+          "contract": "with `metrics.qm` `Failed`, an app's update of the same desired state ends `Updated` and the OS update goes its way; no update names a reason of collection",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/qm-agent/tests/metrics.rs: with every call for Performance Co-Pilot failing, assign a desired state with metrics on, a new revision of ticker-extra and a new OS image; assert the app's update is Updated, the stage request reaches the host agent's stand-in, and the entry is Failed"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "An operator switches collection on, to another interval and off, and waits for each",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl device metrics enable <did> --interval 5 --wait 60`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "works the setting into the device's desired state and nudges the device"
+        },
+        {
+          "actor": "QM agent",
+          "action": "writes the logger's configuration, starts the collector and the logger with QM's systemd, and reports `metrics.qm` `Active` at 5 s"
+        },
+        {
+          "actor": "operator",
+          "action": "sees the wait end with the device `Active`, then runs `fleetctl device metrics enable <did> --interval 2 --wait 60`"
+        },
+        {
+          "actor": "QM agent",
+          "action": "restarts the logger alone and reports `Active` at 2 s"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl device metrics disable <did> --wait 60`"
+        },
+        {
+          "actor": "QM agent",
+          "action": "stops the logger and the collector and reports `Inactive`"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the fleet service, the broker and the built fleetctl with the waits of metrics_desired_state",
+          "the built qm-agent and host-agent",
+          "the stand-ins for podman and systemctl of qm_app_updates, whose is-active follows the starts and stops they recorded"
+        ],
+        "setup": [
+          "the set-up of metrics_desired_state's path: an enrolled, connected device in a fleet, with the app ticker-extra running"
+        ],
+        "end_state": [
+          "each of the three commands exits 0 within its 60 s and prints the device with done true and metrics {Active, 5}, {Active, 2} and {Inactive, null}",
+          "the stand-ins' record holds, in order: start of pmcd.service and pmlogger.service, one restart of pmlogger.service, stop of pmlogger.service and pmcd.service",
+          "the record holds no call that names ticker-extra after the first command began",
+          "`fleetctl device show <did>` shows actual.metrics.qm {state Inactive, interval_seconds null, reason null} at the end"
+        ],
+        "pseudocode": "extends test/device/metrics_test.go of metrics_desired_state: a systemctl stand-in script that keeps the units' states in a file; run the three commands with the built fleetctl and assert their output and the record"
+      }
+    },
+    {
+      "id": "PATH-2",
+      "title": "A device booted from the image records in QM with the real Performance Co-Pilot",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "builds the image with `make image DEVICE_TYPE=<type>`, starts a device from it and approves its enrollment"
+        },
+        {
+          "actor": "device image",
+          "action": "boots with Performance Co-Pilot in QM, neither unit enabled nor active"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl device metrics enable <did> --interval 2 --wait 120`"
+        },
+        {
+          "actor": "QM agent",
+          "action": "starts the collector and the logger in QM and reports `Active`"
+        },
+        {
+          "actor": "operator",
+          "action": "reads the recording in QM with Performance Co-Pilot's own tools, then runs `fleetctl device metrics disable <did> --wait 120`"
+        },
+        {
+          "actor": "QM agent",
+          "action": "stops both units and reports `Inactive`"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "the device image built by devkit, booted in QEMU",
+          "QM's systemd, Performance Co-Pilot as the image holds it, and the QM agent's container",
+          "the local fleet service, the broker and the built fleetctl"
+        ],
+        "setup": [
+          "the set-up of the booted-device checks in test/e2e, run by `make e2e-device DEVICE_TYPE=<type>`; skipped without FLEETD_E2E_DEVICE_TYPE, as the other checks there are"
+        ],
+        "end_state": [
+          "before the enable, in QM `systemctl is-enabled pmcd.service pmlogger.service` prints disabled twice and `systemctl is-active` inactive twice",
+          "the enable's wait ends with metrics {Active, 2}, and in QM `systemctl is-active pmlogger.service` prints active",
+          "30 s later, Performance Co-Pilot's tools read from the archive under /var/log/pcp/pmlogger/fleet in QM at least 10 samples, 2 s apart, of a CPU, a memory, a disk and a network metric for QM as a whole and of `cgroup.cpu.stat.usage` and `cgroup.memory.current` for the control group of ticker's unit",
+          "`podman ps` in QM shows ticker and the QM agent with the start times they had before the enable",
+          "the disable's wait ends with metrics {Inactive, null}, both units are inactive in QM, and the archive's files are still there"
+        ],
+        "pseudocode": "in test/e2e/metrics_test.go (new), with the helpers of test/e2e/apps_test.go (the booted devices, inQM): assert the units' states, run the two commands with the built fleetctl, and read the archive in QM with pmrep or pmdumplog -a"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "pcp",
+      "version": "7.2.3",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "pmlogger.service",
+          "import_path": "systemd unit of the package pcp",
+          "signature": "Type=notify, TimeoutStartSec=120, Wants=pmcd.service, After=pmcd.service, Restart=always, runs as PCP's user and group; read in PCP's source, src/pmlogger/pmlogger.service.in"
+        },
+        {
+          "name": "cgroup.cpu.stat.usage",
+          "import_path": "PCP metric of the proc agent",
+          "signature": "CPU time of a control group, one instance per group; name read in src/pmdas/linux_proc/root_proc"
+        },
+        {
+          "name": "cgroup.memory.current",
+          "import_path": "PCP metric of the proc agent",
+          "signature": "memory of a control group, one instance per group; name read in src/pmdas/linux_proc/root_proc"
+        }
+      ]
+    },
+    {
+      "package": "pcp",
+      "version": "7.2.3",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "pmcd.service",
+          "import_path": "systemd unit of the package pcp",
+          "signature": "the collector daemon; starts in QM, a container, with the proc and linux agents"
+        },
+        {
+          "name": "pmlogger configuration",
+          "import_path": "pmlogger(1)",
+          "signature": "`log mandatory on every <n> sec { <metric> ... }`"
+        },
+        {
+          "name": "pmlogger control file",
+          "import_path": "/etc/pcp/pmlogger/control.d/<name>",
+          "signature": "one line per logger: host, primary flag, socks flag, archive directory, arguments, among them `-c <configuration>`"
+        },
+        {
+          "name": "cgroup metrics in QM",
+          "import_path": "PCP metrics of the proc agent",
+          "signature": "the control groups of QM's units, ticker's among them, are instances of cgroup.cpu.stat.usage and cgroup.memory.current when pmcd runs in QM; the I/O of a group is under cgroup.io.stat"
+        },
+        {
+          "name": "network.interface.in.bytes, network.interface.out.bytes",
+          "import_path": "PCP metrics of the linux agent",
+          "signature": "bytes per interface, as QM sees its interfaces"
+        }
+      ]
+    },
+    {
+      "package": "automotive-image-builder",
+      "version": "as devkit runs it",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "qm.content.rpms",
+          "import_path": "device/manifests/device.aib.yml",
+          "signature": "a list of package names installed into QM's root filesystem from the distribution's repositories, CentOS Stream 10's AppStream among them"
+        }
+      ]
+    }
+  ]
+}

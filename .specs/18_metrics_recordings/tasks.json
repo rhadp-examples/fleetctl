@@ -1,0 +1,117 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "18",
+  "spec_name": "metrics_recordings",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "evidence_tests": "go run ./internal/evidencetests {tests}"
+  },
+  "dependencies": [
+    {
+      "spec": "17",
+      "reason": "limits and converts what its logger writes, in its archive directory, and adds a reason to its inventory entry"
+    },
+    {
+      "spec": "12",
+      "reason": "its OS update and rollback are what a recording has to survive, checked in its booted-device test"
+    },
+    {
+      "spec": "08",
+      "reason": "adds the exporter and a label file to the QM content of its image"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Cut the recording into archives and keep them across starts",
+      "criteria": [
+        "REQ-1.1",
+        "REQ-1.2"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first in crates/qm-agent/tests/metrics.rs: the new archive at 5 MB, and the starts that leave every archive in place",
+        "Give the QM agent the options --metrics-dir (default /var/log/pcp/pmlogger/fleet), --metrics-look-seconds (default 30), --metrics-max-megabytes (50), --metrics-max-age-seconds (86400) and --metrics-min-free-megabytes (20), each a whole number above zero except the floor, which may be zero",
+        "Add the look: every --metrics-look-seconds, for as long as the directory holds an archive or collection is on, list the archives of the directory by their base names with their sizes and their newest modification times",
+        "When the archive being written has reached 5 MB while collection is active, have the logger begin a new one in the way Performance Co-Pilot offers for it, confirmed against the installed version, without stopping pmcd.service; when it offers none that keeps recording, stop and report it",
+        "Mount the archive directory into the agent's container in device/units/qm-agent.container at its own path, and let the agent delete in it what the logger's user wrote",
+        "Describe the archives, the directory in QM and on the host, and the options in docs/device.md"
+      ],
+      "touches": [
+        "crates/qm-agent/src/metrics.rs",
+        "crates/qm-agent/src/lib.rs",
+        "crates/qm-agent/tests/metrics.rs",
+        "device/units/qm-agent.container",
+        "device/manifests/device.aib.yml",
+        "docs/device.md"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Delete archives by age and by size",
+      "criteria": [
+        "REQ-2"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first in crates/qm-agent/tests/metrics.rs: the archives past the age, the oldest going first at the size mark, the looks after collection was switched off, what is never deleted, and the file that cannot be deleted",
+        "At every look delete each archive whose newest file is older than the age limit, all its files",
+        "Then, while the archives take more than the size limit less 10 MB, delete the oldest archive, by its newest modification time, and never the one being written while another is left",
+        "Count and delete only the files of archives directly in the directory; follow no symbolic link",
+        "Keep looking while collection is off and an archive is left, and stop looking when none is",
+        "Log `metrics-pruned` with the archives and why, and `metrics-prune-failed` at level warn with the file and the error; a failure changes nothing of the entry",
+        "Extend test/device/metrics_test.go with the path of a recording that grows and is cut back, the test writing the archives in the logger's place",
+        "Describe the two limits and the events in docs/device.md"
+      ],
+      "touches": [
+        "crates/qm-agent/src/metrics.rs",
+        "crates/qm-agent/tests/metrics.rs",
+        "test/device/metrics_test.go",
+        "docs/device.md"
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Stop the collection when QM's storage is full and start it again when it is not",
+      "criteria": [
+        "REQ-3"
+      ],
+      "steps": [
+        "Write the behaviours as failing tests first in crates/qm-agent/tests/metrics.rs: the look that finds too little free, the reconcile that finds enough again, and the logger that is not active on a full storage",
+        "At every look and before every start, read the free space of the file system of the archive directory",
+        "Below the floor with collection active: stop pmlogger.service alone, report `storage-full`, log `metrics-failed`; ask for no start while it stays below",
+        "At a reconcile that finds `metrics` on, `storage-full` and the floor met, start collection as for a desired state that switches it on",
+        "Report `storage-full` rather than `metrics-start-failed` whenever the logger is not active and the floor is not met",
+        "Describe the reason and what frees space in docs/device.md"
+      ],
+      "touches": [
+        "crates/qm-agent/src/metrics.rs",
+        "crates/qm-agent/tests/metrics.rs",
+        "docs/device.md"
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Convert a recording to OpenTelemetry and show that it survives reboots and OS updates",
+      "criteria": [
+        "REQ-4",
+        "REQ-1.3"
+      ],
+      "steps": [
+        "Extend the booted-device check in test/e2e/metrics_test.go first: the documented command run in QM, one sample of a control group and one of QM as a whole compared with Performance Co-Pilot's own dump, and the files before and after a reboot; and extend the OS update check in test/e2e/os_test.go with the listing before the update, after it and after the return",
+        "Add `pcp-export-pcp2opentelemetry` to the manifest's QM content",
+        "Set the Performance Co-Pilot label `partition` to `qm` in QM's content, so that the logger records it with every metric",
+        "Find the invocation of the exporter that prints raw values with units, timestamps, instances and labels for an archive, and write it into docs/device.md as the command to convert a recording, with one example of its output",
+        "Where the exporter drops the unit, the label or the instance, stop and report which: the PRD's constraint is then not met by this collector's own tools",
+        "Run both checks with `make e2e-device` and say in the commit what they returned, or that they could not be run and why"
+      ],
+      "touches": [
+        "device/manifests/device.aib.yml",
+        "device/units",
+        "test/e2e/metrics_test.go",
+        "test/e2e/os_test.go",
+        "docs/device.md"
+      ]
+    }
+  ]
+}
