@@ -586,13 +586,372 @@ fn archive_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
 /// Starts the QM agent of `device`, which looks at the archives every
 /// second.
 fn qm_agent_looking_every_second(device: &Device) -> Program {
+    qm_agent_looking_every_second_with(device, &[])
+}
+
+/// As [`qm_agent_looking_every_second`], with `more` after the agent's
+/// arguments: the limits of the recording a test shortens.
+fn qm_agent_looking_every_second_with(device: &Device, more: &[&str]) -> Program {
     let mut args = device.qm_agent_args();
     args.extend(["--metrics-look-seconds".into(), "1".into()]);
+    args.extend(more.iter().map(Into::into));
     Program::start(
         testkit::program("qm-agent", "qm-agent"),
         args,
         &[("PATH", &device.qm_agent_path())],
     )
+}
+
+/// The files of `dir` whose names begin with `base` and a dot, with their
+/// contents and modification times, in the order of their paths: the files
+/// of the archive `base`, none when it is gone.
+fn files_of(dir: &Path, base: &str) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
+    let prefix = format!("{base}.");
+    let mut files: Vec<(PathBuf, Vec<u8>, SystemTime)> = std::fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("{}: {err}", dir.display()))
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .filter_map(|path| {
+            // Deleted since the directory was read.
+            let content = std::fs::read(&path).ok()?;
+            let when = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok()?;
+            Some((path, content, when))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// How many bytes the files directly in `dir` take together.
+fn bytes_in(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("{}: {err}", dir.display()))
+        .filter_map(|entry| std::fs::symlink_metadata(entry.ok()?.path()).ok())
+        .filter(std::fs::Metadata::is_file)
+        .map(|meta| meta.len())
+        .sum()
+}
+
+/// The archives a `metrics-pruned` line names, in the order of their names.
+fn pruned_archives(line: &Value) -> Vec<String> {
+    let mut names: Vec<String> = line["archives"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no archives in {line}"))
+        .iter()
+        .map(|name| name.as_str().expect("a name").to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn deletes_every_archive_past_the_age_with_all_its_files_and_keeps_a_younger_one_whole() {
+    let device = Device::new();
+    let archives = device.archive_dir();
+    // Archives last written 5 s, 11 s and 60 s ago, each with its three
+    // files, against an age limit of 10 s.
+    let (young, older, oldest) = ("20261213.11.59", "20261213.11.58", "20261213.11.50");
+    for (base, age) in [(young, 5), (older, 11), (oldest, 60)] {
+        write_archive(&archives, base, 1000);
+        age_archive(&archives, base, Duration::from_secs(age));
+    }
+    let kept = files_of(&archives, young);
+    assert_eq!(kept.len(), 3);
+    let _host = device.host_agent();
+    // Collection on: the limit holds whether it is on or off.
+    keep(&device, &answer(4, "automatic", &[], Some((true, 5))));
+
+    let qm = qm_agent_looking_every_second_with(&device, &["--metrics-max-age-seconds", "10"]);
+
+    let (_, pruned) = event(&qm, "metrics-pruned", Duration::from_secs(3))
+        .unwrap_or_else(|| panic!("no metrics-pruned within 3 s: {:?}", qm.stderr()));
+    assert_eq!(pruned["why"], "age", "{pruned}");
+    assert_eq!(pruned["level"], "info", "{pruned}");
+    assert_eq!(
+        pruned_archives(&pruned),
+        vec![oldest.to_string(), older.to_string()],
+        "{pruned}"
+    );
+    for base in [older, oldest] {
+        assert!(files_of(&archives, base).is_empty(), "{base} is left");
+    }
+    assert_eq!(files_of(&archives, young), kept, "the younger archive");
+}
+
+#[test]
+fn deletes_the_oldest_archives_down_to_the_limit_less_10_mb_and_never_holds_more_than_the_limit() {
+    let device = Device::new();
+    let archives = device.archive_dir();
+    // Five archives of 1 MB, last written one after the other, against a
+    // limit of 12 MB: at most 2 MB are left after a look.
+    let first: Vec<String> = (0..5).map(|n| format!("20261213.10.0{n}")).collect();
+    for (base, age) in first.iter().zip([50, 40, 30, 20, 10]) {
+        write_archive(&archives, base, 1_000_000);
+        age_archive(&archives, base, Duration::from_secs(age));
+    }
+    let youngest: Vec<_> = first[3..]
+        .iter()
+        .map(|base| files_of(&archives, base))
+        .collect();
+    let _host = device.host_agent();
+
+    let qm = qm_agent_looking_every_second_with(&device, &["--metrics-max-megabytes", "12"]);
+
+    let (_, pruned) = event(&qm, "metrics-pruned", Duration::from_secs(3))
+        .unwrap_or_else(|| panic!("no metrics-pruned within 3 s: {:?}", qm.stderr()));
+    assert_eq!(pruned["why"], "size", "{pruned}");
+    assert_eq!(pruned_archives(&pruned), first[..3].to_vec(), "{pruned}");
+    for base in &first[..3] {
+        assert!(files_of(&archives, base).is_empty(), "{base} is left");
+    }
+    for (base, files) in first[3..].iter().zip(&youngest) {
+        assert_eq!(&files_of(&archives, base), files, "{base}");
+    }
+
+    // The logger writes on: an archive of 1 MB every second for 10 s.
+    let mut written = first.clone();
+    for n in 0..10 {
+        let base = format!("20261213.11.{n:02}");
+        write_archive(&archives, &base, 1_000_000);
+        written.push(base);
+        for _ in 0..10 {
+            let bytes = bytes_in(&archives);
+            assert!(bytes <= 12_000_000, "the directory holds {bytes} bytes");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    // What is left are the youngest archives.
+    let left: Vec<&String> = written
+        .iter()
+        .filter(|base| !files_of(&archives, base).is_empty())
+        .collect();
+    assert!(!left.is_empty());
+    let youngest_left: Vec<&String> = written[written.len() - left.len()..].iter().collect();
+    assert_eq!(left, youngest_left, "the archives left");
+    assert!(qm
+        .stderr()
+        .iter()
+        .all(|line| !line.text.contains("metrics-prune-failed")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn goes_on_looking_while_collection_is_off_and_deletes_an_archive_once_it_passes_the_age() {
+    let collection = Collection::starting(UNITS_KEEP_THEIR_STATES, |config| {
+        config.look_interval = Duration::from_millis(200);
+        config.archive_look = Duration::from_secs(1);
+        config.max_age = Duration::from_secs(6);
+    });
+    collection.take_in(on(1, 5));
+    collection
+        .inventory_until(1, SOON, "the collection is active", |inventory| {
+            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+        })
+        .await;
+    let archives = collection.archives();
+    let base = "20261213.12.00";
+    write_archive(&archives, base, 1000);
+    let written = Instant::now();
+    let files = files_of(&archives, base);
+    collection.stand_ins.forget_calls();
+
+    collection.take_in(off(2));
+    let inactive = entry("Inactive", None, None);
+    collection
+        .inventory_until(2, SOON, "the collection is inactive", |inventory| {
+            inventory["metrics"]["qm"] == inactive
+        })
+        .await;
+
+    loop {
+        let now = files_of(&archives, base);
+        assert_eq!(collection.inventory(2)["metrics"]["qm"], inactive);
+        if written.elapsed() < Duration::from_secs(5) {
+            assert_eq!(now, files, "after {:?}", written.elapsed());
+        }
+        if now.is_empty() {
+            break;
+        }
+        assert!(
+            written.elapsed() < Duration::from_secs(9),
+            "the archive is left after 9 s: {:?}",
+            now.iter().map(|(path, _, _)| path).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let calls = collection.stand_ins.calls();
+    for unit in [PMCD, PMLOGGER] {
+        assert!(asked(&calls, "start", unit).is_empty(), "{calls:?}");
+        assert!(asked(&calls, "restart", unit).is_empty(), "{calls:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deletes_only_the_files_of_archives_directly_in_its_directory_and_follows_no_link() {
+    let collection = Collection::starting("", |config| {
+        config.archive_look = Duration::from_secs(1);
+        config.max_age = Duration::from_secs(10);
+    });
+    collection.collects_at(5).await;
+    let archives = collection.archives();
+    let hour = Duration::from_secs(3600);
+    let old = ["20261212.10.00", "20261212.11.00"];
+    for base in old {
+        write_archive(&archives, base, 1000);
+        age_archive(&archives, base, hour);
+    }
+    // Beside them, as old: a file of no archive, and a subdirectory named
+    // as a volume with a file of an archive in it.
+    std::fs::write(archives.join("notes.txt"), "a note").expect("a file");
+    age_archive(&archives, "notes", hour);
+    let below = archives.join("20261212.09.00.0");
+    write_archive(&below, "20261212.09.00", 1000);
+    age_archive(&below, "20261212.09.00", hour);
+    // An old archive in a directory beside it.
+    let beside = archives.parent().expect("its parent").join("other");
+    write_archive(&beside, "20261212.08.00", 1000);
+    age_archive(&beside, "20261212.08.00", hour);
+    // A link named as a volume, to an old file of an archive elsewhere.
+    let elsewhere = collection.dir.path().join("elsewhere");
+    write_archive(&elsewhere, "20261212.07.00", 1000);
+    age_archive(&elsewhere, "20261212.07.00", hour);
+    let link = archives.join("20261212.07.00.0");
+    std::os::unix::fs::symlink(elsewhere.join("20261212.07.00.0"), &link).expect("a link");
+    let others = |what: &str| -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
+        let mut files = archive_files(&below);
+        files.extend(archive_files(&beside));
+        files.extend(archive_files(&elsewhere));
+        files.extend(files_of(&archives, "notes"));
+        assert_eq!(files.len(), 10, "{what}: {files:?}");
+        files
+    };
+    let before = others("before");
+
+    let began = Instant::now();
+    while old.iter().any(|base| !files_of(&archives, base).is_empty()) {
+        assert!(
+            began.elapsed() < Duration::from_secs(3),
+            "the old archives are left after 3 s"
+        );
+        tokio::time::sleep(POLL).await;
+    }
+    // A look more.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    assert_eq!(others("after"), before);
+    assert!(below.is_dir());
+    match std::fs::symlink_metadata(&link) {
+        Ok(meta) => assert!(meta.file_type().is_symlink(), "{meta:?}"),
+        Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}"),
+    }
+}
+
+/// Whether the tests run as root, for whom no directory's modes keep a
+/// file from being deleted.
+fn as_root() -> bool {
+    // SAFETY: geteuid takes nothing and touches no memory.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// A directory whose entries cannot be deleted while this is held, as its
+/// modes are read-only; dropping it makes them deletable again.
+struct Undeletable(PathBuf);
+
+impl Undeletable {
+    fn new(dir: &Path) -> Undeletable {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))
+            .expect("a read-only directory");
+        Undeletable(dir.into())
+    }
+}
+
+impl Drop for Undeletable {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logs_a_file_it_cannot_delete_leaves_the_collection_as_it_is_and_deletes_it_at_a_later_look(
+) {
+    if as_root() {
+        eprintln!("skipped: root deletes the files of a read-only directory");
+        return;
+    }
+    let base = "20261212.10.00";
+    let hour = Duration::from_secs(3600);
+
+    // What the agent logs of it.
+    let device = Device::new();
+    let archives = device.archive_dir();
+    write_archive(&archives, base, 1000);
+    age_archive(&archives, base, hour);
+    let paths: Vec<String> = files_of(&archives, base)
+        .into_iter()
+        .map(|(path, _, _)| path.to_str().expect("a path").to_string())
+        .collect();
+    let undeletable = Undeletable::new(&archives);
+    let _host = device.host_agent();
+    let qm = qm_agent_looking_every_second_with(&device, &["--metrics-max-age-seconds", "10"]);
+    let (_, failed) = event(&qm, "metrics-prune-failed", Duration::from_secs(3))
+        .unwrap_or_else(|| panic!("no metrics-prune-failed within 3 s: {:?}", qm.stderr()));
+    assert_eq!(failed["level"], "warn", "{failed}");
+    assert!(
+        paths.contains(&failed["file"].as_str().unwrap_or("").to_string()),
+        "{failed} names none of {paths:?}"
+    );
+    assert!(
+        !failed["error"].as_str().unwrap_or("").is_empty(),
+        "{failed}"
+    );
+    assert_eq!(files_of(&archives, base).len(), 3);
+    drop(undeletable);
+    let (_, pruned) = event(&qm, "metrics-pruned", Duration::from_secs(3))
+        .unwrap_or_else(|| panic!("no metrics-pruned within 3 s: {:?}", qm.stderr()));
+    assert_eq!(pruned_archives(&pruned), vec![base.to_string()], "{pruned}");
+    assert!(files_of(&archives, base).is_empty());
+    drop(qm);
+
+    // What it makes of the collection: nothing.
+    let collection = Collection::starting("", |config| {
+        config.look_interval = Duration::from_millis(200);
+        config.archive_look = Duration::from_secs(1);
+        config.max_age = Duration::from_secs(10);
+    });
+    collection.collects_at(5).await;
+    let active = entry("Active", Some(5), None);
+    collection
+        .inventory_until(1, SOON, "the collection is active", |inventory| {
+            inventory["metrics"]["qm"] == active
+        })
+        .await;
+    let archives = collection.archives();
+    write_archive(&archives, base, 1000);
+    age_archive(&archives, base, hour);
+    let undeletable = Undeletable::new(&archives);
+    collection.stand_ins.forget_calls();
+    // Looks enough to have tried it twice.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(files_of(&archives, base).len(), 3);
+    assert_eq!(collection.inventory(1)["metrics"]["qm"], active);
+    let calls = collection.stand_ins.calls();
+    assert!(calls.is_empty(), "{calls:?}");
+
+    drop(undeletable);
+    let began = Instant::now();
+    while !files_of(&archives, base).is_empty() {
+        assert!(
+            began.elapsed() < Duration::from_secs(3),
+            "the archive is left 3 s after it could be deleted"
+        );
+        tokio::time::sleep(POLL).await;
+    }
+    assert_eq!(collection.inventory(1)["metrics"]["qm"], active);
 }
 
 #[test]

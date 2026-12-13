@@ -3,7 +3,7 @@
   "spec_id": "18",
   "spec_name": "metrics_recordings",
   "schema_version": 3,
-  "updated_at": "2026-12-13T17:29:29Z",
+  "updated_at": "2026-12-13T17:43:38Z",
   "tasks": [
     {
       "id": 1,
@@ -56,7 +56,89 @@
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:deletes_every_archive_past_the_age_with_all_its_files_and_keeps_a_younger_one_whole",
+              "failed": {
+                "at": "2026-12-13T17:34:33Z",
+                "tree": "e6d811e016a0ac4477e968a9be29f4b65d3ed666"
+              },
+              "passed": {
+                "at": "2026-12-13T17:43:07Z",
+                "tree": "1ba1b4aa359ce101294ecce053f176333584d459"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:deletes_the_oldest_archives_down_to_the_limit_less_10_mb_and_never_holds_more_than_the_limit",
+              "failed": {
+                "at": "2026-12-13T17:34:33Z",
+                "tree": "e6d811e016a0ac4477e968a9be29f4b65d3ed666"
+              },
+              "passed": {
+                "at": "2026-12-13T17:43:07Z",
+                "tree": "1ba1b4aa359ce101294ecce053f176333584d459"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:goes_on_looking_while_collection_is_off_and_deletes_an_archive_once_it_passes_the_age",
+              "failed": {
+                "at": "2026-12-13T17:34:33Z",
+                "tree": "e6d811e016a0ac4477e968a9be29f4b65d3ed666"
+              },
+              "passed": {
+                "at": "2026-12-13T17:43:07Z",
+                "tree": "1ba1b4aa359ce101294ecce053f176333584d459"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:deletes_only_the_files_of_archives_directly_in_its_directory_and_follows_no_link",
+              "failed": {
+                "at": "2026-12-13T17:34:33Z",
+                "tree": "e6d811e016a0ac4477e968a9be29f4b65d3ed666"
+              },
+              "passed": {
+                "at": "2026-12-13T17:43:07Z",
+                "tree": "1ba1b4aa359ce101294ecce053f176333584d459"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.5",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:logs_a_file_it_cannot_delete_leaves_the_collection_as_it_is_and_deletes_it_at_a_later_look",
+              "failed": {
+                "at": "2026-12-13T17:34:33Z",
+                "tree": "e6d811e016a0ac4477e968a9be29f4b65d3ed666"
+              },
+              "passed": {
+                "at": "2026-12-13T17:43:07Z",
+                "tree": "1ba1b4aa359ce101294ecce053f176333584d459"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,

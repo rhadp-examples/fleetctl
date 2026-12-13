@@ -57,8 +57,21 @@
 //! begin a new one beside it: QM's systemd sends the logger's own process
 //! `SIGUSR2`, on which it re-executes itself and opens a new archive, and
 //! neither unit is stopped. That is asked once for each archive, and again
-//! at the next look only when the call failed. A look reads the directory
-//! and changes nothing in it.
+//! at the next look only when the call failed.
+//!
+//! Before that, a look deletes whole archives, every file of each: first
+//! every one last written more than [`Config::max_age`] ago, then, while
+//! those left take more than [`Config::max_bytes`] less [`ROOM_BYTES`]
+//! together, the one modified longest ago, so that the archive being
+//! written goes last. That leaves the logger [`ROOM_BYTES`] to write until
+//! the next look without passing the limit. What it deleted is logged as
+//! `metrics-pruned`, with the archives' names and why, `age` or `size`; a
+//! file it cannot delete as `metrics-prune-failed` at level warn, with the
+//! file and the error, and it is tried again at the next look. Neither
+//! changes the collection's entry. It deletes nothing but the regular files
+//! of archives directly in the directory: no other file, no subdirectory
+//! and nothing a link names. The looks go on while collection is off, for
+//! as long as an archive is left, and start nothing.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -114,6 +127,11 @@ pub const MAX_AGE: Duration = Duration::from_secs(86_400);
 /// How much the file system of the archives must have free for the logger
 /// to record, unless the config says otherwise.
 pub const MIN_FREE_BYTES: u64 = 20 * MEGABYTE;
+
+/// How far below [`Config::max_bytes`] a look that finds the archives above
+/// it less this brings them: room for what the logger writes until the next
+/// look.
+pub const ROOM_BYTES: u64 = 10 * MEGABYTE;
 
 /// The collector daemon of Performance Co-Pilot.
 const PMCD: &str = "pmcd.service";
@@ -316,6 +334,119 @@ pub fn archives(dir: &Path) -> Result<Vec<Archive>, String> {
     }
     archives.sort_by(|a, b| a.newest.cmp(&b.newest).then_with(|| a.base.cmp(&b.base)));
     Ok(archives)
+}
+
+/// Why archives were deleted, as the event `metrics-pruned` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Why {
+    /// They were last written longer ago than [`Config::max_age`].
+    Age,
+    /// The archives took more than [`Config::max_bytes`] less
+    /// [`ROOM_BYTES`] together.
+    Size,
+}
+
+impl Why {
+    fn name(self) -> &'static str {
+        match self {
+            Why::Age => "age",
+            Why::Size => "size",
+        }
+    }
+}
+
+/// Deletes the files of `archive`, each of them; a file already gone counts
+/// as deleted. Each file that cannot be deleted is logged as
+/// `metrics-prune-failed`, with the error, and left for the next look.
+/// Returns how many bytes the files left take: 0 when the archive is gone.
+fn delete(archive: &Archive) -> u64 {
+    let mut left = 0;
+    for file in &archive.files {
+        // The link itself, never what it names: a file of an archive was a
+        // regular file when the directory was read.
+        let bytes = match std::fs::symlink_metadata(file) {
+            Ok(meta) => meta.len(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => 0,
+        };
+        match std::fs::remove_file(file) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                hostlink::log(
+                    "warn",
+                    "metrics-prune-failed",
+                    json!({"file": file.display().to_string(), "error": err.to_string()}),
+                );
+                left += bytes;
+            }
+        }
+    }
+    left
+}
+
+/// Logs that the archives of the names `deleted` were deleted, for `why`,
+/// when any were.
+fn pruned(deleted: &[String], why: Why) {
+    if !deleted.is_empty() {
+        hostlink::log(
+            "info",
+            "metrics-pruned",
+            json!({"archives": deleted, "why": why.name()}),
+        );
+    }
+}
+
+/// Deletes of `archives`, the one modified longest ago first, as
+/// [`archives`] lists them: every archive last written more than `max_age`
+/// before `now`, and then, while those left take more than `max_bytes`
+/// less [`ROOM_BYTES`] together, the one modified longest ago of them, so
+/// that the archive being written goes last. Returns the archives left, in
+/// the same order: those deleted in part with what their files left take.
+fn prune(
+    archives: Vec<Archive>,
+    max_age: Duration,
+    max_bytes: u64,
+    now: SystemTime,
+) -> Vec<Archive> {
+    let mut left = Vec::with_capacity(archives.len());
+    let mut deleted = Vec::new();
+    for archive in archives {
+        let old = now
+            .duration_since(archive.newest)
+            .is_ok_and(|age| age > max_age);
+        if !old {
+            left.push(archive);
+            continue;
+        }
+        match delete(&archive) {
+            0 => deleted.push(archive.base),
+            bytes => left.push(Archive { bytes, ..archive }),
+        }
+    }
+    pruned(&deleted, Why::Age);
+
+    let mark = max_bytes.saturating_sub(ROOM_BYTES);
+    let mut total: u64 = left.iter().map(|archive| archive.bytes).sum();
+    let mut kept = Vec::with_capacity(left.len());
+    let mut deleted = Vec::new();
+    for archive in left {
+        if total <= mark {
+            kept.push(archive);
+            continue;
+        }
+        // One that cannot be deleted whole counts with what is left of it,
+        // and the next is deleted in its place.
+        let bytes = delete(&archive);
+        total = total - archive.bytes + bytes;
+        if bytes == 0 {
+            deleted.push(archive.base);
+        } else {
+            kept.push(Archive { bytes, ..archive });
+        }
+    }
+    pruned(&deleted, Why::Size);
+    kept
 }
 
 /// The call that has QM's systemd send the logger's own process, the
@@ -720,13 +851,22 @@ impl Collector {
         }
     }
 
-    /// Looks at the archives: when the collection is `Active` and the
-    /// archive being written has reached [`ROLL_BYTES`], has the logger
-    /// begin a new one, unless it was told to for that archive, `rolled`,
-    /// already. It blocks on the call it makes, and changes no file.
+    /// Looks at the archives: deletes those past [`Config::max_age`], and
+    /// the oldest while they take more than [`Config::max_bytes`] less
+    /// [`ROOM_BYTES`] (see [`prune`]); then, when the collection is `Active`
+    /// and the archive being written has reached [`ROLL_BYTES`], has the
+    /// logger begin a new one, unless it was told to for that archive,
+    /// `rolled`, already. It blocks on what it deletes and the call it
+    /// makes. Whatever it deletes or fails to, the collection's entry stays
+    /// as it is.
     fn look_at_archives(&self, rolled: Option<String>) -> Looked {
         let archives = match archives(&self.config.archive_dir) {
-            Ok(archives) => archives,
+            Ok(archives) => prune(
+                archives,
+                self.config.max_age,
+                self.config.max_bytes,
+                SystemTime::now(),
+            ),
             Err(why) => {
                 hostlink::log("warn", "metrics-look-failed", json!({"reason": why}));
                 // Looked at again, as a directory that holds archives.
@@ -893,11 +1033,11 @@ enum Wake {
 /// without the logger, the collection is switched again as soon as it
 /// names another booted OS image.
 ///
-/// Beside that, the archives are looked at when it starts and then every
-/// [`Config::archive_look`] while the directory held an archive at the last
-/// look or the desired state taken in last has `metrics` on; when neither,
-/// the next look is the one [`Config::archive_look`] after a desired state
-/// turns `metrics` on.
+/// Beside that, the archives are looked at, and those past the limits
+/// deleted, when it starts and then every [`Config::archive_look`] while
+/// the directory held an archive at the last look or the desired state
+/// taken in last has `metrics` on; when neither, the next look is the one
+/// [`Config::archive_look`] after a desired state turns `metrics` on.
 pub async fn run(
     collector: Collector,
     mut desired: watch::Receiver<Option<DesiredState>>,
