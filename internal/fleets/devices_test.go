@@ -114,7 +114,7 @@ func TestAddedDeviceIsShownWithEveryFieldOfTheDeviceObject(t *testing.T) {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
-	want := []string{"actual", "certificate", "change", "conditions", "created_at", "desired", "device_type", "did", "features", "fleet", "labels", "last_seen", "override", "state"}
+	want := []string{"actual", "certificate", "change", "conditions", "created_at", "desired", "device_type", "did", "features", "fleet", "labels", "last_seen", "metrics_override", "override", "state"}
 	if !slices.Equal(keys, want) {
 		t.Errorf("show answered the fields %v, want %v: %s", keys, want, raw)
 	}
@@ -130,6 +130,9 @@ func TestAddedDeviceIsShownWithEveryFieldOfTheDeviceObject(t *testing.T) {
 	}
 	if override, ok := shown["override"]; !ok || override != nil {
 		t.Errorf("override %v, want null", override)
+	}
+	if override, ok := shown["metrics_override"]; !ok || override != nil {
+		t.Errorf("metrics_override %v, want null", override)
 	}
 	if shown["actual"] != nil || shown["last_seen"] != nil {
 		t.Errorf("actual %v seen at %v, want null for both: the device never reported", shown["actual"], shown["last_seen"])
@@ -154,6 +157,9 @@ func TestAddedDeviceIsShownWithEveryFieldOfTheDeviceObject(t *testing.T) {
 	}
 	if _, ok := desired["change"].(float64); !ok {
 		t.Errorf("desired change %#v, want a number", desired["change"])
+	}
+	if want := map[string]any{"enabled": false, "interval_seconds": float64(10)}; !reflect.DeepEqual(desired["metrics"], want) {
+		t.Errorf("desired metrics %#v, want %v: the device has no fleet and no override", desired["metrics"], want)
 	}
 	if change, ok := shown["change"].(float64); !ok || change < 1 || change != float64(int64(change)) {
 		t.Errorf("change %#v, want a positive integer", shown["change"])

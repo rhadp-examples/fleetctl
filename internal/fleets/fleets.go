@@ -1,11 +1,13 @@
 package fleets
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"unicode/utf8"
 
 	"github.com/labstack/echo/v4"
@@ -21,6 +23,7 @@ const (
 	errorTypeInvalidRequest    = "invalid-request"
 	errorTypeAlreadyExists     = "already-exists"
 	errorTypeUnknownFleet      = "unknown-fleet"
+	errorTypeNotFound          = "not-found"
 	errorTypeUnknownDeviceType = "unknown-device-type"
 	errorTypeUnknownRelease    = "unknown-release"
 	errorTypeTypeMismatch      = "type-mismatch"
@@ -44,6 +47,7 @@ func Register(api *echo.Group, store *Store) {
 	api.GET("/fleets/:name", h.showFleet)
 	api.PATCH("/fleets/:name", h.setFleet)
 	api.DELETE("/fleets/:name", h.deleteFleet)
+	api.PUT("/fleets/:name/metrics", h.setFleetMetrics)
 	registerDevices(api, h)
 }
 
@@ -74,6 +78,14 @@ type fleetChangeBody struct {
 	Release      json.RawMessage `json:"release"`
 	UpdateMode   json.RawMessage `json:"update_mode"`
 	ConfigValues json.RawMessage `json:"config_values"`
+}
+
+// metricsBody is the body of PUT /fleets/:name/metrics and of PUT
+// /devices/:did/metrics, a metrics setting: each field nil when it was not
+// given and "null" when it was given as null.
+type metricsBody struct {
+	Enabled         json.RawMessage `json:"enabled"`
+	IntervalSeconds json.RawMessage `json:"interval_seconds"`
 }
 
 // createFleet serves POST /fleets for credentials with fleets:write: it
@@ -157,6 +169,38 @@ func (h *handlers) setFleet(c echo.Context) error {
 		return writeFailed(c, err)
 	}
 	audit.Name(c, "fleet.set", fleetResource(name))
+	return c.JSON(http.StatusOK, f)
+}
+
+// setFleetMetrics serves PUT /fleets/:name/metrics for credentials with
+// fleets:write: it replaces the fleet's metrics setting with the one the
+// body gives, under a new change number also when that changes nothing, and
+// answers the fleet with 200 and the number of the change. A fleet that does
+// not exist is answered 404 not-found.
+func (h *handlers) setFleetMetrics(c echo.Context) error {
+	if err := apikit.RequirePermission(c, "fleets", "write"); err != nil {
+		return err
+	}
+	var body metricsBody
+	if err := catalog.DecodeBody(c.Request().Body, &body); err != nil {
+		return invalidRequest(c, err)
+	}
+	m, err := body.metrics()
+	if err != nil {
+		return invalidRequest(c, err)
+	}
+
+	name := c.Param("name")
+	f, err := h.store.SetFleet(c.Request().Context(), name, FleetChange{Metrics: &m})
+	switch {
+	case errors.Is(err, ErrUnknownFleet):
+		return notFound(c, fmt.Sprintf("unknown fleet %q", name))
+	case errors.Is(err, ErrInvalidMetrics):
+		return invalidRequest(c, err)
+	case err != nil:
+		return writeFailed(c, err)
+	}
+	audit.Name(c, "fleet.metrics-set", fleetResource(name))
 	return c.JSON(http.StatusOK, f)
 }
 
@@ -262,6 +306,45 @@ func (b fleetChangeBody) change() (FleetChange, error) {
 	return ch, nil
 }
 
+// metrics checks the fields of b and returns the setting it describes: the
+// boolean enabled, which it must have, and the interval, a whole number of
+// seconds from MinMetricsInterval to MaxMetricsInterval, which is
+// DefaultMetricsInterval when b names none. Its error names the first field
+// it cannot use.
+func (b metricsBody) metrics() (Metrics, error) {
+	m := DefaultMetrics()
+	switch enabled := string(bytes.TrimSpace(b.Enabled)); enabled {
+	case "true":
+		m.Enabled = true
+	case "false":
+	case "":
+		return Metrics{}, errors.New("missing enabled: a metrics setting needs enabled, true or false")
+	default:
+		return Metrics{}, fmt.Errorf("invalid enabled: %s, want true or false", shown(enabled))
+	}
+	if b.IntervalSeconds != nil {
+		raw := string(bytes.TrimSpace(b.IntervalSeconds))
+		seconds, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || seconds < MinMetricsInterval || seconds > MaxMetricsInterval {
+			return Metrics{}, fmt.Errorf("invalid interval_seconds: %s, want a whole number of seconds from %d to %d",
+				shown(raw), MinMetricsInterval, MaxMetricsInterval)
+		}
+		m.IntervalSeconds = seconds
+	}
+	return m, nil
+}
+
+// maxShownValue is how many bytes of a value a refusal shows at most.
+const maxShownValue = 40
+
+// shown is value as a refusal shows it: cut after maxShownValue bytes.
+func shown(value string) string {
+	if len(value) > maxShownValue {
+		return value[:maxShownValue] + "…"
+	}
+	return value
+}
+
 // parseRelease returns the release raw names, the field release of a body,
 // or nil when it is null.
 func parseRelease(raw json.RawMessage) (*string, error) {
@@ -356,6 +439,11 @@ func invalidRequest(c echo.Context, err error) error {
 func unknownFleet(c echo.Context, name string) error {
 	return apikit.WriteAPIErrorWithType(c, http.StatusNotFound,
 		fmt.Sprintf("unknown fleet %q", name), errorTypeUnknownFleet)
+}
+
+// notFound answers 404 not-found with message.
+func notFound(c echo.Context, message string) error {
+	return apikit.WriteAPIErrorWithType(c, http.StatusNotFound, message, errorTypeNotFound)
 }
 
 // unknownRelease answers 404 unknown-release naming name.

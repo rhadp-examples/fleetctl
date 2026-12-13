@@ -3,11 +3,153 @@
   "spec_id": "16",
   "spec_name": "metrics_desired_state",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-13T13:06:04Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "./internal/fleets:TestWorkOutGivesADeviceTheMetricsOfItsOverrideElseOfItsFleetElseOffAtTenSeconds",
+              "failed": {
+                "at": "2026-12-13T12:59:21Z",
+                "tree": "d387a518ce0af247fd0edf60971458db5eaa43b0"
+              },
+              "passed": {
+                "at": "2026-12-13T13:05:58Z",
+                "tree": "6d6e019999ff8f1dafe5b8c35c799ea8da05dede"
+              }
+            },
+            {
+              "test": "./internal/fleets:TestFleetsAndDevicesStoredBeforeMetricsReadAsOffAtTenWithoutAnOverrideAndKeepTheirChange",
+              "failed": {
+                "at": "2026-12-13T12:59:21Z",
+                "tree": "d387a518ce0af247fd0edf60971458db5eaa43b0"
+              },
+              "passed": {
+                "at": "2026-12-13T13:05:58Z",
+                "tree": "6d6e019999ff8f1dafe5b8c35c799ea8da05dede"
+              }
+            },
+            {
+              "test": "./internal/fleets:TestCreatedFleetTakesDefaultsAndIsShownTheSame",
+              "failed": {
+                "at": "2026-12-13T12:59:21Z",
+                "tree": "d387a518ce0af247fd0edf60971458db5eaa43b0"
+              },
+              "passed": {
+                "at": "2026-12-13T13:05:58Z",
+                "tree": "6d6e019999ff8f1dafe5b8c35c799ea8da05dede"
+              }
+            },
+            {
+              "test": "./internal/fleets:TestAddedDeviceIsShownWithEveryFieldOfTheDeviceObject",
+              "failed": {
+                "at": "2026-12-13T12:59:21Z",
+                "tree": "d387a518ce0af247fd0edf60971458db5eaa43b0"
+              },
+              "passed": {
+                "at": "2026-12-13T13:05:58Z",
+                "tree": "6d6e019999ff8f1dafe5b8c35c799ea8da05dede"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestMetricsOfAFleetAndOfADeviceReachTheDesiredStatesConcernedUnderANewChangeWithANudge",
+              "failed": {
+                "at": "2026-12-13T12:59:21Z",
+                "tree": "d387a518ce0af247fd0edf60971458db5eaa43b0"
+              },
+              "passed": {
+                "at": "2026-12-13T13:05:58Z",
+                "tree": "6d6e019999ff8f1dafe5b8c35c799ea8da05dede"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestMetricsOfAFleetAndOfADeviceReachTheDesiredStatesConcernedUnderANewChangeWithANudge",
+              "failed": {
+                "at": "2026-12-13T12:59:21Z",
+                "tree": "d387a518ce0af247fd0edf60971458db5eaa43b0"
+              },
+              "passed": {
+                "at": "2026-12-13T13:05:58Z",
+                "tree": "6d6e019999ff8f1dafe5b8c35c799ea8da05dede"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.4",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestMetricsOfAFleetAndOfADeviceReachTheDesiredStatesConcernedUnderANewChangeWithANudge",
+              "failed": {
+                "at": "2026-12-13T12:59:21Z",
+                "tree": "d387a518ce0af247fd0edf60971458db5eaa43b0"
+              },
+              "passed": {
+                "at": "2026-12-13T13:05:58Z",
+                "tree": "6d6e019999ff8f1dafe5b8c35c799ea8da05dede"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.5",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestMetricsRequestsThatAreMalformedUnknownOrNotPermittedAreRefusedAndChangeNothing/a_body_that_is_not_a_metrics_setting_is_refused_naming_what_is_wrong",
+              "failed": {
+                "at": "2026-12-13T12:59:21Z",
+                "tree": "d387a518ce0af247fd0edf60971458db5eaa43b0"
+              },
+              "passed": {
+                "at": "2026-12-13T13:05:58Z",
+                "tree": "6d6e019999ff8f1dafe5b8c35c799ea8da05dede"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestMetricsOfAFleetAndOfADeviceReachTheDesiredStatesConcernedUnderANewChangeWithANudge",
+              "failed": {
+                "at": "2026-12-13T12:59:21Z",
+                "tree": "d387a518ce0af247fd0edf60971458db5eaa43b0"
+              },
+              "passed": {
+                "at": "2026-12-13T13:05:58Z",
+                "tree": "6d6e019999ff8f1dafe5b8c35c799ea8da05dede"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.6",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestMetricsRequestsThatAreMalformedUnknownOrNotPermittedAreRefusedAndChangeNothing/a_request_for_an_unknown_fleet_or_device_or_without_the_permission_is_refused",
+              "failed": {
+                "at": "2026-12-13T12:59:21Z",
+                "tree": "d387a518ce0af247fd0edf60971458db5eaa43b0"
+              },
+              "passed": {
+                "at": "2026-12-13T13:05:58Z",
+                "tree": "6d6e019999ff8f1dafe5b8c35c799ea8da05dede"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,
