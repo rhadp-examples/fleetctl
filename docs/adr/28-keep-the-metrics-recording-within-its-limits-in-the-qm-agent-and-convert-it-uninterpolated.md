@@ -27,7 +27,12 @@ and `test/device`'s `StartQM` pass `--metrics-dir` of the device's own
 directory. A look runs at the agent's start and then while the directory
 held an archive or `metrics` is on. "The collection is active" at a look is
 the collection's last report being `Active`; a look asks QM's `systemctl`
-nothing unless it rolls or stops the logger.
+nothing unless it rolls or stops the logger. The loop's `select!` is
+biased to take in what the host agent tells before a desired state: with
+the look at the start keeping the loop busy, the booted image's digest and
+a desired state could be ready at once, and a switch made before the
+digest counted the digest that came after it as another OS image and asked
+QM again whether it has the logger.
 
 **A megabyte is 1 000 000 bytes**, for the 5 MB roll, the size limit and
 its 10 MB margin, and the floor: under either reading of the package's
@@ -44,12 +49,15 @@ written is the one modified last. Each rule that deleted at a look logs
 at every look until it can.
 
 **The size rule passes over an archive it cannot delete whole.** It counts
-what is left of it and deletes the next oldest in its place. The package
-says no archive is deleted while an older one is kept; in that failure the
-bound comes before the order
-([errata](../errata/18_metrics_recordings.md)). The archive being written
-is deleted when it alone takes more than the mark, which only a limit
-below 15 MB allows.
+what is left of it and deletes the next older one in its place, but never
+the archive being written while an older one is kept: the logger writes
+into it. The package says no archive is deleted while an older one is
+kept; in that failure the bound comes before the order, as far as what can
+be deleted allows ([errata](../errata/18_metrics_recordings.md)). The
+archive being written is deleted, as the last, only when it alone takes
+more than the mark: with a limit below 15 MB, or when the logger did not
+take up a roll. An archive counts as deleted only once none of its files
+is left.
 
 **The roll is SIGUSR2 to the logger, through QM's systemd.** The agent asks
 `systemctl kill --kill-whom=main --signal=SIGUSR2 pmlogger.service`, once
@@ -68,8 +76,10 @@ non-zero as `metrics-roll-failed`, asked again at the next look.
 ancestor; a read that fails counts as enough and is logged as
 `metrics-look-failed`. It is read at a look while the collection is
 `Active` and before a start of a logger that is not active, not before a
-restart for another interval, whose next look stops it. A stop for it that
-exits non-zero is still `storage-full`. Since a failed collection is
+restart for another interval, whose next look stops it. A start or restart
+whose logger fails, or is not active at the start limit, while too little
+is free is `storage-full` too. A stop for it that exits non-zero is still
+`storage-full`. Since a failed collection is
 switched again at every desired state, no other path starts it again.
 
 **The archive directory is QM's, made by tmpfiles.d and mounted into the

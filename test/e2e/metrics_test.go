@@ -559,7 +559,10 @@ func convertedSample(t *testing.T, d listedDevice, archive, metric, what string,
 		if p.metric != metric || !slices.Contains(slices.Collect(maps.Values(p.attributes)), instance) {
 			continue
 		}
-		if p.at/1_000_000 != sample.at/1_000_000 {
+		// The same time to the millisecond: the conversion carries the
+		// sample's time as a float, some hundred nanoseconds off, so a
+		// sample just past a millisecond's start may come out just before it.
+		if gap := p.at - sample.at; gap <= -1_000_000 || gap >= 1_000_000 {
 			if gap := p.at - sample.at; gap > -2_000_000_000 && gap < 2_000_000_000 {
 				near = append(near, fmt.Sprintf("%d (%s)", p.at, p.value))
 			}

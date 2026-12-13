@@ -603,18 +603,7 @@ async fn has_the_logger_begin_a_new_archive_once_the_one_it_writes_reaches_5_mb_
 /// Every file in `dir`, with its content and its modification time, in the
 /// order of their paths.
 fn archive_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
-    let mut files: Vec<(PathBuf, Vec<u8>, SystemTime)> = std::fs::read_dir(dir)
-        .unwrap_or_else(|err| panic!("{}: {err}", dir.display()))
-        .map(|entry| {
-            let path = entry.expect("an entry").path();
-            let content =
-                std::fs::read(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-            let when = modified(&path);
-            (path, content, when)
-        })
-        .collect();
-    files.sort();
-    files
+    files_where(dir, |_| true)
 }
 
 /// Starts the QM agent of `device`, which looks at the archives every
@@ -641,13 +630,20 @@ fn qm_agent_looking_every_second_with(device: &Device, more: &[&str]) -> Program
 /// of the archive `base`, none when it is gone.
 fn files_of(dir: &Path, base: &str) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
     let prefix = format!("{base}.");
+    files_where(dir, |name| name.starts_with(&prefix))
+}
+
+/// The files of `dir` whose names `named` accepts, with their contents and
+/// modification times, in the order of their paths; a file deleted while
+/// they are read is left out.
+fn files_where(dir: &Path, named: impl Fn(&str) -> bool) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
     let mut files: Vec<(PathBuf, Vec<u8>, SystemTime)> = std::fs::read_dir(dir)
         .unwrap_or_else(|err| panic!("{}: {err}", dir.display()))
         .map(|entry| entry.expect("an entry").path())
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&prefix))
+                .is_some_and(&named)
         })
         .filter_map(|path| {
             // Deleted since the directory was read.
@@ -2071,6 +2067,141 @@ async fn reports_an_image_without_the_collector_unavailable_and_asks_nothing_of_
             inventory["metrics"]["qm"] == entry("Active", Some(5), None)
         })
         .await;
+}
+
+/// What the host agent tells of a device that booted the OS image of
+/// `digest`.
+fn booting(digest: &str) -> Reading {
+    Reading {
+        os: json!({"booted": {"digest": digest}}),
+        qm: "Running",
+        signals: json!({"state": "Known", "values": {}}),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_once_whether_qm_has_the_logger_when_the_booted_image_and_a_desired_state_arrive_together(
+) {
+    // Whichever of the two the collection takes in first, the image the
+    // desired state is switched on is the one the host agent named: QM is
+    // asked once whether it has the logger, and not again for a digest
+    // that only came later than the desired state.
+    for round in 0..8 {
+        let dir = tempfile::tempdir().expect("a directory");
+        let stand_ins = StandIns::new(&dir.path().join("bin"));
+        systemctl_runs_first(&stand_ins, "");
+        stand_ins.answer(&load_state(PMLOGGER), 0, "not-found");
+        // The switch at the start, which finds both units inactive, takes
+        // long enough for both to arrive while it runs.
+        for unit in [PMCD, PMLOGGER] {
+            stand_ins.answer_after(
+                &format!("systemctl is-active {unit}"),
+                Duration::from_millis(300),
+                3,
+                "inactive",
+            );
+        }
+        let mut config = metrics::Config::new(&dir.path().join("state"));
+        config.systemctl = stand_ins.program("systemctl");
+        config.archive_dir = archives_below(dir.path());
+        let collector = metrics::Collector::new(config);
+        let reports = collector.reports();
+        let (wanted, desired) = watch::channel(None);
+        let (host, told) = watch::channel(Reading::unreachable());
+        let task = tokio::spawn(metrics::run(collector, desired, told));
+        until_called(&stand_ins, "the switch at the start", |calls| {
+            calls.iter().any(|call| asks_whether_active(call))
+        })
+        .await;
+
+        host.send_replace(booting(BOOTED_DIGEST));
+        wanted.send_replace(Some(on(1, 5)));
+
+        let began = Instant::now();
+        while reports.borrow().entry != metrics::Entry::failed(UNAVAILABLE) {
+            assert!(
+                began.elapsed() < SOON,
+                "round {round}: the collection is {:?}; QM was told {:?}",
+                reports.borrow(),
+                stand_ins.calls()
+            );
+            tokio::time::sleep(POLL).await;
+        }
+        // Whatever the collection does after it.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        task.abort();
+        let calls = stand_ins.calls();
+        let asked = calls
+            .iter()
+            .filter(|call| **call == load_state(PMLOGGER))
+            .count();
+        assert_eq!(asked, 1, "round {round}: {calls:?}");
+        assert_eq!(
+            reports.borrow().entry,
+            metrics::Entry::failed(UNAVAILABLE),
+            "round {round}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_storage_full_for_a_restart_whose_logger_fails_while_too_little_is_free() {
+    let collection = Collection::starting("", |config| {
+        config.min_free_bytes = u64::MAX / 2;
+        config.look_interval = Duration::from_millis(200);
+    });
+    // The switch at the start, without a desired state, finds nothing
+    // running.
+    collection
+        .until("the switch at the start", |calls| {
+            calls.iter().any(|call| asks_whether_active(call))
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The logger records at 2 s; the desired state asks for 5 s, which is a
+    // restart, and the restarted logger fails.
+    let file = collection.configuration();
+    std::fs::create_dir_all(file.parent().expect("its directory")).expect("the directory");
+    std::fs::write(&file, metrics::configuration(2)).expect("the configuration");
+    set_active(&collection.stand_ins, true);
+    collection.take_in(on(1, 5));
+    collection
+        .until("the logger is restarted", |calls| {
+            !asked(calls, "restart", PMLOGGER).is_empty()
+        })
+        .await;
+    collection
+        .stand_ins
+        .answer(&format!("systemctl is-active {PMLOGGER}"), 3, "failed");
+
+    let inventory = collection
+        .inventory_until(1, SOON, "the collection failed", |inventory| {
+            inventory["metrics"]["qm"]["state"] == "Failed"
+        })
+        .await;
+
+    assert_eq!(
+        inventory["metrics"]["qm"],
+        entry("Failed", None, Some("storage-full")),
+        "{inventory:#}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takes_a_look_interval_longer_than_the_clock_holds_without_ending() {
+    let collection = Collection::starting("", |config| {
+        config.archive_look = Duration::from_secs(u64::MAX);
+    });
+
+    collection.take_in(on(1, 5));
+    collection
+        .until("both units are started", |calls| {
+            !asked(calls, "start", PMCD).is_empty() && !asked(calls, "start", PMLOGGER).is_empty()
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(!collection.task.is_finished(), "the collection ended");
 }
 
 #[tokio::test(flavor = "multi_thread")]

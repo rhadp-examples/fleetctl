@@ -375,18 +375,13 @@ impl Why {
 /// Deletes the files of `archive`, each of them; a file already gone counts
 /// as deleted. Each file that cannot be deleted is logged as
 /// `metrics-prune-failed`, with the error, and left for the next look.
-/// Returns how many bytes the files left take: 0 when the archive is gone.
-fn delete(archive: &Archive) -> u64 {
-    let mut left = 0;
-    for file in &archive.files {
-        // The link itself, never what it names: a file of an archive was a
-        // regular file when the directory was read.
-        let bytes = match std::fs::symlink_metadata(file) {
-            Ok(meta) => meta.len(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => 0,
-        };
-        match std::fs::remove_file(file) {
+/// Returns what is left of the archive: the files that could not be
+/// deleted and what they take, none when the archive is gone.
+fn delete(archive: Archive) -> Archive {
+    let mut files = Vec::new();
+    let mut bytes: u64 = 0;
+    for file in archive.files {
+        match std::fs::remove_file(&file) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
@@ -395,11 +390,19 @@ fn delete(archive: &Archive) -> u64 {
                     "metrics-prune-failed",
                     json!({"file": file.display().to_string(), "error": err.to_string()}),
                 );
-                left += bytes;
+                // The link itself, never what it names: a file of an
+                // archive was a regular file when the directory was read.
+                let size = std::fs::symlink_metadata(&file).map_or(0, |meta| meta.len());
+                bytes = bytes.saturating_add(size);
+                files.push(file);
             }
         }
     }
-    left
+    Archive {
+        files,
+        bytes,
+        ..archive
+    }
 }
 
 /// Logs that the archives of the names `deleted` were deleted, for `why`,
@@ -417,9 +420,11 @@ fn pruned(deleted: &[String], why: Why) {
 /// Deletes of `archives`, the one modified longest ago first, as
 /// [`archives`] lists them: every archive last written more than `max_age`
 /// before `now`, and then, while those left take more than `max_bytes`
-/// less [`ROOM_BYTES`] together, the one modified longest ago of them, so
-/// that the archive being written goes last. Returns the archives left, in
-/// the same order: those deleted in part with what their files left take.
+/// less [`ROOM_BYTES`] together, the one modified longest ago of them. The
+/// archive being written, the one modified last, goes last, and not at all
+/// while an older one is kept: the logger writes into it. Returns the
+/// archives left, in the same order: those deleted in part with the files
+/// left and what they take.
 fn prune(
     archives: Vec<Archive>,
     max_age: Duration,
@@ -436,30 +441,35 @@ fn prune(
             left.push(archive);
             continue;
         }
-        match delete(&archive) {
-            0 => deleted.push(archive.base),
-            bytes => left.push(Archive { bytes, ..archive }),
+        let rest = delete(archive);
+        if rest.files.is_empty() {
+            deleted.push(rest.base);
+        } else {
+            left.push(rest);
         }
     }
     pruned(&deleted, Why::Age);
 
     let mark = max_bytes.saturating_sub(ROOM_BYTES);
     let mut total: u64 = left.iter().map(|archive| archive.bytes).sum();
-    let mut kept = Vec::with_capacity(left.len());
+    let last = left.len().saturating_sub(1);
+    let mut kept: Vec<Archive> = Vec::with_capacity(left.len());
     let mut deleted = Vec::new();
-    for archive in left {
-        if total <= mark {
+    for (at, archive) in left.into_iter().enumerate() {
+        if total <= mark || (at == last && !kept.is_empty()) {
             kept.push(archive);
             continue;
         }
         // One that cannot be deleted whole counts with what is left of it,
-        // and the next is deleted in its place.
-        let bytes = delete(&archive);
-        total = total - archive.bytes + bytes;
-        if bytes == 0 {
-            deleted.push(archive.base);
+        // and the next older than the one being written is deleted in its
+        // place.
+        let before = archive.bytes;
+        let rest = delete(archive);
+        total = total - before + rest.bytes;
+        if rest.files.is_empty() {
+            deleted.push(rest.base);
         } else {
-            kept.push(Archive { bytes, ..archive });
+            kept.push(rest);
         }
     }
     pruned(&deleted, Why::Size);
@@ -1116,6 +1126,16 @@ impl Open {
     }
 }
 
+/// The entry of a start that failed as `output` says: `storage-full` while
+/// the file system of the archives has too little free, as a start that
+/// was not asked for then is, and `metrics-start-failed` otherwise.
+fn start_failed(collector: &Collector, output: &str) -> Entry {
+    match collector.full() {
+        Some(why) => failure(STORAGE_FULL, &format!("{why}; {output}")),
+        None => failure(START_FAILED, output),
+    }
+}
+
 /// Logs that a switch or a look at the logger panicked, as `err` says, and
 /// tells the inventory that the collection failed for the desired state of
 /// `change`, for `reason`.
@@ -1201,7 +1221,7 @@ pub async fn run(
                     });
                 metrics_on = wanted.enabled;
                 if metrics_on && archive_next.is_none() {
-                    archive_next = Some(Instant::now() + archive_look);
+                    archive_next = Instant::now().checked_add(archive_look);
                 }
                 if let Some(start) = open.as_mut().filter(|start| start.for_setting(wanted)) {
                     // The start this setting asked for is still open: it now
@@ -1258,7 +1278,7 @@ pub async fn run(
                     {
                         Ok(Look::Records) => collector.tell(start.change, Entry::active(interval)),
                         Ok(Look::Failed(printed)) => {
-                            collector.tell(start.change, failure(START_FAILED, &printed));
+                            collector.tell(start.change, start_failed(&collector, &printed));
                         }
                         Ok(Look::Not(printed)) => {
                             let now = Instant::now();
@@ -1272,7 +1292,7 @@ pub async fn run(
                                 let late = format!(
                                     "{PMLOGGER} not active {seconds} s after its start: {printed}"
                                 );
-                                collector.tell(start.change, failure(START_FAILED, &late));
+                                collector.tell(start.change, start_failed(&collector, &late));
                             }
                         }
                         Err(err) => not_switched(&collector, start.change, START_FAILED, &err),
@@ -1306,14 +1326,19 @@ pub async fn run(
                             true
                         }
                     };
-                archive_next = (held || metrics_on).then(|| Instant::now() + archive_look);
+                // A look interval longer than the clock holds is one look.
+                archive_next = (held || metrics_on)
+                    .then(|| Instant::now().checked_add(archive_look))
+                    .flatten();
             }
             Wake::Nothing => {}
         }
+        // What the host agent tells is taken in first: a desired state that
+        // arrived with the booted image's digest is switched on that image,
+        // not on none, after which the digest would count as another image
+        // and QM be asked again whether it has the logger.
         wake = tokio::select! {
-            () = changed(&mut desired) => Wake::TakenIn,
-            () = at(open.as_ref().map(|start| start.next)) => Wake::Look,
-            () = at(archive_next) => Wake::Archives,
+            biased;
             () = changed(&mut host) => {
                 let now = booted_of(&host.borrow_and_update());
                 let again = collector.unavailable(booted.as_deref())
@@ -1321,6 +1346,9 @@ pub async fn run(
                 booted = now;
                 if again { Wake::TakenIn } else { Wake::Nothing }
             }
+            () = changed(&mut desired) => Wake::TakenIn,
+            () = at(open.as_ref().map(|start| start.next)) => Wake::Look,
+            () = at(archive_next) => Wake::Archives,
         };
     }
 }
@@ -1366,6 +1394,81 @@ mod tests {
         ] {
             assert_eq!(base_of(name), base, "{name}");
         }
+    }
+
+    /// An archive of the base name `base`, last written at `newest`, of
+    /// one file of `bytes` bytes in `dir`.
+    fn archive_in(dir: &Path, base: &str, bytes: usize, newest: SystemTime) -> Archive {
+        let file = dir.join(format!("{base}.0"));
+        std::fs::write(&file, vec![0; bytes]).expect("a volume");
+        Archive {
+            base: base.into(),
+            files: vec![file],
+            bytes: bytes as u64,
+            newest,
+        }
+    }
+
+    /// Makes `dir` one whose entries cannot be removed, or can again.
+    fn deletable(dir: &Path, can: bool) {
+        let mode = if can { 0o755 } else { 0o555 };
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("the mode");
+    }
+
+    /// Whether the tests run as root, who removes entries of any directory.
+    fn root() -> bool {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    #[test]
+    fn keeps_the_archive_being_written_while_an_older_one_cannot_be_deleted() {
+        if root() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a directory");
+        let (stuck, free) = (dir.path().join("stuck"), dir.path().join("free"));
+        for each in [&stuck, &free] {
+            std::fs::create_dir(each).expect("a directory");
+        }
+        let now = SystemTime::now();
+        let older = archive_in(&stuck, "a", 10, now - Duration::from_secs(60));
+        let written = archive_in(&free, "b", 10, now);
+        deletable(&stuck, false);
+
+        // A mark of 1 byte: both are over it, and the older cannot go.
+        let left = prune(
+            vec![older, written],
+            Duration::from_secs(3600),
+            ROOM_BYTES + 1,
+            now,
+        );
+
+        deletable(&stuck, true);
+        assert!(
+            free.join("b.0").exists(),
+            "the archive being written is gone"
+        );
+        let names: Vec<&str> = left.iter().map(|archive| archive.base.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn counts_an_archive_whose_empty_file_cannot_be_deleted_as_left() {
+        if root() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a directory");
+        let now = SystemTime::now();
+        let old = archive_in(dir.path(), "a", 0, now - Duration::from_secs(60));
+        deletable(dir.path(), false);
+
+        let left = prune(vec![old], Duration::from_secs(10), MAX_BYTES, now);
+
+        deletable(dir.path(), true);
+        assert!(dir.path().join("a.0").exists());
+        let names: Vec<&str> = left.iter().map(|archive| archive.base.as_str()).collect();
+        assert_eq!(names, ["a"], "an archive still there is not left");
     }
 
     #[test]

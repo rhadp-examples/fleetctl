@@ -17,8 +17,9 @@ value.
 **An archive that cannot be deleted.** The package says no archive is
 deleted for the size while an older one is kept. When an archive cannot be
 deleted whole, the size rule counts what is left of it and deletes the next
-oldest in its place, so a newer archive can go while that older one stays;
-the directory stays within its limit.
+oldest in its place, so a newer archive can go while that older one stays,
+though never the archive being written; the directory stays within its
+limit as far as the archives that can be deleted allow.
 
 **What a megabyte is.** 1 000 000 bytes, for every limit the package states
 in MB.

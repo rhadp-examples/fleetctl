@@ -1127,7 +1127,7 @@ booted OS image:
 
 | Desired | Found | What the agent does |
 |---|---|---|
-| on at `<n>` | the logger not active | writes the configuration, then `systemctl start --no-block pmcd.service` and `pmlogger.service`; logs `metrics-started` |
+| on at `<n>` | the logger not active | writes the configuration, then `systemctl start --no-block pmcd.service` and `pmlogger.service`; logs `metrics-started`. Nothing is started while the archives' file system has too little free ([A full storage](#a-full-storage)) |
 | on at `<n>` | the logger active at another interval | asks `systemctl show --property=InvocationID --value pmlogger.service`, the id of the logger's run, writes the configuration, then `systemctl restart --no-block pmlogger.service` alone; logs `metrics-started` |
 | on at `<n>` | the logger active at `<n>` | nothing |
 | off | `pmlogger.service` or `pmcd.service` active | `systemctl stop pmlogger.service`, then `pmcd.service`; logs `metrics-stopped`. No file of the recording is deleted |
@@ -1216,8 +1216,9 @@ archives are kept across starts; after the collection is switched off the archiv
 stay until they are 24 h old and are gone within one look after. A file
 that cannot be deleted is logged and tried again at the next look; the
 size rule then passes over its archive, counting what is left of it, and
-deletes the next oldest in its place, so that the directory stays within
-its limit
+deletes the next older one in its place, never the archive being
+written, so that the directory stays within its limit as far as what can
+be deleted allows
 ([errata](errata/18_metrics_recordings.md)).
 
 #### A full storage
@@ -1228,15 +1229,17 @@ while the collection is `Active`, the agent stops `pmlogger.service` alone
 (not `pmcd.service`, no app, no feature) and reports `metrics.qm`
 `{"state": "Failed", "interval_seconds": null, "reason": "storage-full"}`;
 the archives stay, and the looks keep them within their limits. Before a
-start of a logger that is not active the floor is read too: while it is
-not met nothing is started, and the reason is `storage-full`, not
-`metrics-start-failed`. A failed collection is switched again at every
-desired state, so the first reconcile (`--reconcile-interval-seconds`, or
-a nudge of the fleet service) that finds 20 MB or more free starts it as
-for a desired state that switches it on. Space is freed by the agent's own
-deletions, as archives pass 24 h, or by whatever else frees QM's `/var`.
-A floor of 0 turns the check off; a free space that cannot be read is
-logged as `metrics-look-failed` and counts as enough.
+start of a logger that is not active the floor is read too: while it is not
+met nothing is started, and the reason is `storage-full`, not
+`metrics-start-failed`; so is the reason of a start or restart whose logger
+fails, or is not active after 60 s, while it is not met. A failed
+collection is switched again at every desired state, so the first reconcile
+(`--reconcile-interval-seconds`, or a nudge of the fleet service) that
+finds 20 MB or more free starts it as for a desired state that switches it
+on. Space is freed by the agent's own deletions, as archives pass 24 h, or
+by whatever else frees QM's `/var`. A floor of 0 turns the check off; a
+free space that cannot be read is logged as `metrics-look-failed` and
+counts as enough.
 
 #### Converting a recording to OpenTelemetry
 
