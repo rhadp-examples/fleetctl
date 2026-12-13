@@ -126,7 +126,12 @@ list, or added while the device has no release, is left out and named in a
 condition of the type `UnknownFeature`. An entitlement for a feature the
 release does not list is no fault: it takes effect once a release lists it.
 A config file of a feature the device does not get is not filled in, so it
-cannot hold the device's desired state back.
+cannot hold the device's desired state back. One of a feature the device
+gets is filled in as an app's is: when it cannot be rendered, the device
+keeps the desired state it had, with a `render-error`
+([Config files](#config-files)), until the template can be rendered or the
+add is removed or the entitlement revoked. That holds for an entitlement
+too, which is granted without a look at any release.
 
 ## Conditions
 
@@ -137,7 +142,7 @@ there is none:
 |---|---|---|
 | `fleet-conflict` | two or more fleets of the device's type match it | kept as it was |
 | `type-mismatch` | a fleet of another type with a non-empty selector matches it | worked out as usual |
-| `render-error` | a config file of the desired release cannot be rendered, or the release no longer exists | kept as it was |
+| `render-error` | a config file of an app of the desired release, or of a feature of it that the device gets, cannot be rendered, or the release no longer exists | kept as it was |
 | `UnknownFeature` | a feature was added to the device or to its fleet that the desired release does not list, or there is no release | worked out as usual, without that feature |
 
 ## When it is worked out
