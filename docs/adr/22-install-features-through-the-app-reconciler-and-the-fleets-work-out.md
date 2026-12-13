@@ -11,6 +11,53 @@ things of how were decided while it was built, some against its text.
 
 ## Decision
 
+**The fleets store works features in, and does not know the features
+store.** `internal/features` keeps the adds and the entitlements and imports
+`internal/fleets`, not the other way round. The fleets store is given a
+reader of them when it is made (`fleets.WithFeatures`), because it catches
+up before `NewStore` returns and a catch-up without the reader would take
+every device's features away at each start. A write of the features store
+runs in a fleets transaction (`fleets.Store.WorkIn`), which then works out
+every device and gives one new change number to those that come out
+different, and none when none does. `WorkOut` still rests on no clock: it is
+given the entitlements in force at the store's time. A deleted fleet's adds
+and a deleted device's adds and entitlements go in the transaction of the
+deletion (`OnFleetDelete`, `OnDeviceDelete`).
+
+**The stored desired state holds `features` and `available_features`.**
+`GET /api/v1/devices/<did>` shows the stored desired state, so an entry of
+`features` is stored as it is delivered, with `revision`, `config_digest`,
+`prestage` and `entitled`. Both lists are `[]` for none, stored and
+delivered. A device of a release with features got a new change number at
+the first start with this version, since its features left `apps`.
+
+**`signal` is a key of features only.** An app of class `feature-on-demand`
+shows `signal`, null for none, wherever it is encoded; an app of another
+class has no such key, in a release and in the desired state's `apps`. The
+QM agent refuses a desired state with a key it does not know, and a desired
+state's `apps` are checked so. `catalog.App` writes itself
+(`MarshalJSON`), so a type that embeds it writes itself too.
+
+**The fleet service and the agents are updated together.** The desired
+state now always carries `features` and `available_features`, which an
+agent of before refuses as unknown keys, as it did `approvals`
+([ADR 21](21-hold-disruptive-changes-on-the-devices-word-and-the-operators-stored-decision.md)).
+
+**An entitlement ends by a pass, on an interval that is an option.** The
+fleet service looks every `Options.EntitlementPassInterval` (60 s) for
+entitlements whose `until` is past by `Options.Now`, deletes them and works
+their devices in. An entitlement that ended and was not passed over yet is
+not in force: the list and the work-out leave it out.
+
+**An entitlement's feature is a name of the catalog; an app's name may be
+wider.** `catalog.ValidateName` holds for a grant, as the package says. A
+release may name a feature with capitals or a leading `_`; such a feature
+can be added and cannot be entitled.
+
+**The tests of the commands are in `cmd/fleetctl`.** The package puts them
+in `internal/cli`, which has none
+([ADR 14](14-report-and-reconcile-over-the-devices-one-topic-pair.md)).
+
 **A remove that removed nothing is recorded as the request it was, not as
 `feature.remove`.** `DELETE /api/v1/fleets/<name>/features/<feature>` and the
 same under `/devices/<did>` answer 200 with `{"feature"}` whether the feature

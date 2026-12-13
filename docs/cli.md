@@ -292,6 +292,37 @@ envelope with exit 1: 404 `unknown-device` or `unknown-change`, 409
 `wrong-state` for a change that is over, 403 `forbidden`. Another number of
 arguments than two is `usage` (exit 2), and nothing is sent.
 
+**Features and entitlements.** A feature is an app of class
+`feature-on-demand` that a release lists
+([api.md](api.md#features-and-entitlements)):
+
+```
+fleetctl feature add ticker-ondemand --fleet f1 --prestage
+fleetctl feature remove ticker-ondemand --device 0123456789abcdef0123456789abcdef
+fleetctl entitlement grant 0123456789abcdef0123456789abcdef ticker-ondemand --until 2030-01-31
+fleetctl entitlement revoke 0123456789abcdef0123456789abcdef ticker-ondemand
+fleetctl entitlement list --did 0123456789abcdef0123456789abcdef
+```
+
+| Command | Request | Permission |
+|---|---|---|
+| `feature add <feature> --fleet <fleet> [--prestage]` | `PUT /api/v1/fleets/<fleet>/features/<feature>` | `fleets:write` |
+| `feature add <feature> --device <did> [--prestage]` | `PUT /api/v1/devices/<did>/features/<feature>` | `devices:write` |
+| `feature remove <feature> --fleet <fleet>` | `DELETE /api/v1/fleets/<fleet>/features/<feature>` | `fleets:write` |
+| `feature remove <feature> --device <did>` | `DELETE /api/v1/devices/<did>/features/<feature>` | `devices:write` |
+| `entitlement grant <did> <feature> [--until <time or date>]` | `PUT /api/v1/devices/<did>/entitlements/<feature>` | `entitlements:write` |
+| `entitlement revoke <did> <feature>` | `DELETE /api/v1/devices/<did>/entitlements/<feature>` | `entitlements:write` |
+| `entitlement list [--did <did>] [--limit n] [--cursor c]` | `GET /api/v1/entitlements` | `entitlements:read` |
+
+Each prints the fleet service's answer. `feature add` and `feature remove`
+take exactly one of `--fleet` and `--device`: neither, or both, is `usage`
+(exit 2) and nothing is sent. `--prestage` has a feature with a signal
+installed before its signal turns on. `--until` is an RFC 3339 time, or a
+date such as `2030-01-31` for the end of that day in UTC; without it the
+entitlement has no end. A refusal is printed as the error envelope with exit
+1: 404 `unknown-feature`, `unknown-fleet`, `unknown-device` or
+`unknown-entitlement`, 400 `invalid-request`, 403 `forbidden`.
+
 `device list --state` takes `Enrolled`, `Online` or `Offline`
 ([api.md](api.md#devices)). `fleetctl status` prints:
 

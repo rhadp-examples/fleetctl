@@ -107,6 +107,18 @@ Every tool has `openWorldHint: false`: it acts on the fleet service alone.
 | `approval_list` | `GET /api/v1/approvals` | `did`, `limit`, `cursor` | `approvals:read` |
 | `approval_approve` | `POST /api/v1/approvals/<did>/<change>/approve` | **`did`**, **`change`** | `approvals:write` |
 | `approval_deny` | `POST /api/v1/approvals/<did>/<change>/deny` | **`did`**, **`change`** | `approvals:write` |
+| `feature_add` | `PUT /api/v1/fleets/<fleet>/features/<feature>` or `PUT /api/v1/devices/<device>/features/<feature>` | **`feature`**, exactly one of `fleet` and `device`, `prestage` | `fleets:write` or `devices:write` |
+| `feature_remove` | `DELETE /api/v1/fleets/<fleet>/features/<feature>` or `DELETE /api/v1/devices/<device>/features/<feature>` | **`feature`**, exactly one of `fleet` and `device` | `fleets:write` or `devices:write` |
+| `entitlement_grant` | `PUT /api/v1/devices/<did>/entitlements/<feature>` | **`did`**, **`feature`**, `until` (string or null) | `entitlements:write` |
+| `entitlement_revoke` | `DELETE /api/v1/devices/<did>/entitlements/<feature>` | **`did`**, **`feature`** | `entitlements:write` |
+| `entitlement_list` | `GET /api/v1/entitlements` | `did`, `limit`, `cursor` | `entitlements:read` |
+
+`feature_add` and `feature_remove` are one tool each over two endpoints:
+`fleet` sends the call to the fleet's endpoint and `device` to the device's.
+A call with neither, or with both, is refused with 400 `invalid-request`
+naming the two arguments, and nothing is sent. Neither they nor
+`entitlement_revoke` take `confirm`: they take back a setting, as
+`device_override_clear` does.
 
 A path argument goes into the path, the others into the query of a GET and
 into the JSON body of any other method (`device_label`'s `labels` is the whole

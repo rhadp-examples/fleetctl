@@ -620,7 +620,10 @@ keeps the last one whole and shows it as the device's `actual`
               "summary": "restart ticker-extra for revision 7a1b2c3d4e5f",
               "state": "AwaitingApproval", "reason": "device-not-safe",
               "operator": "approved", "device": "not-safe"}],
- "features": []}
+ "features": [{"name": "ticker-ondemand", "state": "Staged", "reason": null,
+               "signal": "accessory=connected", "revision": "sha256:3e…",
+               "update": {"state": "Updated", "reason": null, "revision": "sha256:3e…", "failed_revision": null},
+               "unit_state": "inactive", "health": "none"}]}
 ```
 
 | Key | Content |
@@ -634,7 +637,7 @@ keeps the last one whole and shows it as the device's `actual`
 | `signals` | `{"state":"Known","values":{...}}` with every signal the device-state service holds, by name, or `{"state":"Unknown","reason":"device-state-unavailable"}` |
 | `changes` | the entry `{"kind":"desired-state","state":"Failed","reason":"invalid-desired-state"}` while the fleet service's last answer was no desired state the device could take in, then one entry for each change the device holds back in update mode `safe`, the apps' before the OS image's: see [Approvals](#approvals) |
 | `apps` | one entry for each app of class platform-bound or independent that the desired state names, whose removal waits in update mode `safe`, or that QM runs from a unit of the OS image: see [The apps](#the-apps) |
-| `features` | an empty list in this version |
+| `features` | one entry for each feature of the desired state that is installed, asked for or refused, and for one whose stop waits in update mode `safe`: see [Features](#features) |
 
 While the host agent is silent, `os` and `signals` are
 `{"state":"Unknown","reason":"host-agent-unreachable"}` and `qm` is
@@ -701,7 +704,8 @@ requests from the nudges itself
 
 The agent brings each app of class `platform-bound` or `independent` to the
 `revision` its desired state names: the app's image together with its config
-files. It leaves an app of class `feature-on-demand` alone. It does so on a
+files. The apps of class `feature-on-demand` are the desired state's
+`features`, which it handles with the same steps ([Features](#features)). It does so on a
 thread of its own, so nudges are answered while an app is on its way; a
 desired state that arrives meanwhile is applied next, and of several the
 latest only. Each app is decided without regard to the others.
@@ -890,11 +894,121 @@ entries go out with `image_digest` and `image_revision` null, `unit_state`
 | `apps-not-reconciled` | error | a reconcile ended abnormally; the next desired state, or the next one taken in again, is reconciled anew | `reason` |
 | `apps-not-listed` | error | the apps could not be listed for an inventory | `reason` |
 
+### Features
+
+A feature is an app of class `feature-on-demand` that the desired state
+names in `features` ([desired-state.md](desired-state.md#features)). It may
+name a signal, one `name=value` of the device-state service
+([above](#the-device-state-service)). Nothing in the agent knows a
+feature's or a signal's name: both are data of the release.
+
+**Installing.** The app reconciler installs a feature as it installs an
+independent app, after the apps: it pulls the image, writes the config files
+and the unit `<units-dir>/<name>.container`, and keeps what it knows in
+`<state-dir>/apps/<name>/`. What it does then depends on the signal:
+
+| The feature | The agent | State |
+|---|---|---|
+| names no signal | installs it and starts it (`systemctl restart`), and checks its health as an app's | `Active` |
+| names a signal, and is pre-staged (`prestage`), entitled (`entitled`) or installed already | installs it without starting it | `Staged` |
+| names a signal, and is neither | does nothing until its signal turns on | not listed |
+
+The first revision of a feature, and every revision put in place without a
+start, waits for no approval in either update mode. A later revision of a
+feature that runs restarts it, and is held in update mode `safe` as an app's
+restart is (`app-<name>-<revision>`, kind `app`). The unit of a feature with
+a signal has no `[Install]` section: systemd does not start it at boot, only
+`systemctl start` does. A feature without a signal whose revision is not
+healthy within `--health-timeout-seconds`, with no healthy revision to
+return to, is stopped and is `Failed`, reason `health-check-failed`; the
+revision is not tried again until the desired state names another.
+
+**Signals.** A feature's signal is on while the device-state service holds
+the name with exactly that value. The agent compares when the signals it
+reads from the host agent (every `--poll-interval-seconds`, 2 s) change:
+
+- the signal of a `Staged` feature turns on: `systemctl start
+  <name>.service`, and the feature is `Active`. No connection to the broker
+  is needed; the next inventory tells the fleet service. The start is not
+  health-checked.
+- the signal of an `Active` feature that names one turns off, by another
+  value or by the name being gone: `systemctl stop <name>.service`. The
+  feature stays installed, `Staged`. No approval is needed, in either update
+  mode: the device's own signal asked for it.
+- the signals are unknown, because the host agent or the device-state
+  service does not answer: nothing is switched.
+
+An agent that starts issues the start again for every installed feature
+whose signal is on.
+
+**Asking.** When the signal turns on for a feature that is not installed,
+one of `features` that is neither pre-staged nor entitled or one of
+`available_features`, the agent asks the fleet service for it: a uProtocol
+request to the method `//fleet/1/1/2` with the payload `{"feature":
+"<name>"}`. The fleet service answers `{"state": "granted"}` when the
+feature is in the device's desired state, and else refuses with the status
+PERMISSION_DENIED and the payload `{"message": "not-entitled"}`.
+
+- granted: the agent fetches its desired state, installs the feature and
+  starts it.
+- refused: nothing is pulled. The feature is listed as `NotEntitled` while
+  its signal is on and leaves the list when the signal turns off. The agent
+  asks again only when the signal turns on anew or the desired state
+  changes.
+- no connection, or no answer within 5 s: the feature is listed as
+  `Pending`, reason `offline`, and asked for again 5 s after a failed
+  request, or when the connection is up again, while the signal is still on.
+
+The agent keeps a grant and a refusal in memory only: after a start it asks
+again.
+
+**Removing.** A feature the agent has installed that the desired state's
+`features` name no more is removed, first in the reconcile, as an
+independent app that left is: `systemctl stop <name>.service`, the unit, the
+config files, `podman rmi` of its images, `podman volume rm <name>-data` and
+the state directory. In update mode `safe` the stop of a feature that runs
+(`Active`) is a disruptive change: the feature is not touched and keeps its
+entry until the change `feature-<name>-stop` has both approvals or the
+desired state is forced ([Approvals](#approvals)). A feature that is only
+`Staged` is removed at once in either mode. A feature that was removed while
+its signal is still on is one the device does not have: the agent asks for
+it, is refused, and lists it `NotEntitled` until the signal turns off.
+
+**In the inventory.** An entry of `features`:
+
+| Key | Content |
+|---|---|
+| `name` | the feature's name |
+| `state` | `Active` (running), `Staged` (installed, not started), `Pending`, `NotEntitled` or `Failed` |
+| `reason` | null, or for `Pending` `installing`, `offline`, `os-too-old` or `os-version-unknown`, and for `Failed` the reason an app's update has |
+| `signal` | the feature's signal, null for none |
+| `revision` | the revision in place; for a feature that is not installed the one the desired state names, null for a feature the desired state names only as available |
+| `update`, `unit_state`, `health` | as an app's entry has them, and only while a revision is in place |
+
+A feature whose stop waits has the `update` state `AwaitingApproval` or
+`Denied` with the reason `removal`.
+
+**The demo's feature.** A release that lists a feature `ticker-ondemand`,
+with `ticker`'s image and the signal
+`accessory=connected`, and an entitlement for the device, pre-stage it; the
+signal starts it, also without a connection to the broker:
+
+```
+fleetctl release create release.json        # an app {"name": "ticker-ondemand", "class": "feature-on-demand", "signal": "accessory=connected", ...}
+fleetctl entitlement grant <did> ticker-ondemand
+device-state set accessory=connected        # on the device: the feature starts
+device-state set accessory=disconnected     # the feature stops and stays installed
+fleetctl entitlement revoke <did> ticker-ondemand
+```
+
+`test/device/features_test.go` runs this path with the built programs and
+the stand-ins for `podman` and `systemctl`.
+
 ### Approvals
 
 In update mode `safe` the agent holds back every disruptive change: an
-app's restart, the removal of a running app, and the reboot into a staged
-OS image. Each waits for two approvals, in either order:
+app's restart, the removal of a running app, the stop of a running feature
+that left the desired state, and the reboot into a staged OS image. Each waits for two approvals, in either order:
 
 - the operator's: the desired state the device holds carries the decision
   `approved` for the change's id in its `approvals`
@@ -923,9 +1037,9 @@ An entry of the inventory's `changes`:
 
 | Key | Content |
 |---|---|
-| `id` | `app-<name>-<the first 12 hexadecimal digits of the revision>`, `app-<name>-removal`, or `os-<the first 12 hexadecimal digits of the digest>` |
-| `kind`, `target` | `app` and the app's name, or `os` and `os` |
-| `summary` | `restart <app> for revision <12 digits>`, `remove <app>`, or `reboot into <12 digits>` |
+| `id` | `app-<name>-<the first 12 hexadecimal digits of the revision>`, `app-<name>-removal`, `feature-<name>-stop`, or `os-<the first 12 hexadecimal digits of the digest>` |
+| `kind`, `target` | `app` and the app's name, `feature` and the feature's name, or `os` and `os` |
+| `summary` | `restart <app> for revision <12 digits>`, `remove <app>`, `stop <feature>`, or `reboot into <12 digits>` |
 | `state` | `AwaitingApproval`, or `Denied` once the operator denied it; the app's `update.state`, or `os_update.state`, is the same |
 | `reason` | why it waits: `device-state-unavailable` when the device's approval cannot be read, else `device-not-safe` when the signal is not `true`, else `operator-approval-missing`, or `operator-denied` for a denied change the device approves |
 | `operator` | `approved`, `denied` or `none`: the decision of the desired state for this id |
