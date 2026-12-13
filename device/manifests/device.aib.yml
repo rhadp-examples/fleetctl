@@ -75,9 +75,13 @@ content:
 qm:
   content:
     # Performance Co-Pilot, which the QM agent starts and stops when the
-    # desired state asks for metrics. Nothing of it runs before that.
+    # desired state asks for metrics. Nothing of it runs before that. Its
+    # exporter converts a recording to OpenTelemetry metrics in QM; it
+    # imports requests, which its package does not require.
     rpms:
       - pcp
+      - pcp-export-pcp2opentelemetry
+      - python3-requests
     container_images:
       - source: localhost/fleet-ticker
         tag: latest
@@ -106,6 +110,27 @@ qm:
       # the QM agent's configuration and writes to /var/log/pcp/pmlogger/fleet.
       - path: /etc/pcp/pmlogger/control.d/local
         source_path: ../units/pcp-pmlogger-control
+      # Its archive directory, there before the QM agent's container, which
+      # mounts it, starts.
+      - path: /usr/lib/tmpfiles.d/pcp-fleet-archives.conf
+        source_path: ../units/pcp-fleet-archives.conf
+      # Keeps Performance Co-Pilot's daily processing, which runs from the
+      # timers pmlogger.service binds to, from merging, rewriting or
+      # renaming the archives.
+      - path: /etc/sysconfig/pmlogger_timers
+        source_path: ../units/pcp-pmlogger-timers
+      # The label partition, qm, of every metric the logger records: a
+      # context label of Performance Co-Pilot, which the archives keep and
+      # the exporter gives every converted metric.
+      - path: /etc/pcp/labels/partition.json
+        source_path: ../units/pcp-label-partition.json
+      # The command that converts an archive of the recording to
+      # OpenTelemetry metrics: the exporter, on the archive's own samples.
+      - path: /usr/bin/fleet-pcp2opentelemetry
+        source_path: ../units/fleet-pcp2opentelemetry
+    chmod_files:
+      - path: /usr/bin/fleet-pcp2opentelemetry
+        mode: "0755"
     # The package's presets would have some of its units start at boot: the
     # QM agent starts the collector and the logger, and nothing else of
     # Performance Co-Pilot runs on its own.

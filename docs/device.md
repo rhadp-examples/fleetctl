@@ -428,6 +428,8 @@ qm-agent [--socket <path>] [--answer-limit-seconds <n>] [--ask-again-seconds <n>
          [--renewal-limit-seconds <n>]
          [--inventory-interval-seconds <n>] [--reconcile-interval-seconds <n>]
          [--units-dir <path>] [--health-timeout-seconds <n>] [--pull-retry-seconds <n>]
+         [--metrics-dir <path>] [--metrics-look-seconds <n>] [--metrics-max-megabytes <n>]
+         [--metrics-max-age-seconds <n>] [--metrics-min-free-megabytes <n>]
 ```
 
 The QM agent reads the host agent's status and signals, enrolls the device
@@ -1125,7 +1127,7 @@ booted OS image:
 
 | Desired | Found | What the agent does |
 |---|---|---|
-| on at `<n>` | the logger not active | writes the configuration, then `systemctl start --no-block pmcd.service` and `pmlogger.service`; logs `metrics-started` |
+| on at `<n>` | the logger not active | writes the configuration, then `systemctl start --no-block pmcd.service` and `pmlogger.service`; logs `metrics-started`. Nothing is started while the archives' file system has too little free ([A full storage](#a-full-storage)) |
 | on at `<n>` | the logger active at another interval | asks `systemctl show --property=InvocationID --value pmlogger.service`, the id of the logger's run, writes the configuration, then `systemctl restart --no-block pmlogger.service` alone; logs `metrics-started` |
 | on at `<n>` | the logger active at `<n>` | nothing |
 | off | `pmlogger.service` or `pmcd.service` active | `systemctl stop pmlogger.service`, then `pmcd.service`; logs `metrics-stopped`. No file of the recording is deleted |
@@ -1153,8 +1155,126 @@ QM as a whole, the others are its units (`/system.slice/ticker.service`):
 | `network.interface.in.bytes`, `network.interface.out.bytes` | bytes per network interface QM sees |
 
 The recording is PCP's archive files in QM's `/var/log/pcp/pmlogger/fleet`,
-on the host `/var/qm/log/pcp/pmlogger/fleet`; read them in QM with PCP's
-tools, as `qmc exec -- pmdumplog -z -a <archive>`.
+on the host `/var/qm/log/pcp/pmlogger/fleet`, in QM's `/var`, which is no
+part of the OS image: the files stay through a reboot, an OS update and an
+OS rollback. An archive is a set of files with one base name, the minute it
+began (`%Y%m%d.%H.%M`, with `-00`, `-01` for a second one in the same
+minute): `<base>.meta`, `<base>.index` and the volumes `<base>.0`, `<base>.1`
+and so on, any of them possibly compressed (`.xz`, `.lzma`, `.bz2`, `.gz`,
+`.z`, `.Z`). QM's tmpfiles.d makes the directory at every boot
+(`d /var/log/pcp/pmlogger/fleet 0775 pcp pcp -`), and the agent's container
+mounts it read-write at the same path. PCP's own housekeeping, which
+`pmlogger.service` runs with itself, leaves the archives as the logger
+wrote them: the control file sets `$PCP_COMPRESSAFTER=never` and
+`$PCP_CULLAFTER=never`, and `/etc/sysconfig/pmlogger_timers` gives
+`pmlogger_daily` `-E -M`, so nothing is compressed, culled, merged or
+renamed. Read them in QM with PCP's tools, as
+`qmc exec -- pmdumplog -z -a <archive>`.
+
+Its options, which the image sets none of:
+
+| Option | Default | What |
+|---|---|---|
+| `--metrics-dir <path>` | `/var/log/pcp/pmlogger/fleet` | the directory of the archives |
+| `--metrics-look-seconds <n>` | 30 | the time between two looks at it, at least 1 |
+| `--metrics-max-megabytes <n>` | 50 | how much the archives may take together, at least 1 |
+| `--metrics-max-age-seconds <n>` | 86400 | how old an archive may get, at least 1 |
+| `--metrics-min-free-megabytes <n>` | 20 | how much its file system must have free for the logger to record; 0 turns the check off |
+
+#### Keeping the recording within 24 h and 50 MB
+
+The agent looks at the directory when it starts and then every
+`--metrics-look-seconds` (30 s) for as long as the directory held an
+archive at the last look or the desired state has `metrics` on, whether
+the collection is on or off; it starts nothing for it and asks QM's
+`systemctl` nothing unless it rolls or stops the logger. It counts and
+touches only the archives' regular files directly in the directory: no
+other file (`pmlogger.log`, `Latest`), no subdirectory, nothing a symbolic
+link names. An archive's size is the sum of its files', its age that of its
+newest file's modification time, and the archive being written is the one
+modified last. A megabyte is 1 000 000 bytes. At each look, in this order:
+
+1. Every archive last written more than `--metrics-max-age-seconds`
+   (86400, 24 h) ago is deleted, all its files.
+2. While the archives left take more than `--metrics-max-megabytes` (50)
+   less 10 MB together, the oldest is deleted, all its files; the archive
+   being written goes last. The 10 MB are room for what the logger writes
+   until the next look, so the directory stays within the limit.
+3. While the collection is `Active`, the free space of the directory's
+   file system (`statvfs`, the space a process other than root may use; of
+   its nearest existing ancestor while it does not exist) is read: below
+   `--metrics-min-free-megabytes` (20) the logger is stopped (see below).
+4. While the collection is `Active`, when the archive being written has
+   reached 5 MB the agent asks
+   `systemctl kill --kill-whom=main --signal=SIGUSR2 pmlogger.service`:
+   the logger, the unit's main process, ends that archive and re-executes
+   itself into a new one in the same directory, without a restart of its
+   unit. It asks once per archive.
+
+A start of the agent deletes nothing the two limits do not ask for, so
+archives are kept across starts; after the collection is switched off the archives
+stay until they are 24 h old and are gone within one look after. A file
+that cannot be deleted is logged and tried again at the next look; the
+size rule then passes over its archive, counting what is left of it, and
+deletes the next older one in its place, never the archive being
+written, so that the directory stays within its limit as far as what can
+be deleted allows
+([errata](errata/18_metrics_recordings.md)).
+
+#### A full storage
+
+QM's storage is shared with the apps, and the recording gives way first.
+When a look finds less than `--metrics-min-free-megabytes` (20 MB) free
+while the collection is `Active`, the agent stops `pmlogger.service` alone
+(not `pmcd.service`, no app, no feature) and reports `metrics.qm`
+`{"state": "Failed", "interval_seconds": null, "reason": "storage-full"}`;
+the archives stay, and the looks keep them within their limits. Before a
+start of a logger that is not active the floor is read too: while it is not
+met nothing is started, and the reason is `storage-full`, not
+`metrics-start-failed`; so is the reason of a start or restart whose logger
+fails, or is not active after 60 s, while it is not met. A failed
+collection is switched again at every desired state, so the first reconcile
+(`--reconcile-interval-seconds`, or a nudge of the fleet service) that
+finds 20 MB or more free starts it as for a desired state that switches it
+on. Space is freed by the agent's own deletions, as archives pass 24 h, or
+by whatever else frees QM's `/var`. A floor of 0 turns the check off; a
+free space that cannot be read is logged as `metrics-look-failed` and
+counts as enough.
+
+#### Converting a recording to OpenTelemetry
+
+QM holds PCP's OpenTelemetry exporter (`pcp-export-pcp2opentelemetry` and
+`python3-requests`, which it imports), and a context label of PCP,
+`/etc/pcp/labels/partition.json` (`{"partition":"qm"}`), which the logger
+records with every metric. Log in to the device and convert an archive in
+QM, by its base name:
+
+```sh
+qmc exec -- fleet-pcp2opentelemetry -a /var/log/pcp/pmlogger/fleet/<base> -r cgroup network > recording.json
+```
+
+It prints one OpenTelemetry metrics object in JSON (OTLP JSON) per record
+of the archive, one per line: every metric with its name and unit, every
+data point with the sample's raw value (`-r`; counters as monotonic sums,
+instant metrics as gauges) and its time (`timeUnixNano`, to well under a
+millisecond), the control group as the data point attribute `instname`,
+and `partition` `qm` as a resource attribute. It takes the exporter's
+options and metric names, `-S` and `-T` to narrow the time; `-t` does
+nothing here. Do not give `-F`: the exporter then writes the objects with
+nothing between them. `fleet-pcp2opentelemetry`
+(`device/units/fleet-pcp2opentelemetry`) runs the exporter's own code with
+interpolation off: `pcp2opentelemetry` itself replays an archive on a grid
+of its own from the archive's start (10 s by default) with interpolated
+values, so its data points are not the recording's samples
+([errata](errata/18_metrics_recordings.md)). One line, cut to one data
+point:
+
+```json
+{"resourceMetrics": [{"resource": {"attributes": [{"key": "domainname","value": {"stringValue": "localdomain"}},{"key": "groupid","value": {"stringValue": "994"}},{"key": "hostname","value": {"stringValue": "qm"}},{"key": "machineid","value": {"stringValue": "6396d41f37594404baf175b688146eb6"}},{"key": "partition","value": {"stringValue": "qm"}},{"key": "userid","value": {"stringValue": "994"}}]},"scopeMetrics": [{"scope": {"name": "performance-co-pilot","version": "7.2.3"},"metrics": [{"name": "cgroup.memory.current","unit": "By","description": "The total amount of memory currently being used by the cgroup and its descendants","gauge": {"dataPoints": [{"asInt": 270368768,"timeUnixNano": "1797190166833422080","attributes": [{"key": "semantics","value": {"stringValue": "instant"}},{"key": "type","value": {"stringValue": "u64"}},{"key": "agent","value": {"stringValue": "proc"}},{"key": "device_type","value": {"stringValue": "memory"}},{"key": "pmid","value": {"stringValue": "3.45.90"}},{"key": "instname","value": {"stringValue": "/"}},{"key": "instid","value": {"stringValue": "0"}},{"key": "indom","value": {"stringValue": "3.24"}}]}]}}]}]}]}
+```
+
+Nothing sends the converted metrics anywhere.
+
 
 Where the collection stands is the inventory's `metrics.qm`:
 
@@ -1164,6 +1284,7 @@ Where the collection stands is the inventory's `metrics.qm`:
 | `Inactive` | null | null | `metrics` is off and neither unit is active, or the image has no PCP and `metrics` is off |
 | `Failed` | null | `metrics-start-failed` | the configuration cannot be written or given its modes, a start exits non-zero, or `pmlogger.service` is `failed` or not active 60 s after the start was asked for, or a switch on or a look after a start panicked; a configuration written for a start or restart that exits non-zero, or that cannot be given its modes, is replaced by the one there before (or removed when there was none), so that a logger running on at the interval before is not taken for one at the new interval; the start is asked for again at the next desired state |
 | `Failed` | null | `metrics-unavailable` | `metrics` is on and QM's systemd has no `pmlogger.service` loaded; nothing of PCP is asked again until the host agent names another booted OS image |
+| `Failed` | null | `storage-full` | `metrics` is on and the file system of the archive directory has less than `--metrics-min-free-megabytes` free: a look stopped `pmlogger.service`, or a start was not asked for ([A full storage](#a-full-storage)); the first desired state that finds enough free starts the collection again |
 | `Failed` | null | `metrics-stop-failed` | `metrics` is off and a stop exits non-zero or a unit is still active after it, or the switch off panicked; the stop is tried again at the next desired state |
 
 A start is asked for without waiting for it. While its outcome is open the
@@ -1185,13 +1306,23 @@ and fails the step it was made for.
 |---|---|---|---|
 | `metrics-started` | info | a start or a restart for another interval was asked for | `interval_seconds` |
 | `metrics-stopped` | info | the units were stopped | `interval_seconds`, of the configuration on disk |
+| `metrics-rolled` | info | the logger was told to begin a new archive | `archive` (the base name of the one it ended), `bytes` |
+| `metrics-roll-failed` | warn | the call to tell it exited non-zero; asked again at the next look | `archive`, `output` |
+| `metrics-pruned` | info | a look deleted archives, once per rule | `archives` (their base names), `why` (`age` or `size`) |
+| `metrics-prune-failed` | warn | a file of an archive could not be deleted; tried again at the next look, `metrics.qm` unchanged | `file`, `error` |
+| `metrics-look-failed` | warn | the archive directory or its free space could not be read (error: the look panicked); looked at again | `reason` |
 | `metrics-failed` | warn | the collection is `Failed` | `reason`, `output` (what the program printed, or why the call could not run or did not end) |
 | `metrics-not-switched` | error | a switch or a look at the logger after a start panicked; the entry is then `Failed` for the desired state's change, with `metrics-start-failed` while `metrics` is on and `metrics-stop-failed` while it is off (logged as `metrics-failed` too), and the next desired state switches again | `reason` |
 
 `test/device/metrics_test.go` switches collection on, to another interval
 and off with the built `fleetctl` and its waits, against a `systemctl`
-stand-in that keeps the units' states, and `test/e2e/metrics_test.go`
-(`make e2e-device`) does it on a booted device and reads the recording.
+stand-in that keeps the units' states, and has a recording grow past its
+limits, with the test writing archives in the logger's place;
+`test/e2e/metrics_test.go` (`make e2e-device`) does it on a booted device,
+reads and converts the recording and reboots the device, and
+`test/e2e/os_test.go` keeps a recording through an OS update and its
+rollback. The keeping of the recording is
+[ADR 28](adr/28-keep-the-metrics-recording-within-its-limits-in-the-qm-agent-and-convert-it-uninterpolated.md).
 
 ### Approvals
 
@@ -1301,8 +1432,9 @@ under `device/units/`:
 | host | `fleet-device-id.service`: at every boot it writes `fleet-device did=<machine id>` to every console of the kernel, so to the serial console |
 | host | `fleet-seed.service`: copies the device's seed to `/var/lib/fleet/seed`, once (see [Devices in QEMU](#devices-in-qemu)) |
 | host | `sshd` with root login, and `chronyd`: a QEMU device has no clock the kernel reads, and without the time of day it trusts no certificate |
-| QM | the container images `localhost/fleet-ticker` and `localhost/fleet-qm-agent`, started by the quadlets `ticker.container` (config `/etc/ticker/config.toml`, health check `ticker health`) and `qm-agent.container`, which shows the agent QM's Podman socket, QM's systemd and `/etc/containers/systemd` (see [The apps](#the-apps)) |
-| QM | Performance Co-Pilot (`pcp`) with `pmcd.service`, `pmlogger.service` and every timer of it disabled, and the control file `/etc/pcp/pmlogger/control.d/local` (`device/units/pcp-pmlogger-control`): one logger, which reads `/var/lib/qm-agent/metrics/pmlogger.config` and writes to `/var/log/pcp/pmlogger/fleet`; the QM agent starts and stops it ([Metrics](#metrics)) |
+| QM | the container images `localhost/fleet-ticker` and `localhost/fleet-qm-agent`, started by the quadlets `ticker.container` (config `/etc/ticker/config.toml`, health check `ticker health`) and `qm-agent.container`, which shows the agent QM's Podman socket, QM's systemd, `/etc/containers/systemd` and the archive directory `/var/log/pcp/pmlogger/fleet` (see [The apps](#the-apps) and [Metrics](#metrics)) |
+| QM | Performance Co-Pilot (`pcp`) with `pmcd.service`, `pmlogger.service` and every timer of it disabled, and the control file `/etc/pcp/pmlogger/control.d/local` (`device/units/pcp-pmlogger-control`): one logger, which reads `/var/lib/qm-agent/metrics/pmlogger.config` and writes to `/var/log/pcp/pmlogger/fleet`, and none of PCP's compression or culling; the QM agent starts and stops it ([Metrics](#metrics)) |
+| QM | for the recording: `/usr/lib/tmpfiles.d/pcp-fleet-archives.conf`, which makes `/var/log/pcp/pmlogger/fleet` (0775, `pcp`) at every boot; `/etc/sysconfig/pmlogger_timers` (`pmlogger_daily -E -M`: no merge or rename); the label `/etc/pcp/labels/partition.json` (`{"partition":"qm"}`); the exporter `pcp-export-pcp2opentelemetry` with `python3-requests`, and `/usr/bin/fleet-pcp2opentelemetry`, which converts an archive ([Converting a recording to OpenTelemetry](#converting-a-recording-to-opentelemetry)) |
 | QM | of the host, `/run/hostlink` and, read-only at `/etc/fleet/seed`, `/var/lib/fleet/seed`, through `/etc/qmc.conf.d/fleet.conf`; nothing else of the host's `/run` |
 
 The image ships no `/etc/machine-id`: every copy of the disk gets one of its

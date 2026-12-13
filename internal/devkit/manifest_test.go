@@ -369,10 +369,11 @@ func TestManifestSharesOnlyTheHostLinkDirectoryOfRunIntoQM(t *testing.T) {
 	}
 	slices.Sort(hostPaths)
 	// Besides the socket's directory and the seed, the agent has one
-	// directory of QM's own /var, where its key outlives the container, and
-	// what it acts on QM's apps with: the directories of the sockets of QM's
-	// Podman and systemd, and the one of QM's quadlet units.
-	want := []string{"/etc/containers/systemd", "/etc/fleet/seed", "/run/hostlink", "/run/podman", "/run/systemd", "/var/lib/qm-agent"}
+	// directory of QM's own /var, where its key outlives the container, what
+	// it acts on QM's apps with: the directories of the sockets of QM's
+	// Podman and systemd, and the one of QM's quadlet units, and the
+	// directory of the logger's archives, which it keeps within their limits.
+	want := []string{"/etc/containers/systemd", "/etc/fleet/seed", "/run/hostlink", "/run/podman", "/run/systemd", "/var/lib/qm-agent", "/var/log/pcp/pmlogger/fleet"}
 	if !slices.Equal(hostPaths, want) {
 		t.Errorf("qm-agent.container mounts %q, want %q and nothing else", hostPaths, want)
 	}
@@ -380,6 +381,21 @@ func TestManifestSharesOnlyTheHostLinkDirectoryOfRunIntoQM(t *testing.T) {
 		if parts := strings.Split(v, ":"); len(parts) < 2 || parts[0] != parts[1] {
 			t.Errorf("qm-agent.container mounts %q, want every path where QM has it: a unit the agent writes names files by QM's paths", v)
 		}
+	}
+	// A volume whose source is missing fails the container's start: QM's
+	// tmpfiles.d makes the archive directory at every boot, before it.
+	var archiveDirMade bool
+	for _, f := range m.QM.Content.AddFiles {
+		if strings.HasPrefix(f.Path, "/usr/lib/tmpfiles.d/") || strings.HasPrefix(f.Path, "/etc/tmpfiles.d/") {
+			for _, line := range strings.Split(read(t, m.QM.Content, f.Path), "\n") {
+				if fields := strings.Fields(line); len(fields) >= 2 && fields[0] == "d" && fields[1] == "/var/log/pcp/pmlogger/fleet" {
+					archiveDirMade = true
+				}
+			}
+		}
+	}
+	if !archiveDirMade {
+		t.Error("no tmpfiles.d file of QM's content makes /var/log/pcp/pmlogger/fleet, which qm-agent.container mounts")
 	}
 	if got := values(agent, "Service", "StateDirectory"); !slices.Equal(got, []string{"qm-agent"}) {
 		t.Errorf("qm-agent.container sets StateDirectory=%q, want qm-agent: nothing else makes /var/lib/qm-agent before the container mounts it", got)

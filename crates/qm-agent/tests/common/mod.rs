@@ -317,6 +317,7 @@ impl Agent {
         let mut collecting = metrics::Config::new(&options.state_dir);
         collecting.systemctl = device.stand_ins().program("systemctl");
         collecting.look_interval = Duration::from_secs(1);
+        collecting.archive_dir = device.archive_dir();
         config(&mut collecting);
         let collector = metrics::Collector::new(collecting);
         let collection = collector.reports();

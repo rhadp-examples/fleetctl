@@ -9,10 +9,12 @@ package device_test
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -314,6 +316,228 @@ func TestAnOperatorSwitchesCollectionOnToAnotherIntervalAndOffAndWaitsForEach(t 
 	entry, _ := json.Marshal(shown.Actual["metrics"])
 	if want, _ := json.Marshal(map[string]any{"qm": collectionEntry("Inactive", nil, nil)}); string(entry) != string(want) {
 		t.Errorf("fleetctl device show prints actual.metrics %s, want %s", entry, want)
+	}
+	noneDropped(t, c, qm)
+}
+
+// rollCall is the call of the stand-in for QM's systemctl with which the
+// agent has the logger end its archive and begin a new one.
+const rollCall = "systemctl kill --kill-whom=main --signal=SIGUSR2 pmlogger.service"
+
+// standInLogger stands in for Performance Co-Pilot's logger of a device
+// whose stand-in keeps the units' states (KeepPCPUnitStates): while
+// pmlogger.service is active it writes an archive of 1 MB, its metadata,
+// its index and its first volume, every second, and it begins the next one
+// at once when the record shows that the agent asked for a new archive.
+type standInLogger struct {
+	d    *device
+	stop chan struct{}
+	done chan struct{}
+
+	mu sync.Mutex
+	// written are the base names of the archives it wrote, in order, and
+	// last when it last wrote one.
+	written []string
+	last    time.Time
+}
+
+// startStandInLogger starts the stand-in for the logger of d. It stops
+// when the test ends, unless the test stopped it before.
+func startStandInLogger(t *testing.T, d *device) *standInLogger {
+	t.Helper()
+	if err := os.MkdirAll(d.ArchiveDir, 0o755); err != nil {
+		t.Fatalf("make the archive directory: %v", err)
+	}
+	l := &standInLogger{d: d, stop: make(chan struct{}), done: make(chan struct{})}
+	go l.run(t)
+	t.Cleanup(l.Stop)
+	return l
+}
+
+func (l *standInLogger) run(t *testing.T) {
+	defer close(l.done)
+	rolls := 0
+	next := time.Now()
+	for {
+		select {
+		case <-l.stop:
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
+		state, _ := os.ReadFile(filepath.Join(l.d.StandIns, ".state-pmlogger.service"))
+		if strings.TrimSpace(string(state)) != "active" {
+			continue
+		}
+		asked := 0
+		for _, call := range standInCalls(t, l.d.StandIns) {
+			if call == rollCall {
+				asked++
+			}
+		}
+		if asked == rolls && time.Now().Before(next) {
+			continue
+		}
+		rolls, next = asked, time.Now().Add(time.Second)
+		l.write(t)
+	}
+}
+
+// write writes the next archive of 1 MB.
+func (l *standInLogger) write(t *testing.T) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	base := fmt.Sprintf("20261213.10.%04d", len(l.written))
+	for part, size := range map[string]int64{"meta": 0, "index": 0, "0": 1_000_000} {
+		path := filepath.Join(l.d.ArchiveDir, base+"."+part)
+		f, err := os.Create(path)
+		if err == nil {
+			err = f.Truncate(size)
+			if closeErr := f.Close(); err == nil {
+				err = closeErr
+			}
+		}
+		if err != nil {
+			t.Errorf("the stand-in for the logger: %v", err)
+			return
+		}
+	}
+	l.written = append(l.written, base)
+	l.last = time.Now()
+}
+
+// Stop stops the stand-in for the logger and waits until it has.
+func (l *standInLogger) Stop() {
+	select {
+	case <-l.stop:
+	default:
+		close(l.stop)
+	}
+	<-l.done
+}
+
+// Holding returns what the directory holds while the logger writes
+// nothing: the base names of its archives, in the order they were written,
+// how many bytes its files take together, the names of every archive the
+// logger wrote, in order, and when it last wrote one.
+func (l *standInLogger) Holding(t *testing.T) (left []string, bytes int64, written []string, last time.Time) {
+	t.Helper()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entries, err := os.ReadDir(l.d.ArchiveDir)
+	if err != nil {
+		t.Fatalf("read the archive directory: %v", err)
+	}
+	bases := map[string]bool{}
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		bytes += info.Size()
+		bases[strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))] = true
+	}
+	for _, base := range l.written {
+		if bases[base] {
+			left = append(left, base)
+		}
+	}
+	return left, bytes, slices.Clone(l.written), l.last
+}
+
+// collectionShown returns the entry metrics.qm `fleetctl device show`
+// prints of the device.
+func collectionShown(t *testing.T, c *cloud, did string) map[string]any {
+	t.Helper()
+	metrics, _ := showMetrics(t, c, did).Actual["metrics"].(map[string]any)
+	entry, _ := metrics["qm"].(map[string]any)
+	return entry
+}
+
+func TestAnOperatorSeesTheRecordingCutBackToItsLimitWhileOnAndGoneOnceItPassesItsAgeAfterOff(t *testing.T) {
+	c := startCloud(t)
+	c.CreateRelease(t, "r1", "a")
+	c.CreateFleet(t, "r1")
+	d, qm, _ := connectedDevice(t, c, "--health-timeout-seconds", "3",
+		"--metrics-max-megabytes", "12", "--metrics-max-age-seconds", "20", "--metrics-look-seconds", "1")
+	d.KeepPCPUnitStates(t)
+	takenIn(t, c, d.DID, reconcileLimit)
+	before := len(d.StandInCalls(t))
+	logger := startStandInLogger(t, d)
+
+	waited := func(args ...string) metricsWaited {
+		t.Helper()
+		command := "fleetctl device metrics " + strings.Join(args, " ") + " --wait 60"
+		stdout, exit, took := c.FleetctlWaiting(t, append(append([]string{"device", "metrics"}, args...), "--wait", "60")...)
+		if exit != 0 || took > 60*time.Second {
+			t.Fatalf("%s exited %d after %s, want 0 within 60 s; it printed %s", command, exit, took.Round(time.Millisecond), stdout)
+		}
+		var printed struct {
+			Devices []metricsWaited `json:"devices"`
+		}
+		testutil.DecodeOneJSON(t, stdout, &printed)
+		if len(printed.Devices) != 1 {
+			t.Fatalf("%s printed the devices %+v, want %s alone", command, printed.Devices, d.DID)
+		}
+		return printed.Devices[0]
+	}
+
+	active := collectionEntry("Active", float64(1), nil)
+	if on := waited("enable", d.DID, "--interval", "1"); !on.Done || !reflect.DeepEqual(on.Metrics, active) {
+		t.Fatalf("the enable printed %+v, want done with the metrics %v", on, active)
+	}
+
+	// For 15 s the logger writes an archive of 1 MB a second: the directory
+	// never holds more than 12 MB, and the collection stays Active.
+	const limit = 12_000_000
+	began := time.Now()
+	for tick := 0; time.Since(began) < 15*time.Second; tick++ {
+		if _, bytes, _, _ := logger.Holding(t); bytes > limit {
+			t.Fatalf("after %s the archive directory holds %d bytes, more than %d", time.Since(began).Round(time.Millisecond), bytes, limit)
+		}
+		if tick%10 == 0 {
+			if shown := collectionShown(t, c, d.DID); !reflect.DeepEqual(shown, active) {
+				t.Fatalf("after %s fleetctl device show prints actual.metrics.qm %v, want %v", time.Since(began).Round(time.Millisecond), shown, active)
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	left, _, written, _ := logger.Holding(t)
+	if len(written) < 10 {
+		t.Fatalf("the stand-in for the logger wrote %d archives in 15 s, want 10 or more", len(written))
+	}
+	if len(left) == 0 || !slices.Equal(left, written[len(written)-len(left):]) {
+		t.Errorf("of the archives %v the directory holds %v, want the youngest", written, left)
+	}
+	calls := d.StandInCalls(t)[before:]
+	for _, call := range calls {
+		if call == "systemctl stop pmlogger.service" || call == "systemctl restart --no-block pmlogger.service" {
+			t.Errorf("while collection was on the stand-ins were told %q", call)
+		}
+	}
+
+	inactive := collectionEntry("Inactive", nil, nil)
+	if off := waited("disable", d.DID); !off.Done || !reflect.DeepEqual(off.Metrics, inactive) {
+		t.Fatalf("the disable printed %+v, want done with the metrics %v", off, inactive)
+	}
+	// The logger is stopped: what it wrote stays until it is 20 s old.
+	left, _, _, last := logger.Holding(t)
+	if len(left) == 0 {
+		t.Fatalf("right after the disable the archive directory holds no archive")
+	}
+	eventually(t, 30*time.Second, func() string {
+		if left, _, _, _ := logger.Holding(t); len(left) != 0 {
+			return fmt.Sprintf("the archive directory still holds %v", left)
+		}
+		return ""
+	})
+	if gone := time.Since(last); gone > 25*time.Second {
+		t.Errorf("the archives were gone %s after the last was written, want within 25 s", gone.Round(time.Millisecond))
+	}
+	if shown := collectionShown(t, c, d.DID); !reflect.DeepEqual(shown, inactive) {
+		t.Errorf("after the disable fleetctl device show prints actual.metrics.qm %v, want %v", shown, inactive)
+	}
+	for _, line := range qm.Events("metrics-failed", nil) {
+		t.Errorf("the QM agent logged %s", line.Text)
 	}
 	noneDropped(t, c, qm)
 }

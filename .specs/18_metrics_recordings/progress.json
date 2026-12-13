@@ -3,27 +3,295 @@
   "spec_id": "18",
   "spec_name": "metrics_recordings",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-13T20:49:57Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:has_the_logger_begin_a_new_archive_once_the_one_it_writes_reaches_5_mb_and_stops_nothing",
+              "failed": {
+                "at": "2026-12-13T17:23:26Z",
+                "tree": "43e1b8c0358cf3c805cbca222681cd9a78446d24"
+              },
+              "passed": {
+                "at": "2026-12-13T17:29:09Z",
+                "tree": "49139d28376a2b0ab1c9e3ad7acad02190db0c39"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:the_agent_leaves_every_archive_in_place_when_it_starts_with_metrics_on_and_with_them_off",
+              "failed": {
+                "at": "2026-12-13T17:23:26Z",
+                "tree": "43e1b8c0358cf3c805cbca222681cd9a78446d24"
+              },
+              "passed": {
+                "at": "2026-12-13T17:29:09Z",
+                "tree": "49139d28376a2b0ab1c9e3ad7acad02190db0c39"
+              }
+            },
+            {
+              "test": "cargo:qm-agent:lib:tests::keeps_the_recording_of_metrics_in_its_directory_and_limits_as_it_is_told_or_by_default",
+              "failed": {
+                "at": "2026-12-13T17:23:26Z",
+                "tree": "43e1b8c0358cf3c805cbca222681cd9a78446d24"
+              },
+              "passed": {
+                "at": "2026-12-13T17:29:09Z",
+                "tree": "49139d28376a2b0ab1c9e3ad7acad02190db0c39"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:deletes_every_archive_past_the_age_with_all_its_files_and_keeps_a_younger_one_whole",
+              "failed": {
+                "at": "2026-12-13T17:34:33Z",
+                "tree": "e6d811e016a0ac4477e968a9be29f4b65d3ed666"
+              },
+              "passed": {
+                "at": "2026-12-13T17:43:07Z",
+                "tree": "1ba1b4aa359ce101294ecce053f176333584d459"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:deletes_the_oldest_archives_down_to_the_limit_less_10_mb_and_never_holds_more_than_the_limit",
+              "failed": {
+                "at": "2026-12-13T17:34:33Z",
+                "tree": "e6d811e016a0ac4477e968a9be29f4b65d3ed666"
+              },
+              "passed": {
+                "at": "2026-12-13T17:43:07Z",
+                "tree": "1ba1b4aa359ce101294ecce053f176333584d459"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:goes_on_looking_while_collection_is_off_and_deletes_an_archive_once_it_passes_the_age",
+              "failed": {
+                "at": "2026-12-13T17:34:33Z",
+                "tree": "e6d811e016a0ac4477e968a9be29f4b65d3ed666"
+              },
+              "passed": {
+                "at": "2026-12-13T17:43:07Z",
+                "tree": "1ba1b4aa359ce101294ecce053f176333584d459"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:deletes_only_the_files_of_archives_directly_in_its_directory_and_follows_no_link",
+              "failed": {
+                "at": "2026-12-13T17:34:33Z",
+                "tree": "e6d811e016a0ac4477e968a9be29f4b65d3ed666"
+              },
+              "passed": {
+                "at": "2026-12-13T17:43:07Z",
+                "tree": "1ba1b4aa359ce101294ecce053f176333584d459"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.5",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:logs_a_file_it_cannot_delete_leaves_the_collection_as_it_is_and_deletes_it_at_a_later_look",
+              "failed": {
+                "at": "2026-12-13T17:34:33Z",
+                "tree": "e6d811e016a0ac4477e968a9be29f4b65d3ed666"
+              },
+              "passed": {
+                "at": "2026-12-13T17:43:07Z",
+                "tree": "1ba1b4aa359ce101294ecce053f176333584d459"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:stops_the_logger_alone_and_reports_storage_full_when_a_look_finds_too_little_free_while_collection_is_active",
+              "failed": {
+                "at": "2026-12-13T17:48:09Z",
+                "tree": "f87bd773274224011bc81acdb75d37515c6290a8"
+              },
+              "passed": {
+                "at": "2026-12-13T17:59:38Z",
+                "tree": "45ac72ac41512b45cbe6e78cca05ceb31bda501c"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:asks_for_no_start_while_too_little_is_free_and_starts_the_collection_at_the_first_reconcile_that_finds_enough",
+              "failed": {
+                "at": "2026-12-13T17:48:09Z",
+                "tree": "f87bd773274224011bc81acdb75d37515c6290a8"
+              },
+              "passed": {
+                "at": "2026-12-13T17:59:38Z",
+                "tree": "45ac72ac41512b45cbe6e78cca05ceb31bda501c"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "cargo:qm-agent:metrics:reports_storage_full_and_asks_for_no_start_when_the_logger_is_not_active_and_too_little_is_free",
+              "failed": {
+                "at": "2026-12-13T17:48:09Z",
+                "tree": "f87bd773274224011bc81acdb75d37515c6290a8"
+              },
+              "passed": {
+                "at": "2026-12-13T17:59:38Z",
+                "tree": "45ac72ac41512b45cbe6e78cca05ceb31bda501c"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "./test/e2e:TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM",
+              "failed": {
+                "at": "2026-12-13T18:09:27Z",
+                "tree": "f8b8ac225b99519fa1194304da4e2f663ea4060f"
+              },
+              "passed": {
+                "at": "2026-12-13T19:49:29Z",
+                "tree": "4155ea7028266f0855824541685a16b523b45c9e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "tests": [
+            {
+              "test": "./test/e2e:TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM",
+              "failed": {
+                "at": "2026-12-13T18:09:27Z",
+                "tree": "f8b8ac225b99519fa1194304da4e2f663ea4060f"
+              },
+              "passed": {
+                "at": "2026-12-13T19:49:29Z",
+                "tree": "4155ea7028266f0855824541685a16b523b45c9e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "./test/e2e:TestADeviceUpdatesToAHealthyOSImageReturnsToItsFirstOnRequestAndLeavesOneWhoseAppIsNotHealthy",
+              "failed": {
+                "at": "2026-12-13T18:32:05Z",
+                "tree": "3361455200e8f1e834c6b07e1e6e32a28d343d5a"
+              },
+              "passed": {
+                "at": "2026-12-13T19:49:29Z",
+                "tree": "4155ea7028266f0855824541685a16b523b45c9e"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "no_red": "the path's smoke test was written with task 2 and runs on the finished branch; an integration task's smoke tests need not fail first",
+          "tests": [
+            {
+              "test": "./test/device:TestAnOperatorSeesTheRecordingCutBackToItsLimitWhileOnAndGoneOnceItPassesItsAgeAfterOff",
+              "passed": {
+                "at": "2026-12-13T20:30:23Z",
+                "tree": "44b40bc8886692390e9c111be07ab907a989c470"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "PATH-2",
+          "no_red": "the booted-device check was extended with task 4, failed red there on the image without the exporter, and runs on the finished branch",
+          "tests": [
+            {
+              "test": "./test/e2e:TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM",
+              "passed": {
+                "at": "2026-12-13T20:30:23Z",
+                "tree": "44b40bc8886692390e9c111be07ab907a989c470"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "PATH-3",
+          "no_red": "the OS update check was extended with task 4, failed red there while PCP's housekeeping compressed the archives, and runs on the finished branch",
+          "tests": [
+            {
+              "test": "./test/e2e:TestADeviceUpdatesToAHealthyOSImageReturnsToItsFirstOnRequestAndLeavesOneWhoseAppIsNotHealthy",
+              "passed": {
+                "at": "2026-12-13T20:30:23Z",
+                "tree": "44b40bc8886692390e9c111be07ab907a989c470"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

@@ -326,15 +326,7 @@ impl Collection {
         let dir = tempfile::tempdir().expect("a directory");
         let stand_ins = StandIns::new(&dir.path().join("bin"));
         systemctl_runs_first(&stand_ins, lines);
-        let mut collecting = metrics::Config::new(&dir.path().join("state"));
-        collecting.systemctl = stand_ins.program("systemctl");
-        config(&mut collecting);
-        let (wanted, desired) = watch::channel(None);
-        let collector = metrics::Collector::new(collecting);
-        let reports = collector.reports();
-        // Nothing is known of the host: no host agent answers.
-        let (_, host) = watch::channel(Reading::unreachable());
-        let task = tokio::spawn(metrics::run(collector, desired, host));
+        let (wanted, reports, task) = collecting(dir.path(), &stand_ins, None, config);
         Collection {
             dir,
             stand_ins,
@@ -342,6 +334,21 @@ impl Collection {
             reports,
             task,
         }
+    }
+
+    /// Stops the collection and starts it again, as when the agent is
+    /// started again: on the same state directory, stand-ins and archives,
+    /// holding the desired state it was handed last, and with the config as
+    /// `config` leaves it.
+    async fn start_again(&mut self, config: impl FnOnce(&mut metrics::Config)) {
+        self.task.abort();
+        // Cancelled, as it was asked to be.
+        let _ = (&mut self.task).await;
+        let kept = self.wanted.borrow().clone();
+        let (wanted, reports, task) = collecting(self.dir.path(), &self.stand_ins, kept, config);
+        self.wanted = wanted;
+        self.reports = reports;
+        self.task = task;
     }
 
     /// The inventory as the agent makes it now, on a device that took in
@@ -408,6 +415,11 @@ impl Collection {
         configuration(&self.dir.path().join("state"))
     }
 
+    /// The directory the agent looks at the archives in.
+    fn archives(&self) -> PathBuf {
+        archives_below(self.dir.path())
+    }
+
     /// Waits until the stand-ins' record is one that `met` accepts, for at
     /// most [`SOON`], and returns it.
     async fn until(&self, what: &str, met: impl Fn(&[String]) -> bool) -> Vec<String> {
@@ -427,10 +439,49 @@ impl Collection {
     }
 }
 
+/// Runs the collection on the state directory and archives below `dir`,
+/// with the stand-in for `systemctl` of `stand_ins`, holding the desired
+/// state `kept` when it starts and with the config as `config` leaves it:
+/// where desired states are handed to it, where its reports are read, and
+/// its task.
+fn collecting(
+    dir: &Path,
+    stand_ins: &StandIns,
+    kept: Option<DesiredState>,
+    config: impl FnOnce(&mut metrics::Config),
+) -> (
+    watch::Sender<Option<DesiredState>>,
+    watch::Receiver<metrics::Report>,
+    JoinHandle<()>,
+) {
+    let mut collecting = metrics::Config::new(&dir.join("state"));
+    collecting.systemctl = stand_ins.program("systemctl");
+    collecting.archive_dir = archives_below(dir);
+    config(&mut collecting);
+    let (wanted, desired) = watch::channel(kept);
+    let collector = metrics::Collector::new(collecting);
+    let reports = collector.reports();
+    // Nothing is known of the host: no host agent answers.
+    let (_, host) = watch::channel(Reading::unreachable());
+    let task = tokio::spawn(metrics::run(collector, desired, host));
+    (wanted, reports, task)
+}
+
 /// Waits until the record of `stand_ins` is one that `met` accepts, for at
 /// most [`SOON`], and returns it.
 async fn until_called(
     stand_ins: &StandIns,
+    what: &str,
+    met: impl Fn(&[String]) -> bool,
+) -> Vec<String> {
+    called_within(stand_ins, SOON, what, met).await
+}
+
+/// Waits until the record of `stand_ins` is one that `met` accepts, for at
+/// most `limit`, and returns it.
+async fn called_within(
+    stand_ins: &StandIns,
+    limit: Duration,
     what: &str,
     met: impl Fn(&[String]) -> bool,
 ) -> Vec<String> {
@@ -441,11 +492,544 @@ async fn until_called(
             return calls;
         }
         assert!(
-            began.elapsed() < SOON,
-            "{what}: not after {SOON:?}; QM was told {calls:?}"
+            began.elapsed() < limit,
+            "{what}: not after {limit:?}; QM was told {calls:?}"
         );
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// The directory of the archives below a test's directory `dir`.
+fn archives_below(dir: &Path) -> PathBuf {
+    dir.join("archive/fleet")
+}
+
+/// The call that tells the logger to end its archive and begin a new one:
+/// the signal for it, to the logger's own process alone.
+const ROLL: &str = "systemctl kill --kill-whom=main --signal=SIGUSR2 pmlogger.service";
+
+/// The calls of `calls` that tell the logger to begin a new archive.
+fn rolls(calls: &[String]) -> Vec<&String> {
+    calls.iter().filter(|call| *call == ROLL).collect()
+}
+
+/// Writes in `dir` the three files of an archive with the base name `base`
+/// as the logger begins them: its metadata and its index, both still
+/// empty, and its first volume, of `volume` bytes.
+fn write_archive(dir: &Path, base: &str, volume: u64) {
+    std::fs::create_dir_all(dir).expect("the archive directory");
+    for part in ["meta", "index"] {
+        std::fs::write(dir.join(format!("{base}.{part}")), "").expect("a file of the archive");
+    }
+    let file = std::fs::File::create(dir.join(format!("{base}.0"))).expect("the volume");
+    file.set_len(volume).expect("the volume's size");
+}
+
+/// Has every file of `dir` whose name begins with `base` and a dot been
+/// modified `age` ago.
+fn age_archive(dir: &Path, base: &str, age: Duration) {
+    let when = SystemTime::now() - age;
+    for entry in std::fs::read_dir(dir).expect("the archive directory") {
+        let path = entry.expect("an entry").path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if name.starts_with(&format!("{base}.")) {
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(when))
+                .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn has_the_logger_begin_a_new_archive_once_the_one_it_writes_reaches_5_mb_and_stops_nothing()
+{
+    let collection = Collection::starting("", |config| {
+        config.look_interval = Duration::from_millis(200);
+        config.archive_look = Duration::from_secs(1);
+    });
+    collection.collects_at(5).await;
+    let active = entry("Active", Some(5), None);
+    collection
+        .inventory_until(1, SOON, "the collection is active", |inventory| {
+            inventory["metrics"]["qm"] == active
+        })
+        .await;
+    let archives = collection.archives();
+    // An archive the logger wrote before, past 5 MB, and the one it writes,
+    // whose volume is the archive's whole size while its metadata and
+    // index are empty.
+    write_archive(&archives, "20261213.09.00", 6_000_000);
+    age_archive(&archives, "20261213.09.00", Duration::from_secs(3600));
+    let written = "20261213.10.00";
+    write_archive(&archives, written, 4_999_999);
+    collection.stand_ins.forget_calls();
+
+    // Three looks and more find the archive it writes below 5 MB.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let calls = collection.stand_ins.calls();
+    assert!(rolls(&calls).is_empty(), "below 5 MB: {calls:?}");
+
+    // The logger writes on, past 5 MB.
+    std::fs::File::options()
+        .write(true)
+        .open(archives.join(format!("{written}.0")))
+        .and_then(|file| file.set_len(5_000_001))
+        .expect("the volume grown");
+
+    called_within(
+        &collection.stand_ins,
+        Duration::from_secs(3),
+        "the logger is told to begin a new archive",
+        |calls| !rolls(calls).is_empty(),
+    )
+    .await;
+    // Two looks more find the same archive: it is not asked for again.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let calls = collection.stand_ins.calls();
+    assert_eq!(rolls(&calls).len(), 1, "{calls:?}");
+    for verb in ["stop", "restart", "start"] {
+        for unit in [PMCD, PMLOGGER] {
+            assert!(asked(&calls, verb, unit).is_empty(), "{calls:?}");
+        }
+    }
+    assert_eq!(collection.inventory(1)["metrics"]["qm"], active);
+}
+
+/// Every file in `dir`, with its content and its modification time, in the
+/// order of their paths.
+fn archive_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
+    files_where(dir, |_| true)
+}
+
+/// Starts the QM agent of `device`, which looks at the archives every
+/// second.
+fn qm_agent_looking_every_second(device: &Device) -> Program {
+    qm_agent_looking_every_second_with(device, &[])
+}
+
+/// As [`qm_agent_looking_every_second`], with `more` after the agent's
+/// arguments: the limits of the recording a test shortens.
+fn qm_agent_looking_every_second_with(device: &Device, more: &[&str]) -> Program {
+    let mut args = device.qm_agent_args();
+    args.extend(["--metrics-look-seconds".into(), "1".into()]);
+    args.extend(more.iter().map(Into::into));
+    Program::start(
+        testkit::program("qm-agent", "qm-agent"),
+        args,
+        &[("PATH", &device.qm_agent_path())],
+    )
+}
+
+/// The files of `dir` whose names begin with `base` and a dot, with their
+/// contents and modification times, in the order of their paths: the files
+/// of the archive `base`, none when it is gone.
+fn files_of(dir: &Path, base: &str) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
+    let prefix = format!("{base}.");
+    files_where(dir, |name| name.starts_with(&prefix))
+}
+
+/// The files of `dir` whose names `named` accepts, with their contents and
+/// modification times, in the order of their paths; a file deleted while
+/// they are read is left out.
+fn files_where(dir: &Path, named: impl Fn(&str) -> bool) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
+    let mut files: Vec<(PathBuf, Vec<u8>, SystemTime)> = std::fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("{}: {err}", dir.display()))
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(&named)
+        })
+        .filter_map(|path| {
+            // Deleted since the directory was read.
+            let content = std::fs::read(&path).ok()?;
+            let when = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok()?;
+            Some((path, content, when))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// How many bytes the files directly in `dir` take together.
+fn bytes_in(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("{}: {err}", dir.display()))
+        .filter_map(|entry| std::fs::symlink_metadata(entry.ok()?.path()).ok())
+        .filter(std::fs::Metadata::is_file)
+        .map(|meta| meta.len())
+        .sum()
+}
+
+/// The archives a `metrics-pruned` line names, in the order of their names.
+fn pruned_archives(line: &Value) -> Vec<String> {
+    let mut names: Vec<String> = line["archives"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no archives in {line}"))
+        .iter()
+        .map(|name| name.as_str().expect("a name").to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn deletes_every_archive_past_the_age_with_all_its_files_and_keeps_a_younger_one_whole() {
+    let device = Device::new();
+    let archives = device.archive_dir();
+    // Archives last written 5 s, 11 s and 60 s ago, each with its three
+    // files, against an age limit of 10 s.
+    let (young, older, oldest) = ("20261213.11.59", "20261213.11.58", "20261213.11.50");
+    for (base, age) in [(young, 5), (older, 11), (oldest, 60)] {
+        write_archive(&archives, base, 1000);
+        age_archive(&archives, base, Duration::from_secs(age));
+    }
+    let kept = files_of(&archives, young);
+    assert_eq!(kept.len(), 3);
+    let _host = device.host_agent();
+    // Collection on: the limit holds whether it is on or off.
+    keep(&device, &answer(4, "automatic", &[], Some((true, 5))));
+
+    let qm = qm_agent_looking_every_second_with(&device, &["--metrics-max-age-seconds", "10"]);
+
+    let (_, pruned) = event(&qm, "metrics-pruned", Duration::from_secs(3))
+        .unwrap_or_else(|| panic!("no metrics-pruned within 3 s: {:?}", qm.stderr()));
+    assert_eq!(pruned["why"], "age", "{pruned}");
+    assert_eq!(pruned["level"], "info", "{pruned}");
+    assert_eq!(
+        pruned_archives(&pruned),
+        vec![oldest.to_string(), older.to_string()],
+        "{pruned}"
+    );
+    for base in [older, oldest] {
+        assert!(files_of(&archives, base).is_empty(), "{base} is left");
+    }
+    assert_eq!(files_of(&archives, young), kept, "the younger archive");
+}
+
+#[test]
+fn deletes_the_oldest_archives_down_to_the_limit_less_10_mb_and_never_holds_more_than_the_limit() {
+    let device = Device::new();
+    let archives = device.archive_dir();
+    // Five archives of 1 MB, last written one after the other, against a
+    // limit of 12 MB: at most 2 MB are left after a look.
+    let first: Vec<String> = (0..5).map(|n| format!("20261213.10.0{n}")).collect();
+    for (base, age) in first.iter().zip([50, 40, 30, 20, 10]) {
+        write_archive(&archives, base, 1_000_000);
+        age_archive(&archives, base, Duration::from_secs(age));
+    }
+    let youngest: Vec<_> = first[3..]
+        .iter()
+        .map(|base| files_of(&archives, base))
+        .collect();
+    let _host = device.host_agent();
+
+    let qm = qm_agent_looking_every_second_with(&device, &["--metrics-max-megabytes", "12"]);
+
+    let (_, pruned) = event(&qm, "metrics-pruned", Duration::from_secs(3))
+        .unwrap_or_else(|| panic!("no metrics-pruned within 3 s: {:?}", qm.stderr()));
+    assert_eq!(pruned["why"], "size", "{pruned}");
+    assert_eq!(pruned_archives(&pruned), first[..3].to_vec(), "{pruned}");
+    for base in &first[..3] {
+        assert!(files_of(&archives, base).is_empty(), "{base} is left");
+    }
+    for (base, files) in first[3..].iter().zip(&youngest) {
+        assert_eq!(&files_of(&archives, base), files, "{base}");
+    }
+
+    // The logger writes on: an archive of 1 MB every second for 10 s.
+    let mut written = first.clone();
+    for n in 0..10 {
+        let base = format!("20261213.11.{n:02}");
+        write_archive(&archives, &base, 1_000_000);
+        written.push(base);
+        for _ in 0..10 {
+            let bytes = bytes_in(&archives);
+            assert!(bytes <= 12_000_000, "the directory holds {bytes} bytes");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    // What is left are the youngest archives.
+    let left: Vec<&String> = written
+        .iter()
+        .filter(|base| !files_of(&archives, base).is_empty())
+        .collect();
+    assert!(!left.is_empty());
+    let youngest_left: Vec<&String> = written[written.len() - left.len()..].iter().collect();
+    assert_eq!(left, youngest_left, "the archives left");
+    assert!(qm
+        .stderr()
+        .iter()
+        .all(|line| !line.text.contains("metrics-prune-failed")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn goes_on_looking_while_collection_is_off_and_deletes_an_archive_once_it_passes_the_age() {
+    let collection = Collection::starting(UNITS_KEEP_THEIR_STATES, |config| {
+        config.look_interval = Duration::from_millis(200);
+        config.archive_look = Duration::from_secs(1);
+        config.max_age = Duration::from_secs(6);
+    });
+    collection.take_in(on(1, 5));
+    collection
+        .inventory_until(1, SOON, "the collection is active", |inventory| {
+            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+        })
+        .await;
+    let archives = collection.archives();
+    let base = "20261213.12.00";
+    write_archive(&archives, base, 1000);
+    let written = Instant::now();
+    let files = files_of(&archives, base);
+    collection.stand_ins.forget_calls();
+
+    collection.take_in(off(2));
+    let inactive = entry("Inactive", None, None);
+    collection
+        .inventory_until(2, SOON, "the collection is inactive", |inventory| {
+            inventory["metrics"]["qm"] == inactive
+        })
+        .await;
+
+    loop {
+        let now = files_of(&archives, base);
+        assert_eq!(collection.inventory(2)["metrics"]["qm"], inactive);
+        if written.elapsed() < Duration::from_secs(5) {
+            assert_eq!(now, files, "after {:?}", written.elapsed());
+        }
+        if now.is_empty() {
+            break;
+        }
+        assert!(
+            written.elapsed() < Duration::from_secs(9),
+            "the archive is left after 9 s: {:?}",
+            now.iter().map(|(path, _, _)| path).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let calls = collection.stand_ins.calls();
+    for unit in [PMCD, PMLOGGER] {
+        assert!(asked(&calls, "start", unit).is_empty(), "{calls:?}");
+        assert!(asked(&calls, "restart", unit).is_empty(), "{calls:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deletes_only_the_files_of_archives_directly_in_its_directory_and_follows_no_link() {
+    let collection = Collection::starting("", |config| {
+        config.archive_look = Duration::from_secs(1);
+        config.max_age = Duration::from_secs(10);
+    });
+    collection.collects_at(5).await;
+    let archives = collection.archives();
+    let hour = Duration::from_secs(3600);
+    let old = ["20261212.10.00", "20261212.11.00"];
+    for base in old {
+        write_archive(&archives, base, 1000);
+        age_archive(&archives, base, hour);
+    }
+    // Beside them, as old: a file of no archive, and a subdirectory named
+    // as a volume with a file of an archive in it.
+    std::fs::write(archives.join("notes.txt"), "a note").expect("a file");
+    age_archive(&archives, "notes", hour);
+    let below = archives.join("20261212.09.00.0");
+    write_archive(&below, "20261212.09.00", 1000);
+    age_archive(&below, "20261212.09.00", hour);
+    // An old archive in a directory beside it.
+    let beside = archives.parent().expect("its parent").join("other");
+    write_archive(&beside, "20261212.08.00", 1000);
+    age_archive(&beside, "20261212.08.00", hour);
+    // A link named as a volume, to an old file of an archive elsewhere.
+    let elsewhere = collection.dir.path().join("elsewhere");
+    write_archive(&elsewhere, "20261212.07.00", 1000);
+    age_archive(&elsewhere, "20261212.07.00", hour);
+    let link = archives.join("20261212.07.00.0");
+    std::os::unix::fs::symlink(elsewhere.join("20261212.07.00.0"), &link).expect("a link");
+    let others = |what: &str| -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
+        let mut files = archive_files(&below);
+        files.extend(archive_files(&beside));
+        files.extend(archive_files(&elsewhere));
+        files.extend(files_of(&archives, "notes"));
+        assert_eq!(files.len(), 10, "{what}: {files:?}");
+        files
+    };
+    let before = others("before");
+
+    let began = Instant::now();
+    while old.iter().any(|base| !files_of(&archives, base).is_empty()) {
+        assert!(
+            began.elapsed() < Duration::from_secs(3),
+            "the old archives are left after 3 s"
+        );
+        tokio::time::sleep(POLL).await;
+    }
+    // A look more.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    assert_eq!(others("after"), before);
+    assert!(below.is_dir());
+    match std::fs::symlink_metadata(&link) {
+        Ok(meta) => assert!(meta.file_type().is_symlink(), "{meta:?}"),
+        Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}"),
+    }
+}
+
+/// Whether the tests run as root, for whom no directory's modes keep a
+/// file from being deleted.
+fn as_root() -> bool {
+    // SAFETY: geteuid takes nothing and touches no memory.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// A directory whose entries cannot be deleted while this is held, as its
+/// modes are read-only; dropping it makes them deletable again.
+struct Undeletable(PathBuf);
+
+impl Undeletable {
+    fn new(dir: &Path) -> Undeletable {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))
+            .expect("a read-only directory");
+        Undeletable(dir.into())
+    }
+}
+
+impl Drop for Undeletable {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logs_a_file_it_cannot_delete_leaves_the_collection_as_it_is_and_deletes_it_at_a_later_look(
+) {
+    if as_root() {
+        eprintln!("skipped: root deletes the files of a read-only directory");
+        return;
+    }
+    let base = "20261212.10.00";
+    let hour = Duration::from_secs(3600);
+
+    // What the agent logs of it.
+    let device = Device::new();
+    let archives = device.archive_dir();
+    write_archive(&archives, base, 1000);
+    age_archive(&archives, base, hour);
+    let paths: Vec<String> = files_of(&archives, base)
+        .into_iter()
+        .map(|(path, _, _)| path.to_str().expect("a path").to_string())
+        .collect();
+    let undeletable = Undeletable::new(&archives);
+    let _host = device.host_agent();
+    let qm = qm_agent_looking_every_second_with(&device, &["--metrics-max-age-seconds", "10"]);
+    let (_, failed) = event(&qm, "metrics-prune-failed", Duration::from_secs(3))
+        .unwrap_or_else(|| panic!("no metrics-prune-failed within 3 s: {:?}", qm.stderr()));
+    assert_eq!(failed["level"], "warn", "{failed}");
+    assert!(
+        paths.contains(&failed["file"].as_str().unwrap_or("").to_string()),
+        "{failed} names none of {paths:?}"
+    );
+    assert!(
+        !failed["error"].as_str().unwrap_or("").is_empty(),
+        "{failed}"
+    );
+    assert_eq!(files_of(&archives, base).len(), 3);
+    drop(undeletable);
+    let (_, pruned) = event(&qm, "metrics-pruned", Duration::from_secs(3))
+        .unwrap_or_else(|| panic!("no metrics-pruned within 3 s: {:?}", qm.stderr()));
+    assert_eq!(pruned_archives(&pruned), vec![base.to_string()], "{pruned}");
+    assert!(files_of(&archives, base).is_empty());
+    drop(qm);
+
+    // What it makes of the collection: nothing.
+    let collection = Collection::starting("", |config| {
+        config.look_interval = Duration::from_millis(200);
+        config.archive_look = Duration::from_secs(1);
+        config.max_age = Duration::from_secs(10);
+    });
+    collection.collects_at(5).await;
+    let active = entry("Active", Some(5), None);
+    collection
+        .inventory_until(1, SOON, "the collection is active", |inventory| {
+            inventory["metrics"]["qm"] == active
+        })
+        .await;
+    let archives = collection.archives();
+    write_archive(&archives, base, 1000);
+    age_archive(&archives, base, hour);
+    let undeletable = Undeletable::new(&archives);
+    collection.stand_ins.forget_calls();
+    // Looks enough to have tried it twice.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(files_of(&archives, base).len(), 3);
+    assert_eq!(collection.inventory(1)["metrics"]["qm"], active);
+    let calls = collection.stand_ins.calls();
+    assert!(calls.is_empty(), "{calls:?}");
+
+    drop(undeletable);
+    let began = Instant::now();
+    while !files_of(&archives, base).is_empty() {
+        assert!(
+            began.elapsed() < Duration::from_secs(3),
+            "the archive is left 3 s after it could be deleted"
+        );
+        tokio::time::sleep(POLL).await;
+    }
+    assert_eq!(collection.inventory(1)["metrics"]["qm"], active);
+}
+
+#[test]
+fn the_agent_leaves_every_archive_in_place_when_it_starts_with_metrics_on_and_with_them_off() {
+    let device = Device::new();
+    let archives = device.archive_dir();
+    std::fs::create_dir_all(&archives).expect("the archive directory");
+    // Archives of a minute, an hour and 23 hours, each with its three
+    // files, the newest well below 5 MB.
+    for (base, age) in [
+        ("20261213.11.59", 60),
+        ("20261213.11.00", 3600),
+        ("20261212.13.00", 23 * 3600),
+    ] {
+        for part in ["meta", "index", "0"] {
+            let name = format!("{base}.{part}");
+            std::fs::write(archives.join(&name), name.repeat(100)).expect("a file of the archive");
+        }
+        age_archive(&archives, base, Duration::from_secs(age));
+    }
+    let before = archive_files(&archives);
+    assert_eq!(before.len(), 9);
+    let _host = device.host_agent();
+    // Two looks, the first at the start, and time to spare.
+    let two_looks = Duration::from_millis(2500);
+
+    keep(&device, &answer(4, "automatic", &[], Some((true, 5))));
+    let mut qm = qm_agent_looking_every_second(&device);
+    logged(&qm, "metrics-started");
+    std::thread::sleep(two_looks);
+    assert!(qm.is_running(), "{:?}", qm.stderr());
+    assert_eq!(
+        archive_files(&archives),
+        before,
+        "after a start with metrics on"
+    );
+
+    qm.signal(libc::SIGTERM);
+    assert!(qm.exit_code(SOON).is_some(), "the agent does not stop");
+    keep(&device, &answer(5, "automatic", &[], Some((false, 5))));
+    let mut qm = qm_agent_looking_every_second(&device);
+    std::thread::sleep(two_looks);
+    assert!(qm.is_running(), "{:?}", qm.stderr());
+    assert_eq!(
+        archive_files(&archives),
+        before,
+        "after a start with metrics off"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1485,6 +2069,141 @@ async fn reports_an_image_without_the_collector_unavailable_and_asks_nothing_of_
         .await;
 }
 
+/// What the host agent tells of a device that booted the OS image of
+/// `digest`.
+fn booting(digest: &str) -> Reading {
+    Reading {
+        os: json!({"booted": {"digest": digest}}),
+        qm: "Running",
+        signals: json!({"state": "Known", "values": {}}),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_once_whether_qm_has_the_logger_when_the_booted_image_and_a_desired_state_arrive_together(
+) {
+    // Whichever of the two the collection takes in first, the image the
+    // desired state is switched on is the one the host agent named: QM is
+    // asked once whether it has the logger, and not again for a digest
+    // that only came later than the desired state.
+    for round in 0..8 {
+        let dir = tempfile::tempdir().expect("a directory");
+        let stand_ins = StandIns::new(&dir.path().join("bin"));
+        systemctl_runs_first(&stand_ins, "");
+        stand_ins.answer(&load_state(PMLOGGER), 0, "not-found");
+        // The switch at the start, which finds both units inactive, takes
+        // long enough for both to arrive while it runs.
+        for unit in [PMCD, PMLOGGER] {
+            stand_ins.answer_after(
+                &format!("systemctl is-active {unit}"),
+                Duration::from_millis(300),
+                3,
+                "inactive",
+            );
+        }
+        let mut config = metrics::Config::new(&dir.path().join("state"));
+        config.systemctl = stand_ins.program("systemctl");
+        config.archive_dir = archives_below(dir.path());
+        let collector = metrics::Collector::new(config);
+        let reports = collector.reports();
+        let (wanted, desired) = watch::channel(None);
+        let (host, told) = watch::channel(Reading::unreachable());
+        let task = tokio::spawn(metrics::run(collector, desired, told));
+        until_called(&stand_ins, "the switch at the start", |calls| {
+            calls.iter().any(|call| asks_whether_active(call))
+        })
+        .await;
+
+        host.send_replace(booting(BOOTED_DIGEST));
+        wanted.send_replace(Some(on(1, 5)));
+
+        let began = Instant::now();
+        while reports.borrow().entry != metrics::Entry::failed(UNAVAILABLE) {
+            assert!(
+                began.elapsed() < SOON,
+                "round {round}: the collection is {:?}; QM was told {:?}",
+                reports.borrow(),
+                stand_ins.calls()
+            );
+            tokio::time::sleep(POLL).await;
+        }
+        // Whatever the collection does after it.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        task.abort();
+        let calls = stand_ins.calls();
+        let asked = calls
+            .iter()
+            .filter(|call| **call == load_state(PMLOGGER))
+            .count();
+        assert_eq!(asked, 1, "round {round}: {calls:?}");
+        assert_eq!(
+            reports.borrow().entry,
+            metrics::Entry::failed(UNAVAILABLE),
+            "round {round}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_storage_full_for_a_restart_whose_logger_fails_while_too_little_is_free() {
+    let collection = Collection::starting("", |config| {
+        config.min_free_bytes = u64::MAX / 2;
+        config.look_interval = Duration::from_millis(200);
+    });
+    // The switch at the start, without a desired state, finds nothing
+    // running.
+    collection
+        .until("the switch at the start", |calls| {
+            calls.iter().any(|call| asks_whether_active(call))
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The logger records at 2 s; the desired state asks for 5 s, which is a
+    // restart, and the restarted logger fails.
+    let file = collection.configuration();
+    std::fs::create_dir_all(file.parent().expect("its directory")).expect("the directory");
+    std::fs::write(&file, metrics::configuration(2)).expect("the configuration");
+    set_active(&collection.stand_ins, true);
+    collection.take_in(on(1, 5));
+    collection
+        .until("the logger is restarted", |calls| {
+            !asked(calls, "restart", PMLOGGER).is_empty()
+        })
+        .await;
+    collection
+        .stand_ins
+        .answer(&format!("systemctl is-active {PMLOGGER}"), 3, "failed");
+
+    let inventory = collection
+        .inventory_until(1, SOON, "the collection failed", |inventory| {
+            inventory["metrics"]["qm"]["state"] == "Failed"
+        })
+        .await;
+
+    assert_eq!(
+        inventory["metrics"]["qm"],
+        entry("Failed", None, Some("storage-full")),
+        "{inventory:#}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takes_a_look_interval_longer_than_the_clock_holds_without_ending() {
+    let collection = Collection::starting("", |config| {
+        config.archive_look = Duration::from_secs(u64::MAX);
+    });
+
+    collection.take_in(on(1, 5));
+    collection
+        .until("both units are started", |calls| {
+            !asked(calls, "start", PMCD).is_empty() && !asked(calls, "start", PMLOGGER).is_empty()
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(!collection.task.is_finished(), "the collection ended");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn reports_a_stop_that_fails_and_asks_for_it_again_at_the_next_reconcile() {
     let collection = Collection::starting(UNITS_KEEP_THEIR_STATES, |config| {
@@ -1543,6 +2262,208 @@ async fn reports_a_stop_that_fails_and_asks_for_it_again_at_the_next_reconcile()
         "{inventory:#}"
     );
     assert_eq!(stops(), 3);
+}
+
+/// The reason of a collection stopped, or not started, because the file
+/// system of its archives has too little free.
+const STORAGE_FULL: &str = "storage-full";
+
+/// A floor of free space, in megabytes, that no test's file system meets.
+const BEYOND_ANY_DISK_MEGABYTES: &str = "1000000000000";
+
+/// The calls of `calls` that stop, kill or restart a unit, whichever.
+fn stopping(calls: &[String]) -> Vec<&String> {
+    calls
+        .iter()
+        .filter(|call| {
+            let words: Vec<&str> = call.split(' ').collect();
+            words.first() == Some(&"systemctl")
+                && matches!(words.get(1), Some(&("stop" | "kill" | "restart")))
+        })
+        .collect()
+}
+
+/// A collection that recorded at 5 s while there was room, with an archive
+/// of 1000 bytes beside the logger, which the agent, started again on a
+/// storage that has filled meanwhile, found recording at that interval,
+/// then stopped for want of space: the collection, the archive's base name
+/// and its files, and the record from the start again on.
+async fn stopped_on_a_full_storage() -> (
+    Collection,
+    &'static str,
+    Vec<(PathBuf, Vec<u8>, SystemTime)>,
+) {
+    let fast = |config: &mut metrics::Config| {
+        config.look_interval = Duration::from_millis(200);
+        config.archive_look = Duration::from_secs(1);
+    };
+    let mut collection = Collection::starting(UNITS_KEEP_THEIR_STATES, fast);
+    collection.take_in(on(1, 5));
+    collection
+        .inventory_until(1, SOON, "the collection is active", |inventory| {
+            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+        })
+        .await;
+    let archives = collection.archives();
+    let base = "20261213.10.00";
+    write_archive(&archives, base, 1000);
+    let files = files_of(&archives, base);
+    collection.stand_ins.forget_calls();
+
+    collection
+        .start_again(|config| {
+            fast(config);
+            config.min_free_bytes = u64::MAX / 2;
+        })
+        .await;
+
+    // Two looks, the first at the start, and time to spare.
+    called_within(
+        &collection.stand_ins,
+        Duration::from_secs(3),
+        "the logger is stopped",
+        |calls| !asked(calls, "stop", PMLOGGER).is_empty(),
+    )
+    .await;
+    collection
+        .inventory_until(
+            1,
+            SOON,
+            "the collection failed for want of space",
+            |inventory| inventory["metrics"]["qm"] == entry("Failed", None, Some(STORAGE_FULL)),
+        )
+        .await;
+    (collection, base, files)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stops_the_logger_alone_and_reports_storage_full_when_a_look_finds_too_little_free_while_collection_is_active(
+) {
+    // What the agent logs of it.
+    let device = Device::new();
+    keep(&device, &answer(4, "automatic", &[], Some((true, 5))));
+    // The logger records at 5 s, as the agent left it before it stopped.
+    units_keep_their_states(device.stand_ins(), true);
+    let written = configuration(&device.state_dir());
+    std::fs::create_dir_all(written.parent().expect("its directory")).expect("the directory");
+    std::fs::write(&written, metrics::configuration(5)).expect("the configuration");
+    let _host = device.host_agent();
+    let qm = qm_agent_looking_every_second_with(
+        &device,
+        &["--metrics-min-free-megabytes", BEYOND_ANY_DISK_MEGABYTES],
+    );
+    let failed = logged(&qm, "metrics-failed");
+    assert_eq!(failed["level"], "warn", "{failed}");
+    assert_eq!(failed["reason"], STORAGE_FULL, "{failed}");
+    let calls = device.stand_ins().calls();
+    let stop = format!("systemctl stop {PMLOGGER}");
+    assert_eq!(stopping(&calls), vec![&stop], "{calls:?}");
+    drop(qm);
+
+    // What it makes of the collection, and what it asks of QM's systemd.
+    let (collection, base, files) = stopped_on_a_full_storage().await;
+    // A look more.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let calls = collection.stand_ins.calls();
+    assert_eq!(stopping(&calls), vec![&stop], "{calls:?}");
+    for unit in [PMCD, PMLOGGER] {
+        assert!(asked(&calls, "start", unit).is_empty(), "{calls:?}");
+    }
+    let of_pmcd: Vec<&String> = calls.iter().filter(|call| call.contains(PMCD)).collect();
+    assert!(of_pmcd.is_empty(), "{calls:?}");
+    assert_eq!(
+        collection.inventory(1)["metrics"]["qm"],
+        entry("Failed", None, Some(STORAGE_FULL))
+    );
+    assert_eq!(files_of(&collection.archives(), base), files, "the archive");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_for_no_start_while_too_little_is_free_and_starts_the_collection_at_the_first_reconcile_that_finds_enough(
+) {
+    let (mut collection, _, _) = stopped_on_a_full_storage().await;
+    let storage_full = entry("Failed", None, Some(STORAGE_FULL));
+
+    // Three reconciles, and still too little free.
+    for _ in 0..3 {
+        collection.reconcile(on(1, 5)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(collection.inventory(1)["metrics"]["qm"], storage_full);
+    }
+    let calls = collection.stand_ins.calls();
+    for verb in ["start", "restart"] {
+        for unit in [PMCD, PMLOGGER] {
+            assert!(asked(&calls, verb, unit).is_empty(), "{calls:?}");
+        }
+    }
+    collection.stand_ins.forget_calls();
+
+    // The agent starts again with no floor, which stands for space that was
+    // freed, and its first reconcile, of the desired state it holds, starts
+    // the collection.
+    collection
+        .start_again(|config| {
+            config.look_interval = Duration::from_millis(200);
+            config.archive_look = Duration::from_secs(1);
+            config.min_free_bytes = 0;
+        })
+        .await;
+    let calls = collection
+        .until("the logger is started", |calls| {
+            !asked(calls, "start", PMLOGGER).is_empty()
+        })
+        .await;
+    assert_eq!(asked(&calls, "start", PMLOGGER).len(), 1, "{calls:?}");
+    collection
+        .inventory_until(1, SOON, "the collection is active", |inventory| {
+            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_storage_full_and_asks_for_no_start_when_the_logger_is_not_active_and_too_little_is_free(
+) {
+    // The logger's start failed before, or it does not run.
+    for printed in ["failed", "inactive"] {
+        let collection = Collection::starting("", |config| {
+            config.look_interval = Duration::from_millis(200);
+            config.min_free_bytes = u64::MAX / 2;
+        });
+        collection
+            .stand_ins
+            .answer(&format!("systemctl is-active {PMLOGGER}"), 3, printed);
+
+        collection.take_in(on(1, 5));
+        let inventory = collection
+            .inventory_until(
+                1,
+                SOON,
+                &format!("{printed}: the inventory of change 1"),
+                |inventory| inventory["desired_change"] == 1,
+            )
+            .await;
+        let storage_full = entry("Failed", None, Some(STORAGE_FULL));
+        assert_eq!(
+            inventory["metrics"]["qm"], storage_full,
+            "{printed}: {inventory:#}"
+        );
+        // And at the next reconcile.
+        collection.reconcile(on(1, 5)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            collection.inventory(1)["metrics"]["qm"],
+            storage_full,
+            "{printed}"
+        );
+
+        let calls = collection.stand_ins.calls();
+        for verb in ["start", "restart"] {
+            for unit in [PMCD, PMLOGGER] {
+                assert!(asked(&calls, verb, unit).is_empty(), "{printed}: {calls:?}");
+            }
+        }
+    }
 }
 
 /// Lines a stand-in for `systemctl` runs before it answers from its table:

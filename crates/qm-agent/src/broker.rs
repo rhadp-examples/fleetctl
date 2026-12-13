@@ -973,6 +973,11 @@ mod tests {
             health_timeout: Duration::from_secs(120),
             pull_retry: Duration::from_secs(5),
             renewal_limit: Duration::from_secs(60),
+            metrics_dir: dir.path().join("archives"),
+            metrics_look: Duration::from_secs(30),
+            metrics_max_megabytes: 50,
+            metrics_max_age: Duration::from_secs(86_400),
+            metrics_min_free_megabytes: 20,
         };
         std::fs::create_dir(&options.seed_dir).expect("the seed's directory");
         for (name, content) in [

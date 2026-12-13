@@ -1,8 +1,9 @@
 # The QM agent, run by QM's Podman from the image the device image holds. Of
 # QM it is shown the directory of the socket it reaches the host agent on,
 # the device's seed, read-only, a directory of QM's own /var for its key
-# and certificate, and what it brings QM's apps to their revisions with:
-# QM's Podman, QM's systemd and the directory of QM's quadlet units.
+# and certificate, what it brings QM's apps to their revisions with: QM's
+# Podman, QM's systemd and the directory of QM's quadlet units, and the
+# directory Performance Co-Pilot's logger writes its archives to.
 #
 # The container is removed whenever it stops, and its files with it. The key
 # is the device's identity at the fleet service, which answers the outcome of
@@ -29,6 +30,11 @@ Volume=/var/lib/qm-agent:/var/lib/qm-agent
 Volume=/run/podman:/run/podman
 Volume=/run/systemd:/run/systemd
 Volume=/etc/containers/systemd:/etc/containers/systemd
+# The recording of metrics, which the agent looks at and keeps within its
+# limits: read-write, since it deletes what the logger's user wrote, and it
+# runs as root. The image's tmpfiles.d makes the directory before the
+# container starts: a volume whose source is missing fails the start.
+Volume=/var/log/pcp/pmlogger/fleet:/var/log/pcp/pmlogger/fleet
 Environment=CONTAINER_HOST=unix:///run/podman/podman.sock
 # systemd answers on /run/systemd/private only a caller it can tell, one of
 # its own PID namespace: from any other, systemctl fails with `No data
@@ -42,7 +48,8 @@ PodmanArgs=--pid=host
 # configuration the agent writes under metrics/. The agent's key,
 # certificate and desired state are its owner's alone by their own mode.
 # Whether a recording is written the agent judges by the logger's unit and
-# that configuration, so the container is shown nothing of /var/log/pcp.
+# that configuration; of /var/log/pcp it is shown the logger's archive
+# directory alone.
 StateDirectory=qm-agent
 StateDirectoryMode=0711
 Restart=always

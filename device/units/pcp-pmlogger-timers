@@ -1,0 +1,5 @@
+# Performance Co-Pilot's timers in QM, which pmlogger.service starts with
+# itself: pmlogger_daily leaves the archives of the recording as the logger
+# wrote them, neither merged, rewritten nor renamed (-M); the QM agent keeps
+# them within their limits. The package's default, -E, is kept.
+PMLOGGER_DAILY_PARAMS="-E -M"
