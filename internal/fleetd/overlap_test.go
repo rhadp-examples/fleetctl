@@ -286,6 +286,44 @@ func TestStartsAnOverlapOf30DaysWhenTheCAOfItsFileIsReplacedAndKeepsItOverAResta
 	}
 }
 
+func TestSeesAReplacedCAWithinAMinuteWhenItIsStartedWithNoIntervalOfItsOwn(t *testing.T) {
+	b := fleetdtest.StartBroker(t)
+	// No CAPollInterval: the fleet service reads its CA file as often as it
+	// does when nothing says otherwise, and this test waits that long.
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, NoNudges: true})
+	if shown := showCA(t, svc); shown.Overlap != nil {
+		t.Fatalf("GET /api/v1/ca shows the overlap %s before the CA was replaced, want none", shown.overlap)
+	}
+	next := b.ReplaceCA(t)
+	replaced := time.Now()
+	// Only now beside the other tests: the minute passes while they run,
+	// not after them.
+	t.Parallel()
+
+	// The file is read at least once a minute: the look that follows the
+	// replacement is at most that far away, and overlapPatience is what the
+	// fleet service has to show what it found. The overlap starts when that
+	// look saw the new CA, by the fleet service's clock, which is the
+	// machine's here.
+	latest := replaced.Add(time.Minute + overlapPatience)
+	for {
+		shown := showCA(t, svc)
+		if overlap := shown.Overlap; overlap != nil {
+			if overlap.NewCA != fingerprintOf(next.Cert) || overlap.OldCA != fingerprintOf(b.CA.Cert) {
+				t.Errorf("the overlap names the old CA %s and the new CA %s, want the fingerprints of the former CA, %s, and of the file's, %s", overlap.OldCA, overlap.NewCA, fingerprintOf(b.CA.Cert), fingerprintOf(next.Cert))
+			}
+			if overlap.StartedAt.After(latest) {
+				t.Errorf("the overlap started at %s, %s after the CA was replaced, want within a minute, at the fleet service's next look at its file", overlap.StartedAt, overlap.StartedAt.Sub(replaced))
+			}
+			return
+		}
+		if time.Now().After(latest) {
+			t.Fatalf("GET /api/v1/ca shows no overlap %s after the CA was replaced, want one within a minute, at the fleet service's next look at its file", time.Since(replaced))
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
 func TestAnOverlapLastsAsLongAsTheFleetServiceIsStartedWithOrItsSettingSays(t *testing.T) {
 	for _, tt := range []struct {
 		name string
