@@ -178,15 +178,30 @@ bin/fleetctl status
 ghcr.io`), and prints their digests. To push to a namespace of your own,
 add `NAMESPACE=<namespace>` and use it in the device type of step 2 too.
 The devices pull the images without credentials, so the packages have to
-be public. The release names the OS image by its digest and `ticker` by its
-image; `fleet set --wait` returns once every device of the fleet has taken
-it in.
+be public.
+
+The release names the OS image by its digest and two apps. `ticker` comes
+with the OS image, as the unit `ticker.container` in QM, so the release
+names it `platform-bound`, without an image, and only gives it a config,
+which it reads again on `reload`. The image of `ticker` that was pushed
+runs beside it as an independent app under a name of its own, `clock`: a
+release that named it `ticker` would meet the OS image's unit, which the QM
+agent does not overwrite, and the app would end `Failed`, reason
+`unit-not-ours`. QM's containers share one network, so `clock` answers its
+health check on a port of its own. `fleet set --wait` returns once every
+device of the fleet has taken the release in.
 
 ```sh
 make device-images DEVICE_TYPE=demo-a VERSION=1 > release-1.json
 
 jq '{name: "r1", device_type: .device_type, os_image_digest: .os_image.digest,
-     apps: [.apps[] + {class: "independent", activation: "restart"}]}' release-1.json \
+     apps: [
+       {name: "ticker", class: "platform-bound", activation: "reload",
+        config_files: [{path: "/etc/ticker/config.toml", content: "message = \"hello from r1\"\n"}]},
+       {name: "clock", class: "independent", activation: "restart", image: .apps[0].image,
+        config_files: [{path: "/etc/ticker/config.toml",
+                        content: "name = \"clock\"\nmessage = \"tock\"\nhealth_listen = \"127.0.0.1:8081\"\n"}]}
+     ]}' release-1.json \
   | bin/fleetctl release create -
 
 bin/fleetctl fleet set lab --release r1 --wait 1800
@@ -215,7 +230,7 @@ The apps run in QM, the partition beside the host; `qmc exec --` runs a
 command there:
 
 ```sh
-qmc exec -- podman ps                         # the apps' containers, ticker among them
+qmc exec -- podman ps                         # the apps' containers: ticker and clock
 qmc exec -- systemctl status ticker           # the unit of an app
 qmc exec -- journalctl -b -u qm-agent -o cat --no-pager   # the QM agent's log
 qmc exec -t -- sh                             # a shell in QM: -t gives it a terminal
