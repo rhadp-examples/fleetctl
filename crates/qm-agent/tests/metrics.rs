@@ -608,18 +608,22 @@ fn bytes_in(dir: &Path) -> u64 {
 fn deletes_every_archive_past_the_age_with_all_its_files_and_keeps_a_younger_one_whole() {
     let device = Device::new();
     let archives = device.archive_dir();
-    // Archives last written 5 s, 11 s and 60 s ago, each with its three
+    let _host = device.host_agent();
+    // Collection on: the limit holds whether it is on or off.
+    keep(&device, &answer(4, "automatic", &[], Some((true, 5))));
+    // The agent built before the archives are aged, so that nothing but its
+    // start comes between their ages and its first look: a build or a slow
+    // start there would age the younger one past the limit too.
+    testkit::program("qm-agent", "qm-agent");
+    // Archives last written 1 s, 11 s and 60 s ago, each with its three
     // files, against an age limit of 10 s.
     let (young, older, oldest) = ("20261213.11.59", "20261213.11.58", "20261213.11.50");
-    for (base, age) in [(young, 5), (older, 11), (oldest, 60)] {
+    for (base, age) in [(young, 1), (older, 11), (oldest, 60)] {
         write_archive(&archives, base, 1000);
         age_archive(&archives, base, Duration::from_secs(age));
     }
     let kept = files_of(&archives, young);
     assert_eq!(kept.len(), 3);
-    let _host = device.host_agent();
-    // Collection on: the limit holds whether it is on or off.
-    keep(&device, &answer(4, "automatic", &[], Some((true, 5))));
 
     let qm = qm_agent_looking_every_second_with(&device, &["--metrics-max-age-seconds", "10"]);
 
