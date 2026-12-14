@@ -93,6 +93,9 @@ type podman struct {
 	// it prints what a registry answers without a login and exits 125.
 	// None when 0.
 	refusePush int
+	// noLogin makes `podman login --get-login` answer as Podman does
+	// without a login; with one it prints the user stand-in.
+	noLogin bool
 }
 
 // standInPodman writes a script named podman into a new directory, to be put
@@ -112,6 +115,10 @@ func standInPodman(t *testing.T, p podman) (dir, log string) {
 	if p.failBuild {
 		build = "exit 1"
 	}
+	login := "echo stand-in"
+	if p.noLogin {
+		login = "echo \"Error: not logged into $3\" >&2; exit 125"
+	}
 	script := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$*\" >> '" + log + "'\n" +
 		"for last; do :; done\n" +
@@ -122,6 +129,7 @@ func standInPodman(t *testing.T, p podman) (dir, log string) {
 		"  *GraphRoot*) echo /stand-in/storage ;;\n" +
 		"  esac ;;\n" +
 		"machine) " + p.machine + " ;;\n" +
+		"login) " + login + " ;;\n" +
 		"build) echo \"podman stdout: build\"; echo \"podman stderr: build\" >&2; " + build + " ;;\n" +
 		"create) echo c0ffee ;;\n" +
 		"cp) mkdir -p \"$(dirname \"$last\")\" && echo program > \"$last\" ;;\n" +
