@@ -98,7 +98,15 @@ image is neither pulled nor labelled.
 
 - A DevSpace from this repository's `.devfile.yaml`, whose image
   (`ghcr.io/rhadp-examples/rhas-starter`) holds Rust, Go, Podman, `oc` and
-  `caib`, with container builds allowed in Dev Spaces.
+  `caib`, with container builds allowed in Dev Spaces. The devfile gives
+  Podman's storage an ephemeral volume of its own, 30Gi on the node's disk:
+  with Dev Spaces' `per-user` PVC strategy every persistent volume of a
+  workspace shares one PVC (10Gi here) with the sources, and the build's
+  layers and the OS image the label step pulls do not fit beside them. The
+  images are gone when the workspace restarts.
+- Go 1.27 or later, which `go.mod` requires. The image's Go comes from RHEL
+  and refuses to fetch a newer toolchain (`GOTOOLCHAIN=local`);
+  `go env -w GOTOOLCHAIN=go1.27.4` lets it.
 - The DevSpace runs on the devices' architecture, `aarch64`: nothing below
   cross-compiles.
 - The automotive-dev-operator on the cluster, and a login to its build API.
@@ -144,9 +152,13 @@ done
 ```
 
 The first run builds the whole Rust workspace in the container, OpenSSL and
-the Paho C client of the QM agent's MQTT transport included. The devfile
-gives the DevSpace 4 GiB; a build that is killed needs more, `memoryLimit:
-"8Gi"` in `.devfile.yaml` and a restarted workspace.
+the Paho C client of the QM agent's MQTT transport included. Cargo's build
+directory, about 1.5 GB, and the crates it downloads are cache mounts of the
+build: they stay out of the image's layers, under `/var/tmp` on the
+container's own disk, and a later build in the same workspace reuses them.
+The devfile gives the DevSpace 4 GiB of memory; a build that is killed
+needs more, `memoryLimit: "8Gi"` in `.devfile.yaml` and a restarted
+workspace.
 
 ## 2. Copy out the host's programs
 
@@ -240,6 +252,8 @@ with `make image`.
 |---|---|
 | `podman build` ends with `Killed` or exit 137 in `cargo build` | the DevSpace's memory limit; raise `memoryLimit` in `.devfile.yaml` |
 | `podman info` fails, or `podman build` cannot create a user namespace | container builds are not allowed in Dev Spaces |
+| `no space left on device` while a step is committed or an image pulled | Podman's storage is on the workspace's PVC: the workspace was started from a devfile without the volume `container-storage`; `podman info --format '{{.Store.GraphRoot}}'` and `df -h` on it show where it is |
+| `go: go.mod requires go >= 1.27` | the image's Go is older and `GOTOOLCHAIN=local`: `go env -w GOTOOLCHAIN=go1.27.4` |
 | the binaries or images are `x86_64` | the DevSpace runs on an `amd64` node; the device images are `arm64` |
 | `caib` cannot reach or authenticate to the build API | no `caib login` (`jmp-login`), or an expired token |
 | the build fails pulling `fleet-ticker` or `fleet-qm-agent` | the packages are private: make them public, or check the auth file `--registry-auth-file` names |

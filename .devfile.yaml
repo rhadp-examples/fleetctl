@@ -14,6 +14,20 @@ components:
       cpuLimit: "4"
       cpuRequest: "1"
       mountSources: true
+      # Podman's storage (graphroot /home/user/.local/share/containers/storage)
+      # gets a volume of its own: the images of `make devspace-image` do not
+      # fit beside the sources on the workspace's volume.
+      volumeMounts:
+        - name: container-storage
+          path: /home/user/.local/share/containers
+  # Ephemeral, an emptyDir on the node's disk: Dev Spaces here keeps every
+  # persistent volume of a workspace on the one per-user PVC of 10Gi, so a
+  # persistent volume would take its room from that PVC. The images are gone
+  # when the workspace restarts, and the next build makes them again.
+  - name: container-storage
+    volume:
+      ephemeral: true
+      size: 30Gi
 commands:
   - id: init-workspace
     exec:
