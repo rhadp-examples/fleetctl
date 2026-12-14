@@ -33,7 +33,14 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY third_party ./third_party
-RUN cargo build --release --workspace --locked && \
+# Cargo's build directory and the crates it downloads are cache mounts: they
+# stay out of the layer, which holds the five programs under /out and nothing
+# else, and a later build of the same machine reuses them. The build
+# directory is about 1.5 GB, more than a DevSpace's container storage takes
+# for one layer.
+RUN --mount=type=cache,target=/src/target \
+    --mount=type=cache,target=/opt/cargo/registry \
+    cargo build --release --workspace --locked && \
     mkdir /out && \
     cp target/release/device-state target/release/host-agent \
        target/release/metrics-keeper target/release/ticker \
