@@ -193,7 +193,35 @@ bin/fleetctl fleet set lab --release r1 --wait 1800
 bin/fleetctl device show <did>         # desired state, and the device's last inventory in actual
 ```
 
-**6. Tear it down.**
+**6. Log in to a device.** To see what the roll-out did on a device, log
+in to it over SSH. Device `<index>` of `make vm-list` listens on port
+`2221 + <index>` of this machine (2222 for the first, 2223 for the
+second), and `root` logs in with the password `password`: the image is a
+development image. Every device of every run has a new host key, so the
+options below keep it out of `~/.ssh/known_hosts`.
+
+```sh
+ssh -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@localhost
+```
+
+On the host, the OS image and the host agent:
+
+```sh
+bootc status                                  # booted, staged and rollback images
+journalctl -b -u host-agent --no-pager        # the host agent's log
+```
+
+The apps run in QM, the partition beside the host; `qmc exec --` runs a
+command there:
+
+```sh
+qmc exec -- podman ps                         # the apps' containers, ticker among them
+qmc exec -- systemctl status ticker           # the unit of an app
+qmc exec -- journalctl -b -u qm-agent -o cat --no-pager   # the QM agent's log
+qmc exec -t -- sh                             # a shell in QM: -t gives it a terminal
+```
+
+**7. Tear it down.**
 
 ```sh
 make vm-down      # stops the devices and deletes .vms/
