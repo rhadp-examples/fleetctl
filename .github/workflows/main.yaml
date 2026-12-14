@@ -1,0 +1,22 @@
+name: build fleetctl containers
+on:
+  workflow_dispatch:
+
+  push:
+    branches:
+      - 'main'
+    #paths:
+    #  - 'containers/**'
+    #  - '.github/workflows/**'
+
+jobs:
+  build-rhas-bootc:
+    uses: ./.github/workflows/build.yaml
+    with:
+      container_name: fleetd
+    secrets: inherit
+    permissions:
+      packages: write
+      contents: read
+      id-token: write
+      attestations: write
