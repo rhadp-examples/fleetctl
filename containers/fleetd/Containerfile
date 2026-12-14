@@ -20,6 +20,8 @@ ENV CGO_ENABLED=0 \
 ARG FLEETD_LDFLAGS=""
 ARG FLEETCTL_LDFLAGS=""
 
+COPY go.mod go.sum ./
+
 RUN echo "pwd: $(pwd)"
 RUN echo "ls -la: $(ls -la)"
 
