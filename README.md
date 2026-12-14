@@ -296,4 +296,7 @@ and the devices in QEMU.
 - [docs/openshift.md](docs/openshift.md): the image, the manifests, the
   first start as a Job, cert-manager's certificates and the checks on a
   cluster.
+- [docs/devspace-build.md](docs/devspace-build.md): building the device
+  image on OpenShift from a DevSpace, by hand, as `make image` builds it
+  locally.
 - [docs/adr/](docs/adr/): the decisions the code alone does not show.
