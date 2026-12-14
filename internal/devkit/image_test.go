@@ -94,7 +94,8 @@ type podman struct {
 	// None when 0.
 	refusePush int
 	// noLogin makes `podman login --get-login` answer as Podman does
-	// without a login; with one it prints the user stand-in.
+	// without a login, a warning about storage.conf before the error; with
+	// one it prints the user stand-in.
 	noLogin bool
 }
 
@@ -117,7 +118,8 @@ func standInPodman(t *testing.T, p podman) (dir, log string) {
 	}
 	login := "echo stand-in"
 	if p.noLogin {
-		login = "echo \"Error: not logged into $3\" >&2; exit 125"
+		login = "echo 'time=\"2026-12-14T18:03:32Z\" level=warning msg=\"Failed to decode the keys\"' >&2; " +
+			"echo \"Error: not logged into $last\" >&2; exit 125"
 	}
 	script := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$*\" >> '" + log + "'\n" +

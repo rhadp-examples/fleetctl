@@ -49,9 +49,12 @@ What the tools print goes to stderr; stdout is one JSON object:
 | `TAG` | the short commit id | The tag of the OS image, of its disk and of QM's images, which are also pushed as `latest`. |
 | `HOST_METRICS` | `off` | `on` builds the host with Performance Co-Pilot, as `make image HOST_METRICS=on` does. |
 
-`caib` is given `--registry-auth-file` with the login Podman holds:
+One file of the registry's login serves the whole build:
 `REGISTRY_AUTH_FILE` when set, else `$XDG_RUNTIME_DIR/containers/auth.json`
-or `~/.config/containers/auth.json`, whichever exists first. `caib`'s
+or `~/.config/containers/auth.json`, whichever exists first. Podman's login
+check, its pushes and its pull are given it with `--authfile`, and `caib`
+with `--registry-auth-file`: Podman on its own may read only the file of
+its runtime directory, and miss a login under HOME. `caib`'s
 build is named `fleet-<type>-<tag>-<UTC time>`, so the same commit can be
 built again. `DEVKIT_CAIB` names a program to run instead of `caib`; the
 tests use it.
@@ -257,7 +260,7 @@ with `make image`.
 | `podman build` ends with `Killed` or exit 137 in `cargo build` | the DevSpace's memory limit; raise `memoryLimit` in `.devfile.yaml` |
 | `podman info` fails, or `podman build` cannot create a user namespace | container builds are not allowed in Dev Spaces |
 | `no space left on device` while a step is committed or an image pulled | Podman's storage is on the workspace's PVC: the workspace was started from a devfile without the volume `container-storage`; `podman info --format '{{.Store.GraphRoot}}'` and `df -h` on it show where it is |
-| `devkit: no-login: ...` | Podman holds no login to the registry; a plain `podman login` keeps it in `$XDG_RUNTIME_DIR`, which a restarted DevSpace loses: log in with `--authfile ~/.config/containers/auth.json` |
+| `devkit: no-login: ...` | none of the three auth files holds a login to the registry (the message names the file it read); a plain `podman login` keeps it in `$XDG_RUNTIME_DIR`, which a restarted DevSpace loses: log in with `--authfile ~/.config/containers/auth.json` |
 | `devkit: push-refused: ...` after `Requesting bearer token: ... 403 Forbidden` | the login may not push to the namespace: for ghcr.io a classic personal access token with `write:packages`, authorized for the organization's SSO where it has one (fine-grained tokens do not work with ghcr.io) |
 | `go: go.mod requires go >= 1.27` | the image's Go is older and `GOTOOLCHAIN=local`: `go env -w GOTOOLCHAIN=go1.27.4` |
 | the binaries or images are `x86_64` | the DevSpace runs on an `amd64` node; the device images are `arm64` |

@@ -148,7 +148,11 @@ func (b *build) push(image string) (string, error) {
 		return "", failure("push-failed", "create the digest file of %s: %v", image, err)
 	}
 
-	if err := b.exec(nil, b.podman, "push", "--digestfile", file.Name(), image); err != nil {
+	args := []string{"push", "--digestfile", file.Name()}
+	if b.authFile != "" {
+		args = append(args, "--authfile", b.authFile)
+	}
+	if err := b.exec(nil, b.podman, append(args, image)...); err != nil {
 		return "", failure("push-refused",
 			"%s was not pushed (see Podman's output above); devkit pushes with the login Podman holds, as `podman login` left it", image)
 	}
