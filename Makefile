@@ -104,6 +104,22 @@ device-images: ## Build and push the OS image of DEVICE_TYPE and ticker's (DEVIC
 	@go build -o bin/devkit ./cmd/devkit >&2
 	@bin/devkit device-images --device-type "$(DEVICE_TYPE)" --version "$(VERSION)" --namespace "$(NAMESPACE)" --registry "$(REGISTRY)" $(HOST_METRICS_FLAG)
 
+# The device image built on OpenShift: `make devspace-image
+# DEVICE_TYPE=<type> [HOST_METRICS=on|off]`, run in an OpenShift Dev Spaces
+# workspace, builds the device programs and QM's images with Podman, pushes
+# QM's images to REGISTRY/NAMESPACE, has the cluster's build service build
+# the OS image and its disk with caib from a copy of the manifest that takes
+# QM's images from there, labels the OS image with its device type and
+# prints the images as one JSON object, the only thing on stdout. The images
+# are tagged TAG, the short commit id unless set. It needs a login of caib
+# (`caib login`) and of Podman to the registry (`podman login`); see
+# docs/devspace-build.md.
+.PHONY: devspace-image
+devspace-image: ## From a DevSpace, build the device image of DEVICE_TYPE on the cluster with caib (DEVICE_TYPE=... required; NAMESPACE, TAG, HOST_METRICS)
+	$(if $(strip $(NAMESPACE)),,$(error NAMESPACE is not set: make devspace-image DEVICE_TYPE=<device type> NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/fleet-device-<device type>:$(TAG)))
+	@go build -o bin/devkit ./cmd/devkit >&2
+	@bin/devkit devspace-image --device-type "$(DEVICE_TYPE)" --namespace "$(NAMESPACE)" --registry "$(REGISTRY)" --tag "$(TAG)" $(HOST_METRICS_FLAG)
+
 # Devices on this machine: `make vm-up N=<count> DEVICE_TYPE=<type>` starts
 # up to 8 devices in QEMU from the image `make image` built for that device
 # type, against the fleet service `make cloud-up` started in STATE_DIR. Each
@@ -210,12 +226,12 @@ cloud-down: ## Stop the local fleet service and its TLS proxy, keeping the state
 # loses its files. Then it deletes what the builds and the local runs leave
 # in the working tree, CLEAN_PATHS and the release files of the README's
 # walk-through, and removes from Podman the images whose names match
-# CLEAN_IMAGES: the device image's parts, the images `make device-images`
-# and `make images` tagged for REGISTRY/NAMESPACE, and the image builder's
+# CLEAN_IMAGES: the device image's parts, the images `make device-images`,
+# `make devspace-image` and `make images` tagged for REGISTRY/NAMESPACE, and the image builder's
 # image. Without a Podman that answers it leaves Podman as it is and says so
 # on stderr. The registry and the cluster keep what was pushed to them.
 CLEAN_PATHS  = .vms $(STATE_DIR) images device/build bin target
-CLEAN_IMAGES = ^localhost/fleet-|^$(subst .,\.,$(REGISTRY)/$(NAMESPACE))/(fleetd|ticker|[^/:]+-os):|^quay\.io/centos-sig-automotive/automotive-image-builder:
+CLEAN_IMAGES = ^localhost/fleet-|^$(subst .,\.,$(REGISTRY)/$(NAMESPACE))/(fleetd|ticker|fleet-[^/:]+|[^/:]+-os):|^quay\.io/centos-sig-automotive/automotive-image-builder:
 
 .PHONY: clean
 clean: ## Stop the local devices and fleet service, delete their state, the builds and the images they made
