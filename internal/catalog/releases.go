@@ -10,8 +10,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/labstack/echo/v4"
-	"github.com/txsvc/apikit"
 	"github.com/rhadp/fleetctl/internal/audit"
+	"github.com/txsvc/apikit"
 )
 
 // The classes an app of a release may have. A platform-bound app comes with

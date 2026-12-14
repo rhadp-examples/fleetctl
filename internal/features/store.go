@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/txsvc/apikit"
 	"github.com/rhadp/fleetctl/internal/fleets"
+	"github.com/txsvc/apikit"
 )
 
 // ErrUnknownEntitlement is the error of Revoke for a feature the device

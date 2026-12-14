@@ -13,8 +13,8 @@ import (
 	"regexp"
 
 	"github.com/labstack/echo/v4"
-	"github.com/txsvc/apikit"
 	"github.com/rhadp/fleetctl/internal/catalog"
+	"github.com/txsvc/apikit"
 )
 
 // The error types of the device's endpoints.

@@ -18,8 +18,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/txsvc/apikit"
 	"github.com/rhadp/fleetctl/internal/catalog"
+	"github.com/txsvc/apikit"
 )
 
 // ErrFleetExists is the error of CreateFleet for a name a fleet has already.

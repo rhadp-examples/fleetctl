@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v4"
-	"github.com/sirupsen/logrus"
-	"github.com/txsvc/apikit"
 	"github.com/rhadp/fleetctl/internal/audit"
 	"github.com/rhadp/fleetctl/internal/catalog"
+	"github.com/sirupsen/logrus"
+	"github.com/txsvc/apikit"
 )
 
 // The error types enrollment's handlers name themselves; the fleet service

@@ -5,8 +5,8 @@ package main
 import (
 	"os"
 
-	"github.com/txsvc/apikit"
 	"github.com/rhadp/fleetctl/internal/cli"
+	"github.com/txsvc/apikit"
 )
 
 func main() {

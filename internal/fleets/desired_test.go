@@ -12,10 +12,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/txsvc/apikit"
 	"github.com/rhadp/fleetctl/internal/catalog"
 	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/rhadp/fleetctl/internal/fleets"
+	"github.com/txsvc/apikit"
 )
 
 // digest is a valid OS image digest.

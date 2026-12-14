@@ -11,11 +11,11 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/sirupsen/logrus"
-	"github.com/txsvc/apikit"
 	"github.com/rhadp/fleetctl/internal/catalog"
 	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/rhadp/fleetctl/internal/fleets"
+	"github.com/sirupsen/logrus"
+	"github.com/txsvc/apikit"
 )
 
 // The tests of this package start the real fleet service, which sets

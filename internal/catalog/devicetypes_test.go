@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sirupsen/logrus"
 	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/sirupsen/logrus"
 )
 
 // The tests of this package start the real fleet service, which sets

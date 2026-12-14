@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v4"
-	"github.com/txsvc/apikit"
 	"github.com/rhadp/fleetctl/internal/approvals"
 	"github.com/rhadp/fleetctl/internal/audit"
 	"github.com/rhadp/fleetctl/internal/catalog"
@@ -23,6 +22,7 @@ import (
 	"github.com/rhadp/fleetctl/internal/fleets"
 	"github.com/rhadp/fleetctl/internal/kube"
 	"github.com/rhadp/fleetctl/internal/mcpserver"
+	"github.com/txsvc/apikit"
 )
 
 // DefaultAddr is where the fleet service listens when neither Options.Addr

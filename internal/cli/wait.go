@@ -10,9 +10,9 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/rhadp/fleetctl/internal/apierr"
 	"github.com/spf13/cobra"
 	"github.com/txsvc/apikit"
-	"github.com/rhadp/fleetctl/internal/apierr"
 )
 
 // ErrorTypeTimeout is a --wait whose seconds ran out before every device it

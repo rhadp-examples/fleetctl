@@ -21,14 +21,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sirupsen/logrus"
-	"github.com/txsvc/apikit"
 	"github.com/rhadp/fleetctl/internal/audit"
 	"github.com/rhadp/fleetctl/internal/fleetd"
 	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/rhadp/fleetctl/internal/fleets"
 	"github.com/rhadp/fleetctl/internal/pki"
 	"github.com/rhadp/fleetctl/internal/testutil"
+	"github.com/sirupsen/logrus"
+	"github.com/txsvc/apikit"
 )
 
 // startFleetService runs the fleet service in this process on a fresh database

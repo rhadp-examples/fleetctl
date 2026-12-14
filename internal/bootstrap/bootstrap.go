@@ -28,8 +28,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/txsvc/apikit"
 	"github.com/rhadp/fleetctl/internal/kube"
+	"github.com/txsvc/apikit"
 )
 
 // SecretName is the Secret of the namespace that holds the admin token.

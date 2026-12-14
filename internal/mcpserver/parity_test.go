@@ -11,11 +11,11 @@ import (
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/spf13/cobra"
 	"github.com/rhadp/fleetctl/internal/cli"
 	"github.com/rhadp/fleetctl/internal/enrollment"
 	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/rhadp/fleetctl/internal/mcpserver"
+	"github.com/spf13/cobra"
 )
 
 // toolJSON is a tool as tools/list sends it to a client.

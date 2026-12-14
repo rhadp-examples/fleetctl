@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rhadp/fleetctl/internal/apierr"
 	"github.com/spf13/cobra"
 	"github.com/txsvc/apikit"
-	"github.com/rhadp/fleetctl/internal/apierr"
 )
 
 // noRelease is the value of --release that clears a fleet's release.

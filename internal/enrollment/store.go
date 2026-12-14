@@ -21,9 +21,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/txsvc/apikit"
 	"github.com/rhadp/fleetctl/internal/catalog"
 	"github.com/rhadp/fleetctl/internal/fleets"
+	"github.com/txsvc/apikit"
 )
 
 // The states of an enrollment token. A token is used once an enrollment

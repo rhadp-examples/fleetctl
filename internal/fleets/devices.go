@@ -9,9 +9,9 @@ import (
 	"slices"
 
 	"github.com/labstack/echo/v4"
-	"github.com/txsvc/apikit"
 	"github.com/rhadp/fleetctl/internal/audit"
 	"github.com/rhadp/fleetctl/internal/catalog"
+	"github.com/txsvc/apikit"
 )
 
 // errorTypeUnknownDevice is the error type of a request under a DID no

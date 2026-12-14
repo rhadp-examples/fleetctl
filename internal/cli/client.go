@@ -17,9 +17,9 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/rhadp/fleetctl/internal/apierr"
 	"github.com/spf13/cobra"
 	"github.com/txsvc/apikit"
-	"github.com/rhadp/fleetctl/internal/apierr"
 )
 
 // tokenPrefix is the token prefix fleetctl is linked with (the Makefile's

@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sirupsen/logrus"
 	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/rhadp/fleetctl/internal/testutil"
+	"github.com/sirupsen/logrus"
 )
 
 // The DIDs of the devices the fleet and device tests name.

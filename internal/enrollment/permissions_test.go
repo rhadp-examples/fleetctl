@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sirupsen/logrus"
 	"github.com/rhadp/fleetctl/internal/audit"
 	"github.com/rhadp/fleetctl/internal/fleetd"
 	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/sirupsen/logrus"
 )
 
 // everyPermissionBut returns every permission the fleet service registers,

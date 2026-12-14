@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v4"
-	"github.com/txsvc/apikit"
 	"github.com/rhadp/fleetctl/internal/catalog"
+	"github.com/txsvc/apikit"
 )
 
 // The lists this package serves, named as their collections. A cursor
