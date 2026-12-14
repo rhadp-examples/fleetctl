@@ -107,7 +107,7 @@ func newCloudSigning(t *testing.T, cfg fleetdtest.Config, steered bool) *cloud {
 	cfg.Broker, cfg.BrokerRetryCap = broker, time.Second
 	service := fleetdtest.StartWith(t, cfg)
 	status, raw := service.Do(t, http.MethodPost, "/api/v1/device-types", service.AdminToken, map[string]any{
-		"name": deviceType, "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+		"name": deviceType, "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64",
 	})
 	if status != http.StatusCreated {
 		t.Fatalf("create the device type %s: status %d: %s", deviceType, status, raw)

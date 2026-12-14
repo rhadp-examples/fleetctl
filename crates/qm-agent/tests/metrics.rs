@@ -1425,7 +1425,7 @@ fn extra() -> Value {
     json!({
         "name": EXTRA,
         "class": "independent",
-        "image": format!("quay.io/ns/{EXTRA}@{}", digest('a')),
+        "image": format!("ghcr.io/ns/{EXTRA}@{}", digest('a')),
         "config_files": [{"path": CONFIG_PATH, "content": "one\n"}],
         "activation": "restart",
         "min_os_version": null,
@@ -2568,7 +2568,7 @@ const PCP_CALLS: [&str; 6] = [
 fn extra_at(revision: char, image: char) -> Value {
     let mut app = extra();
     app["revision"] = digest(revision).into();
-    app["image"] = format!("quay.io/ns/{EXTRA}@{}", digest(image)).into();
+    app["image"] = format!("ghcr.io/ns/{EXTRA}@{}", digest(image)).into();
     app
 }
 

@@ -108,7 +108,7 @@ func deviceTypeWriteActions() []Action {
 			Path:        "/device-types",
 			Args: []Arg{
 				{Name: "name", Kind: KindString, Required: true, Description: "The device type's name: 1 to 63 characters of a-z, 0-9, '.', '_' and '-', starting with a letter or a digit."},
-				{Name: "os_image_repository", Kind: KindString, Required: true, Description: "The repository of the device type's OS images, such as quay.io/ns/os."},
+				{Name: "os_image_repository", Kind: KindString, Required: true, Description: "The repository of the device type's OS images, such as ghcr.io/ns/os."},
 				{Name: "architecture", Kind: KindString, Required: true, Description: "The device type's architecture: aarch64 or x86_64."},
 			},
 		},

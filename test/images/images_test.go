@@ -154,9 +154,9 @@ func TestImagesBuildsAndPushesTheImageNamedAfterRegistryNamespaceAndTag(t *testi
 		},
 		{
 			name:    "the registry and tag given",
-			args:    []string{"NAMESPACE=acme", "REGISTRY=quay.io", "TAG=t1"},
+			args:    []string{"NAMESPACE=acme", "REGISTRY=registry.example.com", "TAG=t1"},
 			tool:    "podman",
-			wantRef: "quay.io/acme/fleetd:t1",
+			wantRef: "registry.example.com/acme/fleetd:t1",
 		},
 		{
 			name:    "the container tool given",
@@ -190,11 +190,11 @@ func TestImagesBuildsAndPushesTheImageNamedAfterRegistryNamespaceAndTag(t *testi
 func TestImagesBuildsThenPushesAndPrintsTheReferenceLast(t *testing.T) {
 	tool, log := fakeContainerTool(t, "")
 	stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings), makeTimeout,
-		"images", "NAMESPACE=acme", "REGISTRY=quay.io", "TAG=t1", "CONTAINER_TOOL="+tool)
+		"images", "NAMESPACE=acme", "REGISTRY=registry.example.com", "TAG=t1", "CONTAINER_TOOL="+tool)
 	if exit != 0 {
 		t.Fatalf("make images exit = %d, want 0; stdout: %s; stderr: %s", exit, stdout, stderr)
 	}
-	const ref = "quay.io/acme/fleetd:t1"
+	const ref = "registry.example.com/acme/fleetd:t1"
 	out := lines(stdout)
 	if len(out) == 0 || out[len(out)-1] != ref {
 		t.Errorf("last line of stdout is not %s; stdout:\n%s", ref, stdout)

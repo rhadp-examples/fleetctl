@@ -262,9 +262,9 @@ mod tests {
             "kind": "BootcHost",
             "spec": {"image": null},
             "status": {
-                "booted": slot_of("quay.io/ns/os:2", "sha256:22", json!("2.0")),
+                "booted": slot_of("ghcr.io/ns/os:2", "sha256:22", json!("2.0")),
                 "staged": null,
-                "rollback": slot_of("quay.io/ns/os:1", "sha256:11", json!(null)),
+                "rollback": slot_of("ghcr.io/ns/os:1", "sha256:11", json!(null)),
                 "rollbackQueued": false,
             },
         });
@@ -272,13 +272,13 @@ mod tests {
             images(printed.to_string().as_bytes()),
             Some(Os::Images {
                 booted: Some(Image {
-                    image: "quay.io/ns/os:2".into(),
+                    image: "ghcr.io/ns/os:2".into(),
                     digest: "sha256:22".into(),
                     version: Some("2.0".into()),
                 }),
                 staged: None,
                 rollback: Some(Image {
-                    image: "quay.io/ns/os:1".into(),
+                    image: "ghcr.io/ns/os:1".into(),
                     digest: "sha256:11".into(),
                     version: None,
                 }),
@@ -333,12 +333,12 @@ mod tests {
             json!({}),
             json!({"status": null}),
             json!({"status": []}),
-            json!({"status": {"booted": "quay.io/ns/os"}}),
-            json!({"status": {"booted": {"image": "quay.io/ns/os"}}}),
-            json!({"status": {"booted": {"image": {"image": {"image": "quay.io/ns/os"}}}}}),
+            json!({"status": {"booted": "ghcr.io/ns/os"}}),
+            json!({"status": {"booted": {"image": "ghcr.io/ns/os"}}}),
+            json!({"status": {"booted": {"image": {"image": {"image": "ghcr.io/ns/os"}}}}}),
             json!({"status": {"booted": {"image": {"imageDigest": "sha256:22"}}}}),
             json!({"status": {"staged": {"image": {
-                "image": {"image": "quay.io/ns/os"}, "imageDigest": "sha256:22", "version": 2,
+                "image": {"image": "ghcr.io/ns/os"}, "imageDigest": "sha256:22", "version": 2,
             }}}}),
         ] {
             assert_eq!(images(printed.to_string().as_bytes()), None, "{printed}");

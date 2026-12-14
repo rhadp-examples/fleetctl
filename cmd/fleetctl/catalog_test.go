@@ -115,7 +115,7 @@ func writeFile(t *testing.T, name, content string) string {
 }
 
 const (
-	deviceTypeFile = `{"name":"demo-a","os_image_repository":"quay.io/example/demo-os","architecture":"aarch64"}`
+	deviceTypeFile = `{"name":"demo-a","os_image_repository":"ghcr.io/example/demo-os","architecture":"aarch64"}`
 	releaseFile    = `{"name":"r1","device_type":"demo-a","os_image_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","apps":[]}`
 )
 

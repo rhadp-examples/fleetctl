@@ -243,7 +243,7 @@ func TestRequestsWithoutAValidCredentialAreRefusedBeforeAnyTool(t *testing.T) {
 		"params": map[string]any{
 			"name": "device_type_create",
 			"arguments": map[string]any{
-				"name": "demo-a", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+				"name": "demo-a", "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64",
 			},
 		},
 	}

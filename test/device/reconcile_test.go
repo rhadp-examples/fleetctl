@@ -61,7 +61,7 @@ func (c *cloud) CreateRelease(t *testing.T, name, of string) {
 		"name": name, "device_type": deviceType, "os_image_digest": bootedDigest,
 		"apps": []map[string]any{{
 			"name": "gateway", "class": "independent", "activation": "restart",
-			"image":        "quay.io/ns/gateway@sha256:" + strings.Repeat(of, 64),
+			"image":        "ghcr.io/ns/gateway@sha256:" + strings.Repeat(of, 64),
 			"config_files": []map[string]any{{"path": "/etc/gateway.conf", "content": "release=" + name + "\n"}},
 		}},
 	})
@@ -136,7 +136,7 @@ func TestADeviceTakesItsDesiredStateInOnConnectingAndWithin10sOfEachChange(t *te
 	}
 	fleetdtest.Decode(t, d.State(t, "desired.json"), &kept)
 	if kept.Change != first.Desired.Change || kept.Release == nil || *kept.Release != "r1" ||
-		kept.OSImage == nil || *kept.OSImage != "quay.io/ns/os@"+bootedDigest ||
+		kept.OSImage == nil || *kept.OSImage != "ghcr.io/ns/os@"+bootedDigest ||
 		len(kept.Apps) != 1 || kept.Apps[0].Name != "gateway" || !strings.HasPrefix(kept.Apps[0].Revision, "sha256:") {
 		t.Errorf("the device keeps %s as its desired state, want the change %d of the release r1 with its OS image and its app", d.State(t, "desired.json"), first.Desired.Change)
 	}
@@ -392,10 +392,10 @@ func (s *fleetStandIn) NudgeAlone(t *testing.T) {
 func desiredStatePayload(change int64, mode string) map[string]any {
 	return map[string]any{
 		"change": change, "release": "r7", "update_mode": mode,
-		"os_image": "quay.io/ns/os@sha256:" + strings.Repeat("7", 64),
+		"os_image": "ghcr.io/ns/os@sha256:" + strings.Repeat("7", 64),
 		"apps": []any{map[string]any{
 			"name": "gateway", "class": "independent", "activation": "restart", "min_os_version": nil,
-			"image":         "quay.io/ns/gateway@sha256:" + strings.Repeat("7", 64),
+			"image":         "ghcr.io/ns/gateway@sha256:" + strings.Repeat("7", 64),
 			"config_files":  []any{map[string]any{"path": "/etc/gateway.conf", "content": "level=7\n"}},
 			"revision":      "sha256:" + strings.Repeat("8", 64),
 			"config_digest": "sha256:" + strings.Repeat("9", 64),

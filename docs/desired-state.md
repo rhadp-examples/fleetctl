@@ -40,7 +40,7 @@ A fleet has one device type and a selector, a set of `key=value` pairs.
     {
       "name": "ticker",
       "class": "independent",
-      "image": "quay.io/example/ticker@sha256:<64 hexadecimal characters>",
+      "image": "ghcr.io/example/ticker@sha256:<64 hexadecimal characters>",
       "config_files": [{"path": "/etc/ticker.conf", "content": "region=eu interval=5"}],
       "activation": "restart",
       "min_os_version": null
@@ -106,7 +106,7 @@ no other case:
 ```json
 "features": [
   {"name": "ticker-ondemand", "class": "feature-on-demand",
-   "image": "quay.io/example/ticker@sha256:<64 hexadecimal characters>",
+   "image": "ghcr.io/example/ticker@sha256:<64 hexadecimal characters>",
    "config_files": [], "activation": "restart", "min_os_version": null,
    "signal": "accessory=connected",
    "revision": "sha256:…", "config_digest": "sha256:…",
@@ -219,8 +219,8 @@ vouches for. A device cannot ask for another's.
 {"change": 7,
  "release": "r1",
  "update_mode": "automatic",
- "os_image": "quay.io/ns/demo-a-os@sha256:22…",
- "apps": [{"name": "radio", "class": "independent", "image": "quay.io/ns/radio@sha256:…",
+ "os_image": "ghcr.io/ns/demo-a-os@sha256:22…",
+ "apps": [{"name": "radio", "class": "independent", "image": "ghcr.io/ns/radio@sha256:…",
            "config_files": [{"path": "/etc/radio.conf", "content": "…"}],
            "activation": "…", "min_os_version": null,
            "revision": "sha256:…", "config_digest": "sha256:…"}],

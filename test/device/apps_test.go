@@ -24,7 +24,7 @@ import (
 // appImage is the image of the app name pinned by a digest of 64 times the
 // hexadecimal digit of.
 func appImage(name, of string) string {
-	return "quay.io/ns/" + name + "@sha256:" + strings.Repeat(of, 64)
+	return "ghcr.io/ns/" + name + "@sha256:" + strings.Repeat(of, 64)
 }
 
 // independentApp is an app of a release that the agent pulls as image and
@@ -379,7 +379,7 @@ func TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigAndSeesItUpdatedThenA
 	const app = "ticker-extra"
 	good := appImage(app, "a")
 	goodDigest := "sha256:" + strings.Repeat("a", 64)
-	bad := "quay.io/ns/" + app + "@sha256:" + strings.Repeat("0", 61) + "bad"
+	bad := "ghcr.io/ns/" + app + "@sha256:" + strings.Repeat("0", 61) + "bad"
 	c := startCloud(t)
 	// The fleet's release so far gives ticker a config file already: the
 	// first one is shown to the app by a new drop-in of its unit, which takes

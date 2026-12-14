@@ -74,7 +74,7 @@ func TestCallsWithArgumentsThatDoNotMatchTheSchemaAreRefused(t *testing.T) {
 		{"an integer argument beyond 64 bits", "audit_list", map[string]any{"limit": json.RawMessage("1e30")}, "limit"},
 		{"a list argument given a string", "device_list", map[string]any{"label": "env=prod"}, "label"},
 		{"a string argument of a change given a number", "device_type_create", map[string]any{
-			"name": "demo-a", "os_image_repository": "quay.io/ns/os", "architecture": 7,
+			"name": "demo-a", "os_image_repository": "ghcr.io/ns/os", "architecture": 7,
 		}, "architecture"},
 		{"a boolean argument given a string", "fleet_delete", map[string]any{"name": "prod", "confirm": "yes"}, "confirm"},
 		{"an object argument given a list", "fleet_create", map[string]any{
@@ -145,7 +145,7 @@ func mustDo(t *testing.T, svc *fleetdtest.Service, method, path string, body any
 func createDeviceType(t *testing.T, svc *fleetdtest.Service, name string) {
 	t.Helper()
 	mustDo(t, svc, http.MethodPost, "/api/v1/device-types", map[string]any{
-		"name": name, "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+		"name": name, "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64",
 	}, http.StatusCreated)
 }
 
@@ -166,7 +166,7 @@ func createFeatureRelease(t *testing.T, svc *fleetdtest.Service, name, deviceTyp
 	apps := []any{}
 	for _, feature := range features {
 		apps = append(apps, map[string]any{
-			"name": feature, "class": "feature-on-demand", "image": "quay.io/ns/" + feature + "@" + digest("b"),
+			"name": feature, "class": "feature-on-demand", "image": "ghcr.io/ns/" + feature + "@" + digest("b"),
 			"activation": "restart", "signal": feature + "=on",
 		})
 	}
@@ -243,7 +243,7 @@ func TestCallsWithoutThePermissionOfTheirActionAreRefusedAndChangeNothing(t *tes
 		lacking   string
 	}{
 		{"device_type_create without device_types:write", "device_type_create", map[string]any{
-			"name": "demo-b", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+			"name": "demo-b", "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64",
 		}, "device_types:write"},
 		{"device_show without devices:read", "device_show", map[string]any{"did": did(1)}, "devices:read"},
 		{"enrollment_approve without enrollments:write", "enrollment_approve", map[string]any{"did": did(2)}, "enrollments:write"},
@@ -276,7 +276,7 @@ func TestRefusalsOfAnActionComeBackAsTheRESTAPIGivesThem(t *testing.T) {
 	tagged := map[string]any{
 		"name": "r2", "device_type": "demo-a", "os_image_digest": digest("a"),
 		"apps": []any{map[string]any{
-			"name": "ticker", "class": "independent", "image": "quay.io/ns/ticker:1.0", "activation": "restart",
+			"name": "ticker", "class": "independent", "image": "ghcr.io/ns/ticker:1.0", "activation": "restart",
 		}},
 	}
 	tests := []struct {
@@ -395,14 +395,14 @@ func TestAChangingToolDoesItsActionAndReturnsWhatItsEndpointReturns(t *testing.T
 	}
 
 	call(t, "device_type_create", map[string]any{
-		"name": "demo-a", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+		"name": "demo-a", "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64",
 	}, "/api/v1/device-types/demo-a")
 	svc.RequestEnrollment(t, did(1), "demo-a")
 	svc.RequestEnrollment(t, did(2), "demo-a")
 	call(t, "release_create", map[string]any{
 		"name": "r1", "device_type": "demo-a", "os_image_digest": digest("a"),
 		"apps": []any{map[string]any{
-			"name": "ticker", "class": "independent", "image": "quay.io/ns/ticker@" + digest("b"), "activation": "restart",
+			"name": "ticker", "class": "independent", "image": "ghcr.io/ns/ticker@" + digest("b"), "activation": "restart",
 			"config_files": []any{map[string]any{"path": "/etc/ticker.conf", "content": "interval=5\n"}},
 		}},
 	}, "/api/v1/releases/r1")
@@ -450,14 +450,14 @@ func TestAToolCallIsInTheAuditLogAsTheSameRESTRequestIs(t *testing.T) {
 	token := svc.CreateToken(t, userID, "device_types:write")
 
 	if status, raw := svc.Do(t, http.MethodPost, "/api/v1/device-types", token, map[string]any{
-		"name": "a", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+		"name": "a", "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64",
 	}); status != http.StatusCreated {
 		t.Fatalf("create device type a: status %d: %s", status, raw)
 	}
 	session := connect(t, svc, token)
 	for _, name := range []string{"b", "c"} {
 		resultJSON(t, callTool(t, session, "device_type_create", map[string]any{
-			"name": name, "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+			"name": name, "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64",
 		}))
 	}
 
@@ -503,14 +503,14 @@ func TestNothingIsRecordedForReadsRefusalsToolListOrInitialize(t *testing.T) {
 		wantType  string
 	}{
 		{"a forbidden call", connect(t, svc, reader), "device_type_create", map[string]any{
-			"name": "demo-b", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+			"name": "demo-b", "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64",
 		}, "forbidden"},
 		{"a call missing an argument", session, "device_type_create", map[string]any{
-			"name": "demo-b", "os_image_repository": "quay.io/ns/os",
+			"name": "demo-b", "os_image_repository": "ghcr.io/ns/os",
 		}, "invalid-request"},
 		{"a delete without confirm", session, "device_type_delete", map[string]any{"name": "demo-a"}, "confirm-required"},
 		{"a call the action refuses", session, "device_type_create", map[string]any{
-			"name": "demo-a", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+			"name": "demo-a", "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64",
 		}, "already-exists"},
 	}
 	for _, r := range refusals {

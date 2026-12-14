@@ -94,7 +94,7 @@ async fn answers_read_status_with_the_os_images_bootc_names_and_whether_qm_is_ac
     // active.
     let staged_digest = format!("sha256:{}", "3".repeat(64));
     let booted = bootc_slot(BOOTED_IMAGE, BOOTED_DIGEST, BOOTED_VERSION);
-    let staged = bootc_slot("quay.io/ns/os:3", &staged_digest, "3.0");
+    let staged = bootc_slot("ghcr.io/ns/os:3", &staged_digest, "3.0");
     host.set_bootc(&printing(
         &bootc_status(&booted, &staged, &json!(null)).to_string(),
     ));
@@ -106,7 +106,7 @@ async fn answers_read_status_with_the_os_images_bootc_names_and_whether_qm_is_ac
             status.os,
             Os::Images {
                 booted: image(BOOTED_IMAGE, BOOTED_DIGEST, BOOTED_VERSION),
-                staged: image("quay.io/ns/os:3", &staged_digest, "3.0"),
+                staged: image("ghcr.io/ns/os:3", &staged_digest, "3.0"),
                 rollback: None,
             },
             "systemctl says {said:?}"
@@ -126,7 +126,7 @@ async fn answers_read_status_with_the_os_images_bootc_names_and_whether_qm_is_ac
         read["os"],
         json!({
             "booted": {"image": BOOTED_IMAGE, "digest": BOOTED_DIGEST, "version": BOOTED_VERSION},
-            "staged": {"image": "quay.io/ns/os:3", "digest": staged_digest, "version": "3.0"},
+            "staged": {"image": "ghcr.io/ns/os:3", "digest": staged_digest, "version": "3.0"},
             "rollback": null,
         })
     );
@@ -260,7 +260,7 @@ async fn answers_read_status_with_the_image_bootc_prints_on_a_booted_device() {
 #[tokio::test(flavor = "multi_thread")]
 async fn answers_read_status_with_an_unknown_os_while_bootc_does_not_tell_its_status() {
     let no_status = json!({"apiVersion": "org.containers.bootc/v1", "kind": "BootcHost"});
-    let no_digest = json!({"status": {"booted": {"image": {"image": {"image": "quay.io/ns/os"}}}}});
+    let no_digest = json!({"status": {"booted": {"image": {"image": {"image": "ghcr.io/ns/os"}}}}});
     let cases = [
         ("no file", None),
         (

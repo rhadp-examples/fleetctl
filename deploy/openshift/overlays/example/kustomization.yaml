@@ -16,10 +16,10 @@ resources:
 # Job cannot change (docs/adr/07-give-the-bootstrap-job-an-image-of-its-own.md).
 images:
   - name: fleetd
-    newName: quay.io/example/fleetd
+    newName: ghcr.io/example/fleetd
     newTag: "0123abc"
   - name: fleetd-bootstrap
-    newName: quay.io/example/fleetd
+    newName: ghcr.io/example/fleetd
     newTag: "0123abc"
 
 # The admin email of the first start.

@@ -124,8 +124,8 @@ const (
 // renderValues are the values the offline checks fill the e2e overlay with.
 var renderValues = map[string]string{
 	namespaceEnv:       "fleetd-render",
-	imageEnv:           "quay.io/render/fleetd:render",
-	bootstrapImageEnv:  "quay.io/render/fleetd:render",
+	imageEnv:           "ghcr.io/render/fleetd:render",
+	bootstrapImageEnv:  "ghcr.io/render/fleetd:render",
 	routeHostEnv:       "fleetd.apps.render.example.com",
 	brokerRouteHostEnv: "fleetd-broker.apps.render.example.com",
 	adminEmailEnv:      "render@example.com",
@@ -553,7 +553,7 @@ func TestAnotherImageChangesTheDeploymentAndLeavesTheBootstrapJobAsItWas(t *test
 	kubeTool(t)
 	before := render(t, writeE2EOverlay(t, t.TempDir(), renderValues))
 	upgraded := clone(renderValues)
-	upgraded[imageEnv] = "quay.io/render/fleetd:upgraded"
+	upgraded[imageEnv] = "ghcr.io/render/fleetd:upgraded"
 	after := render(t, writeE2EOverlay(t, t.TempDir(), upgraded))
 
 	if len(before) != len(after) {
@@ -743,7 +743,7 @@ func TestAnOperatorDeploysTheFleetServiceAndEnrollsADeviceUnderCertManagersCA(t 
 	// device asks to enroll with it.
 	deviceType := "e2e-" + randomHex(t, 4)
 	typeFile := filepath.Join(t.TempDir(), "device-type.json")
-	if err := os.WriteFile(typeFile, []byte(`{"name": "`+deviceType+`", "os_image_repository": "quay.io/fleetd-e2e/os", "architecture": "aarch64"}`), 0o600); err != nil {
+	if err := os.WriteFile(typeFile, []byte(`{"name": "`+deviceType+`", "os_image_repository": "ghcr.io/fleetd-e2e/os", "architecture": "aarch64"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	d.mustFleetctl(t, d.AdminToken, "device-type", "create", typeFile)
@@ -1331,8 +1331,8 @@ func TestWithoutCertManagerTheApplyFailsAndTheFleetServiceDoesNotStart(t *testin
 	}
 	values := map[string]string{
 		namespaceEnv:       ns,
-		imageEnv:           envOr(imageEnv, "quay.io/fleetd-e2e/fleetd:none"),
-		bootstrapImageEnv:  envOr(bootstrapImageEnv, envOr(imageEnv, "quay.io/fleetd-e2e/fleetd:none")),
+		imageEnv:           envOr(imageEnv, "ghcr.io/fleetd-e2e/fleetd:none"),
+		bootstrapImageEnv:  envOr(bootstrapImageEnv, envOr(imageEnv, "ghcr.io/fleetd-e2e/fleetd:none")),
 		routeHostEnv:       envOr(routeHostEnv, "fleetd.example.invalid"),
 		brokerRouteHostEnv: envOr(brokerRouteHostEnv, "fleetd-broker.example.invalid"),
 		adminEmailEnv:      envOr(adminEmailEnv, defaultAdminEmail),
@@ -2016,7 +2016,7 @@ func (d *deployment) approveNewDevice(t *testing.T) (did string, key *ecdsa.Priv
 	t.Helper()
 	deviceType := "e2e-" + randomHex(t, 4)
 	typeFile := filepath.Join(t.TempDir(), "device-type.json")
-	if err := os.WriteFile(typeFile, []byte(`{"name": "`+deviceType+`", "os_image_repository": "quay.io/fleetd-e2e/os", "architecture": "aarch64"}`), 0o600); err != nil {
+	if err := os.WriteFile(typeFile, []byte(`{"name": "`+deviceType+`", "os_image_repository": "ghcr.io/fleetd-e2e/os", "architecture": "aarch64"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	d.mustFleetctl(t, d.AdminToken, "device-type", "create", typeFile)

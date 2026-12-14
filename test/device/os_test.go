@@ -21,7 +21,7 @@ import (
 
 // osRepository is the repository of the OS image of deviceType, as the
 // cloud's device type names it.
-const osRepository = "quay.io/ns/os"
+const osRepository = "ghcr.io/ns/os"
 
 // bootcWithSlots is a stand-in for bootc that keeps the host's three slots
 // in files beside it, each a slot of bootc's status or `null`: `status`

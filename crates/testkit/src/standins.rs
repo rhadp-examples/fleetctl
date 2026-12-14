@@ -194,17 +194,17 @@ mod tests {
         assert_eq!(exists.code, Some(1));
 
         stand_ins.answer("podman pull", 125, "no such image");
-        stand_ins.answer("podman pull quay.io/ns/a@sha256:1", 0, "");
+        stand_ins.answer("podman pull ghcr.io/ns/a@sha256:1", 0, "");
         stand_ins.answer("systemctl is-active", 3, "inactive");
-        let refused = call(&stand_ins, "podman", &["pull", "quay.io/ns/b@sha256:2"]);
+        let refused = call(&stand_ins, "podman", &["pull", "ghcr.io/ns/b@sha256:2"]);
         assert_eq!(
             (refused.code, refused.stdout.as_str()),
             (Some(125), "no such image\n")
         );
-        let pulled = call(&stand_ins, "podman", &["pull", "quay.io/ns/a@sha256:1"]);
+        let pulled = call(&stand_ins, "podman", &["pull", "ghcr.io/ns/a@sha256:1"]);
         assert_eq!((pulled.code, pulled.stdout.as_str()), (Some(0), ""));
         // A row begins a call argument by argument, not letter by letter.
-        let longer = call(&stand_ins, "podman", &["pull", "quay.io/ns/a@sha256:12"]);
+        let longer = call(&stand_ins, "podman", &["pull", "ghcr.io/ns/a@sha256:12"]);
         assert_eq!(longer.code, Some(125));
         let inactive = call(&stand_ins, "systemctl", &["is-active", "a.service"]);
         assert_eq!(
@@ -218,9 +218,9 @@ mod tests {
                 "systemctl is-active a.service",
                 "systemctl restart a.service",
                 "podman image exists i",
-                "podman pull quay.io/ns/b@sha256:2",
-                "podman pull quay.io/ns/a@sha256:1",
-                "podman pull quay.io/ns/a@sha256:12",
+                "podman pull ghcr.io/ns/b@sha256:2",
+                "podman pull ghcr.io/ns/a@sha256:1",
+                "podman pull ghcr.io/ns/a@sha256:12",
                 "systemctl is-active a.service",
             ]
         );

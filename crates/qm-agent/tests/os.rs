@@ -1171,7 +1171,7 @@ async fn tells_the_host_agent_the_platform_bound_apps_and_their_health_with_ever
     let extra = json!({
         "name": "ticker-extra",
         "class": "independent",
-        "image": format!("quay.io/ns/ticker-extra@{}", digest('a')),
+        "image": format!("ghcr.io/ns/ticker-extra@{}", digest('a')),
         "config_files": [],
         "activation": "restart",
         "min_os_version": null,

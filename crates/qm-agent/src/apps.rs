@@ -3375,11 +3375,11 @@ mod tests {
             assert_eq!(usable_path(path), usable, "{path:?}");
         }
         for (image, usable) in [
-            ("quay.io/ns/ticker@sha256:ab", true),
+            ("ghcr.io/ns/ticker@sha256:ab", true),
             ("", false),
             ("--root=/tmp", false),
-            ("quay.io/ns/ticker\nPodmanArgs=--privileged", false),
-            ("quay.io/ns/ticker --privileged", false),
+            ("ghcr.io/ns/ticker\nPodmanArgs=--privileged", false),
+            ("ghcr.io/ns/ticker --privileged", false),
         ] {
             assert_eq!(usable_image(image), usable, "{image:?}");
         }

@@ -186,7 +186,7 @@ func TestDeviceImagesPushesToGhcrUnlessARegistryIsGiven(t *testing.T) {
 		wantHost string
 	}{
 		{name: "no registry given", wantHost: "ghcr.io"},
-		{name: "another registry", registry: []string{"--registry", "quay.io"}, wantHost: "quay.io"},
+		{name: "another registry", registry: []string{"--registry", "registry.example.com"}, wantHost: "registry.example.com"},
 		{name: "a cluster's registry by its route", registry: []string{"--registry", route}, wantHost: route},
 	}
 	for _, tt := range tests {
@@ -271,19 +271,19 @@ func TestMakeDeviceImagesRunsDevkitWithTheVariables(t *testing.T) {
 		},
 		{
 			name:         "the registry REGISTRY names",
-			args:         []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "REGISTRY=quay.io"},
-			wantRegistry: "quay.io",
+			args:         []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "REGISTRY=registry.example.com"},
+			wantRegistry: "registry.example.com",
 		},
 		{
 			name:         "the variables from the environment",
-			env:          []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "REGISTRY=quay.io"},
-			wantRegistry: "quay.io",
+			env:          []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "REGISTRY=registry.example.com"},
+			wantRegistry: "registry.example.com",
 		},
 		{
 			name:         "the variables from the environment, which make -e puts before the Makefile's",
 			flags:        []string{"-e"},
-			env:          []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "REGISTRY=quay.io"},
-			wantRegistry: "quay.io",
+			env:          []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "REGISTRY=registry.example.com"},
+			wantRegistry: "registry.example.com",
 		},
 		{
 			name:            "HOST_METRICS on the command line",

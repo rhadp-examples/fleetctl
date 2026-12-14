@@ -309,7 +309,7 @@ func TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigToBootedDevicesAndSee
 	// first one is shown to the app by a drop-in of its unit, which takes a
 	// restart. From then on a change of the file's content is a reload.
 	op.Create(t, "device-type", map[string]any{
-		"name": deviceType, "os_image_repository": "quay.io/ns/" + deviceType + "-os", "architecture": arch,
+		"name": deviceType, "os_image_repository": "ghcr.io/ns/" + deviceType + "-os", "architecture": arch,
 	})
 	release := func(name string, apps ...map[string]any) {
 		t.Helper()

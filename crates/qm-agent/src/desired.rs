@@ -1087,11 +1087,11 @@ mod tests {
             "change": 12,
             "release": "r2",
             "update_mode": "safe",
-            "os_image": format!("quay.io/ns/os@sha256:{}", "a".repeat(64)),
+            "os_image": format!("ghcr.io/ns/os@sha256:{}", "a".repeat(64)),
             "apps": [{
                 "name": "gateway",
                 "class": "independent",
-                "image": format!("quay.io/ns/gateway@sha256:{}", "b".repeat(64)),
+                "image": format!("ghcr.io/ns/gateway@sha256:{}", "b".repeat(64)),
                 "config_files": [{"path": "/etc/gateway.conf", "content": "level=1\n"}],
                 "activation": "restart",
                 "min_os_version": null,
@@ -1127,7 +1127,7 @@ mod tests {
         whole["features"] = json!([{
             "name": "radio",
             "class": "feature-on-demand",
-            "image": format!("quay.io/ns/radio@sha256:{}", "e".repeat(64)),
+            "image": format!("ghcr.io/ns/radio@sha256:{}", "e".repeat(64)),
             "config_files": [],
             "activation": "restart",
             "min_os_version": null,
@@ -1195,11 +1195,11 @@ mod tests {
             Ok(DesiredState {
                 change: 12,
                 update_mode: UpdateMode::Safe,
-                os_image: Some(format!("quay.io/ns/os@sha256:{}", "a".repeat(64))),
+                os_image: Some(format!("ghcr.io/ns/os@sha256:{}", "a".repeat(64))),
                 apps: vec![App {
                     name: "gateway".into(),
                     class: "independent".into(),
-                    image: Some(format!("quay.io/ns/gateway@sha256:{}", "b".repeat(64))),
+                    image: Some(format!("ghcr.io/ns/gateway@sha256:{}", "b".repeat(64))),
                     config_files: vec![ConfigFile {
                         path: "/etc/gateway.conf".into(),
                         content: "level=1\n".into(),
@@ -1313,7 +1313,7 @@ mod tests {
                 app: App {
                     name: "radio".into(),
                     class: "feature-on-demand".into(),
-                    image: Some(format!("quay.io/ns/radio@sha256:{}", "e".repeat(64))),
+                    image: Some(format!("ghcr.io/ns/radio@sha256:{}", "e".repeat(64))),
                     config_files: vec![],
                     activation: "restart".into(),
                     min_os_version: None,

@@ -34,7 +34,7 @@ const (
 func createReleaseWithFeatures(t *testing.T, svc *fleetdtest.Service, name string) {
 	t.Helper()
 	image := func(app string) *string {
-		ref := "quay.io/ns/" + app + "@" + osDigest("1")
+		ref := "ghcr.io/ns/" + app + "@" + osDigest("1")
 		return &ref
 	}
 	lane, hitch := "lane=marked", "hitch=coupled"
@@ -143,7 +143,7 @@ func TestPutsAddedAndEntitledFeaturesIntoTheDesiredStateAndNamesTheOthersAsAvail
 	if names := got.names(); !reflect.DeepEqual(names, []string{"lane-assist", "parking"}) {
 		t.Fatalf("the features are %v, want lane-assist and parking", got.Features)
 	}
-	laneImage, parkingImage := "quay.io/ns/lane-assist@"+osDigest("1"), "quay.io/ns/parking@"+osDigest("1")
+	laneImage, parkingImage := "ghcr.io/ns/lane-assist@"+osDigest("1"), "ghcr.io/ns/parking@"+osDigest("1")
 	wantFeatures := []map[string]any{
 		{
 			"name": "lane-assist", "class": "feature-on-demand", "image": laneImage, "activation": "reload", "min_os_version": nil,

@@ -553,7 +553,7 @@ func TestADeviceTableMadeBeforeDevicesReportedTakesReportsAfterAStart(t *testing
 	}
 
 	db, cat, s := open()
-	if _, err := cat.CreateDeviceType(ctx, catalog.DeviceType{Name: "demo-a", OSImageRepository: "quay.io/ns/os", Architecture: "aarch64"}); err != nil {
+	if _, err := cat.CreateDeviceType(ctx, catalog.DeviceType{Name: "demo-a", OSImageRepository: "ghcr.io/ns/os", Architecture: "aarch64"}); err != nil {
 		t.Fatalf("create device type: %v", err)
 	}
 	added, err := s.AddDevice(ctx, fleets.Device{DID: didOf(1), DeviceType: "demo-a"})
