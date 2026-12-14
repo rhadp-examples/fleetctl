@@ -198,3 +198,29 @@ cloud-up: ## Start the fleet service locally behind the TLS proxy (first run: AD
 cloud-down: ## Stop the local fleet service and its TLS proxy, keeping the state directory
 	@test -x bin/fleetd || $(MAKE) --no-print-directory build >&2
 	@bin/fleetd local down --state-dir $(STATE_DIR)
+
+# `make clean` resets the local setup. It stops the devices of `make vm-up`
+# when .vms/ exists and the fleet service of `make cloud-up` when STATE_DIR
+# exists, and stops there when either fails, so that nothing that still runs
+# loses its files. Then it deletes what the builds and the local runs leave
+# in the working tree, CLEAN_PATHS and the release files of the README's
+# walk-through, and removes from Podman the images whose names match
+# CLEAN_IMAGES: the device image's parts, the images `make device-images`
+# and `make images` tagged for REGISTRY/NAMESPACE, and the image builder's
+# image. Without a Podman that answers it leaves Podman as it is and says so
+# on stderr. The registry and the cluster keep what was pushed to them.
+CLEAN_PATHS  = .vms $(STATE_DIR) images device/build bin target
+CLEAN_IMAGES = ^localhost/fleet-|^$(subst .,\.,$(REGISTRY)/$(NAMESPACE))/(fleetd|ticker|[^/:]+-os):|^quay\.io/centos-sig-automotive/automotive-image-builder:
+
+.PHONY: clean
+clean: ## Stop the local devices and fleet service, delete their state, the builds and the images they made
+	$(if $(strip $(STATE_DIR)),,$(error STATE_DIR is empty: make clean deletes the state directory it names))
+	@if [ -d .vms ]; then { test -x bin/devkit || go build -o bin/devkit ./cmd/devkit; } >&2 && bin/devkit vm down; fi
+	@if [ -d "$(STATE_DIR)" ]; then { test -x bin/fleetd || go build -o bin/fleetd ./cmd/fleetd; } >&2 && bin/fleetd local down --state-dir "$(STATE_DIR)"; fi
+	rm -rf $(CLEAN_PATHS) release-*.json
+	@if command -v podman >/dev/null 2>&1 && podman info >/dev/null 2>&1; then \
+		refs="$$(podman images --format '{{.Repository}}:{{.Tag}}' | grep -E '$(CLEAN_IMAGES)' || true)"; \
+		if [ -n "$$refs" ]; then echo "make clean: removing" $$refs >&2; podman rmi -f $$refs >&2; fi; \
+	else \
+		echo "make clean: no Podman answers, so its images are left as they are" >&2; \
+	fi

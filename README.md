@@ -52,6 +52,7 @@ make check   # gofmt check and go vet ./..., then go test ./... -count=1 at the 
 make images                                  # build and push the fleet service's image
 make image DEVICE_TYPE=<device type>         # build the device image images/<device type>-<arch>.qcow2
 make vm-up N=2 DEVICE_TYPE=<device type>     # start two devices in QEMU; make vm-list, make vm-down
+make clean                                   # stop the local setup and delete everything it left
 ```
 
 `make images` pushes to `$(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)`
@@ -242,6 +243,32 @@ qmc exec -t -- sh                             # a shell in QM: -t gives it a ter
 make vm-down      # stops the devices and deletes .vms/
 make cloud-down   # stops the fleet service, keeps .fleetd/
 ```
+
+A later `make cloud-up` starts the same fleet service again, with its
+admin token, CA, device types, releases and fleets.
+
+**8. Reset the local setup.** To start over from nothing, `make clean`
+stops the devices and the fleet service, when they run, and deletes
+everything the walk-through left on this machine:
+
+```sh
+make clean
+```
+
+- in the working tree: `.vms/` (the devices), `.fleetd/` (the fleet
+  service's database, admin token, CA and logs), `images/` and
+  `device/build/` (the device image and what its build took), `bin/` and
+  `target/` (the programs' builds) and the `release-*.json` files of
+  step 5;
+- in Podman: the images the builds made (`localhost/fleet-*`), the images
+  `make device-images` and `make images` tagged for
+  `ghcr.io/rhadp-examples` (`NAMESPACE=<namespace>` names another
+  namespace, as in step 5), and the image builder's image.
+
+When the devices or the fleet service do not stop, it ends there with an
+error and deletes nothing more. Without a Podman that answers it deletes the files and leaves the
+images, saying so. What was pushed to `ghcr.io` stays there. The next run
+starts again at step 1, with a first build of the device image.
 
 [docs/cli.md](docs/cli.md) has every `fleetctl` command,
 [docs/device.md](docs/device.md) the device image, the images of a release
