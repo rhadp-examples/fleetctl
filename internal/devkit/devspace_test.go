@@ -78,6 +78,13 @@ func TestDevSpaceImageBuildsOnTheClusterFromInsideAContainerAndPrintsTheImages(t
 	calls := logged(t, podmanLog)
 	timeline := strings.Join(calls, "\n")
 
+	// The login to the registry is asked for before anything is built.
+	login := lastIndex(calls, func(c string) bool { return c == "login --get-login ghcr.io" })
+	firstBuild := lastIndex(calls[:max(login, 0)], func(c string) bool { return strings.HasPrefix(c, "build ") })
+	if login < 0 || firstBuild >= 0 {
+		t.Errorf("podman is not asked for its login to ghcr.io before the first build:\n%s", timeline)
+	}
+
 	// QM's images are pushed under the build's tag and the manifest's, the
 	// OS image last, once the build service built it and it was labelled.
 	wantPushes := []string{
@@ -266,6 +273,37 @@ func TestDevSpaceImageRefusesAPodmanThatCannotBuild(t *testing.T) {
 	}
 	if calls := logged(t, caibLog); len(calls) != 0 {
 		t.Errorf("caib ran: %q", calls)
+	}
+}
+
+func TestDevSpaceImageRefusesWithoutALoginToTheRegistry(t *testing.T) {
+	dir := repositoryWorkDir(t)
+	podmanDir, podmanLog := standInPodman(t, podman{noLogin: true})
+	caib, caibLog := standInCaib(t, 0)
+	stdout, stderr, exit := runDevkit(t, dir, devSpaceEnv(t, podmanDir, caib),
+		"devspace-image", "--device-type", "demo-a", "--namespace", "ns", "--tag", "t1", "--registry", "registry.example.com")
+	if exit != 1 {
+		t.Errorf("exit = %d, want 1; stderr: %s", exit, stderr)
+	}
+	for _, want := range []string{"devkit: no-login:", "registry.example.com", "not logged into registry.example.com",
+		"podman login registry.example.com --authfile ~/.config/containers/auth.json"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr does not hold %q: %s", want, stderr)
+		}
+	}
+	if strings.TrimSpace(stdout) != "" {
+		t.Errorf("stdout is not empty: %s", stdout)
+	}
+	for _, call := range logged(t, podmanLog) {
+		if !strings.HasPrefix(call, "info") && !strings.HasPrefix(call, "login ") {
+			t.Errorf("podman ran %q without a login to the registry", call)
+		}
+	}
+	if calls := logged(t, caibLog); len(calls) != 0 {
+		t.Errorf("caib ran without a login to the registry: %q", calls)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "device", "build")); !os.IsNotExist(err) {
+		t.Errorf("device/build/ was made without a login to the registry (%v)", err)
 	}
 }
 

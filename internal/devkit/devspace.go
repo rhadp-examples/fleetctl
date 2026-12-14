@@ -67,8 +67,9 @@ type DevSpaceImages struct {
 // its disk as <registry>/<namespace>/fleet-device-<type>-disk:<tag>, and
 // labels the OS image with its device type, as Image does. It refuses,
 // before anything runs, what DeviceImages refuses, a missing or malformed
-// tag, a machine whose architecture has no device image, and a missing
-// Podman or caib; unlike Image it builds inside a container. It holds the
+// tag, a machine whose architecture has no device image, a missing Podman
+// or caib, and a Podman without a login to the registry; unlike Image it
+// builds inside a container. It holds the
 // build's lock from the programs' build to the last push.
 func DevSpaceImage(opts DevSpaceImageOptions) (*DevSpaceImages, error) {
 	if err := CheckDeviceType(opts.DeviceType); err != nil {
@@ -119,6 +120,13 @@ func DevSpaceImage(opts DevSpaceImageOptions) (*DevSpaceImages, error) {
 	}
 	if caib, err = exec.LookPath(caib); err != nil {
 		return nil, failure("missing-tool", "caib is not on PATH: the OS image is built by the cluster's build service through caib")
+	}
+	// The pushes come after minutes of building: a missing login is refused
+	// before. Podman says whether it holds one, not whether it may push.
+	if user, stderr, err := output(podman, "login", "--get-login", opts.Registry); err != nil || user == "" {
+		return nil, failure("no-login",
+			"Podman holds no login to %s (%s): log in with `podman login %s --authfile ~/.config/containers/auth.json`, which a restarted DevSpace keeps; for ghcr.io the password is a classic personal access token with write:packages",
+			opts.Registry, firstLine(stderr, "podman login --get-login printed no user"), opts.Registry)
 	}
 
 	unlock, err := lockBuild()

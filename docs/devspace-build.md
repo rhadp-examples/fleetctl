@@ -61,8 +61,12 @@ it needs a Podman that answers `podman info`, not a rootful one, because
 the image builder runs on the cluster. Before anything runs it refuses an
 empty `NAMESPACE` or `TAG`, a `TAG` a registry does not take (exit 2,
 `devkit: missing-variable: ...` or `devkit: invalid-tag: ...`), and a
-missing `caib` or a Podman that cannot build (exit 1,
-`devkit: missing-tool: ...` or `devkit: no-podman: ...`). A failed build
+missing `caib`, a Podman that cannot build, or a Podman without a login to
+`REGISTRY` (exit 1, `devkit: missing-tool: ...`, `devkit: no-podman: ...`
+or `devkit: no-login: ...`). The login is asked of
+`podman login --get-login`, which says that Podman holds one, not that it
+may push: a token without the right to push still fails at the first push,
+with `devkit: push-refused: ...`. A failed build
 of the cluster ends with `devkit: build-failed: ...`, exit 1, and the OS
 image is neither pulled nor labelled.
 
@@ -253,6 +257,8 @@ with `make image`.
 | `podman build` ends with `Killed` or exit 137 in `cargo build` | the DevSpace's memory limit; raise `memoryLimit` in `.devfile.yaml` |
 | `podman info` fails, or `podman build` cannot create a user namespace | container builds are not allowed in Dev Spaces |
 | `no space left on device` while a step is committed or an image pulled | Podman's storage is on the workspace's PVC: the workspace was started from a devfile without the volume `container-storage`; `podman info --format '{{.Store.GraphRoot}}'` and `df -h` on it show where it is |
+| `devkit: no-login: ...` | Podman holds no login to the registry; a plain `podman login` keeps it in `$XDG_RUNTIME_DIR`, which a restarted DevSpace loses: log in with `--authfile ~/.config/containers/auth.json` |
+| `devkit: push-refused: ...` after `Requesting bearer token: ... 403 Forbidden` | the login may not push to the namespace: for ghcr.io a classic personal access token with `write:packages`, authorized for the organization's SSO where it has one (fine-grained tokens do not work with ghcr.io) |
 | `go: go.mod requires go >= 1.27` | the image's Go is older and `GOTOOLCHAIN=local`: `go env -w GOTOOLCHAIN=go1.27.4` |
 | the binaries or images are `x86_64` | the DevSpace runs on an `amd64` node; the device images are `arm64` |
 | `caib` cannot reach or authenticate to the build API | no `caib login` (`jmp-login`), or an expired token |
