@@ -141,22 +141,28 @@ func TestImagesBuildsAndPushesTheImageNamedAfterRegistryNamespaceAndTag(t *testi
 		wantRef string
 	}{
 		{
-			name:    "quay.io and the short commit id unless set",
+			name:    "ghcr.io, rhadp-examples and the short commit id unless set",
+			args:    nil,
+			tool:    "podman",
+			wantRef: "ghcr.io/rhadp-examples/fleetd:" + commit,
+		},
+		{
+			name:    "the namespace given",
 			args:    []string{"NAMESPACE=acme"},
 			tool:    "podman",
-			wantRef: "quay.io/acme/fleetd:" + commit,
+			wantRef: "ghcr.io/acme/fleetd:" + commit,
 		},
 		{
 			name:    "the registry and tag given",
-			args:    []string{"NAMESPACE=acme", "REGISTRY=ghcr.io", "TAG=t1"},
+			args:    []string{"NAMESPACE=acme", "REGISTRY=quay.io", "TAG=t1"},
 			tool:    "podman",
-			wantRef: "ghcr.io/acme/fleetd:t1",
+			wantRef: "quay.io/acme/fleetd:t1",
 		},
 		{
 			name:    "the container tool given",
 			args:    []string{"NAMESPACE=acme", "CONTAINER_TOOL=docker"},
 			tool:    "docker",
-			wantRef: "quay.io/acme/fleetd:" + commit,
+			wantRef: "ghcr.io/acme/fleetd:" + commit,
 		},
 	}
 	for _, tt := range tests {
@@ -184,11 +190,11 @@ func TestImagesBuildsAndPushesTheImageNamedAfterRegistryNamespaceAndTag(t *testi
 func TestImagesBuildsThenPushesAndPrintsTheReferenceLast(t *testing.T) {
 	tool, log := fakeContainerTool(t, "")
 	stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings), makeTimeout,
-		"images", "NAMESPACE=acme", "REGISTRY=ghcr.io", "TAG=t1", "CONTAINER_TOOL="+tool)
+		"images", "NAMESPACE=acme", "REGISTRY=quay.io", "TAG=t1", "CONTAINER_TOOL="+tool)
 	if exit != 0 {
 		t.Fatalf("make images exit = %d, want 0; stdout: %s; stderr: %s", exit, stdout, stderr)
 	}
-	const ref = "ghcr.io/acme/fleetd:t1"
+	const ref = "quay.io/acme/fleetd:t1"
 	out := lines(stdout)
 	if len(out) == 0 || out[len(out)-1] != ref {
 		t.Errorf("last line of stdout is not %s; stdout:\n%s", ref, stdout)
@@ -209,42 +215,42 @@ func TestImagesBuildsThenPushesAndPrintsTheReferenceLast(t *testing.T) {
 	}
 }
 
-func TestImagesWithoutNamespaceBuildsAndPushesNothing(t *testing.T) {
+func TestImagesWithAnEmptyNamespaceBuildsAndPushesNothing(t *testing.T) {
 	t.Run("run", func(t *testing.T) {
 		tool, log := fakeContainerTool(t, "")
-		stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings), makeTimeout, "images", "CONTAINER_TOOL="+tool)
+		stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings), makeTimeout, "images", "NAMESPACE=", "CONTAINER_TOOL="+tool)
 		if exit == 0 {
-			t.Fatalf("make images without NAMESPACE exit = 0, want non-zero; stdout: %s", stdout)
+			t.Fatalf("make images with an empty NAMESPACE exit = 0, want non-zero; stdout: %s", stdout)
 		}
 		if !strings.Contains(stderr, "NAMESPACE") {
 			t.Errorf("stderr does not name NAMESPACE: %s", stderr)
 		}
 		if got := calls(t, log); len(got) != 0 {
-			t.Errorf("container tool ran without NAMESPACE: %q", got)
+			t.Errorf("container tool ran with an empty NAMESPACE: %q", got)
 		}
 	})
 	t.Run("container tool false", func(t *testing.T) {
-		stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings), makeTimeout, "images", "CONTAINER_TOOL=false")
+		stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings), makeTimeout, "images", "NAMESPACE=", "CONTAINER_TOOL=false")
 		if exit == 0 {
-			t.Fatalf("make images without NAMESPACE exit = 0, want non-zero; stdout: %s", stdout)
+			t.Fatalf("make images with an empty NAMESPACE exit = 0, want non-zero; stdout: %s", stdout)
 		}
 		if !strings.Contains(stderr, "NAMESPACE") {
 			t.Errorf("stderr does not name NAMESPACE: %s", stderr)
 		}
 		if strings.Contains(stdout+stderr, "false build") {
-			t.Errorf("a build command ran without NAMESPACE; stdout: %s; stderr: %s", stdout, stderr)
+			t.Errorf("a build command ran with an empty NAMESPACE; stdout: %s; stderr: %s", stdout, stderr)
 		}
 	})
 	t.Run("dry run", func(t *testing.T) {
-		stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings), makeTimeout, "-n", "images")
+		stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings), makeTimeout, "-n", "images", "NAMESPACE=")
 		if exit == 0 {
-			t.Fatalf("make -n images without NAMESPACE exit = 0, want non-zero; stdout: %s", stdout)
+			t.Fatalf("make -n images with an empty NAMESPACE exit = 0, want non-zero; stdout: %s", stdout)
 		}
 		if !strings.Contains(stderr, "NAMESPACE") {
 			t.Errorf("stderr does not name NAMESPACE: %s", stderr)
 		}
 		if strings.Contains(stdout, " build") || strings.Contains(stdout, " push") {
-			t.Errorf("make -n images without NAMESPACE lists a build or a push:\n%s", stdout)
+			t.Errorf("make -n images with an empty NAMESPACE lists a build or a push:\n%s", stdout)
 		}
 	})
 }

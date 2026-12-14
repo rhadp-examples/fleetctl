@@ -49,13 +49,14 @@ OpenSSL from source.
 make build   # bin/fleetd, bin/fleetctl and bin/devkit, and the device programs under target/release/
 make check   # gofmt check and go vet ./..., then go test ./... -count=1 at the same time as
              # cargo fmt --all --check, cargo clippy --workspace --all-targets -- -D warnings, cargo test --workspace
-make images NAMESPACE=<registry namespace>   # build and push the fleet service's image
+make images                                  # build and push the fleet service's image
 make image DEVICE_TYPE=<device type>         # build the device image images/<device type>-<arch>.qcow2
 make vm-up N=2 DEVICE_TYPE=<device type>     # start two devices in QEMU; make vm-list, make vm-down
 ```
 
 `make images` pushes to `$(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)`
-(`REGISTRY` is `quay.io` and `TAG` the short commit id unless set) with
+(`REGISTRY` is `ghcr.io`, `NAMESPACE` `rhadp-examples` and `TAG` the short
+commit id unless set) with
 `CONTAINER_TOOL` (`podman` unless set), for `PLATFORM` (`linux/amd64`
 unless set), and prints the image reference as the last line of stdout.
 
@@ -108,6 +109,100 @@ bin/fleetctl ca show \
 
 or set `FLEETCTL_ENDPOINT_URL`, `FLEETCTL_API_KEY` and `FLEETCTL_CA_FILE`, or
 put `endpoint_url`, `api_key` and `ca_file` in `~/.fleetctl/config.toml`.
+
+## End to end: a local fleet
+
+This walk-through runs the whole loop on one machine: the fleet service,
+two devices in QEMU, their enrollment, a fleet, and a release rolled out to
+it. Besides what `make build` needs, it needs rootful Podman (on macOS a
+rootful Podman machine: `podman machine set --rootful`, `podman machine
+start`), `qemu-system-<arch>` on `PATH`, `jq`, and the ports 8080, 8443,
+8883, 2222 and 2223. The device type is `demo-a` throughout.
+
+**1. Start the fleet service and point `fleetctl` at it.**
+
+```sh
+make build
+ADMIN_EMAIL=you@example.com make cloud-up
+
+export FLEETCTL_ENDPOINT_URL=https://localhost:8443
+export FLEETCTL_API_KEY="$(cat .fleetd/admin-token)"
+export FLEETCTL_CA_FILE=.fleetd/ca.crt
+
+bin/fleetctl status        # connected to the broker, no devices yet
+```
+
+**2. Create the device type.** A device's enrollment can be approved only
+once its device type exists. `architecture` is the one of this machine,
+`aarch64` or `x86_64`, as the devices' image is built for it;
+`os_image_repository` is where `make device-images` pushes the OS image in
+step 5.
+
+```sh
+echo '{"name": "demo-a", "os_image_repository": "ghcr.io/rhadp-examples/demo-a-os", "architecture": "aarch64"}' \
+  | bin/fleetctl device-type create -
+```
+
+**3. Build the device image and start two devices.** The first build of
+the image takes tens of minutes; later ones reuse its work. `make vm-up`
+creates one enrollment token per device with the credential exported above
+and gives each device its seed.
+
+```sh
+make image DEVICE_TYPE=demo-a          # images/demo-a-<arch>.qcow2
+make vm-up N=2 DEVICE_TYPE=demo-a
+make vm-list                           # each device's DID once it has booted
+```
+
+**4. Approve the devices and put them in a fleet.** Each device sends its
+enrollment request once it has booted, within a few minutes. Approval
+issues its certificate, and the label puts it in the fleet's selector.
+
+```sh
+bin/fleetctl enrollment list --state Pending
+
+for did in $(bin/fleetctl enrollment list --state Pending | jq -r '.items[].did'); do
+  bin/fleetctl enrollment approve "$did" --label site=lab
+done
+
+echo '{"name": "lab", "device_type": "demo-a", "selector": {"site": "lab"}}' \
+  | bin/fleetctl fleet create -
+
+bin/fleetctl device list --fleet lab   # both devices, Online once connected to the broker
+bin/fleetctl status
+```
+
+**5. Roll out a release.** `make device-images` builds the OS image of
+`demo-a` and the image of `ticker`, pushes both to
+`ghcr.io/rhadp-examples` with the login Podman holds (`podman login
+ghcr.io`), and prints their digests. To push to a namespace of your own,
+add `NAMESPACE=<namespace>` and use it in the device type of step 2 too.
+The devices pull the images without credentials, so the packages have to
+be public. The release names the OS image by its digest and `ticker` by its
+image; `fleet set --wait` returns once every device of the fleet has taken
+it in.
+
+```sh
+make device-images DEVICE_TYPE=demo-a VERSION=1 > release-1.json
+
+jq '{name: "r1", device_type: .device_type, os_image_digest: .os_image.digest,
+     apps: [.apps[] + {class: "independent", activation: "restart"}]}' release-1.json \
+  | bin/fleetctl release create -
+
+bin/fleetctl fleet set lab --release r1 --wait 1800
+bin/fleetctl device show <did>         # desired state, and the device's last inventory in actual
+```
+
+**6. Tear it down.**
+
+```sh
+make vm-down      # stops the devices and deletes .vms/
+make cloud-down   # stops the fleet service, keeps .fleetd/
+```
+
+[docs/cli.md](docs/cli.md) has every `fleetctl` command,
+[docs/device.md](docs/device.md) the device image, the images of a release
+and the devices in QEMU.
 
 ## Documentation
 

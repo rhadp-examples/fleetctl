@@ -10,7 +10,7 @@ import (
 
 // DefaultRegistry is the registry the images of a release are pushed to
 // unless another is named.
-const DefaultRegistry = "quay.io"
+const DefaultRegistry = "ghcr.io"
 
 // DeviceImagesOptions are the settings of DeviceImages.
 type DeviceImagesOptions struct {
