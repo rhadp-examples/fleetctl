@@ -189,11 +189,16 @@ While the token's file is on the volume, `fleetd serve` does not serve.
 ## Reaching the fleet service
 
 ```sh
-oc get secret fleetd-admin-token -o jsonpath='{.data.admin-token}' | base64 -d > admin-token
-oc get secret fleetd-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
+oc get secret fleetd-admin-token -n <namespace> -o jsonpath='{.data.admin-token}' | base64 -d > admin-token
+oc get secret fleetd-ca -n <namespace> -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
 fleetctl version --endpoint-url https://<route host> --api-key "$(cat admin-token)" --ca-file ca.crt
 fleetctl ca show --endpoint-url https://<route host> --api-key "$(cat admin-token)" --ca-file ca.crt
 ```
+
+`<namespace>` is the namespace of the overlay. Without `-n`, `oc` reads
+the Secrets of its current project, which can hold another deployment of
+the fleet service: its CA and admin token are of their own, and `fleetctl`
+then refuses the route's certificate as `untrusted-certificate`.
 
 `fleetctl ca show` prints the CA certificate of `FLEETD_CA_CERT_FILE`, the
 `ca.crt` cert-manager keeps in its Secret, and while the CA is being
