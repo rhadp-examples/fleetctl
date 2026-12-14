@@ -238,7 +238,7 @@ func mustDo(t *testing.T, svc *fleetdtest.Service, method, path string, body any
 func createDeviceType(t *testing.T, svc *fleetdtest.Service) {
 	t.Helper()
 	mustDo(t, svc, http.MethodPost, "/api/v1/device-types", map[string]any{
-		"name": "demo-a", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+		"name": "demo-a", "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64",
 	}, http.StatusCreated)
 }
 

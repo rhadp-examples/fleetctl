@@ -24,7 +24,7 @@ var digest = "sha256:" + strings.Repeat("a", 64)
 // configApp is an independent app named name with one config file at path
 // holding content.
 func configApp(name, path, content string) catalog.App {
-	image := "quay.io/ns/" + name + "@" + digest
+	image := "ghcr.io/ns/" + name + "@" + digest
 	return catalog.App{
 		Name:        name,
 		Class:       catalog.ClassIndependent,
@@ -408,7 +408,7 @@ func TestChangeAnsweredButNotWorkedInIsWorkedInAtTheNextStart(t *testing.T) {
 	}
 
 	db, cat := open()
-	if _, err := cat.CreateDeviceType(ctx, catalog.DeviceType{Name: "demo-a", OSImageRepository: "quay.io/ns/os", Architecture: "aarch64"}); err != nil {
+	if _, err := cat.CreateDeviceType(ctx, catalog.DeviceType{Name: "demo-a", OSImageRepository: "ghcr.io/ns/os", Architecture: "aarch64"}); err != nil {
 		t.Fatalf("create device type: %v", err)
 	}
 	if _, err := cat.CreateRelease(ctx, catalog.Release{Name: "r1", DeviceType: "demo-a", OSImageDigest: digest}); err != nil {
@@ -552,7 +552,7 @@ func shuffle[T any](rng *rand.Rand, xs []T) []T {
 }
 
 func TestAnAppsRevisionIsTheSHA256OfItsImageAndConfigFilesInPathOrderAsCompactJSON(t *testing.T) {
-	image := "quay.io/ns/a@" + digest
+	image := "ghcr.io/ns/a@" + digest
 	tests := []struct {
 		name string
 		app  catalog.App
@@ -563,10 +563,10 @@ func TestAnAppsRevisionIsTheSHA256OfItsImageAndConfigFilesInPathOrderAsCompactJS
 		{
 			name: "an image and one file",
 			app:  catalog.App{Name: "a", Image: &image, ConfigFiles: []catalog.ConfigFile{{Path: "/etc/a.conf", Content: "level=1\n"}}},
-			revised: `{"image":"quay.io/ns/a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",` +
+			revised: `{"image":"ghcr.io/ns/a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",` +
 				`"config_files":[{"path":"/etc/a.conf","content":"level=1\n"}]}`,
 			configured:     `[{"path":"/etc/a.conf","content":"level=1\n"}]`,
-			wantRevision:   "sha256:e8d62149b2e014ce82c2564beffb346b90d0783a653a68960ffc2a267781ba63",
+			wantRevision:   "sha256:8bcba1ccb6c8cbb35e7d12c8b7f48d915b6dcaf4b204c6c3c453615b3b5af765",
 			wantConfigured: "sha256:cd2e601fc8346804581072cd0cc5591775dac4e66805a2d07cf008f9ea6c3e03",
 		},
 		{
@@ -624,7 +624,7 @@ func TestAnAppsRevisionIsTheSHA256OfItsImageAndConfigFilesInPathOrderAsCompactJS
 		t.Errorf("an app that differs in neither image nor config files has the revision %q and the config digest %q, want %q and %q",
 			revision, configured, firstRevision, firstConfigured)
 	}
-	newImage := "quay.io/ns/a@sha256:" + strings.Repeat("b", 64)
+	newImage := "ghcr.io/ns/a@sha256:" + strings.Repeat("b", 64)
 	other = first
 	other.Image = &newImage
 	if revision, configured := fleets.AppRevision(other); revision == firstRevision || configured != firstConfigured {
@@ -653,20 +653,20 @@ func TestADeviceIsGivenItsDesiredStateWithTheOSImageAsOneReferenceAndEachAppsRev
 	app := configApp("a", "/etc/a.conf", "level=1\n")
 	desired := fleets.Desired{Release: &release, UpdateMode: fleets.UpdateModeSafe, Apps: []catalog.App{app}, Change: 7}
 
-	got := fleets.Deliver(desired, "quay.io/ns/os", digest)
+	got := fleets.Deliver(desired, "ghcr.io/ns/os", digest)
 	revision, configured := fleets.AppRevision(app)
 	if got.Change != 7 || got.Release == nil || *got.Release != "r1" || got.UpdateMode != fleets.UpdateModeSafe {
 		t.Errorf("delivered %+v, want the change 7, the release r1 and the update mode safe", got)
 	}
-	if got.OSImage == nil || *got.OSImage != "quay.io/ns/os@"+digest {
-		t.Errorf("the OS image is %v, want quay.io/ns/os@%s", got.OSImage, digest)
+	if got.OSImage == nil || *got.OSImage != "ghcr.io/ns/os@"+digest {
+		t.Errorf("the OS image is %v, want ghcr.io/ns/os@%s", got.OSImage, digest)
 	}
 	if len(got.Apps) != 1 || !reflect.DeepEqual(got.Apps[0].App, app) || got.Apps[0].Revision != revision || got.Apps[0].ConfigDigest != configured || revision == "" {
 		t.Errorf("the apps are %+v, want the app as stored with the revision %q and the config digest %q", got.Apps, revision, configured)
 	}
 
 	// Without a release there is no OS image to name, and no app.
-	none := fleets.Deliver(fleets.Desired{UpdateMode: fleets.UpdateModeAutomatic, Apps: []catalog.App{}, Change: 3}, "quay.io/ns/os", "")
+	none := fleets.Deliver(fleets.Desired{UpdateMode: fleets.UpdateModeAutomatic, Apps: []catalog.App{}, Change: 3}, "ghcr.io/ns/os", "")
 	raw, err := json.Marshal(none)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
@@ -726,7 +726,7 @@ func TestWorkOutGivesADeviceTheFeaturesAddedToItOrItsFleetOrGrantedAndNamesTheRe
 
 	// A feature is written with its signal, null for none, and what the
 	// desired state adds to it; an app of another class has no such key.
-	raw, err := json.Marshal(fleets.Deliver(got.Desired, "quay.io/ns/os", digest))
+	raw, err := json.Marshal(fleets.Deliver(got.Desired, "ghcr.io/ns/os", digest))
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}

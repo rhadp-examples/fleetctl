@@ -44,7 +44,7 @@ func mustCreateDeviceType(t *testing.T, svc *fleetdtest.Service, name string) {
 	t.Helper()
 	status, raw := svc.Do(t, http.MethodPost, "/api/v1/device-types", svc.AdminToken, map[string]any{
 		"name":                name,
-		"os_image_repository": "quay.io/ns/os",
+		"os_image_repository": "ghcr.io/ns/os",
 		"architecture":        "aarch64",
 	})
 	if status != http.StatusCreated {
@@ -526,7 +526,7 @@ func TestChangeNumbersKeepGrowingAcrossARestart(t *testing.T) {
 	}
 
 	db, cat, s := open()
-	if _, err := cat.CreateDeviceType(ctx, catalog.DeviceType{Name: "demo-a", OSImageRepository: "quay.io/ns/os", Architecture: "aarch64"}); err != nil {
+	if _, err := cat.CreateDeviceType(ctx, catalog.DeviceType{Name: "demo-a", OSImageRepository: "ghcr.io/ns/os", Architecture: "aarch64"}); err != nil {
 		t.Fatalf("create device type: %v", err)
 	}
 	first, err := s.CreateFleet(ctx, fleets.Fleet{Name: "f1", DeviceType: "demo-a"})
@@ -578,7 +578,7 @@ func TestFleetsAndDevicesStoredBeforeMetricsReadAsOffAtTenWithoutAnOverrideAndKe
 	}
 
 	db, cat, s := open()
-	if _, err := cat.CreateDeviceType(ctx, catalog.DeviceType{Name: "demo-a", OSImageRepository: "quay.io/ns/os", Architecture: "aarch64"}); err != nil {
+	if _, err := cat.CreateDeviceType(ctx, catalog.DeviceType{Name: "demo-a", OSImageRepository: "ghcr.io/ns/os", Architecture: "aarch64"}); err != nil {
 		t.Fatalf("create device type: %v", err)
 	}
 	if _, err := s.CreateFleet(ctx, fleets.Fleet{Name: "all", DeviceType: "demo-a"}); err != nil {

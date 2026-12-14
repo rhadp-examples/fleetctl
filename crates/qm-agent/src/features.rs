@@ -727,7 +727,7 @@ mod tests {
             app: App {
                 name: "f".into(),
                 class: "feature-on-demand".into(),
-                image: Some("quay.io/ns/f@sha256:1".into()),
+                image: Some("ghcr.io/ns/f@sha256:1".into()),
                 config_files: vec![],
                 activation: "restart".into(),
                 min_os_version: None,
@@ -748,7 +748,7 @@ mod tests {
             .iter()
             .map(|name| {
                 json!({
-                    "name": name, "class": "feature-on-demand", "image": "quay.io/ns/f@sha256:1",
+                    "name": name, "class": "feature-on-demand", "image": "ghcr.io/ns/f@sha256:1",
                     "config_files": [], "activation": "restart", "min_os_version": null,
                     "signal": format!("{name}=on"), "revision": "sha256:2",
                     "config_digest": "sha256:3", "prestage": false, "entitled": false,

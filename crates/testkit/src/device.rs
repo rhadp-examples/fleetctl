@@ -20,7 +20,7 @@ use crate::{program, run, Line, Program, StandIns};
 pub const DID: &str = "0123456789abcdef0123456789abcdef";
 
 /// The image a new device's stand-in for `bootc` names as the booted one.
-pub const BOOTED_IMAGE: &str = "quay.io/ns/os:2";
+pub const BOOTED_IMAGE: &str = "ghcr.io/ns/os:2";
 
 /// The digest of [`BOOTED_IMAGE`].
 pub const BOOTED_DIGEST: &str =
@@ -31,7 +31,7 @@ pub const BOOTED_VERSION: &str = "2.0";
 
 /// The image a new device's stand-in for `bootc` names as the one to roll
 /// back to.
-pub const ROLLBACK_IMAGE: &str = "quay.io/ns/os:1";
+pub const ROLLBACK_IMAGE: &str = "ghcr.io/ns/os:1";
 
 /// The digest of [`ROLLBACK_IMAGE`].
 pub const ROLLBACK_DIGEST: &str =
@@ -80,7 +80,7 @@ pub fn bootc_status(booted: &Value, staged: &Value, rollback: &Value) -> Value {
 }
 
 /// The repository of every OS image a test asks a device for.
-pub const REPOSITORY: &str = "quay.io/ns/os";
+pub const REPOSITORY: &str = "ghcr.io/ns/os";
 
 /// A digest of 64 times one hexadecimal character.
 #[must_use]

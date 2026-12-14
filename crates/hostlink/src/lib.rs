@@ -505,7 +505,7 @@ mod tests {
         let hex = "0123456789abcdef".repeat(4);
         let digest = format!("sha256:{hex}");
         for repository in [
-            "quay.io/ns/os",
+            "ghcr.io/ns/os",
             "localhost:5000/fleet-device-demo-a",
             "10.0.2.2:5000/e2e/demo-a-os",
             "registry.example.com/a_b/c-d:1.0",
@@ -517,25 +517,25 @@ mod tests {
         }
         for image in [
             String::new(),
-            "quay.io/ns/os".into(),
-            "quay.io/ns/os:latest".into(),
-            "quay.io/ns/os@sha256:abc".into(),
-            format!("quay.io/ns/os@md5:{}", &hex[..32]),
-            format!("quay.io/ns/os@md5:{hex}"),
-            format!("quay.io/ns/os@sha512:{hex}{hex}"),
-            format!("quay.io/ns/os@{hex}"),
+            "ghcr.io/ns/os".into(),
+            "ghcr.io/ns/os:latest".into(),
+            "ghcr.io/ns/os@sha256:abc".into(),
+            format!("ghcr.io/ns/os@md5:{}", &hex[..32]),
+            format!("ghcr.io/ns/os@md5:{hex}"),
+            format!("ghcr.io/ns/os@sha512:{hex}{hex}"),
+            format!("ghcr.io/ns/os@{hex}"),
             format!("@{digest}"),
-            format!("quay.io/ns/os@{digest}0"),
-            format!("quay.io/ns/os@sha256:{}", hex.to_uppercase()),
-            format!("quay.io/ns/os@sha256:{}g", &hex[1..]),
-            format!("quay.io/ns/os@{digest}@{digest}"),
-            format!("-quay.io/ns/os@{digest}"),
+            format!("ghcr.io/ns/os@{digest}0"),
+            format!("ghcr.io/ns/os@sha256:{}", hex.to_uppercase()),
+            format!("ghcr.io/ns/os@sha256:{}g", &hex[1..]),
+            format!("ghcr.io/ns/os@{digest}@{digest}"),
+            format!("-ghcr.io/ns/os@{digest}"),
             format!("--help@{digest}"),
             format!("--authfile=/etc/shadow@{digest}"),
-            format!("quay.io/ns/os x@{digest}"),
-            format!("quay.io/ns/os\n@{digest}"),
-            format!("docker://quay.io/ns/ös@{digest}"),
-            format!("quay.io/ns/os@{digest} "),
+            format!("ghcr.io/ns/os x@{digest}"),
+            format!("ghcr.io/ns/os\n@{digest}"),
+            format!("docker://ghcr.io/ns/ös@{digest}"),
+            format!("ghcr.io/ns/os@{digest} "),
         ] {
             assert_eq!(pinned(&image), None, "{image:?}");
         }
@@ -563,13 +563,13 @@ mod tests {
         assert_eq!(old.metrics, Metrics::INACTIVE);
 
         let text = r#"{"did": "d", "architecture": "aarch64", "device_type": "demo-a",
-            "os": {"booted": {"image": "quay.io/ns/os:1", "digest": "sha256:ab", "version": "1"},
+            "os": {"booted": {"image": "ghcr.io/ns/os:1", "digest": "sha256:ab", "version": "1"},
                    "staged": null, "rollback": null},
             "qm": "Running", "os_update": null, "rolled_back_digest": null,
             "metrics": {"state": "Active"}}"#;
         let new: Status = serde_json::from_str(text).expect("a status");
         let booted = Image {
-            image: "quay.io/ns/os:1".into(),
+            image: "ghcr.io/ns/os:1".into(),
             digest: "sha256:ab".into(),
             version: Some("1".into()),
         };

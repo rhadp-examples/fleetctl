@@ -182,9 +182,9 @@ func TestOperatorDefinesADeviceTypeAndAReleaseAndMakesItTheDefault(t *testing.T)
 	}
 	digest := func(c string) string { return "sha256:" + strings.Repeat(c, 64) }
 
-	typeFile := writeFile(t, "demo-a.json", `{"name":"demo-a","os_image_repository":"quay.io/example/demo-os","architecture":"aarch64"}`)
+	typeFile := writeFile(t, "demo-a.json", `{"name":"demo-a","os_image_repository":"ghcr.io/example/demo-os","architecture":"aarch64"}`)
 	releaseFile := writeFile(t, "r1.json", `{"name":"r1","device_type":"demo-a","os_image_digest":"`+digest("a")+`",
-		"apps":[{"name":"ticker","class":"independent","image":"quay.io/example/ticker@`+digest("b")+`","activation":"restart"}]}`)
+		"apps":[{"name":"ticker","class":"independent","image":"ghcr.io/example/ticker@`+digest("b")+`","activation":"restart"}]}`)
 
 	var created struct {
 		Name           string  `json:"name"`
@@ -250,11 +250,11 @@ func createDemoCatalog(t *testing.T, run func(want int, args ...string) string) 
 	release := func(name, c, apps string) string {
 		return writeFile(t, name+".json", `{"name":"`+name+`","device_type":"demo-a","os_image_digest":"`+digest(c)+`","apps":`+apps+`}`)
 	}
-	ticker := `[{"name":"ticker","class":"independent","image":"quay.io/example/ticker@` + digest("b") + `",
+	ticker := `[{"name":"ticker","class":"independent","image":"ghcr.io/example/ticker@` + digest("b") + `",
 		"config_files":[{"path":"/etc/ticker.conf","content":"region={{ .labels.region }} site={{ .labels.site }} interval={{ .values.interval }}"}],
 		"activation":"restart"}]`
 
-	run(0, "device-type", "create", writeFile(t, "demo-a.json", `{"name":"demo-a","os_image_repository":"quay.io/example/demo-os","architecture":"aarch64"}`))
+	run(0, "device-type", "create", writeFile(t, "demo-a.json", `{"name":"demo-a","os_image_repository":"ghcr.io/example/demo-os","architecture":"aarch64"}`))
 	run(0, "release", "create", release("r0", "0", `[]`))
 	run(0, "release", "create", release("r1", "1", ticker))
 	run(0, "release", "create", release("r2", "2", ticker))
@@ -643,7 +643,7 @@ func TestCAShowPrintsTheOverlapItsEndAndHowManyDevicesAreStillUnderTheOldCA(t *t
 	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, NoNudges: true, CAPollInterval: 20 * time.Millisecond})
 	run := operator(t, svc.URL, svc.AdminToken)
 	run(0, "device-type", "create", writeFile(t, "demo-a.json",
-		`{"name":"demo-a","os_image_repository":"quay.io/ns/os","architecture":"aarch64"}`))
+		`{"name":"demo-a","os_image_repository":"ghcr.io/ns/os","architecture":"aarch64"}`))
 	// Three devices: one that renews, one that is connected and does not, and
 	// one that is not there.
 	for _, did := range []string{did1, did2, did3} {

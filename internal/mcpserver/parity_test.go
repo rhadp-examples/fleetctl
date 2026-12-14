@@ -512,7 +512,7 @@ func parityRows(f parityFleet) []parityRow {
 	put := func(path string, body any) restRequest { return restRequest{http.MethodPut, "/api/v1" + path, body} }
 	del := func(path string) restRequest { return restRequest{http.MethodDelete, "/api/v1" + path, nil} }
 	deviceType := func(name string) map[string]any {
-		return map[string]any{"name": name, "os_image_repository": "quay.io/ns/os", "architecture": "aarch64"}
+		return map[string]any{"name": name, "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64"}
 	}
 	release := func(name string) map[string]any {
 		return map[string]any{"name": name, "device_type": "demo-a", "os_image_digest": digest("a"), "apps": []any{}}

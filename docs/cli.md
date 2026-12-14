@@ -117,7 +117,7 @@ A device type and a release are created from JSON files (`-` reads stdin).
 A device type:
 
 ```json
-{"name": "demo-a", "os_image_repository": "quay.io/example/demo-os", "architecture": "aarch64"}
+{"name": "demo-a", "os_image_repository": "ghcr.io/example/demo-os", "architecture": "aarch64"}
 ```
 
 A release of it, every image pinned by its digest:
@@ -132,7 +132,7 @@ A release of it, every image pinned by its digest:
     {
       "name": "ticker",
       "class": "independent",
-      "image": "quay.io/example/ticker@sha256:<64 hexadecimal characters>",
+      "image": "ghcr.io/example/ticker@sha256:<64 hexadecimal characters>",
       "config_files": [{"path": "/etc/ticker.conf", "content": "interval=5\n"}],
       "activation": "restart",
       "min_os_version": "1.2"

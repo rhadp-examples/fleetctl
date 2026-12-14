@@ -237,7 +237,7 @@ Every change is in the audit log with its own action and resource:
 ```json
 {
   "name": "demo-a",
-  "os_image_repository": "quay.io/example/demo-os",
+  "os_image_repository": "ghcr.io/example/demo-os",
   "architecture": "aarch64",
   "default_release": null,
   "created_at": "2026-12-11T09:30:00Z"
@@ -266,7 +266,7 @@ A name no device type has is 404 `unknown-device-type` (`unknown device type
     {
       "name": "ticker",
       "class": "independent",
-      "image": "quay.io/example/ticker@sha256:<64 hexadecimal characters>",
+      "image": "ghcr.io/example/ticker@sha256:<64 hexadecimal characters>",
       "config_files": [{"path": "/etc/ticker.conf", "content": "interval=5\n"}],
       "activation": "restart",
       "min_os_version": null
@@ -324,7 +324,7 @@ app.
 An image named by a tag instead of a digest is refused with 409 `not-pinned`
 naming it, once the rest of the body is valid: an `os_image_digest` that is a
 tag (`latest`, `9.0`), or an app `image` that is a reference without a digest
-(`quay.io/ns/ticker:1.0`, `quay.io/ns/ticker`). A value that is neither a
+(`ghcr.io/ns/ticker:1.0`, `ghcr.io/ns/ticker`). A value that is neither a
 digest nor a tag, or an `image` that is not an image reference, is 400
 `invalid-request`.
 

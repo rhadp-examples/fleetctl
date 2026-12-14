@@ -115,7 +115,7 @@ func checkSmokeTools(t *testing.T, tools []*mcp.Tool) {
 func setUpSmokeFleet(t *testing.T, svc *fleetdtest.Service, session *mcp.ClientSession, token string) {
 	t.Helper()
 	created := resultJSON(t, callTool(t, session, "device_type_create", map[string]any{
-		"name": smokeDeviceType, "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+		"name": smokeDeviceType, "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64",
 	}))
 	sameAsREST(t, svc, token, "device_type_create", created, "/api/v1/device-types/"+smokeDeviceType)
 

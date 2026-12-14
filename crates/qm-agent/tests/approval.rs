@@ -124,7 +124,7 @@ fn extra(image: char, content: &str, letter: char) -> Value {
     json!({
         "name": EXTRA,
         "class": "independent",
-        "image": format!("quay.io/ns/{EXTRA}@{}", sha256(image)),
+        "image": format!("ghcr.io/ns/{EXTRA}@{}", sha256(image)),
         "config_files": [{"path": CONFIG_PATH, "content": content}],
         "activation": "restart",
         "min_os_version": null,
@@ -214,7 +214,7 @@ fn more(image: char, letter: char) -> Value {
     json!({
         "name": MORE,
         "class": "independent",
-        "image": format!("quay.io/ns/{MORE}@{}", sha256(image)),
+        "image": format!("ghcr.io/ns/{MORE}@{}", sha256(image)),
         "config_files": [],
         "activation": "restart",
         "min_os_version": null,
@@ -939,7 +939,7 @@ async fn activates_every_held_and_later_change_of_a_desired_state_that_carries_f
     // The next desired state carries force, and names a second app whose
     // image takes seconds to pull: that one is staged after the first was
     // activated.
-    let pull_more = format!("podman pull quay.io/ns/{MORE}@{}", sha256('d'));
+    let pull_more = format!("podman pull ghcr.io/ns/{MORE}@{}", sha256('d'));
     let restart_more = format!("systemctl restart {MORE}.service");
     device
         .stand_ins()

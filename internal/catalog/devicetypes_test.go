@@ -33,7 +33,7 @@ type deviceType struct {
 func demoA() map[string]any {
 	return map[string]any{
 		"name":                "demo-a",
-		"os_image_repository": "quay.io/ns/os",
+		"os_image_repository": "ghcr.io/ns/os",
 		"architecture":        "aarch64",
 	}
 }
@@ -72,7 +72,7 @@ func TestCreatedDeviceTypeIsAnsweredAndShownTheSame(t *testing.T) {
 	}
 	var created map[string]any
 	fleetdtest.Decode(t, raw, &created)
-	want := map[string]any{"name": "demo-a", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64"}
+	want := map[string]any{"name": "demo-a", "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64"}
 	for k, v := range want {
 		if created[k] != v {
 			t.Errorf("create answered %s = %v, want %v", k, created[k], v)
@@ -106,9 +106,9 @@ func TestCreatedDeviceTypeIsAnsweredAndShownTheSame(t *testing.T) {
 func TestDeviceTypeNamesAndArchitecturesWithinTheRulesAreAccepted(t *testing.T) {
 	svc := fleetdtest.Start(t)
 	for _, body := range []map[string]any{
-		{"name": "a", "os_image_repository": "quay.io/ns/os", "architecture": "x86_64"},
-		{"name": "0.x_y-z", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64"},
-		{"name": strings.Repeat("n", 63), "os_image_repository": "quay.io/ns/os", "architecture": "aarch64"},
+		{"name": "a", "os_image_repository": "ghcr.io/ns/os", "architecture": "x86_64"},
+		{"name": "0.x_y-z", "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64"},
+		{"name": strings.Repeat("n", 63), "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64"},
 	} {
 		dt := mustCreateDeviceType(t, svc, body)
 		if dt.Name != body["name"] || dt.Architecture != body["architecture"] {
@@ -177,7 +177,7 @@ func TestDuplicateDeviceTypeIsRefusedAndTheExistingOneKept(t *testing.T) {
 	mustCreateDeviceType(t, svc, demoA())
 
 	again := demoA()
-	again["os_image_repository"] = "quay.io/other/os"
+	again["os_image_repository"] = "ghcr.io/other/os"
 	again["architecture"] = "x86_64"
 	status, raw := svc.Do(t, http.MethodPost, "/api/v1/device-types", svc.AdminToken, again)
 	if status != http.StatusConflict {
@@ -193,7 +193,7 @@ func TestDuplicateDeviceTypeIsRefusedAndTheExistingOneKept(t *testing.T) {
 	}
 	var dt deviceType
 	fleetdtest.Decode(t, raw, &dt)
-	if dt.OSImageRepository != "quay.io/ns/os" || dt.Architecture != "aarch64" {
+	if dt.OSImageRepository != "ghcr.io/ns/os" || dt.Architecture != "aarch64" {
 		t.Errorf("show answered %+v, want the first repository and architecture", dt)
 	}
 }
@@ -339,7 +339,7 @@ func TestRefusedDefaultReleaseLeavesTheDeviceTypeAsItIs(t *testing.T) {
 		{"a release no release has", map[string]any{"default_release": "nope"}, http.StatusNotFound, "unknown-release", "nope"},
 		{"a release of another device type", map[string]any{"default_release": "rb"}, http.StatusConflict, "type-mismatch", "rb"},
 		{"another field", map[string]any{"architecture": "x86_64"}, http.StatusBadRequest, "invalid-request", "architecture"},
-		{"another field beside the default", map[string]any{"default_release": nil, "os_image_repository": "quay.io/x/os"}, http.StatusBadRequest, "invalid-request", "os_image_repository"},
+		{"another field beside the default", map[string]any{"default_release": nil, "os_image_repository": "ghcr.io/x/os"}, http.StatusBadRequest, "invalid-request", "os_image_repository"},
 		{"no field", map[string]any{}, http.StatusBadRequest, "invalid-request", "default_release"},
 		{"a default that is not a name", map[string]any{"default_release": 7}, http.StatusBadRequest, "invalid-request", "default_release"},
 		{"not JSON", []byte(`{"default_release":`), http.StatusBadRequest, "invalid-request", "body"},

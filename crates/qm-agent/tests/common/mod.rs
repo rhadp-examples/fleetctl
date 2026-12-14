@@ -215,7 +215,7 @@ pub fn read(path: &std::path::Path) -> String {
 
 /// An image by the digest of the one letter `letter`.
 pub fn image(name: &str, letter: char) -> String {
-    format!("quay.io/ns/{name}@{}", sha256(letter))
+    format!("ghcr.io/ns/{name}@{}", sha256(letter))
 }
 
 /// A SHA-256 of the one letter `letter`, as the fleet service names a

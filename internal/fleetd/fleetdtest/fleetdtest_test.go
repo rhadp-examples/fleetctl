@@ -44,7 +44,7 @@ func TestFleetServicesWithTheirBrokersRunInParallelTestsEachUnderItsOwnCA(t *tes
 			}
 
 			status, raw = svc.Do(t, http.MethodPost, "/api/v1/device-types", svc.AdminToken, map[string]any{
-				"name": "demo-a", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+				"name": "demo-a", "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64",
 			})
 			if status != http.StatusCreated {
 				t.Fatalf("create the device type: status %d: %s", status, raw)

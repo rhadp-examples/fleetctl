@@ -809,7 +809,7 @@ func approveNewDevice(t *testing.T, ep Endpoint) (did string, key *ecdsa.Private
 	admin := strings.TrimSpace(string(raw))
 
 	if status, body := call(t, client, http.MethodPost, ep.EndpointURL+"/api/v1/device-types", admin, map[string]any{
-		"name": "demo-a", "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+		"name": "demo-a", "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64",
 	}); status != http.StatusCreated {
 		t.Fatalf("create device type: status %d: %s", status, body)
 	}

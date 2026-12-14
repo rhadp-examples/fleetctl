@@ -45,13 +45,13 @@ func releaseOf(name, deviceType string) map[string]any {
 			map[string]any{
 				"name":       "ticker",
 				"class":      "independent",
-				"image":      "quay.io/ns/ticker@" + digest("b"),
+				"image":      "ghcr.io/ns/ticker@" + digest("b"),
 				"activation": "restart",
 			},
 			map[string]any{
 				"name":  "radio",
 				"class": "feature-on-demand",
-				"image": "quay.io/ns/radio:2.1@" + digest("c"),
+				"image": "ghcr.io/ns/radio:2.1@" + digest("c"),
 				"config_files": []any{
 					map[string]any{"path": "/etc/radio/radio.conf", "content": "band=fm\n"},
 					map[string]any{"path": "/etc/radio/stations.json", "content": "[]"},
@@ -120,7 +120,7 @@ func TestCreatedReleaseIsAnsweredAndShownTheSame(t *testing.T) {
 			map[string]any{
 				"name":           "ticker",
 				"class":          "independent",
-				"image":          "quay.io/ns/ticker@" + digest("b"),
+				"image":          "ghcr.io/ns/ticker@" + digest("b"),
 				"config_files":   []any{},
 				"activation":     "restart",
 				"min_os_version": nil,
@@ -128,7 +128,7 @@ func TestCreatedReleaseIsAnsweredAndShownTheSame(t *testing.T) {
 			map[string]any{
 				"name":  "radio",
 				"class": "feature-on-demand",
-				"image": "quay.io/ns/radio:2.1@" + digest("c"),
+				"image": "ghcr.io/ns/radio:2.1@" + digest("c"),
 				"config_files": []any{
 					map[string]any{"path": "/etc/radio/radio.conf", "content": "band=fm\n"},
 					map[string]any{"path": "/etc/radio/stations.json", "content": "[]"},
@@ -188,7 +188,7 @@ func feature(name string, signal any) map[string]any {
 	f := map[string]any{
 		"name":       name,
 		"class":      "feature-on-demand",
-		"image":      "quay.io/ns/" + name + "@" + digest("e"),
+		"image":      "ghcr.io/ns/" + name + "@" + digest("e"),
 		"activation": "restart",
 	}
 	if signal != nil {
@@ -264,8 +264,8 @@ func TestReleaseStoredBeforeFeaturesHadSignalsIsShownWithNone(t *testing.T) {
 	svc := fleetdtest.Start(t)
 	mustCreateDeviceType(t, svc, demoA())
 	// The apps as a release held them before a feature could name a signal.
-	apps := `[{"name":"ticker","class":"independent","image":"quay.io/ns/ticker@` + digest("b") + `","config_files":[],"activation":"restart","min_os_version":null},` +
-		`{"name":"radio","class":"feature-on-demand","image":"quay.io/ns/radio@` + digest("c") + `","config_files":[],"activation":"reload","min_os_version":"9.6"}]`
+	apps := `[{"name":"ticker","class":"independent","image":"ghcr.io/ns/ticker@` + digest("b") + `","config_files":[],"activation":"restart","min_os_version":null},` +
+		`{"name":"radio","class":"feature-on-demand","image":"ghcr.io/ns/radio@` + digest("c") + `","config_files":[],"activation":"reload","min_os_version":"9.6"}]`
 	if _, err := svc.Server.DB().SqlDB.Exec(
 		`INSERT INTO releases (name, device_type, os_image_digest, apps, created_ns) VALUES ('old', 'demo-a', ?, ?, 1)`,
 		digest("a"), apps); err != nil {
@@ -378,9 +378,9 @@ func TestInvalidReleaseIsRefusedNamingTheFieldAndCreatesNothing(t *testing.T) {
 		{"two apps with one name", changedRelease(func(_ map[string]any, a []any) { app(a, 2)["name"] = "ticker" }), "apps[2].name"},
 		{"independent app without an image", changedRelease(func(_ map[string]any, a []any) { delete(app(a, 1), "image") }), "apps[1].image"},
 		{"feature-on-demand app without an image", changedRelease(func(_ map[string]any, a []any) { delete(app(a, 2), "image") }), "apps[2].image"},
-		{"platform-bound app with an image", changedRelease(func(_ map[string]any, a []any) { app(a, 0)["image"] = "quay.io/ns/base@" + digest("d") }), "apps[0].image"},
+		{"platform-bound app with an image", changedRelease(func(_ map[string]any, a []any) { app(a, 0)["image"] = "ghcr.io/ns/base@" + digest("d") }), "apps[0].image"},
 		{"app image that is not a reference", changedRelease(func(_ map[string]any, a []any) { app(a, 1)["image"] = "not a reference!" }), "apps[1].image"},
-		{"app image with a malformed digest", changedRelease(func(_ map[string]any, a []any) { app(a, 1)["image"] = "quay.io/ns/ticker@sha256:xyz" }), "apps[1].image"},
+		{"app image with a malformed digest", changedRelease(func(_ map[string]any, a []any) { app(a, 1)["image"] = "ghcr.io/ns/ticker@sha256:xyz" }), "apps[1].image"},
 		{"config file without a path", changedRelease(func(_ map[string]any, a []any) {
 			delete(app(a, 2)["config_files"].([]any)[1].(map[string]any), "path")
 		}), "apps[2].config_files[1].path"},
@@ -478,8 +478,8 @@ func TestUnpinnedImageIsRefusedAsNotPinned(t *testing.T) {
 		body  map[string]any
 		names string
 	}{
-		{"app image with a tag", changedRelease(func(_ map[string]any, a []any) { app(a, 1)["image"] = "quay.io/ns/ticker:1.0" }), "ticker"},
-		{"app image without a tag", changedRelease(func(_ map[string]any, a []any) { app(a, 1)["image"] = "quay.io/ns/ticker" }), "ticker"},
+		{"app image with a tag", changedRelease(func(_ map[string]any, a []any) { app(a, 1)["image"] = "ghcr.io/ns/ticker:1.0" }), "ticker"},
+		{"app image without a tag", changedRelease(func(_ map[string]any, a []any) { app(a, 1)["image"] = "ghcr.io/ns/ticker" }), "ticker"},
 		{"feature-on-demand image with a tag", changedRelease(func(_ map[string]any, a []any) { app(a, 2)["image"] = "localhost:5000/radio:2.1" }), "radio"},
 		{"OS image as the tag latest", changedRelease(func(b map[string]any, _ []any) { b["os_image_digest"] = "latest" }), "os_image_digest"},
 		{"OS image as the tag 9.0", changedRelease(func(b map[string]any, _ []any) { b["os_image_digest"] = "9.0" }), "os_image_digest"},

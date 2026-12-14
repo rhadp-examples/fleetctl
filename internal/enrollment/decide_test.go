@@ -45,7 +45,7 @@ func useTestCA(t *testing.T) *pki.KeyPair {
 func createDeviceType(t *testing.T, svc *fleetdtest.Service, name string) {
 	t.Helper()
 	status, raw := svc.Do(t, http.MethodPost, "/api/v1/device-types", svc.AdminToken, map[string]any{
-		"name": name, "os_image_repository": "quay.io/ns/os", "architecture": "aarch64",
+		"name": name, "os_image_repository": "ghcr.io/ns/os", "architecture": "aarch64",
 	})
 	if status != http.StatusCreated {
 		t.Fatalf("create device type %s: status %d, want 201: %s", name, status, raw)

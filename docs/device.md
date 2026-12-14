@@ -208,9 +208,9 @@ and its version (`image.version`, null for an image without one). A slot
 that is null or left out is null:
 
 ```json
-{"booted": {"image": "quay.io/ns/demo-a-os:2", "digest": "sha256:22…", "version": "2.0"},
+{"booted": {"image": "ghcr.io/ns/demo-a-os:2", "digest": "sha256:22…", "version": "2.0"},
  "staged": null,
- "rollback": {"image": "quay.io/ns/demo-a-os:1", "digest": "sha256:11…", "version": null}}
+ "rollback": {"image": "ghcr.io/ns/demo-a-os:1", "digest": "sha256:11…", "version": null}}
 ```
 
 When `bootc` cannot be started, exits non-zero, does not end within 3 s (it
@@ -710,7 +710,7 @@ keeps the last one whole and shows it as the device's `actual`
  "sent_at": "2026-12-11T09:40:00.123456Z",
  "desired_change": 7,
  "update_mode": "automatic",
- "os": {"booted": {"image": "quay.io/ns/demo-a-os:2", "digest": "sha256:22…", "version": "2.0"}, "staged": null, "rollback": null},
+ "os": {"booted": {"image": "ghcr.io/ns/demo-a-os:2", "digest": "sha256:22…", "version": "2.0"}, "staged": null, "rollback": null},
  "os_update": {"state": "Updated", "digest": "sha256:22…", "reason": null, "failed_checks": []},
  "qm": "Running",
  "signals": {"state": "Known", "values": {"safe-to-update": "true"}},

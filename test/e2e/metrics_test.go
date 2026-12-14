@@ -215,7 +215,7 @@ func TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM(t *tes
 	stateDir, token := startFleetService(t, env, fleetd)
 	op := operator{fleetctl: fleetctl, stateDir: stateDir, token: token}
 	op.Create(t, "device-type", map[string]any{
-		"name": deviceType, "os_image_repository": "quay.io/ns/" + deviceType + "-os", "architecture": arch,
+		"name": deviceType, "os_image_repository": "ghcr.io/ns/" + deviceType + "-os", "architecture": arch,
 	})
 	op.Create(t, "release", map[string]any{
 		"name": "r0", "device_type": deviceType, "os_image_digest": "sha256:" + strings.Repeat("a", 64),
@@ -960,7 +960,7 @@ func bootAnEnrolledDevice(t *testing.T, deviceType string) (operator, listedDevi
 	stateDir, token := startFleetService(t, env, fleetd)
 	op := operator{fleetctl: fleetctl, stateDir: stateDir, token: token}
 	op.Create(t, "device-type", map[string]any{
-		"name": deviceType, "os_image_repository": "quay.io/ns/" + deviceType + "-os", "architecture": arch,
+		"name": deviceType, "os_image_repository": "ghcr.io/ns/" + deviceType + "-os", "architecture": arch,
 	})
 	devices, started := bootTwoDevices(t, env, root, vmDir, deviceType, stateDir, token)
 	awaitEnrollmentRequests(t, fleetctl, stateDir, token, deviceType, devices, started)

@@ -29,10 +29,10 @@ const (
 // What a new device's stand-in for bootc names: the booted image and the one
 // to roll back to, each with its digest and its version, and no staged one.
 const (
-	bootedImage     = "quay.io/ns/os:2"
+	bootedImage     = "ghcr.io/ns/os:2"
 	bootedDigest    = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
 	bootedVersion   = "2.0"
-	rollbackImage   = "quay.io/ns/os:1"
+	rollbackImage   = "ghcr.io/ns/os:1"
 	rollbackDigest  = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 	rollbackVersion = "1.0"
 )

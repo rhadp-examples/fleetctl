@@ -1256,7 +1256,7 @@ mod tests {
     #[test]
     fn reads_the_device_type_of_an_image_from_the_labels_skopeo_prints() {
         let printed = |labels: Value| {
-            json!({"Name": "quay.io/ns/os", "Labels": labels, "Layers": []})
+            json!({"Name": "ghcr.io/ns/os", "Labels": labels, "Layers": []})
                 .to_string()
                 .into_bytes()
         };
@@ -1272,7 +1272,7 @@ mod tests {
             Some(None)
         );
         assert_eq!(labelled(&printed(json!(null))), Some(None));
-        assert_eq!(labelled(br#"{"Name": "quay.io/ns/os"}"#), Some(None));
+        assert_eq!(labelled(br#"{"Name": "ghcr.io/ns/os"}"#), Some(None));
         // What is not skopeo's answer was not read.
         assert_eq!(labelled(&printed(json!(["device.type"]))), None);
         assert_eq!(labelled(&printed(json!({"device.type": 5}))), None);

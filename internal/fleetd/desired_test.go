@@ -36,7 +36,7 @@ func osDigest(of string) string { return "sha256:" + strings.Repeat(of, 64) }
 // logger, whose config file takes nothing.
 func createRelease(t *testing.T, svc *fleetdtest.Service, name, digest string) {
 	t.Helper()
-	gateway, logger := "quay.io/ns/gateway@"+osDigest("1"), "quay.io/ns/logger@"+osDigest("2")
+	gateway, logger := "ghcr.io/ns/gateway@"+osDigest("1"), "ghcr.io/ns/logger@"+osDigest("2")
 	_, err := svc.Server.Catalog().CreateRelease(context.Background(), catalog.Release{
 		Name: name, DeviceType: "demo-a", OSImageDigest: digest,
 		Apps: []catalog.App{
@@ -185,7 +185,7 @@ func TestAnswersADevicesRequestWithItsDesiredStateTheOSImageAndEachAppsRevision(
 	if state.Change != stored.Change || state.Change == 0 || state.Release == nil || *state.Release != "r1" || state.UpdateMode != "automatic" {
 		t.Errorf("the desired state is %s, want the change %d, the release r1 and the update mode automatic", raw, stored.Change)
 	}
-	if want := "quay.io/ns/os@" + osDigest("a"); state.OSImage == nil || *state.OSImage != want {
+	if want := "ghcr.io/ns/os@" + osDigest("a"); state.OSImage == nil || *state.OSImage != want {
 		t.Errorf("the OS image is %v, want the device type's repository at the release's digest, %s", state.OSImage, want)
 	}
 

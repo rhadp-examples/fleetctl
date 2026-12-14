@@ -1204,7 +1204,7 @@ func startWithReportingDevice(t *testing.T) (run func(want int, args ...string) 
 	svc = fleetdtest.StartWith(t, fleetdtest.Config{Broker: b})
 	run = operator(t, svc.URL, svc.AdminToken)
 	run(0, "device-type", "create", writeFile(t, "demo-a.json",
-		`{"name":"demo-a","os_image_repository":"quay.io/ns/os","architecture":"aarch64"}`))
+		`{"name":"demo-a","os_image_repository":"ghcr.io/ns/os","architecture":"aarch64"}`))
 	svc.RequestEnrollment(t, did1, "demo-a")
 	run(0, "enrollment", "approve", did1)
 	return run, svc, b.Connect(t, did1)

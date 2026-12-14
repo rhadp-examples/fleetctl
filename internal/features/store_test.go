@@ -28,10 +28,10 @@ func start(t *testing.T, now func() time.Time) *fleetdtest.Service {
 	t.Helper()
 	svc := fleetdtest.StartWith(t, fleetdtest.Config{Now: now})
 	ctx := context.Background()
-	if _, err := svc.Server.Catalog().CreateDeviceType(ctx, catalog.DeviceType{Name: "demo-a", OSImageRepository: "quay.io/ns/os", Architecture: "aarch64"}); err != nil {
+	if _, err := svc.Server.Catalog().CreateDeviceType(ctx, catalog.DeviceType{Name: "demo-a", OSImageRepository: "ghcr.io/ns/os", Architecture: "aarch64"}); err != nil {
 		t.Fatalf("create the device type: %v", err)
 	}
-	image := "quay.io/ns/feature@sha256:" + strings.Repeat("a", 64)
+	image := "ghcr.io/ns/feature@sha256:" + strings.Repeat("a", 64)
 	feature := func(name string) catalog.App {
 		return catalog.App{Name: name, Class: catalog.ClassFeatureOnDemand, Image: &image, Activation: catalog.ActivationRestart}
 	}

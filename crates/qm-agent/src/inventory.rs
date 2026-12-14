@@ -470,7 +470,7 @@ mod tests {
             device_type: Some("demo-a".into()),
             os: Os::Images {
                 booted: Some(Image {
-                    image: "quay.io/ns/os:2".into(),
+                    image: "ghcr.io/ns/os:2".into(),
                     digest: format!("sha256:{}", "2".repeat(64)),
                     version: Some("2.0".into()),
                 }),
@@ -556,7 +556,7 @@ mod tests {
             inventory["os"],
             json!({
                 "booted": {
-                    "image": "quay.io/ns/os:2",
+                    "image": "ghcr.io/ns/os:2",
                     "digest": format!("sha256:{}", "2".repeat(64)),
                     "version": "2.0",
                 },
@@ -714,7 +714,7 @@ mod tests {
             json!({"state": "Unknown", "reason": "device-state-unavailable"})
         );
         assert_eq!(without_signals["qm"], "Running");
-        assert_eq!(without_signals["os"]["booted"]["image"], "quay.io/ns/os:2");
+        assert_eq!(without_signals["os"]["booted"]["image"], "ghcr.io/ns/os:2");
     }
 
     #[test]
