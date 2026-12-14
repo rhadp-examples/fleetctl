@@ -13,6 +13,8 @@ target/
 /device/build/
 
 # assets from testing
+deploy/openshift/overlays/test/
 admin-token
 ca.crt
 /secrets/
+hack.md
