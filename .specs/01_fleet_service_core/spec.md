@@ -94,7 +94,7 @@ Failures: `make cloud-up` on a first run without `ADMIN_EMAIL` exits non-zero na
 
 Everything an operator, human or AI agent, does and sees.
 
-Constraint: the fleet service is built on github.com/txsvc/apikit's server, and `fleetctl` on apikit's command tree and its conventions. Both are written in Go, as every cloud and offboard component of this repository is, in the Go module `github.com/txsvc/fleetctl`. The repository's one quality command is `make check` (new: no `Makefile` exists yet); it runs the formatting check, the linter and the tests of the Go code, and the first part creates it.
+Constraint: the fleet service is built on github.com/txsvc/apikit's server, and `fleetctl` on apikit's command tree and its conventions. Both are written in Go, as every cloud and offboard component of this repository is, in the Go module `github.com/rhadp/fleetctl`. The repository's one quality command is `make check` (new: no `Makefile` exists yet); it runs the formatting check, the linter and the tests of the Go code, and the first part creates it.
 
 The REST API is the fleet service's only operator interface besides the MCP server. It is served under `/api/v1` and described by an OpenAPI 3.1 document in the repository that names every endpoint. Every `fleetctl` command is one call to it. These are the actions of this PRD, each one endpoint, one command and one MCP tool:
 
@@ -612,7 +612,7 @@ None: this spec depends on no other spec.
 
 **Steps:**
 
-- 1.1 Create the Go module `github.com/txsvc/fleetctl` at the repository root with Go 1.27 and github.com/txsvc/apikit v0.5.0, laid out as AGENTS.md says: `cmd/fleetd`, `cmd/fleetctl` (a placeholder main is enough here) and packages under `internal/`
+- 1.1 Create the Go module `github.com/rhadp/fleetctl` at the repository root with Go 1.27 and github.com/txsvc/apikit v0.5.0, laid out as AGENTS.md says: `cmd/fleetd`, `cmd/fleetctl` (a placeholder main is enough here) and packages under `internal/`
 - 1.2 Add the `Makefile` with `check` (fail when `gofmt -l .` lists a file, then `go vet ./...`, then `go test ./... -count=1`) and `build` (both binaries into `bin/`, `fleetctl` linked with apikit's token prefix `fleetctl` and a version, as apikit's docs/custom-cli.md shows); add `bin/` and `.fleetd/` to `.gitignore`
 - 1.3 Write the behaviours of this task as failing tests first: the probes, the not-ready answer, the permission table, the unregistered permission, the error_type table and the restart
 - 1.4 Add `fleetd serve`: load apikit's configuration, open the database, run apikit's bootstrap and exit cleanly without serving when it reports that a token was generated, build the server with a health check that reads and writes the database, mount apikit's handlers with the eleven permissions, and serve until stopped

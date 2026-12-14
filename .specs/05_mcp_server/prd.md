@@ -79,7 +79,7 @@ Failures: a call without a credential or with an unknown one is refused with HTT
 
 Everything an operator, human or AI agent, does and sees.
 
-Constraint: the fleet service is built on github.com/txsvc/apikit's server, and `fleetctl` on apikit's command tree and its conventions. Both are written in Go, as every cloud and offboard component of this repository is, in the Go module `github.com/txsvc/fleetctl`. The repository's one quality command is `make check` (new: no `Makefile` exists yet); it runs the formatting check, the linter and the tests of the Go code, and the first part creates it.
+Constraint: the fleet service is built on github.com/txsvc/apikit's server, and `fleetctl` on apikit's command tree and its conventions. Both are written in Go, as every cloud and offboard component of this repository is, in the Go module `github.com/rhadp/fleetctl`. The repository's one quality command is `make check` (new: no `Makefile` exists yet); it runs the formatting check, the linter and the tests of the Go code, and the first part creates it.
 
 The REST API is the fleet service's only operator interface besides the MCP server. It is served under `/api/v1` and described by an OpenAPI 3.1 document in the repository that names every endpoint. Every `fleetctl` command is one call to it. These are the actions of this PRD, each one endpoint, one command and one MCP tool:
 

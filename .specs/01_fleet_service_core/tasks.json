@@ -17,7 +17,7 @@
         "REQ-1"
       ],
       "steps": [
-        "Create the Go module `github.com/txsvc/fleetctl` at the repository root with Go 1.27 and github.com/txsvc/apikit v0.5.0, laid out as AGENTS.md says: `cmd/fleetd`, `cmd/fleetctl` (a placeholder main is enough here) and packages under `internal/`",
+        "Create the Go module `github.com/rhadp/fleetctl` at the repository root with Go 1.27 and github.com/txsvc/apikit v0.5.0, laid out as AGENTS.md says: `cmd/fleetd`, `cmd/fleetctl` (a placeholder main is enough here) and packages under `internal/`",
         "Add the `Makefile` with `check` (fail when `gofmt -l .` lists a file, then `go vet ./...`, then `go test ./... -count=1`) and `build` (both binaries into `bin/`, `fleetctl` linked with apikit's token prefix `fleetctl` and a version, as apikit's docs/custom-cli.md shows); add `bin/` and `.fleetd/` to `.gitignore`",
         "Write the behaviours of this task as failing tests first: the probes, the not-ready answer, the permission table, the unregistered permission, the error_type table and the restart",
         "Add `fleetd serve`: load apikit's configuration, open the database, run apikit's bootstrap and exit cleanly without serving when it reports that a token was generated, build the server with a health check that reads and writes the database, mount apikit's handlers with the eleven permissions, and serve until stopped",
