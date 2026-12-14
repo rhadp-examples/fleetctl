@@ -20,19 +20,25 @@ the CA's private key never enters the fleet service.
 ## The image
 
 ```sh
-make images                          # ghcr.io/rhadp-examples/fleetd:<commit>
+make images                          # ghcr.io/rhadp-examples/fleetd:<commit> and :latest
 make images NAMESPACE=<namespace>    # another namespace of the registry
 ```
 
-builds the fleet service's image from `deploy/Containerfile` and pushes it to
-`$(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)`. Everything the container tool
-prints goes to stderr; the last line of stdout is the image reference.
+builds the fleet service's image from `deploy/Containerfile`, tagged
+`$(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)` and
+`$(REGISTRY)/$(NAMESPACE)/fleetd:latest`, and pushes it under `TAG` first
+and then under `latest`, so that `latest` moves only once the revision is in
+the registry; with `TAG=latest` it is pushed once. Everything the container
+tool prints goes to stderr; the last line of stdout is the reference with
+`TAG`. That is the one to give the overlay: `latest` names whatever was
+pushed last, and a Deployment whose image did not change does not roll out
+again.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `NAMESPACE` | `rhadp-examples` | The registry namespace; set empty (`NAMESPACE=`), `make images` exits non-zero naming `NAMESPACE` and runs nothing. |
 | `REGISTRY` | `ghcr.io` | The registry. |
-| `TAG` | the short commit id | The image's tag. |
+| `TAG` | the short commit id | The image's tag; the image is tagged `latest` as well. |
 | `CONTAINER_TOOL` | `podman` | The tool that builds and pushes. |
 | `PLATFORM` | `linux/amd64` | The platform of the cluster's nodes; the binaries are cross-compiled for it. |
 

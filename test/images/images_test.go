@@ -183,7 +183,31 @@ func TestImagesBuildsAndPushesTheImageNamedAfterRegistryNamespaceAndTag(t *testi
 			if _, ok := commandNaming(cmds, tt.tool+" push", tt.wantRef); !ok {
 				t.Errorf("make %v names no %q push of %s; commands:\n%s", args, tt.tool, tt.wantRef, stdout)
 			}
+			latest := tt.wantRef[:strings.LastIndex(tt.wantRef, ":")] + ":latest"
+			if _, ok := commandNaming([]string{build}, tt.tool+" build", latest); !ok {
+				t.Errorf("make %v builds no image tagged %s: %s", args, latest, build)
+			}
+			if _, ok := commandNaming(cmds, tt.tool+" push", latest); !ok {
+				t.Errorf("make %v names no %q push of %s; commands:\n%s", args, tt.tool, latest, stdout)
+			}
 		})
+	}
+}
+
+func TestImagesWithTheTagLatestPushesItOnce(t *testing.T) {
+	args := []string{"-n", "images", "NAMESPACE=acme", "TAG=latest"}
+	stdout, stderr, exit := testutil.RunMake(t, testutil.MakeEnv(makeSettings), makeTimeout, args...)
+	if exit != 0 {
+		t.Fatalf("make %v exit = %d, want 0; stderr: %s", args, exit, stderr)
+	}
+	var pushes []string
+	for _, c := range shellCommands(stdout) {
+		if strings.HasPrefix(c, "podman push") {
+			pushes = append(pushes, c)
+		}
+	}
+	if len(pushes) != 1 || !strings.Contains(pushes[0], "ghcr.io/acme/fleetd:latest") {
+		t.Errorf("make %v pushes %q, want one push of ghcr.io/acme/fleetd:latest", args, pushes)
 	}
 }
 
@@ -200,18 +224,26 @@ func TestImagesBuildsThenPushesAndPrintsTheReferenceLast(t *testing.T) {
 		t.Errorf("last line of stdout is not %s; stdout:\n%s", ref, stdout)
 	}
 
+	// The revision is pushed before latest, so that latest names only an
+	// image the registry already holds under its revision.
+	const latest = "registry.example.com/acme/fleetd:latest"
 	got := calls(t, log)
-	if len(got) != 2 {
-		t.Fatalf("container tool ran %d times, want a build and a push: %q", len(got), got)
+	if len(got) != 3 {
+		t.Fatalf("container tool ran %d times, want a build and two pushes: %q", len(got), got)
 	}
-	if _, ok := commandNaming(got[:1], "build", ref); !ok {
-		t.Errorf("first call is not a build of %s: %s", ref, got[0])
+	for _, tag := range []string{ref, latest} {
+		if _, ok := commandNaming(got[:1], "build", tag); !ok {
+			t.Errorf("first call is not a build tagged %s: %s", tag, got[0])
+		}
 	}
 	if !strings.Contains(got[0], "deploy/Containerfile") {
 		t.Errorf("build does not use deploy/Containerfile: %s", got[0])
 	}
-	if _, ok := commandNaming(got[1:], "push", ref); !ok {
+	if _, ok := commandNaming(got[1:2], "push", ref); !ok {
 		t.Errorf("second call is not a push of %s: %s", ref, got[1])
+	}
+	if _, ok := commandNaming(got[2:], "push", latest); !ok {
+		t.Errorf("third call is not a push of %s: %s", latest, got[2])
 	}
 }
 
