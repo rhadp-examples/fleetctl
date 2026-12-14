@@ -189,10 +189,10 @@ While the token's file is on the volume, `fleetd serve` does not serve.
 ## Reaching the fleet service
 
 ```sh
-oc get secret fleetd-admin-token -n <namespace> -o jsonpath='{.data.admin-token}' | base64 -d > admin-token
-oc get secret fleetd-ca -n <namespace> -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
-fleetctl version --endpoint-url https://<route host> --api-key "$(cat admin-token)" --ca-file ca.crt
-fleetctl ca show --endpoint-url https://<route host> --api-key "$(cat admin-token)" --ca-file ca.crt
+oc get secret fleetd-admin-token -n <namespace> -o jsonpath='{.data.admin-token}' | base64 -d > secrets/admin-token
+oc get secret fleetd-ca -n <namespace> -o jsonpath='{.data.ca\.crt}' | base64 -d > secrets/ca.crt
+fleetctl version --endpoint-url https://<route host> --api-key "$(cat secrets/admin-token)" --ca-file secrets/ca.crt
+fleetctl ca show --endpoint-url https://<route host> --api-key "$(cat secrets/admin-token)" --ca-file secrets/ca.crt
 ```
 
 `<namespace>` is the namespace of the overlay. Without `-n`, `oc` reads

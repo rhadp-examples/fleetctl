@@ -5,7 +5,7 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
 # The namespace to run in; it must exist.
-namespace: fleet
+namespace: fleetctl
 
 resources:
   - ../../base
@@ -16,11 +16,11 @@ resources:
 # Job cannot change (docs/adr/07-give-the-bootstrap-job-an-image-of-its-own.md).
 images:
   - name: fleetd
-    newName: ghcr.io/example/fleetd
-    newTag: "0123abc"
+    newName: ghcr.io/rhadp-examples/fleetd
+    newTag: "latest"
   - name: fleetd-bootstrap
-    newName: ghcr.io/example/fleetd
-    newTag: "0123abc"
+    newName: ghcr.io/rhadp-examples/fleetd
+    newTag: "latest"
 
 # The admin email of the first start.
 configMapGenerator:

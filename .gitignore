@@ -11,3 +11,8 @@ target/
 /images/
 /.vms/
 /device/build/
+
+# assets from testing
+admin-token
+ca.crt
+/secrets/

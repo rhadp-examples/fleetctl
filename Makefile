@@ -23,7 +23,7 @@ help: ## Show this help
 .PHONY: build
 build: ## Build bin/fleetd, bin/fleetctl and bin/devkit, and the device programs under target/release
 	go build -ldflags "$(FLEETD_LDFLAGS)" -o bin/fleetd ./cmd/fleetd
-	go build -ldflags "$(FLEETCTL_LDFLAGS)" -o bin/fleetctl ./cmd/fleetctl
+	go install -ldflags "$(FLEETCTL_LDFLAGS)" ./cmd/fleetctl
 	go build -o bin/devkit ./cmd/devkit
 	cargo build --workspace --release
 
@@ -37,7 +37,7 @@ REGISTRY       ?= ghcr.io
 NAMESPACE      ?= rhadp-examples
 TAG            ?= $(COMMIT)
 CONTAINER_TOOL ?= podman
-PLATFORM       ?= linux/amd64
+PLATFORM       ?= linux/arm64
 IMAGE           = $(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)
 LATEST_IMAGE    = $(REGISTRY)/$(NAMESPACE)/fleetd:latest
 
