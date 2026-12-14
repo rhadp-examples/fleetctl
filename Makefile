@@ -28,24 +28,28 @@ build: ## Build bin/fleetd, bin/fleetctl and bin/devkit, and the device programs
 	cargo build --workspace --release
 
 # The fleet service's image: `make images [NAMESPACE=<namespace>]` builds it
-# with CONTAINER_TOOL for PLATFORM, the platform of the cluster's nodes, pushes
-# it to IMAGE and prints IMAGE as the last line of stdout; everything the tool
-# prints goes to stderr.
+# with CONTAINER_TOOL for PLATFORM, the platform of the cluster's nodes, tagged
+# as IMAGE and as LATEST_IMAGE, pushes IMAGE and then LATEST_IMAGE, so that
+# latest moves only once the revision is in the registry, and prints IMAGE as
+# the last line of stdout; everything the tool prints goes to stderr. With
+# TAG=latest the two are one, pushed once.
 REGISTRY       ?= ghcr.io
 NAMESPACE      ?= rhadp-examples
 TAG            ?= $(COMMIT)
 CONTAINER_TOOL ?= podman
 PLATFORM       ?= linux/amd64
 IMAGE           = $(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)
+LATEST_IMAGE    = $(REGISTRY)/$(NAMESPACE)/fleetd:latest
 
 .PHONY: images
-images: ## Build the fleet service's image and push it to REGISTRY/NAMESPACE (default ghcr.io/rhadp-examples)
+images: ## Build the fleet service's image and push it to REGISTRY/NAMESPACE as TAG and latest (default ghcr.io/rhadp-examples)
 	$(if $(strip $(NAMESPACE)),,$(error NAMESPACE is not set: make images NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/fleetd:$(TAG)))
 	$(CONTAINER_TOOL) build --platform $(PLATFORM) -f deploy/Containerfile \
 		--build-arg "FLEETD_LDFLAGS=$(FLEETD_LDFLAGS)" \
 		--build-arg "FLEETCTL_LDFLAGS=$(FLEETCTL_LDFLAGS)" \
-		-t $(IMAGE) . >&2
+		-t $(IMAGE) -t $(LATEST_IMAGE) . >&2
 	$(CONTAINER_TOOL) push $(IMAGE) >&2
+	$(if $(filter-out $(IMAGE),$(LATEST_IMAGE)),$(CONTAINER_TOOL) push $(LATEST_IMAGE) >&2)
 	@echo $(IMAGE)
 
 # The checks that need a cluster: they apply deploy/openshift/overlays/e2e to

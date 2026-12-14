@@ -55,11 +55,11 @@ make vm-up N=2 DEVICE_TYPE=<device type>     # start two devices in QEMU; make v
 make clean                                   # stop the local setup and delete everything it left
 ```
 
-`make images` pushes to `$(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)`
-(`REGISTRY` is `ghcr.io`, `NAMESPACE` `rhadp-examples` and `TAG` the short
-commit id unless set) with
+`make images` pushes to `$(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)` and then
+to `$(REGISTRY)/$(NAMESPACE)/fleetd:latest` (`REGISTRY` is `ghcr.io`,
+`NAMESPACE` `rhadp-examples` and `TAG` the short commit id unless set) with
 `CONTAINER_TOOL` (`podman` unless set), for `PLATFORM` (`linux/amd64`
-unless set), and prints the image reference as the last line of stdout.
+unless set), and prints the reference with `TAG` as the last line of stdout.
 
 ## Running the fleet service on OpenShift
 
