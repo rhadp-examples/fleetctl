@@ -10,9 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/enrollment"
-	"github.com/txsvc/fleetctl/internal/fleets"
-	"github.com/txsvc/fleetctl/internal/uplink"
+	"github.com/rhadp/fleetctl/internal/enrollment"
+	"github.com/rhadp/fleetctl/internal/fleets"
+	"github.com/rhadp/fleetctl/internal/uplink"
 )
 
 // How a device renews its certificate: it asks the fleet service's method

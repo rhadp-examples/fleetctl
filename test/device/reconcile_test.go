@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/broker"
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
-	"github.com/txsvc/fleetctl/internal/uplink"
+	"github.com/rhadp/fleetctl/internal/broker"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/uplink"
 )
 
 // reconcileLimit is how long a device has, from its connection or from a

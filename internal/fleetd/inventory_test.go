@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/broker"
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/broker"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 )
 
 // reportPatience is how long the fleet service has to work a publication in.

@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/fleetd"
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/fleetd"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 )
 
 // thirdApproved is the DID of a third device of the tests.

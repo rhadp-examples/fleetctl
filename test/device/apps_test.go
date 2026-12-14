@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/catalog"
-	"github.com/txsvc/fleetctl/internal/fleets"
-	"github.com/txsvc/fleetctl/internal/testutil"
+	"github.com/rhadp/fleetctl/internal/catalog"
+	"github.com/rhadp/fleetctl/internal/fleets"
+	"github.com/rhadp/fleetctl/internal/testutil"
 )
 
 // appImage is the image of the app name pinned by a digest of 64 times the

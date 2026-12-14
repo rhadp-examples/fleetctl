@@ -17,11 +17,11 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
 
-	"github.com/txsvc/fleetctl/internal/approvals"
-	"github.com/txsvc/fleetctl/internal/audit"
-	"github.com/txsvc/fleetctl/internal/catalog"
-	"github.com/txsvc/fleetctl/internal/fleets"
-	"github.com/txsvc/fleetctl/internal/uplink"
+	"github.com/rhadp/fleetctl/internal/approvals"
+	"github.com/rhadp/fleetctl/internal/audit"
+	"github.com/rhadp/fleetctl/internal/catalog"
+	"github.com/rhadp/fleetctl/internal/fleets"
+	"github.com/rhadp/fleetctl/internal/uplink"
 )
 
 // An update on demand: an operator has the fleet service nudge one device,

@@ -8,8 +8,8 @@ import (
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/txsvc/fleetctl/internal/fleetd"
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/fleetd"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 )
 
 // The names of what the agent of the smoke test sets up.

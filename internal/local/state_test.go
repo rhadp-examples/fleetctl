@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/pki"
+	"github.com/rhadp/fleetctl/internal/pki"
 )
 
 func TestUpTightensAStateDirectoryThatExists(t *testing.T) {

@@ -27,7 +27,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 
-	"github.com/txsvc/fleetctl/internal/testutil"
+	"github.com/rhadp/fleetctl/internal/testutil"
 )
 
 // built is what the tests' one build left.

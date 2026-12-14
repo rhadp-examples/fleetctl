@@ -9,7 +9,7 @@ import (
 	"github.com/eclipse/paho.golang/paho"
 	"github.com/google/uuid"
 
-	"github.com/txsvc/fleetctl/internal/uplink"
+	"github.com/rhadp/fleetctl/internal/uplink"
 )
 
 // did is the DID of the tests' device.

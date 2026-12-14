@@ -13,9 +13,9 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
-	"github.com/txsvc/fleetctl/internal/catalog"
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
-	"github.com/txsvc/fleetctl/internal/fleets"
+	"github.com/rhadp/fleetctl/internal/catalog"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/fleets"
 )
 
 // The tests of this package start the real fleet service, which sets

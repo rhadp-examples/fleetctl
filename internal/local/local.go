@@ -23,8 +23,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/broker"
-	"github.com/txsvc/fleetctl/internal/pki"
+	"github.com/rhadp/fleetctl/internal/broker"
+	"github.com/rhadp/fleetctl/internal/pki"
 )
 
 // The default ports of the fleet service's plain HTTP, of the TLS proxy and

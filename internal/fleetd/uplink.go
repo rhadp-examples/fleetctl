@@ -11,8 +11,8 @@ import (
 
 	"github.com/eclipse/paho.golang/paho"
 
-	"github.com/txsvc/fleetctl/internal/fleets"
-	"github.com/txsvc/fleetctl/internal/uplink"
+	"github.com/rhadp/fleetctl/internal/fleets"
+	"github.com/rhadp/fleetctl/internal/uplink"
 )
 
 // uplinkFilter is the topic filter of every message a device sends the fleet

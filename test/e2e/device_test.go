@@ -29,7 +29,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"github.com/txsvc/fleetctl/internal/testutil"
+	"github.com/rhadp/fleetctl/internal/testutil"
 )
 
 // deviceTypeEnv names the device type whose image the device checks build

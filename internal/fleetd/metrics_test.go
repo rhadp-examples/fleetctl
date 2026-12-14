@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 )
 
 // metricsSetting is a metrics setting as the fleet service shows it.

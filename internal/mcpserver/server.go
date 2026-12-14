@@ -13,7 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
-	"github.com/txsvc/fleetctl/internal/apierr"
+	"github.com/rhadp/fleetctl/internal/apierr"
 )
 
 // serverName is the name initialize answers.

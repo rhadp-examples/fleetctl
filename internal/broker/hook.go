@@ -17,7 +17,7 @@ import (
 	mqtt "github.com/mochi-mqtt/server/v2"
 	"github.com/mochi-mqtt/server/v2/packets"
 
-	"github.com/txsvc/fleetctl/internal/pki"
+	"github.com/rhadp/fleetctl/internal/pki"
 )
 
 // reasonNotYourTopic is why a device's publication, subscription or will is

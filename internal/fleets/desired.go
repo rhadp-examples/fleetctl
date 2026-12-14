@@ -14,7 +14,7 @@ import (
 	"strings"
 	"text/template"
 
-	"github.com/txsvc/fleetctl/internal/catalog"
+	"github.com/rhadp/fleetctl/internal/catalog"
 )
 
 // DesiredRelease returns the release a device should run: the override's

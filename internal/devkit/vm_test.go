@@ -19,11 +19,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/devkit"
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
-	"github.com/txsvc/fleetctl/internal/local"
-	"github.com/txsvc/fleetctl/internal/pki"
-	"github.com/txsvc/fleetctl/internal/testutil"
+	"github.com/rhadp/fleetctl/internal/devkit"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/local"
+	"github.com/rhadp/fleetctl/internal/pki"
+	"github.com/rhadp/fleetctl/internal/testutil"
 )
 
 // localFleet is a fleet service as `make cloud-up` leaves one: behind a TLS

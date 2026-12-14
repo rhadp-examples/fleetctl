@@ -10,9 +10,9 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
-	"github.com/txsvc/fleetctl/internal/audit"
-	"github.com/txsvc/fleetctl/internal/catalog"
-	"github.com/txsvc/fleetctl/internal/fleets"
+	"github.com/rhadp/fleetctl/internal/audit"
+	"github.com/rhadp/fleetctl/internal/catalog"
+	"github.com/rhadp/fleetctl/internal/fleets"
 )
 
 // The error types of an operator's decisions.

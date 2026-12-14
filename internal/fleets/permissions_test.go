@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/txsvc/fleetctl/internal/audit"
-	"github.com/txsvc/fleetctl/internal/fleetd"
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/audit"
+	"github.com/rhadp/fleetctl/internal/fleetd"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 )
 
 // auditEntries returns every entry of the fleet service's audit log, oldest

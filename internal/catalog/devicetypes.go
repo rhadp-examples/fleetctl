@@ -16,7 +16,7 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
-	"github.com/txsvc/fleetctl/internal/audit"
+	"github.com/rhadp/fleetctl/internal/audit"
 )
 
 // The error types the catalog's handlers name themselves; the fleet service

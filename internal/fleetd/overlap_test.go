@@ -21,12 +21,12 @@ import (
 
 	"github.com/eclipse/paho.golang/paho"
 
-	"github.com/txsvc/fleetctl/internal/fleetd"
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
-	"github.com/txsvc/fleetctl/internal/fleets"
-	"github.com/txsvc/fleetctl/internal/kube"
-	"github.com/txsvc/fleetctl/internal/kube/kubetest"
-	"github.com/txsvc/fleetctl/internal/pki"
+	"github.com/rhadp/fleetctl/internal/fleetd"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/fleets"
+	"github.com/rhadp/fleetctl/internal/kube"
+	"github.com/rhadp/fleetctl/internal/kube/kubetest"
+	"github.com/rhadp/fleetctl/internal/pki"
 )
 
 const (

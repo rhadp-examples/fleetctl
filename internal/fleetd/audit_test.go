@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v4"
-	"github.com/txsvc/fleetctl/internal/audit"
+	"github.com/rhadp/fleetctl/internal/audit"
 )
 
 // auditEntry is one entry as GET /api/v1/audit answers it.

@@ -15,14 +15,14 @@ import (
 
 	"github.com/labstack/echo/v4"
 	"github.com/txsvc/apikit"
-	"github.com/txsvc/fleetctl/internal/approvals"
-	"github.com/txsvc/fleetctl/internal/audit"
-	"github.com/txsvc/fleetctl/internal/catalog"
-	"github.com/txsvc/fleetctl/internal/enrollment"
-	"github.com/txsvc/fleetctl/internal/features"
-	"github.com/txsvc/fleetctl/internal/fleets"
-	"github.com/txsvc/fleetctl/internal/kube"
-	"github.com/txsvc/fleetctl/internal/mcpserver"
+	"github.com/rhadp/fleetctl/internal/approvals"
+	"github.com/rhadp/fleetctl/internal/audit"
+	"github.com/rhadp/fleetctl/internal/catalog"
+	"github.com/rhadp/fleetctl/internal/enrollment"
+	"github.com/rhadp/fleetctl/internal/features"
+	"github.com/rhadp/fleetctl/internal/fleets"
+	"github.com/rhadp/fleetctl/internal/kube"
+	"github.com/rhadp/fleetctl/internal/mcpserver"
 )
 
 // DefaultAddr is where the fleet service listens when neither Options.Addr

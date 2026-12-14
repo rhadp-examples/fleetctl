@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/txsvc/apikit"
-	"github.com/txsvc/fleetctl/internal/catalog"
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
-	"github.com/txsvc/fleetctl/internal/fleets"
+	"github.com/rhadp/fleetctl/internal/catalog"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/fleets"
 )
 
 // device is a device as the fleet service answers it.

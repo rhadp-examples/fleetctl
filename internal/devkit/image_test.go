@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/testutil"
+	"github.com/rhadp/fleetctl/internal/testutil"
 )
 
 // devkitBin is the binary TestMain builds once for every test, and

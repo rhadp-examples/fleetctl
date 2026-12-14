@@ -7,7 +7,7 @@ import (
 
 	"github.com/eclipse/paho.golang/paho"
 
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 )
 
 // The ids of the tests' own messages: one of version 7, as uProtocol asks,

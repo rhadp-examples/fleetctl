@@ -22,8 +22,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/txsvc/apikit"
-	"github.com/txsvc/fleetctl/internal/catalog"
-	"github.com/txsvc/fleetctl/internal/fleets"
+	"github.com/rhadp/fleetctl/internal/catalog"
+	"github.com/rhadp/fleetctl/internal/fleets"
 )
 
 // The states of an enrollment token. A token is used once an enrollment

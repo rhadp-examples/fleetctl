@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/pki"
+	"github.com/rhadp/fleetctl/internal/pki"
 )
 
 // requestLimit is how long a device has, from the QM agent's start, to send

@@ -14,10 +14,10 @@ import (
 	"github.com/eclipse/paho.golang/paho"
 	"github.com/txsvc/apikit"
 
-	"github.com/txsvc/fleetctl/internal/broker"
-	"github.com/txsvc/fleetctl/internal/catalog"
-	"github.com/txsvc/fleetctl/internal/fleetd"
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/broker"
+	"github.com/rhadp/fleetctl/internal/catalog"
+	"github.com/rhadp/fleetctl/internal/fleetd"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 )
 
 // workOutPatience is how long the fleet service has to work an entitlement's

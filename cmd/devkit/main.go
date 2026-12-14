@@ -22,7 +22,7 @@ import (
 	"os"
 	"strconv"
 
-	"github.com/txsvc/fleetctl/internal/devkit"
+	"github.com/rhadp/fleetctl/internal/devkit"
 )
 
 const usage = `usage: devkit <command> [flags]

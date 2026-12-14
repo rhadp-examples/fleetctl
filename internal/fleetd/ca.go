@@ -11,9 +11,9 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/txsvc/apikit"
 
-	"github.com/txsvc/fleetctl/internal/enrollment"
-	"github.com/txsvc/fleetctl/internal/fleets"
-	"github.com/txsvc/fleetctl/internal/pki"
+	"github.com/rhadp/fleetctl/internal/enrollment"
+	"github.com/rhadp/fleetctl/internal/fleets"
+	"github.com/rhadp/fleetctl/internal/pki"
 )
 
 // CACertFileEnv names the environment variable that holds the path of the

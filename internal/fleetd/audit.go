@@ -14,7 +14,7 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
-	"github.com/txsvc/fleetctl/internal/audit"
+	"github.com/rhadp/fleetctl/internal/audit"
 )
 
 // apiPrefix is the path the REST API is mounted under.

@@ -25,9 +25,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
-	"github.com/txsvc/fleetctl/internal/pki"
-	"github.com/txsvc/fleetctl/internal/testutil"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/pki"
+	"github.com/rhadp/fleetctl/internal/testutil"
 )
 
 // fleetdBin and fleetctlBin are the binaries TestMain builds once for every

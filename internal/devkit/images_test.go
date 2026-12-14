@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/txsvc/fleetctl/internal/testutil"
+	"github.com/rhadp/fleetctl/internal/testutil"
 )
 
 // makeSettings are the variables of make and of the Makefile that the test

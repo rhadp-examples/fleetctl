@@ -20,11 +20,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/bootstrap"
-	"github.com/txsvc/fleetctl/internal/fleetd"
-	"github.com/txsvc/fleetctl/internal/kube"
-	"github.com/txsvc/fleetctl/internal/kube/kubetest"
-	"github.com/txsvc/fleetctl/internal/pki"
+	"github.com/rhadp/fleetctl/internal/bootstrap"
+	"github.com/rhadp/fleetctl/internal/fleetd"
+	"github.com/rhadp/fleetctl/internal/kube"
+	"github.com/rhadp/fleetctl/internal/kube/kubetest"
+	"github.com/rhadp/fleetctl/internal/pki"
 )
 
 // The fake API's namespace and service account token.

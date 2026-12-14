@@ -11,8 +11,8 @@ import (
 	"github.com/eclipse/paho.golang/autopaho"
 	"github.com/google/uuid"
 
-	"github.com/txsvc/fleetctl/internal/fleets"
-	"github.com/txsvc/fleetctl/internal/uplink"
+	"github.com/rhadp/fleetctl/internal/fleets"
+	"github.com/rhadp/fleetctl/internal/uplink"
 )
 
 // How a device comes to know its desired state: it asks the fleet service's

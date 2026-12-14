@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/testutil"
+	"github.com/rhadp/fleetctl/internal/testutil"
 )
 
 // heldChange is a change a device holds back, as `fleetctl approval list`

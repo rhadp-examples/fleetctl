@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
-	"github.com/txsvc/fleetctl/internal/testutil"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/testutil"
 )
 
 // nudgeOutcome is one device of what `fleetctl device update --now` and `fleetctl

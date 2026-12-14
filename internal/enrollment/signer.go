@@ -12,7 +12,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/pki"
+	"github.com/rhadp/fleetctl/internal/pki"
 )
 
 // The settings of the signer.

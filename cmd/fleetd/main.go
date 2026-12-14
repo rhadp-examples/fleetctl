@@ -21,11 +21,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/bootstrap"
-	"github.com/txsvc/fleetctl/internal/broker"
-	"github.com/txsvc/fleetctl/internal/fleetd"
-	"github.com/txsvc/fleetctl/internal/kube"
-	"github.com/txsvc/fleetctl/internal/local"
+	"github.com/rhadp/fleetctl/internal/bootstrap"
+	"github.com/rhadp/fleetctl/internal/broker"
+	"github.com/rhadp/fleetctl/internal/fleetd"
+	"github.com/rhadp/fleetctl/internal/kube"
+	"github.com/rhadp/fleetctl/internal/local"
 )
 
 const usage = `usage: fleetd <command> [flags]

@@ -12,7 +12,7 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/apierr"
+	"github.com/rhadp/fleetctl/internal/apierr"
 )
 
 // ProxyOptions says where the TLS proxy listens and where it passes requests.

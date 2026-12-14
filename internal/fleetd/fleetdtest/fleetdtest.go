@@ -51,12 +51,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 
-	"github.com/txsvc/fleetctl/internal/broker"
-	"github.com/txsvc/fleetctl/internal/enrollment"
-	"github.com/txsvc/fleetctl/internal/fleetd"
-	"github.com/txsvc/fleetctl/internal/kube"
-	"github.com/txsvc/fleetctl/internal/pki"
-	"github.com/txsvc/fleetctl/internal/testutil"
+	"github.com/rhadp/fleetctl/internal/broker"
+	"github.com/rhadp/fleetctl/internal/enrollment"
+	"github.com/rhadp/fleetctl/internal/fleetd"
+	"github.com/rhadp/fleetctl/internal/kube"
+	"github.com/rhadp/fleetctl/internal/pki"
+	"github.com/rhadp/fleetctl/internal/testutil"
 )
 
 // Service is a fleet service started for one test on a fresh database that

@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/enrollment"
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/enrollment"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 )
 
 // testClock is a clock a test sets and moves.

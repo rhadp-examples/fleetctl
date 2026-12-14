@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/uplink"
+	"github.com/rhadp/fleetctl/internal/uplink"
 )
 
 // inventoryLimit is how long a device has, from its connection or from a

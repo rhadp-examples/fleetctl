@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/txsvc/fleetctl/internal/testutil"
+	"github.com/rhadp/fleetctl/internal/testutil"
 )
 
 // recordedRequest is one request a test server received.

@@ -18,10 +18,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
-	"github.com/txsvc/fleetctl/internal/local"
-	"github.com/txsvc/fleetctl/internal/pki"
-	"github.com/txsvc/fleetctl/internal/testutil"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/local"
+	"github.com/rhadp/fleetctl/internal/pki"
+	"github.com/rhadp/fleetctl/internal/testutil"
 )
 
 // deviceType is the device type the tests' devices are images of.

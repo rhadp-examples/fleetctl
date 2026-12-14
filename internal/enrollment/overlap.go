@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/pki"
+	"github.com/rhadp/fleetctl/internal/pki"
 )
 
 // DefaultCAOverlap is how long an overlap lasts unless the fleet service is

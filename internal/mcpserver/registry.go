@@ -24,7 +24,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
-	"github.com/txsvc/fleetctl/internal/cli"
+	"github.com/rhadp/fleetctl/internal/cli"
 )
 
 // apiPrefix is where the REST API's routes are, in front of every action's

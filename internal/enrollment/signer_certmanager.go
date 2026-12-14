@@ -12,7 +12,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 
-	"github.com/txsvc/fleetctl/internal/kube"
+	"github.com/rhadp/fleetctl/internal/kube"
 )
 
 // DefaultPollInterval is how often the cert-manager signer reads a

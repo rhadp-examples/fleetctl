@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
-	"github.com/txsvc/fleetctl/internal/fleets"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/fleets"
 )
 
 // mustDelete deletes path with the admin token, and fails the test unless

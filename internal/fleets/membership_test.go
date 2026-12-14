@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
-	"github.com/txsvc/fleetctl/internal/fleets"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/fleets"
 )
 
 // showDeviceObject returns the device did as GET /devices/did answers it,

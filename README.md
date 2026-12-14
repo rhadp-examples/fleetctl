@@ -3,7 +3,7 @@
 Fleet Control - Experiments with managing fleets of AutoSD devices
 
 The repository builds the cloud side in Go (module
-`github.com/txsvc/fleetctl`), on [apikit](https://github.com/txsvc/apikit)
+`github.com/rhadp/fleetctl`), on [apikit](https://github.com/txsvc/apikit)
 v0.5.0, and the programs that run on a device in Rust (one Cargo workspace,
 its crates under `crates/`).
 

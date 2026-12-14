@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 )
 
 // release is a release as the fleet service answers it.

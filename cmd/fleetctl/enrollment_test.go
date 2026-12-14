@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/txsvc/fleetctl/internal/testutil"
+	"github.com/rhadp/fleetctl/internal/testutil"
 )
 
 func TestEnrollmentCommandsSendOneRequestAndPrintTheAnswer(t *testing.T) {

@@ -19,11 +19,11 @@ import (
 	"github.com/eclipse/paho.golang/paho"
 	"github.com/sirupsen/logrus"
 
-	"github.com/txsvc/fleetctl/internal/approvals"
-	"github.com/txsvc/fleetctl/internal/broker"
-	"github.com/txsvc/fleetctl/internal/enrollment"
-	"github.com/txsvc/fleetctl/internal/fleets"
-	"github.com/txsvc/fleetctl/internal/pki"
+	"github.com/rhadp/fleetctl/internal/approvals"
+	"github.com/rhadp/fleetctl/internal/broker"
+	"github.com/rhadp/fleetctl/internal/enrollment"
+	"github.com/rhadp/fleetctl/internal/fleets"
+	"github.com/rhadp/fleetctl/internal/pki"
 )
 
 // The settings of the fleet service's connection to the MQTT broker. The

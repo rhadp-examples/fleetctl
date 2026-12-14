@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 
-	"github.com/txsvc/fleetctl/internal/catalog"
+	"github.com/rhadp/fleetctl/internal/catalog"
 )
 
 // fleetResource is the path the audit log and a refused delete name the

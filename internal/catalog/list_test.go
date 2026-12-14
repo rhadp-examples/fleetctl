@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/txsvc/fleetctl/internal/fleetd/fleetdtest"
+	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 )
 
 // listPage is one page of a list as the fleet service answers it: the names

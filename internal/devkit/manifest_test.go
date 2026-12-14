@@ -16,8 +16,8 @@ import (
 	"github.com/BurntSushi/toml"
 	"gopkg.in/yaml.v3"
 
-	"github.com/txsvc/fleetctl/internal/devkit"
-	"github.com/txsvc/fleetctl/internal/testutil"
+	"github.com/rhadp/fleetctl/internal/devkit"
+	"github.com/rhadp/fleetctl/internal/testutil"
 )
 
 // The manifest's keys, as far as the device image uses them. A key the

@@ -1,4 +1,4 @@
-module github.com/txsvc/fleetctl
+module github.com/rhadp/fleetctl
 
 go 1.27
 

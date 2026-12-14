@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/kube"
-	"github.com/txsvc/fleetctl/internal/kube/kubetest"
-	"github.com/txsvc/fleetctl/internal/pki"
+	"github.com/rhadp/fleetctl/internal/kube"
+	"github.com/rhadp/fleetctl/internal/kube/kubetest"
+	"github.com/rhadp/fleetctl/internal/pki"
 )
 
 // serviceAccountToken is the token of the service account the tests write.

@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/txsvc/fleetctl/internal/testutil"
+	"github.com/rhadp/fleetctl/internal/testutil"
 )
 
 // keptUnitStates is what the stand-in for QM's systemctl runs before it

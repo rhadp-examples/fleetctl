@@ -3,7 +3,7 @@ package fleetd
 import (
 	"testing"
 
-	"github.com/txsvc/fleetctl/internal/uplink"
+	"github.com/rhadp/fleetctl/internal/uplink"
 )
 
 func TestTheOutboxGivesAResponseBeforeTheNudgesThatWaitAndEachKindInItsOrder(t *testing.T) {
