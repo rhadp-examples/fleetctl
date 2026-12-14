@@ -225,6 +225,20 @@ func output(name string, args ...string) (stdout, stderr string, err error) {
 	return strings.TrimSpace(out.String()), strings.TrimSpace(errOut.String()), err
 }
 
+// podmanMessage is the last line of what Podman printed on stderr that is
+// not one of its warnings, as about keys of storage.conf it does not know,
+// or otherwise when there is none.
+func podmanMessage(stderr, otherwise string) string {
+	lines := strings.Split(stderr, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line != "" && !strings.Contains(line, "level=warning") && !strings.HasPrefix(line, "WARN[") {
+			return line
+		}
+	}
+	return otherwise
+}
+
 // firstLine is the first line of s, or otherwise when s is empty.
 func firstLine(s, otherwise string) string {
 	line, _, _ := strings.Cut(s, "\n")
@@ -243,6 +257,9 @@ type build struct {
 	podman string
 	// out takes what the tools print.
 	out io.Writer
+	// authFile is the file of the registry's login Podman pushes and pulls
+	// with; Podman's own choice when empty.
+	authFile string
 }
 
 // run builds the programs, then the manifest as the bootc container image

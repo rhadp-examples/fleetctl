@@ -79,7 +79,7 @@ func TestDevSpaceImageBuildsOnTheClusterFromInsideAContainerAndPrintsTheImages(t
 	timeline := strings.Join(calls, "\n")
 
 	// The login to the registry is asked for before anything is built.
-	login := lastIndex(calls, func(c string) bool { return c == "login --get-login ghcr.io" })
+	login := lastIndex(calls, func(c string) bool { return c == "login --get-login --authfile /run/user/auth.json ghcr.io" })
 	firstBuild := lastIndex(calls[:max(login, 0)], func(c string) bool { return strings.HasPrefix(c, "build ") })
 	if login < 0 || firstBuild >= 0 {
 		t.Errorf("podman is not asked for its login to ghcr.io before the first build:\n%s", timeline)
@@ -104,7 +104,7 @@ func TestDevSpaceImageBuildsOnTheClusterFromInsideAContainerAndPrintsTheImages(t
 			}
 		}
 	}
-	pull := lastIndex(calls, func(c string) bool { return c == "pull "+osImage })
+	pull := lastIndex(calls, func(c string) bool { return c == "pull --authfile /run/user/auth.json "+osImage })
 	label := lastIndex(calls, func(c string) bool {
 		return strings.HasPrefix(c, "build ") && hasWords(c, "--label", "device.type=demo-a") && hasWords(c, "--tag", osImage)
 	})
@@ -167,11 +167,12 @@ func TestDevSpaceImageBuildsOnTheClusterFromInsideAContainerAndPrintsTheImages(t
 	}
 }
 
-func TestDevSpaceImageGivesCaibTheLoginPodmanHolds(t *testing.T) {
+func TestDevSpaceImageGivesPodmanAndCaibOneLoginFile(t *testing.T) {
 	tests := []struct {
 		name string
 		// home and runtimeDir say whether the auth file under HOME and the
-		// one under XDG_RUNTIME_DIR exist; want is the one caib is given.
+		// one under XDG_RUNTIME_DIR exist; want is the one Podman's login
+		// check, pushes and pull and caib are given.
 		home, runtimeDir bool
 		want             string
 	}{
@@ -182,7 +183,7 @@ func TestDevSpaceImageGivesCaibTheLoginPodmanHolds(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := repositoryWorkDir(t)
-			podmanDir, _ := standInPodman(t, podman{})
+			podmanDir, podmanLog := standInPodman(t, podman{})
 			caib, caibLog := standInCaib(t, 0)
 			home, runtimeDir := t.TempDir(), t.TempDir()
 			files := map[string]string{
@@ -212,6 +213,19 @@ func TestDevSpaceImageGivesCaibTheLoginPodmanHolds(t *testing.T) {
 				t.Errorf("caib is given --registry-auth-file %s, though no login file exists", got)
 			case tt.want != "" && got != files[tt.want]:
 				t.Errorf("caib is given --registry-auth-file %q, want %q", got, files[tt.want])
+			}
+			for _, call := range logged(t, podmanLog) {
+				verb := strings.Fields(call)[0]
+				if verb != "login" && verb != "push" && verb != "pull" {
+					continue
+				}
+				got, given := flagValue(call, "--authfile")
+				switch {
+				case tt.want == "" && given:
+					t.Errorf("podman %s is given --authfile %s, though no login file exists", verb, got)
+				case tt.want != "" && got != files[tt.want]:
+					t.Errorf("podman %s is given --authfile %q, want %q: %s", verb, got, files[tt.want], call)
+				}
 			}
 		})
 	}
@@ -285,11 +299,14 @@ func TestDevSpaceImageRefusesWithoutALoginToTheRegistry(t *testing.T) {
 	if exit != 1 {
 		t.Errorf("exit = %d, want 1; stderr: %s", exit, stderr)
 	}
-	for _, want := range []string{"devkit: no-login:", "registry.example.com", "not logged into registry.example.com",
+	for _, want := range []string{"devkit: no-login:", "registry.example.com", "(Error: not logged into registry.example.com)",
 		"podman login registry.example.com --authfile ~/.config/containers/auth.json"} {
 		if !strings.Contains(stderr, want) {
 			t.Errorf("stderr does not hold %q: %s", want, stderr)
 		}
+	}
+	if strings.Contains(stderr, "level=warning") {
+		t.Errorf("stderr quotes Podman's warning instead of its error: %s", stderr)
 	}
 	if strings.TrimSpace(stdout) != "" {
 		t.Errorf("stdout is not empty: %s", stdout)

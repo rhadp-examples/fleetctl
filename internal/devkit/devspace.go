@@ -112,7 +112,7 @@ func DevSpaceImage(opts DevSpaceImageOptions) (*DevSpaceImages, error) {
 	}
 	if _, stderr, err := output(podman, "info"); err != nil {
 		return nil, failure("no-podman", "podman info fails (%s): Podman cannot build here, as in a DevSpace that does not allow container builds",
-			firstLine(stderr, err.Error()))
+			podmanMessage(stderr, err.Error()))
 	}
 	caib := os.Getenv(caibEnv)
 	if caib == "" {
@@ -121,12 +121,22 @@ func DevSpaceImage(opts DevSpaceImageOptions) (*DevSpaceImages, error) {
 	if caib, err = exec.LookPath(caib); err != nil {
 		return nil, failure("missing-tool", "caib is not on PATH: the OS image is built by the cluster's build service through caib")
 	}
+	// One file of the login serves every push, the pull and caib: Podman's
+	// default can be a file of its runtime directory alone, which a
+	// restarted DevSpace loses, and not the one under HOME.
+	auth := registryAuthFile()
 	// The pushes come after minutes of building: a missing login is refused
 	// before. Podman says whether it holds one, not whether it may push.
-	if user, stderr, err := output(podman, "login", "--get-login", opts.Registry); err != nil || user == "" {
+	login := []string{"login", "--get-login"}
+	where := "in none of REGISTRY_AUTH_FILE, $XDG_RUNTIME_DIR/containers/auth.json and ~/.config/containers/auth.json"
+	if auth != "" {
+		login = append(login, "--authfile", auth)
+		where = "in " + auth
+	}
+	if user, stderr, err := output(podman, append(login, opts.Registry)...); err != nil || user == "" {
 		return nil, failure("no-login",
-			"Podman holds no login to %s (%s): log in with `podman login %s --authfile ~/.config/containers/auth.json`, which a restarted DevSpace keeps; for ghcr.io the password is a classic personal access token with write:packages",
-			opts.Registry, firstLine(stderr, "podman login --get-login printed no user"), opts.Registry)
+			"Podman holds no login to %s %s (%s): log in with `podman login %s --authfile ~/.config/containers/auth.json`, which a restarted DevSpace keeps; for ghcr.io the password is a classic personal access token with write:packages",
+			opts.Registry, where, podmanMessage(stderr, "podman login --get-login printed no user"), opts.Registry)
 	}
 
 	unlock, err := lockBuild()
@@ -135,7 +145,7 @@ func DevSpaceImage(opts DevSpaceImageOptions) (*DevSpaceImages, error) {
 	}
 	defer unlock()
 
-	b := build{deviceType: opts.DeviceType, hostMetrics: opts.HostMetrics, podman: podman, out: opts.Stderr}
+	b := build{deviceType: opts.DeviceType, hostMetrics: opts.HostMetrics, podman: podman, out: opts.Stderr, authFile: auth}
 	manifest, err := b.prepare()
 	if err != nil {
 		return nil, failure("build-failed", "%v", err)
@@ -163,7 +173,7 @@ func DevSpaceImage(opts DevSpaceImageOptions) (*DevSpaceImages, error) {
 		"--name", buildName(opts.DeviceType, opts.Tag, time.Now()),
 		"--target", "qemu", "--arch", runtime.GOARCH, "--distro", "autosd",
 		"--push", osImage, "--disk", "--format", "qcow2", "--push-disk", disk, "--follow"}
-	if auth := registryAuthFile(); auth != "" {
+	if auth != "" {
 		args = append(args, "--registry-auth-file", auth)
 	}
 	if err := b.exec(nil, caib, args...); err != nil {
@@ -172,7 +182,11 @@ func DevSpaceImage(opts DevSpaceImageOptions) (*DevSpaceImages, error) {
 
 	// The build service sets no label; the host agent reads the device type
 	// of an OS image a release names from its label.
-	if err := b.exec(nil, podman, "pull", osImage); err != nil {
+	pull := []string{"pull"}
+	if auth != "" {
+		pull = append(pull, "--authfile", auth)
+	}
+	if err := b.exec(nil, podman, append(pull, osImage)...); err != nil {
 		return nil, failure("build-failed", "%v", err)
 	}
 	if err := b.label(osImage, "device.type="+opts.DeviceType); err != nil {
