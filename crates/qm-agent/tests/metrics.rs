@@ -18,8 +18,9 @@ use qm_agent::host::Reading;
 use qm_agent::{inventory, metrics, os};
 use serde_json::{json, Value};
 use testkit::{
-    bootc_slot, bootc_status, calls, demo_a_device, digest, event, pinned, Device, Program,
-    StandIns, BOOTED_DIGEST, BOOTED_IMAGE, DID, ROLLBACK_DIGEST, ROLLBACK_IMAGE, ROLLBACK_VERSION,
+    age_archive, as_root, bootc_slot, bootc_status, calls, demo_a_device, digest, event, files_of,
+    files_where, pinned, pruned_archives, write_archive, Device, Program, StandIns, BOOTED_DIGEST,
+    BOOTED_IMAGE, DID, ROLLBACK_DIGEST, ROLLBACK_IMAGE, ROLLBACK_VERSION,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -513,38 +514,6 @@ fn rolls(calls: &[String]) -> Vec<&String> {
     calls.iter().filter(|call| *call == ROLL).collect()
 }
 
-/// Writes in `dir` the three files of an archive with the base name `base`
-/// as the logger begins them: its metadata and its index, both still
-/// empty, and its first volume, of `volume` bytes.
-fn write_archive(dir: &Path, base: &str, volume: u64) {
-    std::fs::create_dir_all(dir).expect("the archive directory");
-    for part in ["meta", "index"] {
-        std::fs::write(dir.join(format!("{base}.{part}")), "").expect("a file of the archive");
-    }
-    let file = std::fs::File::create(dir.join(format!("{base}.0"))).expect("the volume");
-    file.set_len(volume).expect("the volume's size");
-}
-
-/// Has every file of `dir` whose name begins with `base` and a dot been
-/// modified `age` ago.
-fn age_archive(dir: &Path, base: &str, age: Duration) {
-    let when = SystemTime::now() - age;
-    for entry in std::fs::read_dir(dir).expect("the archive directory") {
-        let path = entry.expect("an entry").path();
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
-        if name.starts_with(&format!("{base}.")) {
-            std::fs::File::options()
-                .write(true)
-                .open(&path)
-                .and_then(|file| file.set_modified(when))
-                .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-        }
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn has_the_logger_begin_a_new_archive_once_the_one_it_writes_reaches_5_mb_and_stops_nothing()
 {
@@ -625,39 +594,6 @@ fn qm_agent_looking_every_second_with(device: &Device, more: &[&str]) -> Program
     )
 }
 
-/// The files of `dir` whose names begin with `base` and a dot, with their
-/// contents and modification times, in the order of their paths: the files
-/// of the archive `base`, none when it is gone.
-fn files_of(dir: &Path, base: &str) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
-    let prefix = format!("{base}.");
-    files_where(dir, |name| name.starts_with(&prefix))
-}
-
-/// The files of `dir` whose names `named` accepts, with their contents and
-/// modification times, in the order of their paths; a file deleted while
-/// they are read is left out.
-fn files_where(dir: &Path, named: impl Fn(&str) -> bool) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
-    let mut files: Vec<(PathBuf, Vec<u8>, SystemTime)> = std::fs::read_dir(dir)
-        .unwrap_or_else(|err| panic!("{}: {err}", dir.display()))
-        .map(|entry| entry.expect("an entry").path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(&named)
-        })
-        .filter_map(|path| {
-            // Deleted since the directory was read.
-            let content = std::fs::read(&path).ok()?;
-            let when = std::fs::metadata(&path)
-                .and_then(|meta| meta.modified())
-                .ok()?;
-            Some((path, content, when))
-        })
-        .collect();
-    files.sort();
-    files
-}
-
 /// How many bytes the files directly in `dir` take together.
 fn bytes_in(dir: &Path) -> u64 {
     std::fs::read_dir(dir)
@@ -666,18 +602,6 @@ fn bytes_in(dir: &Path) -> u64 {
         .filter(std::fs::Metadata::is_file)
         .map(|meta| meta.len())
         .sum()
-}
-
-/// The archives a `metrics-pruned` line names, in the order of their names.
-fn pruned_archives(line: &Value) -> Vec<String> {
-    let mut names: Vec<String> = line["archives"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no archives in {line}"))
-        .iter()
-        .map(|name| name.as_str().expect("a name").to_string())
-        .collect();
-    names.sort();
-    names
 }
 
 #[test]
@@ -768,6 +692,104 @@ fn deletes_the_oldest_archives_down_to_the_limit_less_10_mb_and_never_holds_more
         .stderr()
         .iter()
         .all(|line| !line.text.contains("metrics-prune-failed")));
+}
+
+#[test]
+fn the_agent_and_the_hosts_metrics_keeper_each_keep_their_own_directory_and_touch_nothing_of_the_other(
+) {
+    let device = Device::new();
+    let (qm_dir, host_dir) = (device.archive_dir(), device.path("host-archives"));
+    let hour = Duration::from_secs(3600);
+    // QM's limits are 12 MB and an hour, the host's 50 MB and 30 s: each
+    // directory holds an archive past its own limits, and one within them
+    // that the limits of the other would delete.
+    let (qm_stale, qm_minute) = ("20261213.08.00", "20261213.09.00");
+    write_archive(&qm_dir, qm_stale, 1000);
+    age_archive(&qm_dir, qm_stale, 2 * hour);
+    write_archive(&qm_dir, qm_minute, 1000);
+    age_archive(&qm_dir, qm_minute, Duration::from_secs(60));
+    let host_stale = "20261213.07.00";
+    write_archive(&host_dir, host_stale, 1000);
+    age_archive(&host_dir, host_stale, Duration::from_secs(60));
+    let host_five: Vec<String> = (0..5).map(|n| format!("20261213.10.0{n}")).collect();
+    for (base, age) in host_five.iter().zip([5, 4, 3, 2, 1]) {
+        write_archive(&host_dir, base, 1_000_000);
+        age_archive(&host_dir, base, Duration::from_secs(age));
+    }
+    let qm_kept = files_of(&qm_dir, qm_minute);
+    let host_kept: Vec<_> = host_five
+        .iter()
+        .map(|base| files_of(&host_dir, base))
+        .collect();
+    let host_stand_ins = StandIns::of(&device.path("host-bin"), &["systemctl"]);
+    let _host = device.host_agent();
+
+    let qm = qm_agent_looking_every_second_with(
+        &device,
+        &[
+            "--metrics-max-megabytes",
+            "12",
+            "--metrics-max-age-seconds",
+            "3600",
+        ],
+    );
+    let keeper = Program::start(
+        testkit::program("metrics-keeper", "metrics-keeper"),
+        [
+            "--dir".into(),
+            host_dir.clone().into_os_string(),
+            "--look-seconds".into(),
+            "1".into(),
+            "--max-age-seconds".into(),
+            "30".into(),
+            "--systemctl".into(),
+            host_stand_ins.program("systemctl").into_os_string(),
+        ],
+        &[],
+    );
+
+    let (_, qm_pruned) = event(&qm, "metrics-pruned", Duration::from_secs(3))
+        .unwrap_or_else(|| panic!("no metrics-pruned of QM within 3 s: {:?}", qm.stderr()));
+    let (_, host_pruned) =
+        event(&keeper, "metrics-pruned", Duration::from_secs(3)).unwrap_or_else(|| {
+            panic!(
+                "no metrics-pruned of the host within 3 s: {:?}",
+                keeper.stderr()
+            )
+        });
+    assert_eq!(pruned_archives(&qm_pruned), [qm_stale], "{qm_pruned}");
+    assert_eq!(pruned_archives(&host_pruned), [host_stale], "{host_pruned}");
+    assert!(files_of(&qm_dir, qm_stale).is_empty(), "{qm_stale} is left");
+    assert!(
+        files_of(&host_dir, host_stale).is_empty(),
+        "{host_stale} is left"
+    );
+
+    // Two looks more of each leave what is within each one's own limits.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(
+        files_of(&qm_dir, qm_minute),
+        qm_kept,
+        "QM's archive of a minute"
+    );
+    for (base, files) in host_five.iter().zip(&host_kept) {
+        assert_eq!(&files_of(&host_dir, base), files, "the host's {base}");
+    }
+    for (program, name) in [(&qm, "QM agent"), (&keeper, "metrics-keeper")] {
+        let pruned: Vec<_> = program
+            .stderr()
+            .into_iter()
+            .filter(|line| line.text.contains("metrics-pruned"))
+            .collect();
+        assert_eq!(pruned.len(), 1, "{name}: {pruned:?}");
+    }
+    // No archive reached 5 MB: neither asks its systemctl for a new one.
+    assert!(
+        host_stand_ins.calls().is_empty(),
+        "{:?}",
+        host_stand_ins.calls()
+    );
+    assert!(rolls(&device.stand_ins().calls()).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -879,13 +901,6 @@ async fn deletes_only_the_files_of_archives_directly_in_its_directory_and_follow
         Ok(meta) => assert!(meta.file_type().is_symlink(), "{meta:?}"),
         Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}"),
     }
-}
-
-/// Whether the tests run as root, for whom no directory's modes keep a
-/// file from being deleted.
-fn as_root() -> bool {
-    // SAFETY: geteuid takes nothing and touches no memory.
-    unsafe { libc::geteuid() == 0 }
 }
 
 /// A directory whose entries cannot be deleted while this is held, as its
@@ -1541,7 +1556,8 @@ fn the_agent_stops_active_collection_when_it_starts_without_metrics_in_its_kept_
 async fn the_inventory_names_the_collection_inactive_while_off_and_active_at_its_interval_while_the_logger_runs(
 ) {
     let collection = Collection::start();
-    let inactive = json!({"qm": entry("Inactive", None, None)});
+    // No host agent answers these inventories: the host's entry is unknown.
+    let inactive = json!({"qm": entry("Inactive", None, None), "host": host_entry("Unknown")});
     // Before any desired state nothing records.
     assert_eq!(collection.inventory(0)["metrics"], inactive);
 
@@ -1568,7 +1584,7 @@ async fn the_inventory_names_the_collection_inactive_while_off_and_active_at_its
     // The collection's entry and nothing else: no metric's value.
     assert_eq!(
         on["metrics"],
-        json!({"qm": entry("Active", Some(5), None)}),
+        json!({"qm": entry("Active", Some(5), None), "host": host_entry("Unknown")}),
         "{on:#}"
     );
 }
@@ -2076,6 +2092,7 @@ fn booting(digest: &str) -> Reading {
         os: json!({"booted": {"digest": digest}}),
         qm: "Running",
         signals: json!({"state": "Known", "values": {}}),
+        metrics: json!({"state": "Inactive"}),
     }
 }
 
@@ -2611,4 +2628,94 @@ async fn brings_the_app_and_the_os_image_to_the_desired_state_while_every_call_f
     let mut rest = inventory.clone();
     rest.as_object_mut().expect("an object").remove("metrics");
     assert!(!rest.to_string().contains("metrics"), "{inventory:#}");
+}
+
+/// What the inventory says of the host's metrics in each of its states.
+fn host_entry(state: &str) -> Value {
+    if state == "Unknown" {
+        json!({"state": "Unknown", "reason": "host-agent-unreachable"})
+    } else {
+        json!({"state": state})
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_inventory_names_the_hosts_metrics_as_the_host_agent_answers_beside_the_collection_in_qm(
+) {
+    // An image built with host metrics, whose logger runs.
+    let device = Device::new();
+    device.set_host_metrics("on");
+    device
+        .host_stand_ins()
+        .answer("systemctl is-active pmlogger.service", 0, "active");
+    let mut host = device.host_agent();
+    let agent = Agent::start(&device);
+    let qm = entry("Inactive", None, None);
+
+    let active = agent
+        .until("the host's metrics are active", |inventory| {
+            inventory["metrics"]["host"] == host_entry("Active")
+        })
+        .await;
+    assert_eq!(
+        active["metrics"],
+        json!({"qm": qm, "host": host_entry("Active")}),
+        "{active:#}"
+    );
+
+    // The logger stops: the next inventory says so within 5 s.
+    device
+        .host_stand_ins()
+        .answer("systemctl is-active pmlogger.service", 3, "inactive");
+    let changed = Instant::now();
+    let inactive = agent
+        .until("the host's metrics are inactive", |inventory| {
+            inventory["metrics"]["host"] == host_entry("Inactive")
+        })
+        .await;
+    assert!(
+        changed.elapsed() < Duration::from_secs(5),
+        "after {:?}",
+        changed.elapsed()
+    );
+    assert_eq!(
+        inactive["metrics"],
+        json!({"qm": qm, "host": host_entry("Inactive")}),
+        "{inactive:#}"
+    );
+
+    // The host agent is silent: nothing of the host is known.
+    host.signal(testkit::SIGTERM);
+    assert_eq!(host.exit_code(Duration::from_secs(5)), Some(0));
+    let silent = agent
+        .until("the host's metrics are unknown", |inventory| {
+            inventory["metrics"]["host"] == host_entry("Unknown")
+        })
+        .await;
+    assert_eq!(
+        silent["metrics"],
+        json!({"qm": qm, "host": host_entry("Unknown")}),
+        "{silent:#}"
+    );
+
+    // A host agent from before answers without the key: the host does not
+    // record.
+    let old: hostlink::Status =
+        serde_json::from_value(json!({"did": DID, "architecture": "aarch64", "qm": "Running"}))
+            .expect("a status");
+    let inventory = inventory::content(
+        DID,
+        &inventory::Desired::default(),
+        &Reading::answered(&old, None),
+        None,
+        &[],
+        &[],
+        &[],
+        &metrics::Entry::inactive(),
+    );
+    assert_eq!(
+        inventory["metrics"],
+        json!({"qm": qm, "host": host_entry("Inactive")}),
+        "{inventory:#}"
+    );
 }

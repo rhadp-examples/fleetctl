@@ -314,7 +314,7 @@ func TestAnOperatorSwitchesCollectionOnToAnotherIntervalAndOffAndWaitsForEach(t 
 
 	shown := showMetrics(t, c, d.DID)
 	entry, _ := json.Marshal(shown.Actual["metrics"])
-	if want, _ := json.Marshal(map[string]any{"qm": collectionEntry("Inactive", nil, nil)}); string(entry) != string(want) {
+	if want, _ := json.Marshal(map[string]any{"qm": collectionEntry("Inactive", nil, nil), "host": map[string]any{"state": "Inactive"}}); string(entry) != string(want) {
 		t.Errorf("fleetctl device show prints actual.metrics %s, want %s", entry, want)
 	}
 	noneDropped(t, c, qm)
@@ -540,4 +540,84 @@ func TestAnOperatorSeesTheRecordingCutBackToItsLimitWhileOnAndGoneOnceItPassesIt
 		t.Errorf("the QM agent logged %s", line.Text)
 	}
 	noneDropped(t, c, qm)
+}
+
+// loggerQuestion is the call with which the host agent asks the host's
+// systemctl whether the host's logger runs.
+const loggerQuestion = "systemctl is-active pmlogger.service"
+
+// connectedDeviceWithHostMetrics starts a device as connectedDevice does,
+// from an image whose host-metrics file holds value and on a host whose
+// systemctl says that the host's logger is active, and returns it with its
+// QM agent once the agent is connected.
+func connectedDeviceWithHostMetrics(t *testing.T, c *cloud, value string) (*device, *process) {
+	t.Helper()
+	d := newDevice(t)
+	d.SetHostMetrics(t, value)
+	d.AnswerHostStandIn(t, loggerQuestion, 0, "active")
+	d.WriteSeed(t, c.Endpoint, c.CAFile, c.Token(t).Token)
+	d.StartHost(t)
+	qm := d.StartQM(t, "--outcome-interval-seconds", "1")
+	qm.Wait(t, requestLimit, "enrollment-requested", nil)
+	c.Fleetctl(t, "enrollment", "approve", d.DID)
+	qm.Wait(t, connectLimit, "connected", map[string]any{"did": d.DID})
+	return d, qm
+}
+
+// showsMetrics waits until `fleetctl device show` prints actual.metrics of
+// the device as want, for at most 30 s.
+func showsMetrics(t *testing.T, c *cloud, d *device, what string, want map[string]any) {
+	t.Helper()
+	eventually(t, 30*time.Second, func() string {
+		if shown := showMetrics(t, c, d.DID).Actual["metrics"]; !reflect.DeepEqual(shown, any(want)) {
+			return fmt.Sprintf("%s: fleetctl device show prints actual.metrics %v, want %v", what, shown, want)
+		}
+		return ""
+	})
+}
+
+func TestAnOperatorSeesInTheInventoryWhetherTheHostOfEachDeviceRecords(t *testing.T) {
+	c := startCloud(t)
+	on, onQM := connectedDeviceWithHostMetrics(t, c, "on")
+	off, offQM := connectedDeviceWithHostMetrics(t, c, "off")
+	qm := collectionEntry("Inactive", nil, nil)
+	host := func(state string) map[string]any {
+		return map[string]any{"qm": qm, "host": map[string]any{"state": state}}
+	}
+
+	showsMetrics(t, c, on, "the device built with host metrics", host("Active"))
+	showsMetrics(t, c, off, "the device built without", host("Inactive"))
+
+	// The host's logger stops.
+	on.AnswerHostStandIn(t, loggerQuestion, 3, "inactive")
+	showsMetrics(t, c, on, "after its logger stopped", host("Inactive"))
+
+	for _, call := range off.HostStandInCalls(t) {
+		if strings.Contains(call, "pmlogger.service") {
+			t.Errorf("the host agent of the device built without host metrics ran %q", call)
+		}
+	}
+	asked := 0
+	for _, call := range on.HostStandInCalls(t) {
+		if strings.Contains(call, "pmlogger.service") || strings.Contains(call, "pmcd.service") {
+			if call != loggerQuestion {
+				t.Errorf("the host agent of the device built with host metrics ran %q", call)
+			}
+			asked++
+		}
+	}
+	if asked == 0 {
+		t.Errorf("the host agent of the device built with host metrics never asked %q", loggerQuestion)
+	}
+	for _, d := range []*device{on, off} {
+		for _, call := range d.HostStandInCalls(t) {
+			for _, verb := range []string{"start", "stop", "restart", "enable", "disable"} {
+				if strings.HasPrefix(call, "systemctl "+verb+" ") {
+					t.Errorf("the host agent of %s ran %q", d.DID, call)
+				}
+			}
+		}
+	}
+	noneDropped(t, c, onQM)
+	noneDropped(t, c, offQM)
 }

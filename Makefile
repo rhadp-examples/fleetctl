@@ -58,20 +58,32 @@ e2e-openshift: ## Run the OpenShift checks in FLEETD_E2E_NAMESPACE (FLEETD_E2E_I
 	FLEETD_E2E_NAMESPACE=$(FLEETD_E2E_NAMESPACE) FLEETD_E2E_FLEETCTL=$(CURDIR)/bin/fleetctl \
 		go test ./test/e2e/ -count=1 -v -timeout 30m
 
-# The device image: `make image DEVICE_TYPE=<type>` builds the four device
-# programs for Linux in a container and, from device/manifests/device.aib.yml,
-# the bootc image of that device type, with Podman as the only tool installed.
-# It prints the image's path, images/<type>-<arch>.qcow2, as the last line of
-# stdout; everything the build prints goes to stderr. devkit refuses a
-# DEVICE_TYPE that is missing or not a name of the catalog.
+# Whether the host of a device image records metrics: HOST_METRICS=on gives it
+# Performance Co-Pilot, recording from boot, and off, the default, none of it.
+# The variable reaches devkit only when it was given, so that devkit takes off
+# when it was not and refuses any value but on or off, an empty one too, with
+# `devkit: invalid-host-metrics: ...` and exit code 2 before anything is built.
+HOST_METRICS_FLAG = $(if $(filter undefined,$(origin HOST_METRICS)),,--host-metrics "$(HOST_METRICS)")
+
+# The device image: `make image DEVICE_TYPE=<type> [HOST_METRICS=on|off]`
+# builds the device programs for Linux in a container and, from
+# device/manifests/device.aib.yml, the bootc image of that device type, with
+# Podman as the only tool installed. With HOST_METRICS=on devkit adds
+# device/manifests/host-metrics.aib.yml to the host's content and builds from
+# the manifest that results. It prints the image's path,
+# images/<type>-<arch>.qcow2, as the last line of stdout; everything the build
+# prints goes to stderr. devkit refuses a DEVICE_TYPE that is missing or not a
+# name of the catalog.
 .PHONY: image
-image: ## Build the device image images/DEVICE_TYPE-<arch>.qcow2 (DEVICE_TYPE=... required)
+image: ## Build the device image images/DEVICE_TYPE-<arch>.qcow2 (DEVICE_TYPE=... required; HOST_METRICS=on|off, default off)
 	@go build -o bin/devkit ./cmd/devkit >&2
-	@bin/devkit image --device-type "$(DEVICE_TYPE)"
+	@bin/devkit image --device-type "$(DEVICE_TYPE)" $(HOST_METRICS_FLAG)
 
 # The images a release names: `make device-images DEVICE_TYPE=<type>
-# VERSION=<version> NAMESPACE=<namespace>` builds the OS image of that device
-# type as a bootc container image and the image of ticker, pushes them to
+# VERSION=<version> NAMESPACE=<namespace> [HOST_METRICS=on|off]` builds the OS
+# image of that device type as a bootc container image, its host recording
+# metrics with HOST_METRICS=on as `make image` builds it, and the image of
+# ticker, pushes them to
 # REGISTRY/NAMESPACE as <type>-os:<version> and ticker:<version> with the
 # login Podman holds, and prints their repositories and digests as one JSON
 # object, the only thing on stdout. VERSION has a value of its own above, for
@@ -80,11 +92,11 @@ image: ## Build the device image images/DEVICE_TYPE-<arch>.qcow2 (DEVICE_TYPE=..
 # then `command line`, `environment` or `environment override`, and the
 # check takes the first word of each.
 .PHONY: device-images
-device-images: ## Build and push the OS image of DEVICE_TYPE and ticker's (DEVICE_TYPE=... VERSION=... NAMESPACE=... required)
+device-images: ## Build and push the OS image of DEVICE_TYPE and ticker's (DEVICE_TYPE=... VERSION=... NAMESPACE=... required; HOST_METRICS=on|off, default off)
 	$(if $(and $(filter command environment,$(origin VERSION)),$(strip $(VERSION))),,$(error VERSION is not set: make device-images DEVICE_TYPE=<device type> VERSION=<version> NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/<device type>-os:<version>))
 	$(if $(strip $(NAMESPACE)),,$(error NAMESPACE is not set: make device-images DEVICE_TYPE=<device type> VERSION=<version> NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/<device type>-os:<version>))
 	@go build -o bin/devkit ./cmd/devkit >&2
-	@bin/devkit device-images --device-type "$(DEVICE_TYPE)" --version "$(VERSION)" --namespace "$(NAMESPACE)" --registry "$(REGISTRY)"
+	@bin/devkit device-images --device-type "$(DEVICE_TYPE)" --version "$(VERSION)" --namespace "$(NAMESPACE)" --registry "$(REGISTRY)" $(HOST_METRICS_FLAG)
 
 # Devices on this machine: `make vm-up N=<count> DEVICE_TYPE=<type>` starts
 # up to 8 devices in QEMU from the image `make image` built for that device
@@ -121,13 +133,14 @@ vm-down: ## Stop the devices `make vm-up` started and delete their disks, logs a
 
 # The checks that build a device image and boot devices from it in QEMU: they
 # need rootful Podman, QEMU and tens of minutes, up to the 90 the check gives
-# a first build of the image, which the timeout leaves room for. `make check`
+# a first build of the image, which the timeout leaves room for. HOST_METRICS,
+# when given, reaches the checks as FLEETD_E2E_HOST_METRICS. `make check`
 # skips them.
 .PHONY: e2e-device
-e2e-device: ## Build the image of DEVICE_TYPE and check devices booted from it (DEVICE_TYPE=... required)
+e2e-device: ## Build the image of DEVICE_TYPE and check devices booted from it (DEVICE_TYPE=... required; HOST_METRICS=on|off)
 	$(if $(strip $(DEVICE_TYPE)),,$(error DEVICE_TYPE is not set: make e2e-device DEVICE_TYPE=<device type> builds its image and boots devices from it))
 	$(MAKE) --no-print-directory build
-	FLEETD_E2E_DEVICE_TYPE="$(DEVICE_TYPE)" go test ./test/e2e/ -count=1 -v -timeout 120m
+	$(if $(filter undefined,$(origin HOST_METRICS)),,FLEETD_E2E_HOST_METRICS="$(HOST_METRICS)") FLEETD_E2E_DEVICE_TYPE="$(DEVICE_TYPE)" go test ./test/e2e/ -count=1 -v -timeout 120m
 
 # `make check` runs the Go tests and the Rust checks at the same time, as two
 # jobs of one more make: the Go tests in one, and in the other the Rust

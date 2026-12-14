@@ -3,10 +3,17 @@
 # and the demo workload ticker.
 #
 # `devkit image` builds it, and before that everything under ../build: the
-# host's two programs, built for Linux by ../Containerfile, and the file that
-# holds the device type the image is built for. The same build leaves QM's
-# two container images in Podman's storage. This manifest names no device
-# type, so one manifest serves them all.
+# host's programs, built for Linux by ../Containerfile, the file that holds
+# the device type the image is built for, and the one that says whether the
+# host records metrics. The same build leaves QM's two container images in
+# Podman's storage. This manifest names no device type, so one manifest serves
+# them all.
+#
+# It gives the host nothing of Performance Co-Pilot. Built with
+# `--host-metrics on`, devkit adds host-metrics.aib.yml to the host's content
+# and gives the builder the manifest that results, ../build/device.aib.yml,
+# in place of this one: the builder lets a manifest decide nothing by a
+# variable of the build.
 #
 # The image ships no /etc/machine-id: every copy of the disk gets its own at
 # its first boot.
@@ -40,6 +47,9 @@ content:
     # What the host agent reports as the booted image's device type.
     - path: /usr/lib/fleet/device-type
       source_path: ../build/device-type
+    # Whether the host records metrics, on or off, as the image was built.
+    - path: /usr/lib/fleet/host-metrics
+      source_path: ../build/host-metrics
     - path: /usr/lib/systemd/system/device-state.service
       source_path: ../units/device-state.service
     - path: /usr/lib/systemd/system/host-agent.service

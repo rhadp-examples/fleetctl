@@ -3,8 +3,11 @@ package devkit_test
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -724,6 +727,332 @@ func TestDevkitRefusesACommandItDoesNotHave(t *testing.T) {
 			}
 			if stdout != "" {
 				t.Errorf("stdout = %q, want nothing", stdout)
+			}
+		})
+	}
+}
+
+// hostMetricsFragment is the host's Performance Co-Pilot content, which a
+// build with the host's metrics adds to the manifest, and builtManifest the
+// manifest such a build writes and gives the builder, both relative to the
+// directory devkit runs in.
+const (
+	hostMetricsFragment = "device/manifests/host-metrics.aib.yml"
+	builtManifest       = "device/build/device.aib.yml"
+)
+
+// repositoryWorkDir makes a directory to run devkit in that holds the
+// repository's manifest and the fragment of the host's metrics.
+func repositoryWorkDir(t *testing.T) string {
+	t.Helper()
+	dir := workDir(t)
+	for _, f := range []string{manifestPath, hostMetricsFragment} {
+		b, err := os.ReadFile(filepath.Join(testutil.RepoRoot(t), filepath.FromSlash(f)))
+		if err != nil {
+			t.Fatalf("read %s: %v", f, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(f)), b, 0o644); err != nil {
+			t.Fatalf("write %s: %v", f, err)
+		}
+	}
+	return dir
+}
+
+// notingBuilder wraps the builder stand-in so that at each `build` it copies
+// device/build/host-metrics and the manifest it was given into the directory
+// seen, as host-metrics and manifest: what the build hands the builder.
+func notingBuilder(t *testing.T, builder string) (wrapper, seen string) {
+	t.Helper()
+	seen = t.TempDir()
+	wrapper = filepath.Join(t.TempDir(), "builder")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = build ]; then\n" +
+		"  cp device/build/host-metrics '" + seen + "/host-metrics' 2>/dev/null\n" +
+		"  cp \"$4\" '" + seen + "/manifest' 2>/dev/null\n" +
+		"fi\n" +
+		"exec '" + builder + "' \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatalf("write builder wrapper: %v", err)
+	}
+	return wrapper, seen
+}
+
+// seenFile is what the noting builder copied as name, and fails the test
+// when it copied nothing by that name.
+func seenFile(t *testing.T, seen, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(seen, name))
+	if err != nil {
+		t.Fatalf("the builder saw no %s when it built: %v", name, err)
+	}
+	return string(b)
+}
+
+func TestImageWithHostMetricsOnBuildsFromAManifestWithTheHostsMetrics(t *testing.T) {
+	needsABuildThatCanRun(t)
+	dir := repositoryWorkDir(t)
+	podmanDir, _ := standInPodman(t, podman{})
+	builder, builderLog := standInBuilder(t, false)
+	wrapper, seen := notingBuilder(t, builder)
+
+	stdout, stderr, exit := runDevkit(t, dir, devkitEnv(toolPath(podmanDir), "DEVKIT_BUILDER="+wrapper),
+		"image", "--device-type", "demo-a", "--host-metrics", "on")
+	if exit != 0 {
+		t.Fatalf("devkit image --host-metrics on exit = %d, want 0; stderr: %s", exit, stderr)
+	}
+	if last := lastLine(stdout); last != imagePath("demo-a") {
+		t.Errorf("last line of stdout = %q, want %q; stdout:\n%s", last, imagePath("demo-a"), stdout)
+	}
+	if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(imagePath("demo-a")))); err != nil {
+		t.Errorf("the image was not written to %s: %v", imagePath("demo-a"), err)
+	}
+
+	// The builder takes no variable a manifest could read: the build gives
+	// it the manifest it wrote, with the host's Performance Co-Pilot added.
+	want := []string{
+		"build-builder --if-needed",
+		"build --target qemu " + builtManifest + " localhost/fleet-device-demo-a:latest " + imagePath("demo-a"),
+	}
+	if got := logged(t, builderLog); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("builder calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if got := seenFile(t, seen, "host-metrics"); got != "on\n" {
+		t.Errorf("device/build/host-metrics = %q, want the one line %q", got, "on\n")
+	}
+	m := parseManifest(t, builtManifest, []byte(seenFile(t, seen, "manifest")))
+	if !slices.Contains(m.Content.RPMs, "pcp") || !slices.Contains(m.Content.Systemd.EnabledServices, "pmlogger.service") {
+		t.Errorf("the manifest the builder was given installs no pcp on the host and enables no pmlogger.service: %q, %q",
+			m.Content.RPMs, m.Content.Systemd.EnabledServices)
+	}
+}
+
+func TestImageWithoutHostMetricsOrWithOffBuildsFromTheRepositorysManifest(t *testing.T) {
+	needsABuildThatCanRun(t)
+	calls := func(extra ...string) string {
+		dir := workDir(t)
+		podmanDir, _ := standInPodman(t, podman{})
+		builder, builderLog := standInBuilder(t, false)
+		wrapper, seen := notingBuilder(t, builder)
+		args := append([]string{"image", "--device-type", "demo-a"}, extra...)
+		stdout, stderr, exit := runDevkit(t, dir, devkitEnv(toolPath(podmanDir), "DEVKIT_BUILDER="+wrapper), args...)
+		if exit != 0 {
+			t.Fatalf("devkit %v exit = %d, want 0; stderr: %s", args, exit, stderr)
+		}
+		if last := lastLine(stdout); last != imagePath("demo-a") {
+			t.Errorf("devkit %v: last line of stdout = %q, want %q", args, last, imagePath("demo-a"))
+		}
+		if got := seenFile(t, seen, "host-metrics"); got != "off\n" {
+			t.Errorf("devkit %v: device/build/host-metrics = %q, want the one line %q", args, got, "off\n")
+		}
+		return strings.Join(logged(t, builderLog), "\n")
+	}
+	without, off := calls(), calls("--host-metrics", "off")
+	if without != off {
+		t.Errorf("the builder calls without the option and with off differ:\n%s\n\n%s", without, off)
+	}
+	want := "build-builder --if-needed\n" +
+		"build --target qemu " + manifestPath + " localhost/fleet-device-demo-a:latest " + imagePath("demo-a")
+	if off != want {
+		t.Errorf("builder calls with off:\n%s\nwant the repository's manifest:\n%s", off, want)
+	}
+}
+
+// filesUnder is what every file under the directories subdirs of dir
+// holds, with its modification time, by its path.
+func filesUnder(t *testing.T, dir string, subdirs ...string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, sub := range subdirs {
+		root := filepath.Join(dir, filepath.FromSlash(sub))
+		err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			if err != nil || d.IsDir() {
+				return err
+			}
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			out[path] = string(b) + "@" + info.ModTime().String()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", root, err)
+		}
+	}
+	return out
+}
+
+// earlierBuild leaves in dir what an earlier build of demo-a left: its
+// image and the files of device/build.
+func earlierBuild(t *testing.T, dir string) {
+	t.Helper()
+	for path, text := range map[string]string{
+		imagePath("demo-a"):         "an earlier image\n",
+		"device/build/device-type":  "demo-a\n",
+		"device/build/host-metrics": "off\n",
+	} {
+		full := filepath.Join(dir, filepath.FromSlash(path))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(full, []byte(text), 0o644); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+}
+
+func TestImageAndDeviceImagesRefuseAHostMetricsThatIsNotOnOrOff(t *testing.T) {
+	commands := map[string][]string{
+		"image":         {"image", "--device-type", "demo-a"},
+		"device-images": {"device-images", "--device-type", "demo-a", "--version", "1", "--namespace", "ns"},
+	}
+	for name, command := range commands {
+		for _, value := range []string{"", "yes", "ON", "true", "1", "on "} {
+			t.Run(fmt.Sprintf("%s %q", name, value), func(t *testing.T) {
+				dir := workDir(t)
+				earlierBuild(t, dir)
+				before := filesUnder(t, dir, "images", "device/build")
+				podmanDir, podmanLog := standInPodman(t, podman{})
+				builder, builderLog := standInBuilder(t, false)
+
+				args := append(append([]string{}, command...), "--host-metrics", value)
+				stdout, stderr, exit := runDevkit(t, dir, devkitEnv(toolPath(podmanDir), "DEVKIT_BUILDER="+builder), args...)
+				if exit != 2 {
+					t.Errorf("exit = %d, want 2; stderr: %s", exit, stderr)
+				}
+				if !strings.HasPrefix(stderr, "devkit: invalid-host-metrics: ") || strings.Count(stderr, "\n") != 1 {
+					t.Errorf("stderr is not the one line `devkit: invalid-host-metrics: ...`:\n%s", stderr)
+				}
+				for _, named := range []string{"HOST_METRICS", "on or off"} {
+					if !strings.Contains(stderr, named) {
+						t.Errorf("the refusal does not name %q: %s", named, stderr)
+					}
+				}
+				if stdout != "" {
+					t.Errorf("stdout = %q, want nothing", stdout)
+				}
+				if calls := append(logged(t, podmanLog), logged(t, builderLog)...); len(calls) != 0 {
+					t.Errorf("a tool ran: %q", calls)
+				}
+				if after := filesUnder(t, dir, "images", "device/build"); !reflect.DeepEqual(after, before) {
+					t.Errorf("the files under images/ and device/build changed:\n%v\nwant\n%v", after, before)
+				}
+			})
+		}
+	}
+}
+
+// runMakeIn runs make with the repository's Makefile and args in dir, in env.
+// It skips the test when make is not on PATH.
+func runMakeIn(t *testing.T, dir string, env []string, args ...string) (stdout, stderr string, exit int) {
+	t.Helper()
+	makeBin, err := exec.LookPath("make")
+	if err != nil {
+		t.Skip("make is not on PATH")
+	}
+	args = append([]string{"--no-print-directory", "-C", dir, "-f", filepath.Join(testutil.RepoRoot(t), "Makefile")}, args...)
+	return testutil.Run(t, makeBin, env, nil, devkitTimeout, args...)
+}
+
+// standInGo writes, into dir, a script named go that stands in for the go
+// command of the Makefile's targets: whatever it is asked to build, it puts
+// the devkit the tests built at bin/devkit.
+func standInGo(t *testing.T, dir string) {
+	t.Helper()
+	script := "#!/bin/sh\nmkdir -p bin && cp '" + devkitBin + "' bin/devkit\n"
+	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write go stand-in: %v", err)
+	}
+}
+
+func TestMakeImageRefusesAHostMetricsThatIsNotOnOrOff(t *testing.T) {
+	for _, value := range []string{"yes", ""} {
+		t.Run(fmt.Sprintf("%q", value), func(t *testing.T) {
+			dir := workDir(t)
+			earlierBuild(t, dir)
+			before := filesUnder(t, dir, "images", "device/build")
+			podmanDir, podmanLog := standInPodman(t, podman{})
+			standInGo(t, podmanDir)
+			builder, builderLog := standInBuilder(t, false)
+			env := testutil.MakeEnv(makeSettings,
+				"PATH="+toolPath(podmanDir), "DEVKIT_BUILDER="+builder)
+
+			stdout, stderr, exit := runMakeIn(t, dir, env, "image", "DEVICE_TYPE=demo-a", "HOST_METRICS="+value)
+			if exit == 0 {
+				t.Errorf("make image HOST_METRICS=%q exit = 0, want non-zero; stdout: %s", value, stdout)
+			}
+			first, _, _ := strings.Cut(stderr, "\n")
+			if !strings.HasPrefix(first, "devkit: invalid-host-metrics: ") || !strings.Contains(first, "HOST_METRICS") {
+				t.Errorf("stderr does not start with devkit's line `devkit: invalid-host-metrics: ...` naming HOST_METRICS:\n%s", stderr)
+			}
+			if calls := append(logged(t, podmanLog), logged(t, builderLog)...); len(calls) != 0 {
+				t.Errorf("a tool ran: %q", calls)
+			}
+			if after := filesUnder(t, dir, "images", "device/build"); !reflect.DeepEqual(after, before) {
+				t.Errorf("the files under images/ and device/build changed:\n%v\nwant\n%v", after, before)
+			}
+		})
+	}
+}
+
+func TestMakeImageAndE2EDevicePassHostMetricsOnlyWhenGiven(t *testing.T) {
+	tests := []struct {
+		name    string
+		target  string
+		args    []string
+		command string
+		// flag is how the command line names the option, and want its value;
+		// none when want is empty.
+		flag, want string
+	}{
+		{name: "image with on", target: "image", args: []string{"HOST_METRICS=on"}, command: "bin/devkit image", flag: "--host-metrics", want: "on"},
+		{name: "image with off", target: "image", args: []string{"HOST_METRICS=off"}, command: "bin/devkit image", flag: "--host-metrics", want: "off"},
+		{name: "image without the variable", target: "image", command: "bin/devkit image", flag: "--host-metrics"},
+		{name: "e2e-device with on", target: "e2e-device", args: []string{"HOST_METRICS=on"}, command: "go test ./test/e2e/", flag: "FLEETD_E2E_HOST_METRICS", want: "on"},
+		{name: "e2e-device without the variable", target: "e2e-device", command: "go test ./test/e2e/", flag: "FLEETD_E2E_HOST_METRICS"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := testutil.MakeEnv(makeSettings, "PATH="+os.Getenv("PATH"))
+			args := append([]string{"-n", tt.target, "DEVICE_TYPE=demo-a"}, tt.args...)
+			stdout, stderr, exit := testutil.RunMake(t, env, devkitTimeout, args...)
+			if exit != 0 {
+				t.Fatalf("make %v exit = %d, want 0; stderr: %s", args, exit, stderr)
+			}
+			var call string
+			for _, line := range strings.Split(stdout, "\n") {
+				if strings.Contains(line, tt.command) {
+					call = line
+				}
+			}
+			if call == "" {
+				t.Fatalf("make %v names no `%s`:\n%s", args, tt.command, stdout)
+			}
+			if tt.want == "" {
+				if strings.Contains(call, tt.flag) {
+					t.Errorf("without HOST_METRICS the command names %s: %s", tt.flag, call)
+				}
+				return
+			}
+			var got string
+			if strings.HasPrefix(tt.flag, "--") {
+				got, _ = flagValue(call, tt.flag)
+			} else {
+				for _, word := range strings.Fields(call) {
+					if value, ok := strings.CutPrefix(word, tt.flag+"="); ok {
+						got = strings.Trim(value, `"'`)
+					}
+				}
+			}
+			if got != tt.want {
+				t.Errorf("%s is %q, want %q, in: %s", tt.flag, got, tt.want, call)
 			}
 		})
 	}

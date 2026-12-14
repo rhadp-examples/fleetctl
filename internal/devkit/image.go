@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+
+	"gopkg.in/yaml.v3"
 )
 
 // What a build reads and writes, relative to the directory devkit runs in,
@@ -17,6 +19,13 @@ import (
 const (
 	// manifestPath is the manifest the builder builds the image from.
 	manifestPath = "device/manifests/device.aib.yml"
+	// hostMetricsFragment is the host's Performance Co-Pilot content, in the
+	// shape of a manifest's content. A build with the host's metrics adds it
+	// to the host's content of manifestPath and writes the manifest that
+	// results to hostMetricsManifest, which the builder then builds from:
+	// the builder gives a manifest no variable of the build to decide by.
+	hostMetricsFragment = "device/manifests/host-metrics.aib.yml"
+	hostMetricsManifest = "device/build/device.aib.yml"
 	// containerfile builds the device programs and the images of QM;
 	// ignoreFile keeps everything else of the repository out of that build.
 	containerfile = "device/Containerfile"
@@ -25,7 +34,8 @@ const (
 	defaultBuilder = "device/bin/auto-image-builder.sh"
 	builderEnv     = "DEVKIT_BUILDER"
 	// buildDir is where the manifest finds what it takes from the build:
-	// the host's two programs and the device type.
+	// the host's programs, the device type and whether the host records
+	// metrics.
 	buildDir = "device/build"
 	// buildLock is the file under buildDir that a build holds locked from
 	// its first step to its last: buildDir is one for every device type.
@@ -50,7 +60,7 @@ var programImages = []struct{ stage, image string }{
 // never run: the build copies hostPrograms out of it.
 const hostProgramsImage = "localhost/fleet-host-programs:latest"
 
-var hostPrograms = []string{"device-state", "host-agent"}
+var hostPrograms = []string{"device-state", "host-agent", "metrics-keeper"}
 
 // tickerImage is the image of the demo workload ticker in Podman's storage.
 const tickerImage = "localhost/fleet-ticker:latest"
@@ -63,6 +73,8 @@ var architectures = map[string]string{"arm64": "aarch64", "amd64": "x86_64"}
 type ImageOptions struct {
 	// DeviceType is the device type the image is built for.
 	DeviceType string
+	// HostMetrics is whether the image's host records metrics: on or off.
+	HostMetrics string
 	// Stderr takes everything the tools of the build print.
 	Stderr io.Writer
 }
@@ -79,13 +91,17 @@ func ImagePath(deviceType, arch string) string {
 }
 
 // Image builds the device image of opts.DeviceType in the working directory
-// and returns its path, images/<type>-<arch>.qcow2. It refuses, before
-// anything runs, a device type that is not a name and a place the build
-// cannot run in; a build that fails leaves no image of that device type
+// and returns its path, images/<type>-<arch>.qcow2, with the host's
+// Performance Co-Pilot when opts.HostMetrics is on. It refuses, before
+// anything runs, a device type that is not a name, a HostMetrics that is not
+// on or off, and a place the build cannot run in; a build that fails leaves no image of that device type
 // behind, an earlier build's included. It waits for a build that runs in the
 // same directory: see lockBuild.
 func Image(opts ImageOptions) (string, error) {
 	if err := CheckDeviceType(opts.DeviceType); err != nil {
+		return "", err
+	}
+	if err := CheckHostMetrics(opts.HostMetrics); err != nil {
 		return "", err
 	}
 	if opts.Stderr == nil {
@@ -106,7 +122,7 @@ func Image(opts ImageOptions) (string, error) {
 	}
 	defer unlock()
 
-	b := build{deviceType: opts.DeviceType, podman: podman, out: opts.Stderr}
+	b := build{deviceType: opts.DeviceType, hostMetrics: opts.HostMetrics, podman: podman, out: opts.Stderr}
 	image := ImagePath(opts.DeviceType, arch)
 	err = b.run(ContainerImage(opts.DeviceType), image, "device.type="+opts.DeviceType)
 	if err != nil {
@@ -221,6 +237,8 @@ func firstLine(s, otherwise string) string {
 // build is one build of the image of a device type.
 type build struct {
 	deviceType string
+	// hostMetrics is whether the host records metrics: on or off.
+	hostMetrics string
 	// podman is the path of Podman.
 	podman string
 	// out takes what the tools print.
@@ -235,15 +253,131 @@ func (b *build) run(container, disk string, labels ...string) error {
 	if err := b.buildPrograms(); err != nil {
 		return err
 	}
-	// The manifest cannot read a variable, so the device type reaches the
-	// image as a file the manifest adds.
+	// The manifest cannot read a variable, so the device type and whether
+	// the host records metrics reach the image as files the manifest adds.
 	if err := os.WriteFile(filepath.Join(buildDir, "device-type"), []byte(b.deviceType+"\n"), 0o644); err != nil {
 		return fmt.Errorf("write the device type: %v", err)
 	}
-	if err := b.buildImage(container, disk); err != nil {
+	if err := os.WriteFile(filepath.Join(buildDir, "host-metrics"), []byte(b.hostMetrics+"\n"), 0o644); err != nil {
+		return fmt.Errorf("write whether the host records metrics: %v", err)
+	}
+	manifest, err := b.manifest()
+	if err != nil {
+		return err
+	}
+	if err := b.buildImage(manifest, container, disk); err != nil {
 		return err
 	}
 	return b.label(container, labels...)
+}
+
+// manifest returns the manifest the builder is given: the repository's, or,
+// with the host's metrics, the one it writes from the repository's and the
+// fragment of the host's metrics. A build without them deletes the one an
+// earlier build wrote, which nothing reads then.
+func (b *build) manifest() (string, error) {
+	if b.hostMetrics != HostMetricsOn {
+		if err := os.Remove(hostMetricsManifest); err != nil && !os.IsNotExist(err) {
+			return "", fmt.Errorf("delete %s: %v", hostMetricsManifest, err)
+		}
+		return manifestPath, nil
+	}
+	base, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return "", fmt.Errorf("read the manifest: %v", err)
+	}
+	fragment, err := os.ReadFile(hostMetricsFragment)
+	if err != nil {
+		return "", fmt.Errorf("read the host's metrics: %v", err)
+	}
+	text, err := ManifestWithHostMetrics(base, fragment)
+	if err != nil {
+		return "", err
+	}
+	// buildDir and the directory of manifestPath are siblings, so the paths
+	// of the sources, relative to the manifest, name the same files.
+	if err := os.WriteFile(hostMetricsManifest, text, 0o644); err != nil {
+		return "", fmt.Errorf("write %s: %v", hostMetricsManifest, err)
+	}
+	return hostMetricsManifest, nil
+}
+
+// ManifestWithHostMetrics is manifest with fragment, which is in the shape of
+// a manifest's content, added to the host's content: each list of the
+// fragment is appended to the list of the same key, and each key the host's
+// content does not have is added. A key both set to something other than a
+// list or a mapping is an error, as is a fragment that is not a mapping.
+// The comments of both are kept.
+func ManifestWithHostMetrics(manifest, fragment []byte) ([]byte, error) {
+	var doc, add yaml.Node
+	if err := yaml.Unmarshal(manifest, &doc); err != nil {
+		return nil, fmt.Errorf("parse %s: %v", manifestPath, err)
+	}
+	if err := yaml.Unmarshal(fragment, &add); err != nil {
+		return nil, fmt.Errorf("parse %s: %v", hostMetricsFragment, err)
+	}
+	if len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("%s is not a mapping", manifestPath)
+	}
+	if len(add.Content) != 1 || add.Content[0].Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("%s is not a mapping", hostMetricsFragment)
+	}
+	root := doc.Content[0]
+	content := mappingValue(root, "content")
+	if content == nil {
+		content = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		root.Content = append(root.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "content"}, content)
+	}
+	if err := mergeNode(content, add.Content[0], "content"); err != nil {
+		return nil, fmt.Errorf("add %s to %s: %v", hostMetricsFragment, manifestPath, err)
+	}
+	var out bytes.Buffer
+	fmt.Fprintf(&out, "# Written by devkit for a build with the host's metrics: %s with the\n# host's content of %s added. Change those, not this.\n\n",
+		manifestPath, hostMetricsFragment)
+	enc := yaml.NewEncoder(&out)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		return nil, fmt.Errorf("write the manifest: %v", err)
+	}
+	if err := enc.Close(); err != nil {
+		return nil, fmt.Errorf("write the manifest: %v", err)
+	}
+	return out.Bytes(), nil
+}
+
+// mappingValue is the value of key in the mapping node m, nil when m has no
+// such key.
+func mappingValue(m *yaml.Node, key string) *yaml.Node {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return m.Content[i+1]
+		}
+	}
+	return nil
+}
+
+// mergeNode adds from to into, the node at the path at: a list's items are
+// appended, a mapping's keys merged one by one.
+func mergeNode(into, from *yaml.Node, at string) error {
+	switch {
+	case into.Kind == yaml.SequenceNode && from.Kind == yaml.SequenceNode:
+		into.Content = append(into.Content, from.Content...)
+	case into.Kind == yaml.MappingNode && from.Kind == yaml.MappingNode:
+		for i := 0; i+1 < len(from.Content); i += 2 {
+			key, value := from.Content[i], from.Content[i+1]
+			existing := mappingValue(into, key.Value)
+			if existing == nil {
+				into.Content = append(into.Content, key, value)
+				continue
+			}
+			if err := mergeNode(existing, value, at+"."+key.Value); err != nil {
+				return err
+			}
+		}
+	default:
+		return fmt.Errorf("%s is set in both, and not both to a list or both to a mapping", at)
+	}
+	return nil
 }
 
 // exec runs name with args in env (the process's own when nil), with its
@@ -297,9 +431,9 @@ func (t *tail) Write(p []byte) (int, error) {
 
 func (t *tail) String() string { return string(t.buf) }
 
-// buildPrograms builds the four device programs for Linux on the build's
+// buildPrograms builds the device programs for Linux on the build's
 // architecture, leaves ticker and the QM agent as images in Podman's storage
-// and the host's two programs under buildDir.
+// and the host's programs under buildDir.
 func (b *build) buildPrograms() error {
 	for _, p := range programImages {
 		err := b.exec(nil, b.podman, "build", "--file", containerfile, "--ignorefile", ignoreFile,
@@ -337,12 +471,12 @@ func (b *build) buildPrograms() error {
 	return nil
 }
 
-// buildImage calls the builder for the manifest, which it builds as the
-// bootc container image container in Podman's storage and, unless disk is
-// empty, as the disk image disk from that. Before a disk image it calls the
+// buildImage calls the builder for the manifest at the path manifest, which
+// it builds as the bootc container image container in Podman's storage and,
+// unless disk is empty, as the disk image disk from that. Before a disk image it calls the
 // builder once more, for the container its disk step runs in, which is built
 // only when it is missing.
-func (b *build) buildImage(container, disk string) error {
+func (b *build) buildImage(manifest, container, disk string) error {
 	builder := os.Getenv(builderEnv)
 	if builder == "" {
 		builder = defaultBuilder
@@ -356,7 +490,7 @@ func (b *build) buildImage(container, disk string) error {
 		env = append(env, storageEnv+"="+root)
 	}
 	if disk == "" {
-		return b.execOnceMore(lostPipeline, env, builder, "build", "--target", "qemu", manifestPath, container)
+		return b.execOnceMore(lostPipeline, env, builder, "build", "--target", "qemu", manifest, container)
 	}
 	if err := os.MkdirAll(filepath.Dir(disk), 0o755); err != nil {
 		return fmt.Errorf("create %s: %v", filepath.Dir(disk), err)
@@ -364,7 +498,7 @@ func (b *build) buildImage(container, disk string) error {
 	if err := b.exec(env, builder, "build-builder", "--if-needed"); err != nil {
 		return err
 	}
-	args := []string{"build", "--target", "qemu", manifestPath, container, disk}
+	args := []string{"build", "--target", "qemu", manifest, container, disk}
 	if err := b.execOnceMore(lostPipeline, env, builder, args...); err != nil {
 		return err
 	}

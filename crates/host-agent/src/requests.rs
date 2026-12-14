@@ -20,8 +20,8 @@ pub struct Device {
     pub device_type: Option<String>,
     /// The socket of the device-state service, which holds the signals.
     pub device_state: PathBuf,
-    /// The host's `bootc` and `systemctl`, which tell the OS images and
-    /// whether QM runs.
+    /// The host's `bootc` and `systemctl`, which tell the OS images,
+    /// whether QM runs and whether the host's logger of metrics runs.
     pub host: Arc<Host>,
     /// The OS update the host agent was asked for, and what stages,
     /// activates and rolls back one.
@@ -38,8 +38,8 @@ pub struct Requests {
 
 impl Requests {
     /// A listener that answers over `transport` for `device`, and reads the
-    /// signals from its device-state service and the OS images and QM's
-    /// state from its two programs.
+    /// signals from its device-state service and the OS images, QM's state
+    /// and the host's metrics from its two programs.
     pub fn new(transport: Arc<dyn UTransport>, device: Device) -> Requests {
         Requests { transport, device }
     }
@@ -79,7 +79,7 @@ impl Requests {
         let answer = match operation {
             Operation::ReadStatus => {
                 let (os_update, rolled_back_digest) = updates.told(payload);
-                let (os, qm) = self.device.host.read().await;
+                let (os, qm, metrics) = self.device.host.read().await;
                 json!(Status {
                     did: self.device.did.clone(),
                     architecture: std::env::consts::ARCH.into(),
@@ -88,6 +88,7 @@ impl Requests {
                     qm,
                     os_update,
                     rolled_back_digest,
+                    metrics,
                 })
             }
             Operation::ReadSignals => {

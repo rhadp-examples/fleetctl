@@ -67,3 +67,23 @@ func CheckDeviceType(deviceType string) error {
 	}
 	return nil
 }
+
+// The two values of whether the host of an image records metrics.
+const (
+	HostMetricsOn  = "on"
+	HostMetricsOff = "off"
+)
+
+// CheckHostMetrics refuses a value of whether the host records metrics that
+// is not exactly on or off. The message names the Makefile's variable, which
+// is how the commands are called, beside the flag.
+func CheckHostMetrics(value string) error {
+	if value == HostMetricsOn || value == HostMetricsOff {
+		return nil
+	}
+	return &Error{
+		Type:    "invalid-host-metrics",
+		Message: fmt.Sprintf("HOST_METRICS (--host-metrics) is %q: it is on or off, and off when not given", value),
+		Code:    ExitUsage,
+	}
+}

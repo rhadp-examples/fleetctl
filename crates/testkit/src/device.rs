@@ -1,6 +1,6 @@
 //! A device in a directory of one test: the socket shared with QM, the
 //! device-state service's socket, the machine-id file, the device-type file,
-//! the stand-ins for the host's `bootc`, `systemctl` and `skopeo`, the host
+//! the host-metrics file, the stand-ins for the host's `bootc`, `systemctl` and `skopeo`, the host
 //! agent's state directory, the file with the id of the host's boot, the seed and the QM agent's state, QM's units
 //! directory and the stand-ins for QM's `podman` and `systemctl`, with the
 //! programs started on them.
@@ -331,6 +331,23 @@ impl Device {
         std::fs::write(self.device_type_file(), format!("{name}\n")).expect("the device type");
     }
 
+    /// The file that says whether the image was built with host metrics,
+    /// which a new device does not have.
+    #[must_use]
+    pub fn host_metrics_file(&self) -> PathBuf {
+        self.path("host-metrics")
+    }
+
+    /// Writes the file that says whether the image was built with host
+    /// metrics as an image holds it: `on` or `off` on one line.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the file cannot be written.
+    pub fn set_host_metrics(&self, value: &str) {
+        std::fs::write(self.host_metrics_file(), format!("{value}\n")).expect("the host metrics");
+    }
+
     /// The directory of the seed, which a new device does not have.
     #[must_use]
     pub fn seed_dir(&self) -> PathBuf {
@@ -424,10 +441,11 @@ impl Device {
         assert_eq!(set.code, Some(0), "device-state set: {}", set.stderr);
     }
 
-    /// The host agent's arguments for this device: its four paths, the
+    /// The host agent's arguments for this device: its five paths, the
     /// three stand-ins, its state directory and the file with the id of
     /// the host's boot, so that no test runs the machine's programs, reads
-    /// the machine's boot id or writes outside the device's directory.
+    /// the machine's boot id or host-metrics file, or writes outside the
+    /// device's directory.
     #[must_use]
     pub fn host_agent_args(&self) -> Vec<OsString> {
         vec![
@@ -439,6 +457,8 @@ impl Device {
             self.machine_id().into(),
             "--device-type-file".into(),
             self.device_type_file().into(),
+            "--host-metrics-file".into(),
+            self.host_metrics_file().into(),
             "--bootc".into(),
             self.bootc().into(),
             "--systemctl".into(),

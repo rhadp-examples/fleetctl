@@ -2,9 +2,10 @@
 # `devkit image` builds three stages of this file with Podman, from the
 # repository's root, and no Rust toolchain has to be installed for it.
 #
-#   host-programs  device-state and host-agent under /usr/bin, never run: the
-#                  build copies them out, and the manifest adds them to the
-#                  host of the device image
+#   host-programs  device-state, host-agent and metrics-keeper under
+#                  /usr/bin, never run: the build copies them out, and the
+#                  manifest adds them to the host of the device image
+#                  (metrics-keeper only to one built with HOST_METRICS=on)
 #   ticker         the image of the demo workload, which QM runs
 #   qm-agent       the image of the QM agent, which QM runs, with the
 #                  clients of QM's Podman and systemd
@@ -35,10 +36,11 @@ COPY third_party ./third_party
 RUN cargo build --release --workspace --locked && \
     mkdir /out && \
     cp target/release/device-state target/release/host-agent \
-       target/release/ticker target/release/qm-agent /out/
+       target/release/metrics-keeper target/release/ticker \
+       target/release/qm-agent /out/
 
 FROM scratch AS host-programs
-COPY --from=build /out/device-state /out/host-agent /usr/bin/
+COPY --from=build /out/device-state /out/host-agent /out/metrics-keeper /usr/bin/
 
 FROM registry.access.redhat.com/ubi10/ubi-minimal:latest AS ticker
 COPY --from=build /out/ticker /usr/bin/ticker

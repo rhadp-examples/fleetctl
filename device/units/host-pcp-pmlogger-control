@@ -1,0 +1,22 @@
+# The one archive logger of Performance Co-Pilot on the host, the primary one,
+# which pmlogger.service starts at boot in an image built with HOST_METRICS=on.
+# It takes the place of the package's own control.d/local: it reads the
+# image's configuration, fleet.config, and writes its archive files to a
+# directory of its own under /var/log/pcp. The fields are those of
+# pmlogger.control(5).
+
+# === VARIABLE ASSIGNMENTS ===
+# DO NOT REMOVE OR EDIT THE FOLLOWING LINE
+$version=1.1
+# metrics-keeper alone keeps the archives within their limits, and leaves
+# them as the logger wrote them: Performance Co-Pilot's own housekeeping,
+# which pmlogger_check runs when the logger starts or stops and
+# pmlogger_daily runs from the timers pmlogger.service binds to, neither
+# compresses nor culls them. pmlogger_timers keeps it from merging,
+# rewriting and renaming them.
+$PCP_COMPRESSAFTER=never
+$PCP_CULLAFTER=never
+
+# === LOGGER CONTROL SPECIFICATIONS ===
+#Host		P?  S?	directory			args
+LOCALHOSTNAME	y   n	/var/log/pcp/pmlogger/fleet	-r -c /etc/pcp/pmlogger/fleet.config

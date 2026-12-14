@@ -2,9 +2,12 @@
 //! them do.
 //!
 //! For a status it reads the OS images from `bootc status --json`, and
-//! whether QM runs from `systemctl is-active qm.service`. Both programs are
-//! run for every status, with these arguments and no others, and each has
-//! [`LIMIT`] to answer. A `bootc` that cannot be run, fails, or prints
+//! whether QM runs from `systemctl is-active qm.service`. On an image built
+//! with host metrics it also asks `systemctl is-active pmlogger.service`
+//! whether the host's logger runs; on one built without it asks nothing of
+//! the kind. Each program is run for every status, with these arguments and
+//! no others, and each has [`LIMIT`] to answer. Nothing of Performance
+//! Co-Pilot is ever started, stopped or changed here. A `bootc` that cannot be run, fails, or prints
 //! something that is not its status leaves the OS images unknown, which is
 //! logged when it begins and when it ends, not with every status.
 //!
@@ -18,7 +21,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use hostlink::{Image, Os, Qm, BOOTC_UNAVAILABLE};
+use hostlink::{Image, Metrics, Os, Qm, BOOTC_UNAVAILABLE};
 use serde_json::{json, Value};
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -36,31 +39,39 @@ const CHANGE_LIMIT: Duration = Duration::from_secs(60);
 /// The unit whose state is QM's.
 const QM_UNIT: &str = "qm.service";
 
+/// The unit of the host's logger of metrics, whose state is the host's
+/// collection's.
+const LOGGER_UNIT: &str = "pmlogger.service";
+
 /// What `systemctl is-active` prints for a unit that runs.
 const ACTIVE: &str = "active";
 
-/// The host's two programs, and whether `bootc` last told its status.
+/// The host's two programs, whether its image was built with host metrics,
+/// and whether `bootc` last told its status.
 pub struct Host {
     bootc: PathBuf,
     systemctl: PathBuf,
+    host_metrics: bool,
     bootc_unavailable: AtomicBool,
 }
 
 impl Host {
     /// The host whose `bootc` and `systemctl` are these programs: paths, or
-    /// names to find on `PATH`.
-    pub fn new(bootc: PathBuf, systemctl: PathBuf) -> Host {
+    /// names to find on `PATH`, and whose image was built with host metrics
+    /// or not.
+    pub fn new(bootc: PathBuf, systemctl: PathBuf, host_metrics: bool) -> Host {
         Host {
             bootc,
             systemctl,
+            host_metrics,
             bootc_unavailable: AtomicBool::new(false),
         }
     }
 
-    /// Asks both programs, side by side, and returns the OS images and QM's
-    /// state as they tell them now.
-    pub async fn read(&self) -> (Os, Qm) {
-        tokio::join!(self.os(), self.qm())
+    /// Asks the programs, side by side, and returns the OS images, QM's
+    /// state and the host's metrics as they tell them now.
+    pub async fn read(&self) -> (Os, Qm, Metrics) {
+        tokio::join!(self.os(), self.qm(), self.metrics())
     }
 
     /// The OS images as `bootc` tells them, or unknown with the reason
@@ -110,6 +121,19 @@ impl Host {
             // prints is what counts.
             Ok((_, printed)) if printed.trim_ascii() == ACTIVE.as_bytes() => Qm::Running,
             _ => Qm::Stopped,
+        }
+    }
+
+    /// Whether the host records metrics: only on an image built with them,
+    /// and only when `systemctl` prints `active` for the logger. An image
+    /// built without them asks nothing.
+    pub async fn metrics(&self) -> Metrics {
+        if !self.host_metrics {
+            return Metrics::INACTIVE;
+        }
+        match run(&self.systemctl, &["is-active", LOGGER_UNIT], LIMIT).await {
+            Ok((_, printed)) if printed.trim_ascii() == ACTIVE.as_bytes() => Metrics::ACTIVE,
+            _ => Metrics::INACTIVE,
         }
     }
 

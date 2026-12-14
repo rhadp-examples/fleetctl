@@ -4,7 +4,7 @@
 use std::os::unix::net::UnixListener;
 use std::time::{Duration, Instant};
 
-use hostlink::{Image, Link, Operation, Os, Qm, Signals};
+use hostlink::{Image, Link, MetricsState, Operation, Os, Qm, Signals};
 use serde_json::json;
 use testkit::{
     bootc_slot, bootc_status, event, network_sockets, printing, run, wait_started, Device, Program,
@@ -131,6 +131,100 @@ async fn answers_read_status_with_the_os_images_bootc_names_and_whether_qm_is_ac
         })
     );
     assert_eq!(read["qm"], "Running");
+}
+
+/// Whether a call of the host's stand-ins names the host's logger.
+fn names_the_logger(call: &str) -> bool {
+    call.split(' ').any(|arg| arg == "pmlogger.service")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_read_status_with_whether_the_hosts_logger_records_as_its_image_says() {
+    use MetricsState::{Active, Inactive};
+    // The image's file, what the host's systemctl answers for the logger
+    // (exit code, what it prints, and after how many seconds), and what the
+    // status says of the host's metrics.
+    let (on, off) = (Some("on"), Some("off"));
+    let cases = [
+        ("on, active", on, 0, "active", 0, Active),
+        ("on, inactive", on, 3, "inactive", 0, Inactive),
+        ("on, failed", on, 3, "failed", 0, Inactive),
+        ("on, exit 3", on, 3, "", 0, Inactive),
+        ("on, hangs", on, 0, "active", 30, Inactive),
+        ("off", off, 0, "active", 0, Inactive),
+        ("no file", None, 0, "active", 0, Inactive),
+        (
+            "on and a second line",
+            Some("on\nx"),
+            0,
+            "active",
+            0,
+            Inactive,
+        ),
+    ];
+    for (case, file, code, said, after, want) in cases {
+        let host = Device::new();
+        if let Some(value) = file {
+            host.set_host_metrics(value);
+        }
+        host.host_stand_ins().answer_after(
+            "systemctl is-active pmlogger.service",
+            Duration::from_secs(after),
+            code,
+            said,
+        );
+        let _agent = host.host_agent();
+        let link = link(&host).await;
+        for _ in 0..2 {
+            let asked = Instant::now();
+            let status = link.read_status().await.expect("a status");
+            assert!(
+                asked.elapsed() < Duration::from_secs(4),
+                "{case}: answered after {:?}",
+                asked.elapsed()
+            );
+            assert_eq!(status.metrics.state, want, "{case}");
+            // The rest of the status is as without host metrics.
+            assert_eq!(status.qm, Qm::Running, "{case}");
+            assert_eq!(status.did, DID, "{case}");
+        }
+        let asked: Vec<String> = host
+            .host_stand_ins()
+            .calls()
+            .into_iter()
+            .filter(|call| names_the_logger(call))
+            .collect();
+        if file == Some("on") {
+            // Asked with every status, and asked nothing else.
+            assert_eq!(asked, ["systemctl is-active pmlogger.service"; 2], "{case}");
+        } else {
+            assert_eq!(asked, Vec::<String>::new(), "{case}");
+        }
+    }
+
+    // On the link the answer carries the state as an object.
+    let host = Device::new();
+    host.set_host_metrics("on");
+    host.host_stand_ins()
+        .answer("systemctl is-active pmlogger.service", 0, "active");
+    let _agent = host.host_agent();
+    let link = link(&host).await;
+    let answer = link
+        .request(Operation::ReadStatus.resource_id(), None, 5_000)
+        .await
+        .expect("an answer")
+        .expect("a payload");
+    let read: serde_json::Value = serde_json::from_slice(&answer.payload()).expect("JSON");
+    assert_eq!(read["metrics"], json!({"state": "Active"}));
+    host.host_stand_ins()
+        .answer("systemctl is-active pmlogger.service", 3, "inactive");
+    let answer = link
+        .request(Operation::ReadStatus.resource_id(), None, 5_000)
+        .await
+        .expect("an answer")
+        .expect("a payload");
+    let read: serde_json::Value = serde_json::from_slice(&answer.payload()).expect("JSON");
+    assert_eq!(read["metrics"], json!({"state": "Inactive"}));
 }
 
 /// What `bootc status --json` printed on a device booted from the image of

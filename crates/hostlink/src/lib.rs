@@ -209,6 +209,41 @@ pub struct Status {
     /// is `null` on the link, when there is none.
     #[serde(default)]
     pub rolled_back_digest: Option<String>,
+    /// Whether the host records metrics: `Active` when its image was built
+    /// with them and the host's logger runs. A status without it, as of a
+    /// host agent from before, is one of a host that does not record.
+    #[serde(default)]
+    pub metrics: Metrics,
+}
+
+/// Whether the host records metrics, as read status tells it.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Metrics {
+    /// `Active` or `Inactive`.
+    pub state: MetricsState,
+}
+
+impl Metrics {
+    /// The host records.
+    pub const ACTIVE: Metrics = Metrics {
+        state: MetricsState::Active,
+    };
+
+    /// The host does not record.
+    pub const INACTIVE: Metrics = Metrics {
+        state: MetricsState::Inactive,
+    };
+}
+
+/// Whether the host's collection of metrics records.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MetricsState {
+    /// The image was built with host metrics and its logger runs.
+    Active,
+    /// Anything else: an image without host metrics, or a logger that does
+    /// not run.
+    #[default]
+    Inactive,
 }
 
 /// An OS update: the image the host agent was asked to stage, by its digest,
@@ -524,11 +559,14 @@ mod tests {
             serde_json::from_str(r#"{"did": "d", "architecture": "aarch64"}"#).expect("a status");
         assert_eq!(old.os, Os::unknown(OS_NOT_REPORTED));
         assert_eq!(old.qm, Qm::Unknown);
+        // A host agent from before tells nothing of the host's metrics.
+        assert_eq!(old.metrics, Metrics::INACTIVE);
 
         let text = r#"{"did": "d", "architecture": "aarch64", "device_type": "demo-a",
             "os": {"booted": {"image": "quay.io/ns/os:1", "digest": "sha256:ab", "version": "1"},
                    "staged": null, "rollback": null},
-            "qm": "Running", "os_update": null, "rolled_back_digest": null}"#;
+            "qm": "Running", "os_update": null, "rolled_back_digest": null,
+            "metrics": {"state": "Active"}}"#;
         let new: Status = serde_json::from_str(text).expect("a status");
         let booted = Image {
             image: "quay.io/ns/os:1".into(),
@@ -544,6 +582,11 @@ mod tests {
             }
         );
         assert_eq!(new.qm, Qm::Running);
+        assert_eq!(new.metrics, Metrics::ACTIVE);
+        assert_eq!(
+            serde_json::to_value(Metrics::INACTIVE).expect("JSON"),
+            serde_json::json!({"state": "Inactive"})
+        );
         assert_eq!(new.os_update, None);
         assert_eq!(old.os_update, None);
         assert_eq!(old.rolled_back_digest, None);

@@ -382,6 +382,15 @@ func (d *device) StartDeviceState(t *testing.T) *process {
 	return d.DeviceState
 }
 
+// SetHostMetrics writes the file that says whether the device's image was
+// built with host metrics, value on one line (`on` or `off`), as the image
+// holds it at /usr/lib/fleet/host-metrics. A new device has none, and the
+// host agent reads it once, when it starts.
+func (d *device) SetHostMetrics(t *testing.T, value string) {
+	t.Helper()
+	d.write(t, d.path("host-metrics"), value+"\n", 0o644)
+}
+
 // StartHostAgent starts the host agent on the device's paths, with the
 // device's stand-ins for bootc, systemctl and skopeo, a state directory of
 // the device's own and the device's file of its boot id, with args after them: the waits a test shortens. It
@@ -394,6 +403,7 @@ func (d *device) StartHostAgent(t *testing.T, args ...string) *process {
 		"--device-state-socket", d.path("d.sock"),
 		"--machine-id-file", d.path("machine-id"),
 		"--device-type-file", d.path("device-type"),
+		"--host-metrics-file", d.path("host-metrics"),
 		"--bootc", filepath.Join(d.HostStandIns, "bootc"),
 		"--systemctl", filepath.Join(d.HostStandIns, "systemctl"),
 		"--skopeo", filepath.Join(d.HostStandIns, "skopeo"),

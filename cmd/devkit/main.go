@@ -1,8 +1,8 @@
 // Command devkit builds the device image and runs devices from it. It is
 // what the device targets of the Makefile run, in the repository's root.
 //
-//	devkit image --device-type <type>
-//	devkit device-images --device-type <type> --version <version> --namespace <namespace> [--registry <registry>]
+//	devkit image --device-type <type> [--host-metrics on|off]
+//	devkit device-images --device-type <type> --version <version> --namespace <namespace> [--registry <registry>] [--host-metrics on|off]
 //	devkit vm up --count <n> --device-type <type> [--state-dir <dir>] [--vm-dir <dir>] [--tls-port <port>] [--start-watch-seconds <n>]
 //	devkit vm list [--vm-dir <dir>]
 //	devkit vm down [--vm-dir <dir>] [--term-seconds <n>]
@@ -27,9 +27,12 @@ import (
 const usage = `usage: devkit <command> [flags]
 
 commands:
-  image --device-type <type>   build the device image images/<type>-<arch>.qcow2
-  device-images --device-type <type> --version <version> --namespace <namespace> [--registry <registry>]
-                               build and push the images a release names, and print them as JSON
+  image --device-type <type> [--host-metrics on|off]
+                               build the device image images/<type>-<arch>.qcow2, its host recording
+                               metrics with Performance Co-Pilot from boot when on (default off)
+  device-images --device-type <type> --version <version> --namespace <namespace> [--registry <registry>] [--host-metrics on|off]
+                               build and push the images a release names, the OS image's host recording
+                               metrics when on (default off), and print them as JSON
   vm up --count <n> --device-type <type> [--state-dir <dir>] [--vm-dir <dir>] [--tls-port <port>] [--start-watch-seconds <n>]
                                start n devices in QEMU from the image of the device type, against the local fleet service,
                                watch them n seconds (default 5) for one that ends at once, and print them as vm list does
@@ -84,6 +87,7 @@ func image(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	opts := devkit.ImageOptions{Stderr: stderr}
 	fs.StringVar(&opts.DeviceType, "device-type", "", "the device type the image is built for, a name of the catalog")
+	fs.StringVar(&opts.HostMetrics, "host-metrics", devkit.HostMetricsOff, "whether the image's host records metrics: on or off")
 	if code, ok := parse(fs, args, stderr); !ok {
 		return code
 	}
@@ -115,6 +119,7 @@ func deviceImages(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.Version, "version", "", "the version of the release, the tag of both images")
 	fs.StringVar(&opts.Namespace, "namespace", "", "the namespace of the registry the images are pushed to")
 	fs.StringVar(&opts.Registry, "registry", devkit.DefaultRegistry, "the registry the images are pushed to")
+	fs.StringVar(&opts.HostMetrics, "host-metrics", devkit.HostMetricsOff, "whether the OS image's host records metrics: on or off")
 	if code, ok := parse(fs, args, stderr); !ok {
 		return code
 	}

@@ -1,0 +1,19 @@
+[package]
+name = "metrics-keeper"
+description = "Keeps a recording of Performance Co-Pilot within its limits: the look at its archives the QM agent and the host share, and the program that runs it on the host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# A call of systemctl that is ended is killed with whatever it started.
+libc.workspace = true
+logline = { path = "../logline" }
+serde_json.workspace = true
+signal-hook.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+testkit = { path = "../testkit" }

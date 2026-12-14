@@ -36,6 +36,21 @@ import (
 // and boot; without it they are skipped.
 const deviceTypeEnv = "FLEETD_E2E_DEVICE_TYPE"
 
+// hostMetricsEnv is whether the host of every image the device checks build
+// records metrics, as HOST_METRICS of `make image` and `make device-images`
+// takes it: `make e2e-device HOST_METRICS=on` sets it. Without it the images
+// are built without the variable.
+const hostMetricsEnv = "FLEETD_E2E_HOST_METRICS"
+
+// hostMetrics is the setting of HOST_METRICS every image build of the run
+// is given, none when hostMetricsEnv is not set.
+func hostMetrics() []string {
+	if value, ok := os.LookupEnv(hostMetricsEnv); ok {
+		return []string{"HOST_METRICS=" + value}
+	}
+	return nil
+}
+
 const (
 	// registryEnv names the registry the checks of a release's images push
 	// to, and registryNamespaceEnv its namespace; without both they are
@@ -76,7 +91,7 @@ const (
 var deviceMakeSettings = []string{
 	"MAKEFLAGS", "MAKELEVEL", "MFLAGS", "MAKEOVERRIDES",
 	"DEVICE_TYPE", "N", "STATE_DIR", "DEVKIT_BUILDER", "DEVKIT_AIR",
-	"VERSION", "NAMESPACE", "REGISTRY",
+	"VERSION", "NAMESPACE", "REGISTRY", "HOST_METRICS",
 }
 
 // listedDevice is one device as `make vm-list` prints it.
@@ -379,8 +394,8 @@ func TestOperatorPushesTheImagesOfAReleaseAndTheFleetServiceTakesThem(t *testing
 	tickerRepository := registry + "/" + namespace + "/ticker"
 	untagAfter(t, podman, env, osRepository+":"+version, tickerRepository+":"+version)
 
-	stdout, stderr, exit := testutil.RunMake(t, env, imageBuildTimeout, "device-images",
-		"DEVICE_TYPE="+deviceType, "VERSION="+version, "NAMESPACE="+namespace, "REGISTRY="+registry)
+	stdout, stderr, exit := testutil.RunMake(t, env, imageBuildTimeout, append([]string{"device-images",
+		"DEVICE_TYPE=" + deviceType, "VERSION=" + version, "NAMESPACE=" + namespace, "REGISTRY=" + registry}, hostMetrics()...)...)
 	if exit != 0 {
 		t.Fatalf("make device-images: exit %d; the end of stderr:\n%s", exit, lastLines(stderr, 40))
 	}
@@ -469,8 +484,8 @@ func TestAPushTheRegistryRefusesIsReportedAndPrintsNoImages(t *testing.T) {
 	osImage := registry + "/" + namespace + "/" + deviceType + "-os:" + version
 	untagAfter(t, podman, loggedIn, osImage, registry+"/"+namespace+"/ticker:"+version)
 
-	stdout, stderr, exit := testutil.RunMake(t, env, imageBuildTimeout, "device-images",
-		"DEVICE_TYPE="+deviceType, "VERSION="+version, "NAMESPACE="+namespace, "REGISTRY="+registry)
+	stdout, stderr, exit := testutil.RunMake(t, env, imageBuildTimeout, append([]string{"device-images",
+		"DEVICE_TYPE=" + deviceType, "VERSION=" + version, "NAMESPACE=" + namespace, "REGISTRY=" + registry}, hostMetrics()...)...)
 	if exit == 0 {
 		t.Fatalf("make device-images without a login: exit 0, want a failure; it printed:\n%s", stdout)
 	}
@@ -486,11 +501,12 @@ func TestAPushTheRegistryRefusesIsReportedAndPrintsNoImages(t *testing.T) {
 	}
 }
 
-// buildDeviceImage runs `make image` for deviceType and asserts that it
-// names, as its last line, the image it left under root.
+// buildDeviceImage runs `make image` for deviceType, with HOST_METRICS as
+// hostMetricsEnv says, and asserts that it names, as its last line, the image
+// it left under root.
 func buildDeviceImage(t *testing.T, env []string, root, deviceType string) {
 	t.Helper()
-	stdout, stderr, exit := testutil.RunMake(t, env, imageBuildTimeout, "image", "DEVICE_TYPE="+deviceType)
+	stdout, stderr, exit := testutil.RunMake(t, env, imageBuildTimeout, append([]string{"image", "DEVICE_TYPE=" + deviceType}, hostMetrics()...)...)
 	if exit != 0 {
 		t.Fatalf("make image: exit %d; the end of stderr:\n%s", exit, lastLines(stderr, 40))
 	}

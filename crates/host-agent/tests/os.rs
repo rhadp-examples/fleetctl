@@ -11,7 +11,9 @@
 
 use std::time::{Duration, Instant};
 
-use hostlink::{Dropped, Link, Operation, OsUpdate, OsUpdateState, PlatformApp, Status};
+use hostlink::{
+    Dropped, Link, MetricsState, Operation, OsUpdate, OsUpdateState, PlatformApp, Status,
+};
 use serde_json::{json, Value};
 use testkit::{
     bootc_slot, bootc_status, calls, demo_a_device, digest, pinned, wait_started, Device, Program,
@@ -864,6 +866,127 @@ async fn reports_updated_once_qm_runs_its_agent_asked_and_every_platform_app_is_
     assert_eq!(calls(&host, "systemctl reboot"), Vec::<String>::new());
 }
 
+/// The calls of the host's stand-ins so far that name a unit of Performance
+/// Co-Pilot.
+fn performance_co_pilot_calls(host: &Device) -> Vec<String> {
+    host.host_stand_ins()
+        .calls()
+        .into_iter()
+        .filter(|call| {
+            call.split(' ')
+                .any(|arg| arg == "pmcd.service" || arg == "pmlogger.service")
+        })
+        .collect()
+}
+
+/// Asserts that the host agent asked the host's systemctl of Performance
+/// Co-Pilot's units whether the logger is active, and nothing else.
+fn asked_only_whether_the_logger_is_active(host: &Device, case: &str) {
+    let asked = performance_co_pilot_calls(host);
+    assert!(
+        !asked.is_empty(),
+        "{case}: the host agent never asked for the logger: {:?}",
+        host.host_stand_ins().calls()
+    );
+    for call in &asked {
+        assert_eq!(call, "systemctl is-active pmlogger.service", "{case}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_updated_and_the_hosts_metrics_inactive_when_the_hosts_logger_failed() {
+    // An image built with host metrics, whose logger did not start.
+    let host = demo_a_device();
+    host.set_host_metrics("on");
+    host.host_stand_ins()
+        .answer("systemctl is-active pmlogger.service", 3, "failed");
+    let agent = host.host_agent();
+    let asking = link(&host).await;
+    staged(&asking, 'b').await;
+    asking.activate(&digest('b')).await.expect("an answer");
+    seen(&host, "systemctl reboot", 1, Duration::from_secs(5)).await;
+    drop(asking);
+    stop(agent);
+
+    host.reboot();
+    boots(&host, &asked_slot('b'), &first_slot());
+    host.host_stand_ins().forget_calls();
+    let _agent = agent_that_checks_for(&host, 5);
+    let link = link(&host).await;
+
+    // The check after the reboot passes as on an image without host
+    // metrics: QM runs, its agent asks, its apps are healthy.
+    let apps = [app("ticker", true)];
+    let updated =
+        update_in_telling(&link, &apps, OsUpdateState::Updated, Duration::from_secs(5)).await;
+    assert_eq!(updated, OsUpdate::new(OsUpdateState::Updated, &digest('b')));
+    assert!(updated.failed_checks.is_empty(), "{updated:?}");
+    let status = link.read_status_with(&apps).await.expect("a status");
+    assert_eq!(status.metrics.state, MetricsState::Inactive);
+    assert_eq!(status.rolled_back_digest, None);
+    assert_eq!(kept(&host), json!({"pending": null, "rolled_back": null}));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(calls(&host, "bootc rollback"), Vec::<String>::new());
+    assert_eq!(calls(&host, "systemctl reboot"), Vec::<String>::new());
+    // What read status says comes of the failed logger.
+    asked_only_whether_the_logger_is_active(&host, "after the update");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_the_hosts_logger_only_whether_it_is_active_across_an_update_a_rollback_and_a_drop() {
+    let host = demo_a_device();
+    host.set_host_metrics("on");
+    host.host_stand_ins()
+        .answer("systemctl is-active pmlogger.service", 0, "active");
+    let agent = host.host_agent();
+    let asking = link(&host).await;
+
+    // A stage, and an activation with its reboot.
+    staged(&asking, 'b').await;
+    assert_eq!(status(&asking).await.metrics.state, MetricsState::Active);
+    asking.activate(&digest('b')).await.expect("an answer");
+    seen(&host, "systemctl reboot", 1, Duration::from_secs(5)).await;
+    drop(asking);
+    stop(agent);
+
+    // The check after the reboot.
+    host.reboot();
+    boots(&host, &asked_slot('b'), &first_slot());
+    let agent = agent_that_checks_for(&host, 5);
+    let link = link(&host).await;
+    let apps = [app("ticker", true)];
+    update_in_telling(&link, &apps, OsUpdateState::Updated, Duration::from_secs(5)).await;
+
+    // A rollback, queued, and dropped again.
+    assert_eq!(
+        link.roll_back().await.expect("an answer"),
+        OsUpdate::new(OsUpdateState::ReadyToActivate, BOOTED_DIGEST)
+    );
+    let mut queued = bootc_status(&asked_slot('b'), &Value::Null, &first_slot());
+    queued["status"]["rollbackQueued"] = json!(true);
+    host.host_stand_ins()
+        .answer("bootc status", 0, &queued.to_string());
+    assert_eq!(
+        link.drop_queued().await.expect("an answer"),
+        Dropped {
+            digest: Some(BOOTED_DIGEST.into())
+        }
+    );
+    assert_eq!(status(&link).await.metrics.state, MetricsState::Active);
+    drop(link);
+    stop(agent);
+
+    asked_only_whether_the_logger_is_active(&host, "across the update");
+    // Of systemctl nothing was asked for but the units' states and the
+    // reboot: no unit was started, stopped, restarted or enabled.
+    for call in calls(&host, "systemctl") {
+        assert!(
+            call.starts_with("systemctl is-active ") || call == "systemctl reboot",
+            "the host agent ran {call:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn answers_every_read_status_alike_whatever_its_payload_and_writes_nothing() {
     let host = demo_a_device();
@@ -900,6 +1023,7 @@ async fn answers_every_read_status_alike_whatever_its_payload_and_writes_nothing
                 "architecture",
                 "device_type",
                 "did",
+                "metrics",
                 "os",
                 "os_update",
                 "qm",

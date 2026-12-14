@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -17,6 +18,7 @@ import (
 var makeSettings = []string{
 	"MAKEFLAGS", "MAKELEVEL", "MFLAGS", "MAKEOVERRIDES",
 	"DEVICE_TYPE", "VERSION", "NAMESPACE", "REGISTRY", "COMMIT", "BUILD_TIME",
+	"HOST_METRICS", "FLEETD_E2E_HOST_METRICS",
 	"PATH", "container", "DEVKIT_BUILDER", "DEVKIT_AIR",
 }
 
@@ -106,6 +108,10 @@ func TestDeviceImagesBuildsPushesAndPrintsTheImagesOfARelease(t *testing.T) {
 	}
 	if files := imagesOf(t, dir, ""); len(files) != 0 {
 		t.Errorf("images/ holds %q, want no disk image", files)
+	}
+	// Without the option the OS image records nothing on the host.
+	if b, err := os.ReadFile(filepath.Join(dir, "device", "build", "host-metrics")); err != nil || string(b) != "off\n" {
+		t.Errorf("device/build/host-metrics = %q (%v), want the one line %q", b, err, "off\n")
 	}
 
 	builds := map[string]int{
@@ -246,6 +252,9 @@ func TestMakeDeviceImagesRunsDevkitWithTheVariables(t *testing.T) {
 		// options of make itself, and env the ones in its environment.
 		flags, args, env []string
 		wantRegistry     string
+		// wantHostMetrics is the value of --host-metrics; the command names
+		// no --host-metrics when it is empty.
+		wantHostMetrics string
 	}{
 		{
 			name:         "quay.io unless REGISTRY is set",
@@ -267,6 +276,18 @@ func TestMakeDeviceImagesRunsDevkitWithTheVariables(t *testing.T) {
 			flags:        []string{"-e"},
 			env:          []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "REGISTRY=ghcr.io"},
 			wantRegistry: "ghcr.io",
+		},
+		{
+			name:            "HOST_METRICS on the command line",
+			args:            []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "HOST_METRICS=on"},
+			wantRegistry:    "quay.io",
+			wantHostMetrics: "on",
+		},
+		{
+			name:            "HOST_METRICS from the environment",
+			env:             []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "HOST_METRICS=off"},
+			wantRegistry:    "quay.io",
+			wantHostMetrics: "off",
 		},
 	}
 	for _, tt := range tests {
@@ -297,7 +318,60 @@ func TestMakeDeviceImagesRunsDevkitWithTheVariables(t *testing.T) {
 					t.Errorf("%s is %q, want %q, in: %s", flag, got, value, call)
 				}
 			}
+			got, given := flagValue(call, "--host-metrics")
+			switch {
+			case tt.wantHostMetrics == "" && given:
+				t.Errorf("without HOST_METRICS the command names --host-metrics: %s", call)
+			case tt.wantHostMetrics != "" && got != tt.wantHostMetrics:
+				t.Errorf("--host-metrics is %q, want %q, in: %s", got, tt.wantHostMetrics, call)
+			}
 		})
+	}
+}
+
+func TestDeviceImagesWithHostMetricsOnBuildsTheOSImageFromAManifestWithTheHostsMetrics(t *testing.T) {
+	needsABuildThatCanRun(t)
+	dir := repositoryWorkDir(t)
+	podmanDir, podmanLog := standInPodman(t, podman{})
+	builder, builderLog := standInBuilder(t, false)
+	wrapper, seen := notingBuilder(t, builder)
+
+	stdout, stderr, exit := runDevkit(t, dir, devkitEnv(toolPath(podmanDir), "DEVKIT_BUILDER="+wrapper),
+		"device-images", "--device-type", "demo-a", "--version", "1", "--namespace", "ns", "--host-metrics", "on")
+	if exit != 0 {
+		t.Fatalf("devkit device-images --host-metrics on exit = %d, want 0; stderr: %s", exit, stderr)
+	}
+
+	const osImage, ticker = "quay.io/ns/demo-a-os:1", "quay.io/ns/ticker:1"
+	wantBuilder := []string{"build --target qemu " + builtManifest + " " + osImage}
+	if got := logged(t, builderLog); !reflect.DeepEqual(got, wantBuilder) {
+		t.Errorf("builder calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(wantBuilder, "\n"))
+	}
+	if got := seenFile(t, seen, "host-metrics"); got != "on\n" {
+		t.Errorf("device/build/host-metrics = %q, want the one line %q", got, "on\n")
+	}
+	m := parseManifest(t, builtManifest, []byte(seenFile(t, seen, "manifest")))
+	if !slices.Contains(m.Content.RPMs, "pcp") || !slices.Contains(m.Content.Systemd.EnabledServices, "pmlogger.service") {
+		t.Errorf("the manifest the builder was given installs no pcp on the host and enables no pmlogger.service: %q, %q",
+			m.Content.RPMs, m.Content.Systemd.EnabledServices)
+	}
+	if pushed := pushes(t, logged(t, podmanLog)); len(pushed) != 2 || !slices.Contains(pushed, osImage) || !slices.Contains(pushed, ticker) {
+		t.Errorf("pushed %q, want %s and %s once each", pushed, osImage, ticker)
+	}
+
+	// What the command prints is what it prints without the option.
+	var got map[string]any
+	testutil.DecodeOneJSON(t, stdout, &got)
+	keys := []string{}
+	for k := range got {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	if !slices.Equal(keys, []string{"apps", "device_type", "os_image", "version"}) {
+		t.Errorf("stdout is an object with the keys %q, want apps, device_type, os_image and version: %s", keys, stdout)
+	}
+	if osImage, _ := got["os_image"].(map[string]any); osImage["repository"] != "quay.io/ns/demo-a-os" {
+		t.Errorf("os_image = %v, want the repository quay.io/ns/demo-a-os", got["os_image"])
 	}
 }
 
