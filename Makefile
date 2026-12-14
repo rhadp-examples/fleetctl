@@ -27,18 +27,19 @@ build: ## Build bin/fleetd, bin/fleetctl and bin/devkit, and the device programs
 	go build -o bin/devkit ./cmd/devkit
 	cargo build --workspace --release
 
-# The fleet service's image: `make images NAMESPACE=<namespace>` builds it
+# The fleet service's image: `make images [NAMESPACE=<namespace>]` builds it
 # with CONTAINER_TOOL for PLATFORM, the platform of the cluster's nodes, pushes
 # it to IMAGE and prints IMAGE as the last line of stdout; everything the tool
 # prints goes to stderr.
-REGISTRY       ?= quay.io
+REGISTRY       ?= ghcr.io
+NAMESPACE      ?= rhadp-examples
 TAG            ?= $(COMMIT)
 CONTAINER_TOOL ?= podman
 PLATFORM       ?= linux/amd64
 IMAGE           = $(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)
 
 .PHONY: images
-images: ## Build the fleet service's image and push it to REGISTRY/NAMESPACE (NAMESPACE=... required)
+images: ## Build the fleet service's image and push it to REGISTRY/NAMESPACE (default ghcr.io/rhadp-examples)
 	$(if $(strip $(NAMESPACE)),,$(error NAMESPACE is not set: make images NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/fleetd:$(TAG)))
 	$(CONTAINER_TOOL) build --platform $(PLATFORM) -f deploy/Containerfile \
 		--build-arg "FLEETD_LDFLAGS=$(FLEETD_LDFLAGS)" \
@@ -80,7 +81,7 @@ image: ## Build the device image images/DEVICE_TYPE-<arch>.qcow2 (DEVICE_TYPE=..
 	@bin/devkit image --device-type "$(DEVICE_TYPE)" $(HOST_METRICS_FLAG)
 
 # The images a release names: `make device-images DEVICE_TYPE=<type>
-# VERSION=<version> NAMESPACE=<namespace> [HOST_METRICS=on|off]` builds the OS
+# VERSION=<version> [NAMESPACE=<namespace>] [HOST_METRICS=on|off]` builds the OS
 # image of that device type as a bootc container image, its host recording
 # metrics with HOST_METRICS=on as `make image` builds it, and the image of
 # ticker, pushes them to
@@ -92,7 +93,7 @@ image: ## Build the device image images/DEVICE_TYPE-<arch>.qcow2 (DEVICE_TYPE=..
 # then `command line`, `environment` or `environment override`, and the
 # check takes the first word of each.
 .PHONY: device-images
-device-images: ## Build and push the OS image of DEVICE_TYPE and ticker's (DEVICE_TYPE=... VERSION=... NAMESPACE=... required; HOST_METRICS=on|off, default off)
+device-images: ## Build and push the OS image of DEVICE_TYPE and ticker's (DEVICE_TYPE=... VERSION=... required; NAMESPACE default rhadp-examples; HOST_METRICS=on|off, default off)
 	$(if $(and $(filter command environment,$(origin VERSION)),$(strip $(VERSION))),,$(error VERSION is not set: make device-images DEVICE_TYPE=<device type> VERSION=<version> NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/<device type>-os:<version>))
 	$(if $(strip $(NAMESPACE)),,$(error NAMESPACE is not set: make device-images DEVICE_TYPE=<device type> VERSION=<version> NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/<device type>-os:<version>))
 	@go build -o bin/devkit ./cmd/devkit >&2

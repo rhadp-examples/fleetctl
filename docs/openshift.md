@@ -14,13 +14,14 @@ the CA's private key never enters the fleet service.
   controller, which gives the route its certificate, and a storage class that
   gives a `ReadWriteOnce` volume.
 - `oc`, logged in to that cluster, and an existing namespace.
-- A container registry the cluster can pull from (`quay.io` by default), and
+- A container registry the cluster can pull from (`ghcr.io` by default), and
   `podman` (or another tool, `CONTAINER_TOOL`) logged in to it.
 
 ## The image
 
 ```sh
-make images NAMESPACE=<registry namespace>
+make images                          # ghcr.io/rhadp-examples/fleetd:<commit>
+make images NAMESPACE=<namespace>    # another namespace of the registry
 ```
 
 builds the fleet service's image from `deploy/Containerfile` and pushes it to
@@ -29,8 +30,8 @@ prints goes to stderr; the last line of stdout is the image reference.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `NAMESPACE` | none, required | The registry namespace; without it `make images` exits non-zero naming `NAMESPACE` and runs nothing. |
-| `REGISTRY` | `quay.io` | The registry. |
+| `NAMESPACE` | `rhadp-examples` | The registry namespace; set empty (`NAMESPACE=`), `make images` exits non-zero naming `NAMESPACE` and runs nothing. |
+| `REGISTRY` | `ghcr.io` | The registry. |
 | `TAG` | the short commit id | The image's tag. |
 | `CONTAINER_TOOL` | `podman` | The tool that builds and pushes. |
 | `PLATFORM` | `linux/amd64` | The platform of the cluster's nodes; the binaries are cross-compiled for it. |

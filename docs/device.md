@@ -1624,7 +1624,7 @@ at commit 77bc8fd, where they are `bin/auto-image-builder.sh` and `bin/air`.
 ## The images a release names
 
 ```sh
-make device-images DEVICE_TYPE=demo-a VERSION=1 NAMESPACE=<ns>   # REGISTRY=quay.io unless set; HOST_METRICS=on|off
+make device-images DEVICE_TYPE=demo-a VERSION=1   # REGISTRY=ghcr.io, NAMESPACE=rhadp-examples unless set; HOST_METRICS=on|off
 ```
 
 The OS image is built as `make image` builds it, with `HOST_METRICS` by the
@@ -1641,8 +1641,8 @@ the only thing on stdout, once both pushes succeeded:
 {
   "device_type": "demo-a",
   "version": "1",
-  "os_image": {"repository": "quay.io/<ns>/demo-a-os", "digest": "sha256:<64 hex>"},
-  "apps": [{"name": "ticker", "image": "quay.io/<ns>/ticker@sha256:<64 hex>"}]
+  "os_image": {"repository": "ghcr.io/<ns>/demo-a-os", "digest": "sha256:<64 hex>"},
+  "apps": [{"name": "ticker", "image": "ghcr.io/<ns>/ticker@sha256:<64 hex>"}]
 }
 ```
 
@@ -1652,8 +1652,8 @@ Each digest is the one the registry reported for the push. The object feeds
 and each entry of `apps` an app of the release, to which `class` and
 `activation` are added ([docs/cli.md](cli.md)).
 
-`make device-images` refuses a `VERSION` or `NAMESPACE` that was not given
-(`VERSION is not set: ...`, exit 2) before anything is built; `devkit
+`make device-images` refuses a `VERSION` that was not given or an empty
+`NAMESPACE` (`VERSION is not set: ...`, exit 2) before anything is built; `devkit
 device-images` itself exits 2 with `devkit: missing-variable: ...`. A push
 the registry refuses ends with what Podman printed and `devkit:
 push-refused: ...` naming the image, exit 1, and an empty stdout, also when

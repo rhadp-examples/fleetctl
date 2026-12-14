@@ -96,7 +96,7 @@ func TestDeviceImagesBuildsPushesAndPrintsTheImagesOfARelease(t *testing.T) {
 		t.Fatalf("devkit device-images exit = %d, want 0; stderr: %s", exit, stderr)
 	}
 
-	const osImage, ticker = "quay.io/ns/demo-a-os:1", "quay.io/ns/ticker:1"
+	const osImage, ticker = "ghcr.io/ns/demo-a-os:1", "ghcr.io/ns/ticker:1"
 	calls := logged(t, podmanLog)
 	timeline := strings.Join(calls, "\n")
 
@@ -160,11 +160,11 @@ func TestDeviceImagesBuildsPushesAndPrintsTheImagesOfARelease(t *testing.T) {
 		"device_type": "demo-a",
 		"version":     "1",
 		"os_image": map[string]any{
-			"repository": "quay.io/ns/demo-a-os",
+			"repository": "ghcr.io/ns/demo-a-os",
 			"digest":     digests[osImage],
 		},
 		"apps": []any{
-			map[string]any{"name": "ticker", "image": "quay.io/ns/ticker@" + digests[ticker]},
+			map[string]any{"name": "ticker", "image": "ghcr.io/ns/ticker@" + digests[ticker]},
 		},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -177,7 +177,7 @@ func TestDeviceImagesBuildsPushesAndPrintsTheImagesOfARelease(t *testing.T) {
 	}
 }
 
-func TestDeviceImagesPushesToQuayUnlessARegistryIsGiven(t *testing.T) {
+func TestDeviceImagesPushesToGhcrUnlessARegistryIsGiven(t *testing.T) {
 	needsABuildThatCanRun(t)
 	const route = "default-route-openshift-image-registry.apps.example.com"
 	tests := []struct {
@@ -185,8 +185,8 @@ func TestDeviceImagesPushesToQuayUnlessARegistryIsGiven(t *testing.T) {
 		registry []string
 		wantHost string
 	}{
-		{name: "no registry given", wantHost: "quay.io"},
-		{name: "another registry", registry: []string{"--registry", "ghcr.io"}, wantHost: "ghcr.io"},
+		{name: "no registry given", wantHost: "ghcr.io"},
+		{name: "another registry", registry: []string{"--registry", "quay.io"}, wantHost: "quay.io"},
 		{name: "a cluster's registry by its route", registry: []string{"--registry", route}, wantHost: route},
 	}
 	for _, tt := range tests {
@@ -252,41 +252,49 @@ func TestMakeDeviceImagesRunsDevkitWithTheVariables(t *testing.T) {
 		// options of make itself, and env the ones in its environment.
 		flags, args, env []string
 		wantRegistry     string
+		// wantNamespace is the value of --namespace, ns when empty.
+		wantNamespace string
 		// wantHostMetrics is the value of --host-metrics; the command names
 		// no --host-metrics when it is empty.
 		wantHostMetrics string
 	}{
 		{
-			name:         "quay.io unless REGISTRY is set",
+			name:         "ghcr.io unless REGISTRY is set",
 			args:         []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns"},
-			wantRegistry: "quay.io",
+			wantRegistry: "ghcr.io",
+		},
+		{
+			name:          "rhadp-examples unless NAMESPACE is set",
+			args:          []string{"DEVICE_TYPE=demo-a", "VERSION=1"},
+			wantRegistry:  "ghcr.io",
+			wantNamespace: "rhadp-examples",
 		},
 		{
 			name:         "the registry REGISTRY names",
-			args:         []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "REGISTRY=ghcr.io"},
-			wantRegistry: "ghcr.io",
+			args:         []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "REGISTRY=quay.io"},
+			wantRegistry: "quay.io",
 		},
 		{
 			name:         "the variables from the environment",
-			env:          []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "REGISTRY=ghcr.io"},
-			wantRegistry: "ghcr.io",
+			env:          []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "REGISTRY=quay.io"},
+			wantRegistry: "quay.io",
 		},
 		{
 			name:         "the variables from the environment, which make -e puts before the Makefile's",
 			flags:        []string{"-e"},
-			env:          []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "REGISTRY=ghcr.io"},
-			wantRegistry: "ghcr.io",
+			env:          []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "REGISTRY=quay.io"},
+			wantRegistry: "quay.io",
 		},
 		{
 			name:            "HOST_METRICS on the command line",
 			args:            []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "HOST_METRICS=on"},
-			wantRegistry:    "quay.io",
+			wantRegistry:    "ghcr.io",
 			wantHostMetrics: "on",
 		},
 		{
 			name:            "HOST_METRICS from the environment",
 			env:             []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE=ns", "HOST_METRICS=off"},
-			wantRegistry:    "quay.io",
+			wantRegistry:    "ghcr.io",
 			wantHostMetrics: "off",
 		},
 	}
@@ -310,8 +318,12 @@ func TestMakeDeviceImagesRunsDevkitWithTheVariables(t *testing.T) {
 			if call == "" {
 				t.Fatalf("make -n device-images names no `devkit device-images`:\n%s", stdout)
 			}
+			namespace := tt.wantNamespace
+			if namespace == "" {
+				namespace = "ns"
+			}
 			want := map[string]string{
-				"--device-type": "demo-a", "--version": "1", "--namespace": "ns", "--registry": tt.wantRegistry,
+				"--device-type": "demo-a", "--version": "1", "--namespace": namespace, "--registry": tt.wantRegistry,
 			}
 			for flag, value := range want {
 				if got, ok := flagValue(call, flag); !ok || got != value {
@@ -342,7 +354,7 @@ func TestDeviceImagesWithHostMetricsOnBuildsTheOSImageFromAManifestWithTheHostsM
 		t.Fatalf("devkit device-images --host-metrics on exit = %d, want 0; stderr: %s", exit, stderr)
 	}
 
-	const osImage, ticker = "quay.io/ns/demo-a-os:1", "quay.io/ns/ticker:1"
+	const osImage, ticker = "ghcr.io/ns/demo-a-os:1", "ghcr.io/ns/ticker:1"
 	wantBuilder := []string{"build --target qemu " + builtManifest + " " + osImage}
 	if got := logged(t, builderLog); !reflect.DeepEqual(got, wantBuilder) {
 		t.Errorf("builder calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(wantBuilder, "\n"))
@@ -370,12 +382,12 @@ func TestDeviceImagesWithHostMetricsOnBuildsTheOSImageFromAManifestWithTheHostsM
 	if !slices.Equal(keys, []string{"apps", "device_type", "os_image", "version"}) {
 		t.Errorf("stdout is an object with the keys %q, want apps, device_type, os_image and version: %s", keys, stdout)
 	}
-	if osImage, _ := got["os_image"].(map[string]any); osImage["repository"] != "quay.io/ns/demo-a-os" {
-		t.Errorf("os_image = %v, want the repository quay.io/ns/demo-a-os", got["os_image"])
+	if osImage, _ := got["os_image"].(map[string]any); osImage["repository"] != "ghcr.io/ns/demo-a-os" {
+		t.Errorf("os_image = %v, want the repository ghcr.io/ns/demo-a-os", got["os_image"])
 	}
 }
 
-func TestMakeDeviceImagesRefusesWithoutAVersionOrANamespace(t *testing.T) {
+func TestMakeDeviceImagesRefusesWithoutAVersionOrWithAnEmptyNamespace(t *testing.T) {
 	tests := []struct {
 		name     string
 		args     []string
@@ -383,7 +395,6 @@ func TestMakeDeviceImagesRefusesWithoutAVersionOrANamespace(t *testing.T) {
 	}{
 		{name: "no VERSION", args: []string{"DEVICE_TYPE=demo-a", "NAMESPACE=ns"}, wantName: "VERSION"},
 		{name: "an empty VERSION", args: []string{"DEVICE_TYPE=demo-a", "NAMESPACE=ns", "VERSION="}, wantName: "VERSION"},
-		{name: "no NAMESPACE", args: []string{"DEVICE_TYPE=demo-a", "VERSION=1"}, wantName: "NAMESPACE"},
 		{name: "an empty NAMESPACE", args: []string{"DEVICE_TYPE=demo-a", "VERSION=1", "NAMESPACE="}, wantName: "NAMESPACE"},
 	}
 	for _, tt := range tests {
@@ -460,8 +471,8 @@ func TestDeviceImagesReportsAPushTheRegistryRefuses(t *testing.T) {
 		refuse    int
 		wantImage string
 	}{
-		{name: "the second push, after the other image was pushed", refuse: 2, wantImage: "quay.io/ns/ticker:1"},
-		{name: "the first push", refuse: 1, wantImage: "quay.io/ns/demo-a-os:1"},
+		{name: "the second push, after the other image was pushed", refuse: 2, wantImage: "ghcr.io/ns/ticker:1"},
+		{name: "the first push", refuse: 1, wantImage: "ghcr.io/ns/demo-a-os:1"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
