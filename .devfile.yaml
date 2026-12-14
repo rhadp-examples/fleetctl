@@ -1,0 +1,25 @@
+schemaVersion: 2.3.0
+metadata:
+  name: fleetctl
+  tags:
+    - autosd
+    - bootc
+    - fleetctl
+components:
+  - name: runtime
+    container:
+      image: ghcr.io/rhadp-examples/rhas-starter:latest
+      memoryLimit: "4Gi"
+      memoryRequest: "2Gi"
+      cpuLimit: "4"
+      cpuRequest: "1"
+      mountSources: true
+commands:
+  - id: init-workspace
+    exec:
+      component: runtime
+      commandLine: |
+        /usr/local/bin/init-workspace
+events:
+  postStart:
+    - init-workspace
