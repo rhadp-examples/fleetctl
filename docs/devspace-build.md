@@ -8,12 +8,63 @@ builds the device programs and the images of QM's apps with its own Podman,
 and the cluster's build service, the automotive-dev-operator, builds the OS
 image and its disk from the device's manifest, through its CLI `caib`.
 
-This document is the sequence of commands that does by hand what
-`make image` does, until the steps are settled enough for a make target.
-They follow `internal/devkit/image.go` step by step and the Tekton tasks of
-the `rhas-bootc` repository (`.tekton/tasks/aib-build.yaml`). They have not
-yet been run end to end: where they fail, the step that failed and what it
-printed belong here.
+`make devspace-image` does it in one command. The steps it runs follow
+below as commands to run by hand, which show which step fails. They follow
+`internal/devkit/image.go` and the Tekton tasks of the `rhas-bootc`
+repository (`.tekton/tasks/aib-build.yaml`). Neither has been run end to
+end on a cluster yet: where a step fails, the step and what it printed
+belong here.
+
+## `make devspace-image`
+
+After the setup of [step 0](#0-set-up-the-devspace), in the DevSpace's
+checkout of the repository:
+
+```sh
+make devspace-image DEVICE_TYPE=demo-a                   # HOST_METRICS=on|off, default off
+```
+
+It runs `devkit devspace-image`, which does steps 1 to 6 below: it builds
+the programs and QM's images with Podman, pushes QM's images, writes
+`device/build/device.cluster.aib.yml`, has `caib` build the OS image and
+its disk, labels the OS image with its device type and pushes it again.
+What the tools print goes to stderr; stdout is one JSON object:
+
+```json
+{
+  "device_type": "demo-a",
+  "os_image": {"repository": "ghcr.io/rhadp-examples/fleet-device-demo-a", "digest": "sha256:<64 hex>"},
+  "disk": "ghcr.io/rhadp-examples/fleet-device-demo-a-disk:<tag>"
+}
+```
+
+`os_image.digest` is the labelled image's, the one a device type's
+`os_image_repository` and a release's `os_image_digest` name.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DEVICE_TYPE` | none, required | A name of the catalog, as for `make image`. |
+| `NAMESPACE` | `rhadp-examples` | The registry's namespace; an empty one is refused. |
+| `REGISTRY` | `ghcr.io` | The registry. |
+| `TAG` | the short commit id | The tag of the OS image, of its disk and of QM's images, which are also pushed as `latest`. |
+| `HOST_METRICS` | `off` | `on` builds the host with Performance Co-Pilot, as `make image HOST_METRICS=on` does. |
+
+`caib` is given `--registry-auth-file` with the login Podman holds:
+`REGISTRY_AUTH_FILE` when set, else `$XDG_RUNTIME_DIR/containers/auth.json`
+or `~/.config/containers/auth.json`, whichever exists first. `caib`'s
+build is named `fleet-<type>-<tag>-<UTC time>`, so the same commit can be
+built again. `DEVKIT_CAIB` names a program to run instead of `caib`; the
+tests use it.
+
+Unlike `make image`, it builds inside a container, as the DevSpace is one:
+it needs a Podman that answers `podman info`, not a rootful one, because
+the image builder runs on the cluster. Before anything runs it refuses an
+empty `NAMESPACE` or `TAG`, a `TAG` a registry does not take (exit 2,
+`devkit: missing-variable: ...` or `devkit: invalid-tag: ...`), and a
+missing `caib` or a Podman that cannot build (exit 1,
+`devkit: missing-tool: ...` or `devkit: no-podman: ...`). A failed build
+of the cluster ends with `devkit: build-failed: ...`, exit 1, and the OS
+image is neither pulled nor labelled.
 
 ## What differs from `make image`
 
@@ -58,7 +109,7 @@ printed belong here.
 
 ## 0. Set up the DevSpace
 
-Once per DevSpace:
+Once per DevSpace, for `make devspace-image` too:
 
 ```sh
 cd /projects/fleetctl
@@ -116,7 +167,8 @@ echo off > device/build/host-metrics
 
 `off` is `HOST_METRICS=off`, the default of `make image`. A build with the
 host's metrics also needs the manifest devkit writes from
-`device/manifests/host-metrics.aib.yml`, which these steps do not cover.
+`device/manifests/host-metrics.aib.yml`, which these steps do not cover;
+`make devspace-image HOST_METRICS=on` does.
 
 ## 3. Push QM's images
 

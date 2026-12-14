@@ -250,18 +250,7 @@ type build struct {
 // labels, each `key=value`, on the container image. Every tool prints to
 // b.out.
 func (b *build) run(container, disk string, labels ...string) error {
-	if err := b.buildPrograms(); err != nil {
-		return err
-	}
-	// The manifest cannot read a variable, so the device type and whether
-	// the host records metrics reach the image as files the manifest adds.
-	if err := os.WriteFile(filepath.Join(buildDir, "device-type"), []byte(b.deviceType+"\n"), 0o644); err != nil {
-		return fmt.Errorf("write the device type: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(buildDir, "host-metrics"), []byte(b.hostMetrics+"\n"), 0o644); err != nil {
-		return fmt.Errorf("write whether the host records metrics: %v", err)
-	}
-	manifest, err := b.manifest()
+	manifest, err := b.prepare()
 	if err != nil {
 		return err
 	}
@@ -269,6 +258,23 @@ func (b *build) run(container, disk string, labels ...string) error {
 		return err
 	}
 	return b.label(container, labels...)
+}
+
+// prepare builds the programs, writes what the manifest takes from the build
+// under buildDir, and returns the path of the manifest to build.
+func (b *build) prepare() (string, error) {
+	if err := b.buildPrograms(); err != nil {
+		return "", err
+	}
+	// The manifest cannot read a variable, so the device type and whether
+	// the host records metrics reach the image as files the manifest adds.
+	if err := os.WriteFile(filepath.Join(buildDir, "device-type"), []byte(b.deviceType+"\n"), 0o644); err != nil {
+		return "", fmt.Errorf("write the device type: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(buildDir, "host-metrics"), []byte(b.hostMetrics+"\n"), 0o644); err != nil {
+		return "", fmt.Errorf("write whether the host records metrics: %v", err)
+	}
+	return b.manifest()
 }
 
 // manifest returns the manifest the builder is given: the repository's, or,

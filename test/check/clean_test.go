@@ -19,7 +19,7 @@ const cleanTimeout = 60 * time.Second
 // `make clean` deletes, which a test of it sets itself.
 var cleanSettings = append([]string{"STATE_DIR", "REGISTRY", "NAMESPACE"}, makeSettings...)
 
-// cleanImages are what the stand-in Podman lists: the first five are the
+// cleanImages are what the stand-in Podman lists: the first six are the
 // images a local setup makes, the others are not.
 var cleanImages = []string{
 	"localhost/fleet-device-demo-a:latest",
@@ -27,6 +27,7 @@ var cleanImages = []string{
 	"ghcr.io/rhadp-examples/demo-a-os:1",
 	"ghcr.io/rhadp-examples/ticker:1",
 	"quay.io/centos-sig-automotive/automotive-image-builder:latest",
+	"ghcr.io/rhadp-examples/fleet-ticker:t1",
 	"ghcr.io/rhadp-examples/other:1",
 	"ghcr.io/someone/ticker:1",
 	"docker.io/library/registry:2",
@@ -120,7 +121,7 @@ func TestCleanStopsTheLocalSetupThenDeletesItsFilesAndItsImages(t *testing.T) {
 	}
 
 	calls := logged(t, log)
-	want := []string{"devkit vm down", "fleetd local down --state-dir .fleetd", "podman rmi -f " + strings.Join(cleanImages[:5], " ")}
+	want := []string{"devkit vm down", "fleetd local down --state-dir .fleetd", "podman rmi -f " + strings.Join(cleanImages[:6], " ")}
 	if !slices.Equal(calls, want) {
 		t.Errorf("make clean called\n%q\nwant\n%q", calls, want)
 	}

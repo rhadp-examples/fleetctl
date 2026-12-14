@@ -3,6 +3,7 @@
 //
 //	devkit image --device-type <type> [--host-metrics on|off]
 //	devkit device-images --device-type <type> --version <version> --namespace <namespace> [--registry <registry>] [--host-metrics on|off]
+//	devkit devspace-image --device-type <type> --namespace <namespace> --tag <tag> [--registry <registry>] [--host-metrics on|off]
 //	devkit vm up --count <n> --device-type <type> [--state-dir <dir>] [--vm-dir <dir>] [--tls-port <port>] [--start-watch-seconds <n>]
 //	devkit vm list [--vm-dir <dir>]
 //	devkit vm down [--vm-dir <dir>] [--term-seconds <n>]
@@ -33,6 +34,10 @@ commands:
   device-images --device-type <type> --version <version> --namespace <namespace> [--registry <registry>] [--host-metrics on|off]
                                build and push the images a release names, the OS image's host recording
                                metrics when on (default off), and print them as JSON
+  devspace-image --device-type <type> --namespace <namespace> --tag <tag> [--registry <registry>] [--host-metrics on|off]
+                               from a DevSpace: build the programs and QM's images with Podman and push them,
+                               have the cluster's build service build the OS image and its disk with caib,
+                               label the OS image with its device type and print the images as JSON
   vm up --count <n> --device-type <type> [--state-dir <dir>] [--vm-dir <dir>] [--tls-port <port>] [--start-watch-seconds <n>]
                                start n devices in QEMU from the image of the device type, against the local fleet service,
                                watch them n seconds (default 5) for one that ends at once, and print them as vm list does
@@ -58,6 +63,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return image(args[1:], stdout, stderr)
 	case "device-images":
 		return deviceImages(args[1:], stdout, stderr)
+	case "devspace-image":
+		return devSpaceImage(args[1:], stdout, stderr)
 	case "vm":
 		return vm(args[1:], stdout, stderr)
 	case "-h", "-help", "--help", "help":
@@ -125,6 +132,34 @@ func deviceImages(args []string, stdout, stderr io.Writer) int {
 	}
 
 	images, err := devkit.DeviceImages(opts)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(images); err != nil {
+		return fail(stderr, err)
+	}
+	return 0
+}
+
+// devSpaceImage builds the device image of a device type from a DevSpace,
+// with the cluster's build service, and prints the images it pushed as one
+// JSON object, the only thing on stdout.
+func devSpaceImage(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("devspace-image", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	opts := devkit.DevSpaceImageOptions{Stderr: stderr}
+	fs.StringVar(&opts.DeviceType, "device-type", "", "the device type the image is built for, a name of the catalog")
+	fs.StringVar(&opts.Namespace, "namespace", "", "the namespace of the registry the images are pushed to")
+	fs.StringVar(&opts.Tag, "tag", "", "the tag of the OS image, of its disk and of QM's images")
+	fs.StringVar(&opts.Registry, "registry", devkit.DefaultRegistry, "the registry the images are pushed to")
+	fs.StringVar(&opts.HostMetrics, "host-metrics", devkit.HostMetricsOff, "whether the image's host records metrics: on or off")
+	if code, ok := parse(fs, args, stderr); !ok {
+		return code
+	}
+
+	images, err := devkit.DevSpaceImage(opts)
 	if err != nil {
 		return fail(stderr, err)
 	}

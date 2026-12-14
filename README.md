@@ -33,9 +33,10 @@ The device side is four programs, described in
   and holds the device's connection to the MQTT broker.
 
 `devkit`, a third Go program behind the make targets `image`,
-`device-images` and `vm-up`, `vm-list` and `vm-down`, builds the four into
-a device image, an AutoSD bootc system with a QM partition, and starts
-devices from it in QEMU against the local fleet service.
+`device-images`, `devspace-image` and `vm-up`, `vm-list` and `vm-down`,
+builds the four into a device image, an AutoSD bootc system with a QM
+partition, locally or on OpenShift, and starts devices from it in QEMU
+against the local fleet service.
 
 ## Building and checking
 
@@ -52,6 +53,7 @@ make check   # gofmt check and go vet ./..., then go test ./... -count=1 at the 
 make images                                  # build and push the fleet service's image
 make image DEVICE_TYPE=<device type>         # build the device image images/<device type>-<arch>.qcow2
 make vm-up N=2 DEVICE_TYPE=<device type>     # start two devices in QEMU; make vm-list, make vm-down
+make devspace-image DEVICE_TYPE=<device type>   # in a DevSpace on OpenShift: build the device image on the cluster
 make clean                                   # stop the local setup and delete everything it left
 ```
 
@@ -261,7 +263,7 @@ make clean
   `target/` (the programs' builds) and the `release-*.json` files of
   step 5;
 - in Podman: the images the builds made (`localhost/fleet-*`), the images
-  `make device-images` and `make images` tagged for
+  `make device-images`, `make devspace-image` and `make images` tagged for
   `ghcr.io/rhadp-examples` (`NAMESPACE=<namespace>` names another
   namespace, as in step 5), and the image builder's image.
 
@@ -297,6 +299,6 @@ and the devices in QEMU.
   first start as a Job, cert-manager's certificates and the checks on a
   cluster.
 - [docs/devspace-build.md](docs/devspace-build.md): building the device
-  image on OpenShift from a DevSpace, by hand, as `make image` builds it
-  locally.
+  image on OpenShift from a DevSpace with `make devspace-image`, and the
+  steps it runs by hand.
 - [docs/adr/](docs/adr/): the decisions the code alone does not show.
