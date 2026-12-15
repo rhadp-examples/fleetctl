@@ -1,0 +1,4 @@
+# watchdog's config in its image, /etc/watchdog/config.toml. Every key has
+# its default: it watches qm.service in the host's cgroup tree, which its
+# unit mounts at /run/host-cgroup, every 10 s, and answers its health check
+# on 127.0.0.1:8090.

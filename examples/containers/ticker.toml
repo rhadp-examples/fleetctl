@@ -1,0 +1,5 @@
+# ticker's config in its image, /etc/ticker/config.toml: what it says
+# unless the OS image or a release gives it another file.
+name = "ticker"
+message = "tick"
+interval_seconds = 10

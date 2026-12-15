@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# examples/bin/device start <n> [--os <version>]
+# examples/bin/device run <n> <command>
+# examples/bin/device did <n>
+# examples/bin/device console <n>
+# examples/bin/device stop <n>
+#
+# The example device <n> (1, 2, ...), where the examples are connected
+# (examples/bin/connect):
+#
+#   local      a QEMU VM on this machine, booted by the root Makefile's
+#              `make vm-run` from the disk examples/bin/os-image built
+#              (examples/build/os/<version>/disk.qcow2), as VM example-<n>
+#              with SSH on port 2221+<n>. `start` runs it in the
+#              foreground, its serial console on the terminal: Ctrl-A X
+#              ends it, so `stop` has nothing to do.
+#   openshift  a Jumpstarter virtual device, a QEMU VM in the cluster: `start`
+#              leases one (JMP_SELECTOR, for JMP_LEASE_DURATION), flashes it
+#              with the disk caib pushed for the OS image, powers it on and
+#              writes its seed on its console, then returns; `stop` ends the
+#              lease and with it the device.
+#
+# The seed is the fleet service's URL, its CA certificate and a one-time
+# enrollment token that fleetctl creates; the device enrolls with it, and
+# appears in `fleetctl enrollment list --state pending`.
+#
+#   run <n> <command>  runs <command> as root on the device's host and
+#                      prints what it wrote: over SSH locally, on the serial
+#                      console on OpenShift. `qmc exec -- <command>` runs a
+#                      command in QM.
+#   did <n>            prints the device's DID, its machine id
+#   console <n>        OpenShift: a shell of the lease, in which
+#                      `j console start` shows the serial console
+. "$(dirname "$0")/lib.sh"
+
+action=${1:-}
+n=${2:-}
+case "$n" in
+    [1-9] | [1-9][0-9]) ;;
+    *) die "usage: device start|run|did|console|stop <n> ...: <n> is the device's number, 1 to 99" ;;
+esac
+shift 2
+env=$(where)
+dir=$BUILD/devices/$n
+mkdir -p "$dir"
+ssh_port=$((2221 + n))
+
+# The Python that the Jumpstarter client runs with: the one beside jmp.
+jmp_python() {
+    local beside
+    beside=$(dirname "$(command -v jmp)")/python3
+    if [ -x "$beside" ]; then printf '%s\n' "$beside"; else printf 'python3\n'; fi
+}
+
+lease() {
+    [ -s "$dir/lease" ] || die "device $n has no lease: start it with examples/bin/device start $n"
+    cat "$dir/lease"
+}
+
+on_device() {
+    case $env in
+        local)
+            SSH_ASKPASS=$EXAMPLES/bin/askpass SSH_ASKPASS_REQUIRE=force DISPLAY=${DISPLAY:-:0} \
+                ssh -p "$ssh_port" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o LogLevel=ERROR -o ConnectTimeout=10 root@localhost "$1" </dev/null
+            ;;
+        openshift)
+            need jmp
+            jmp shell --lease "$(lease)" <<SHELL
+$(jmp_python) $EXAMPLES/jumpstarter/console.py run $(printf '%q' "$1")
+SHELL
+            ;;
+    esac
+}
+
+case $action in
+    start)
+        version=1
+        [ "${1:-}" = --os ] && version=${2:?--os needs a version}
+        os=$(os_json "$version")
+        case $env in
+            local)
+                disk=$(jq -r .disk <<<"$os")
+                say "device $n: booting $disk as VM example-$n, SSH on port $ssh_port; Ctrl-A X ends it"
+                cd "$ROOT"
+                exec make --no-print-directory vm-run DEVICE_TYPE="$DEVICE_TYPE" VM="example-$n" \
+                    SSH_PORT="$ssh_port" DISK="$disk"
+                ;;
+            openshift)
+                need jmp jq
+                disk=$(jq -r .disk <<<"$os")
+                if [ ! -s "$dir/lease" ]; then
+                    labels=()
+                    IFS=, read -r -a selector <<<"$JMP_SELECTOR"
+                    for label in "${selector[@]}"; do labels+=(-l "$label"); done
+                    say "device $n: leasing a Jumpstarter device ($JMP_SELECTOR) for $JMP_LEASE_DURATION"
+                    jmp create lease "${labels[@]}" --duration "$JMP_LEASE_DURATION" -o name >"$dir/lease.new"
+                    mv "$dir/lease.new" "$dir/lease"
+                fi
+                say "device $n: lease $(lease)"
+                # A seed of its own for every start: a token admits one
+                # enrollment.
+                mkdir -p "$dir/seed" && chmod 0700 "$dir/seed"
+                printf '%s\n' "$FLEETCTL_ENDPOINT_URL" >"$dir/seed/endpoint"
+                cp "$FLEETCTL_CA_FILE" "$dir/seed/ca.crt"
+                (umask 077 && fleetctl enrollment token create --count 1 | jq -er '.items[0].token' >"$dir/seed/token") ||
+                    die "fleetctl enrollment token create made no token: the credential needs the permission enrollments:write"
+                say "device $n: flashing oci://$disk, powering on and writing the seed (the first boot takes minutes)"
+                jmp shell --lease "$(lease)" <<SHELL
+set -e
+j flasher flash oci://$disk
+j power on
+$(jmp_python) $EXAMPLES/jumpstarter/console.py seed $dir/seed
+SHELL
+                say "device $n: seeded; approve it once it is in fleetctl enrollment list --state pending"
+                ;;
+        esac
+        ;;
+    run)
+        [ $# -ge 1 ] || die "usage: device run <n> <command>"
+        on_device "$*"
+        ;;
+    did)
+        on_device 'cat /etc/machine-id' | tr -d '\r' | grep -E '^[0-9a-f]{32}$'
+        ;;
+    console)
+        case $env in
+            local) die "a local device's console is the terminal examples/bin/device start $n runs in" ;;
+            openshift)
+                say "device $n: in this shell, j console start shows the serial console (Ctrl-B three times leaves it)"
+                exec jmp shell --lease "$(lease)"
+                ;;
+        esac
+        ;;
+    stop)
+        case $env in
+            local) die "a local device ends with Ctrl-A X in the terminal examples/bin/device start $n runs in" ;;
+            openshift)
+                jmp delete leases "$(lease)" >&2
+                rm -f "$dir/lease"
+                say "device $n: lease ended"
+                ;;
+        esac
+        ;;
+    *)
+        die "unknown action $action: start, run, did, console or stop"
+        ;;
+esac

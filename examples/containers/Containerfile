@@ -1,0 +1,62 @@
+# The images of the example workloads, one at a time: PROGRAM is ticker,
+# tocker or watchdog, VERSION the version it is built as (its lines say it,
+# and the label org.opencontainers.image.revision, which a device's
+# inventory reports as the app's image_revision). examples/bin/images
+# builds and pushes all three; by hand, from examples/:
+#
+#   podman build --format docker -f containers/Containerfile \
+#     --build-arg PROGRAM=ticker --build-arg VERSION=1 .
+#
+# --format docker keeps the HEALTHCHECK, which the QM agent runs to tell
+# whether an app it installed is healthy. The programs are built on the C
+# library of RHEL 10, the one AutoSD 10 has.
+
+FROM registry.access.redhat.com/ubi10/ubi:latest AS build
+
+# The toolchain the examples are developed with; it needs at least the
+# rust-version of Cargo.toml.
+ARG RUST_VERSION=1.98.1
+
+# gcc is the linker of the Rust toolchain.
+RUN dnf install -y gcc && dnf clean all
+ENV RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    PATH=/opt/cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+    sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY containers/*.toml ./configs/
+
+ARG PROGRAM
+ARG VERSION
+# Cargo's build directory and the crates it downloads are cache mounts: they
+# stay out of the layer, which holds the program, its config and the link
+# /usr/bin/workload under /out and nothing else. The link gives the three
+# images one entry point and one health check.
+RUN test -n "$PROGRAM" && test -n "$VERSION" || { echo "PROGRAM and VERSION are build arguments" >&2; exit 1; }
+RUN --mount=type=cache,target=/src/target \
+    --mount=type=cache,target=/opt/cargo/registry \
+    EXAMPLE_VERSION="$VERSION" cargo build --release --locked -p "$PROGRAM" && \
+    mkdir -p /out/usr/bin "/out/etc/$PROGRAM" && \
+    cp "target/release/$PROGRAM" /out/usr/bin/ && \
+    ln -s "$PROGRAM" /out/usr/bin/workload && \
+    cp "configs/$PROGRAM.toml" "/out/etc/$PROGRAM/config.toml"
+
+FROM registry.access.redhat.com/ubi10/ubi-micro:latest AS files
+COPY --from=build /out/ /
+
+# One layer that holds files only: the image builder copies QM's images into
+# the OS image file by file and fails on the marks a layer leaves for files
+# that went (as containers/qm-agent/Containerfile says).
+FROM scratch
+COPY --from=files / /
+ARG PROGRAM
+ARG VERSION
+LABEL org.opencontainers.image.title="$PROGRAM" \
+      org.opencontainers.image.revision="$VERSION" \
+      org.opencontainers.image.source="https://github.com/rhadp/fleetctl/tree/main/examples"
+HEALTHCHECK --interval=30s --start-period=5s CMD ["/usr/bin/workload", "health"]
+ENTRYPOINT ["/usr/bin/workload"]

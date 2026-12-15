@@ -32,8 +32,8 @@ With fleetctl you can:
   targets.
 - [Running the fleet service on OpenShift](#running-the-fleet-service-on-openshift)
 - [Running the fleet service locally](#running-the-fleet-service-locally)
-- [End to end: a local fleet](#end-to-end-a-local-fleet): enroll two QEMU
-  devices and roll out a release, step by step.
+- [Examples](#examples): a fleet end to end, locally or on OpenShift,
+  step by step.
 - [Documentation](#documentation): where to read on.
 
 ## How it works
@@ -64,9 +64,9 @@ A device image is an AutoSD bootc system whose QM partition holds the QM
 agent and no workload of its own. `make image` builds a disk image to boot
 in QEMU, and `make device-image` builds the OS image a release rolls out, on
 OpenShift with caib. GitHub Actions builds the container images (the fleet
-service's and the device programs') from `containers/`. The demo workload
-`ticker` in `crates/ticker` is no longer built or shipped
-([ADR 32](docs/adr/32-build-the-device-image-with-aib-and-caib-from-the-makefile.md)).
+service's and the device programs') from `containers/`. Example workloads,
+on the host and in QM, are in [examples/](examples/README.md)
+([ADR 34](docs/adr/34-keep-the-example-scenarios-and-their-workloads-in-examples.md)).
 
 ## Building and checking
 
@@ -139,157 +139,22 @@ bin/fleetctl ca show \
 or set `FLEETCTL_ENDPOINT_URL`, `FLEETCTL_API_KEY` and `FLEETCTL_CA_FILE`, or
 put `endpoint_url`, `api_key` and `ca_file` in `~/.fleetctl/config.toml`.
 
-## End to end: a local fleet
+## Examples
 
-This walk-through runs the whole loop on one machine: the fleet service,
-two devices in QEMU, their enrollment, a fleet, and a release rolled out to
-it. Besides what `make build` needs, it needs rootful Podman (on macOS a
-rootful Podman machine: `podman machine set --rootful`, `podman machine
-start`), `qemu-system-<arch>` and `python3` on `PATH`, `jq`, and the ports
-8080, 8443, 8883, 2222 and 2223. The release of step 5 is built on
-OpenShift, so that step needs `caib` too. The device type is `demo-a`
-throughout.
+[examples/README.md](examples/README.md) runs the whole loop, on your
+machine or on OpenShift, with example devices that carry workloads of their
+own: on the host, and in QM. Four scenarios, step by step:
 
-**1. Start the fleet service and point `fleetctl` at it.**
-
-```sh
-make build
-ADMIN_EMAIL=you@example.com make cloud-up
-
-export FLEETCTL_ENDPOINT_URL=https://localhost:8443
-export FLEETCTL_API_KEY="$(cat .fleetd/admin-token)"
-export FLEETCTL_CA_FILE=.fleetd/ca.crt
-
-bin/fleetctl status        # connected to the broker, no devices yet
-```
-
-**2. Create the device type.** A device's enrollment can be approved only
-once its device type exists. `architecture` is the one of this machine,
-`aarch64` or `x86_64`, as the devices' image is built for it;
-`os_image_repository` is where `make device-image` pushes the OS image in
-step 5.
-
-```sh
-echo '{"name": "demo-a", "os_image_repository": "ghcr.io/rhadp-examples/demo-a-os", "architecture": "aarch64"}' \
-  | bin/fleetctl device-type create -
-```
-
-**3. Build the device image and start two devices.** The first build of
-the image takes tens of minutes; later ones reuse its work. It takes the
-host's programs and the QM agent from the images GitHub Actions publishes,
-`ghcr.io/rhadp/host-programs` and `ghcr.io/rhadp/qm-agent`. `make vm-run`
-boots one device in the foreground, its serial console on the terminal
-(Ctrl-A X ends it), so each device has a terminal of its own. Each creates
-one enrollment token with the credential exported above and gives the
-device its seed.
-
-```sh
-make image DEVICE_TYPE=demo-a                          # images/demo-a-<arch>.qcow2
-make vm-run DEVICE_TYPE=demo-a                         # the first device, SSH on port 2222
-make vm-run DEVICE_TYPE=demo-a VM=2 SSH_PORT=2223      # in another terminal: the second
-```
-
-**4. Approve the devices and put them in a fleet.** Each device sends its
-enrollment request once it has booted, within a few minutes. Approval
-issues its certificate, and the label puts it in the fleet's selector.
-
-```sh
-bin/fleetctl enrollment list --state pending
-
-for did in $(bin/fleetctl enrollment list --state pending | jq -r '.items[].did'); do
-  bin/fleetctl enrollment approve "$did" --label site=lab
-done
-
-echo '{"name": "lab", "device_type": "demo-a", "selector": {"site": "lab"}}' \
-  | bin/fleetctl fleet create -
-
-bin/fleetctl device list --fleet lab   # both devices, online once connected to the broker
-bin/fleetctl status
-```
-
-**5. Roll out a release.** `make device-image` has the cluster's build
-service build the OS image of `demo-a` with caib, pushes it to
-`ghcr.io/rhadp-examples` with the login Podman holds (`podman login
-ghcr.io`), and prints its digest. It needs `caib` on `PATH` and logged in
-to the cluster (`caib login`); [docs/devspace-build.md](docs/devspace-build.md)
-says how. To push to a namespace of your own, add `NAMESPACE=<namespace>`
-and use it in the device type of step 2 too. The devices pull the image
-without credentials, so the package has to be public.
-
-The release names the OS image by its digest and no apps: the image
-carries no workload of its own. `fleet set --wait` returns once every
-device of the fleet has taken the release in.
-
-```sh
-make device-image DEVICE_TYPE=demo-a TAG=1 > release-1.json
-
-jq '{name: "r1", device_type: .device_type, os_image_digest: .os_image.digest, apps: []}' release-1.json \
-  | bin/fleetctl release create -
-
-bin/fleetctl fleet set lab --release r1 --wait 1800
-bin/fleetctl device show <did>         # desired state, and the device's last inventory in actual
-```
-
-**6. Log in to a device.** To see what the roll-out did on a device, log
-in to it over SSH, on the port `make vm-run` gave it (2222 for the first
-device, 2223 for the second). `root` logs in with the password `password`:
-the image is a development image. Every device of every run has a new host
-key, so the options below keep it out of `~/.ssh/known_hosts`.
-
-```sh
-ssh -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@localhost
-```
-
-On the host, the OS image and the host agent:
-
-```sh
-bootc status                                  # booted, staged and rollback images
-journalctl -b -u host-agent --no-pager        # the host agent's log
-```
-
-QM is the partition beside the host, where the QM agent and the apps of a
-release run; `qmc exec --` runs a command there:
-
-```sh
-qmc exec -- podman ps                         # QM's containers: the QM agent
-qmc exec -- journalctl -b -u qm-agent -o cat --no-pager   # the QM agent's log
-qmc exec -t -- sh                             # a shell in QM: -t gives it a terminal
-```
-
-**7. Tear it down.** End each device with Ctrl-A X in its terminal, then:
-
-```sh
-make cloud-down   # stops the fleet service, keeps .fleetd/
-```
-
-A later `make cloud-up` starts the same fleet service again, with its
-admin token, CA, device types, releases and fleets, and a later `make
-vm-run` boots the same devices again from their disks under `.vms/`.
-
-**8. Reset the local setup.** To start over from nothing, stop the
-devices, then `make clean` stops the fleet service, when it runs, and
-deletes everything the walk-through left on this machine:
-
-```sh
-make clean
-```
-
-- in the working tree: `.vms/` (the devices), `.fleetd/` (the fleet
-  service's database, admin token, CA and logs), `images/` and
-  `device/build/` (the device image and what its build took), `bin/` and
-  `target/` (the programs' builds) and the `release-*.json` files of
-  step 5;
-- in Podman: the device images the builds made (`localhost/fleet-*`), the
-  OS images `make device-image` labelled for `ghcr.io/rhadp-examples`
-  (`NAMESPACE=<namespace>` names another namespace, as in step 5), the
-  images of the host's programs and of the QM agent the builds took, and
-  the image builder's image.
-
-When the fleet service does not stop, it ends there with an error and
-deletes nothing more. Without a Podman that answers it deletes the files
-and leaves the images, saying so. What was pushed to `ghcr.io` stays
-there. The next run starts again at step 1, with a first build of the
-device image.
+1. **A fleet from scratch**: build the images, boot two devices in QEMU (or
+   lease two Jumpstarter devices on OpenShift), enroll them, put them in a
+   fleet, and roll out a first release.
+2. **Update the full OS**: a new OS image changes an app of the host and a
+   container of QM, with one reboot, and rolls back by itself when its
+   check fails.
+3. **Update a container in QM**: a new image of one app, restarted without
+   a reboot; nothing else on the device changes.
+4. **Feature on demand**: a new container in QM for the devices that get
+   it, added and removed per device, or started by a signal of the device.
 
 [docs/cli.md](docs/cli.md) has every `fleetctl` command,
 [docs/device.md](docs/device.md) the device image, the images of a release

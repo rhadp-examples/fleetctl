@@ -1,0 +1,6 @@
+# tocker's config in its image, /etc/tocker/config.toml: what it says
+# unless a release gives it another file. Its health check listens on
+# 127.0.0.1:8081, beside ticker's 8080 in QM's one network.
+name = "tocker"
+message = "tock"
+interval_seconds = 10

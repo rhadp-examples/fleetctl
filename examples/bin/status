@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# examples/bin/status
+#
+# What every device of the fleet FLEET runs, as its last inventory says, in
+# a few lines per device: its state, the release it should run and the
+# change it took in, its booted OS image's version and the OS update, and
+# each app and feature with its image's version (the image's label
+# org.opencontainers.image.revision), its unit, health and update. Apps
+# baked into the OS image show the revision `baked`. --json prints the
+# same as JSON.
+. "$(dirname "$0")/lib.sh"
+
+need jq
+where >/dev/null
+summary=$(fleetctl device list --fleet "$FLEET" | jq '[(.items // .)[] | {
+    did, state,
+    release: .desired.release,
+    change: {desired: .desired.change, taken_in: .actual.desired_change},
+    os: {version: .actual.os.booted.version, digest: .actual.os.booted.digest,
+         update: (.actual.os_update // null | if . then {state, reason} else null end)},
+    qm: .actual.qm,
+    apps: [(.actual.apps // [])[] | {name, class, version: .image_revision, revision: (if .revision == "baked" then "baked" else null end),
+           unit: .unit_state, health, update: (.update.state // null)}],
+    features: [(.actual.features // [])[] | {name, state, signal, unit: .unit_state, health}]}]')
+if [ "${1:-}" = --json ]; then
+    printf '%s\n' "$summary"
+    exit 0
+fi
+jq -r '.[] |
+    "\(.did)  \(.state)  release \(.release // "-")  change \(.change.taken_in // "-")/\(.change.desired // "-")",
+    "  os        version \(.os.version // "-")\(if .os.update then "  update \(.os.update.state)\(if .os.update.reason then " (\(.os.update.reason))" else "" end)" else "" end)  qm \(.qm // "-")",
+    (.apps[] | "  app       \(.name) \(.class) version \(.version // "-")\(if .revision then " (\(.revision))" else "" end)  \(.unit) \(.health)\(if .update then "  update \(.update)" else "" end)"),
+    (.features[] | "  feature   \(.name) \(.state)\(if .signal then " on \(.signal)" else "" end)  \(.unit // "-") \(.health // "-")")' <<<"$summary"

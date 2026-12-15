@@ -1,0 +1,4 @@
+#!/bin/sh
+# The password of root on an example device, for SSH_ASKPASS: the device
+# image is a development image (docs/device.md).
+echo password

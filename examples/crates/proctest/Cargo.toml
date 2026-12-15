@@ -1,0 +1,11 @@
+[package]
+name = "proctest"
+description = "What the tests of the example workloads share: starting a program and reading its lines"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true

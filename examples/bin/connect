@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# examples/bin/connect local
+# examples/bin/connect openshift <namespace>
+#
+# Points the examples at a fleet service, and fleetctl with them: writes
+# examples/build/fleet.env, which every script of examples/bin reads and
+# which you source in your shell to run fleetctl yourself:
+#
+#   . examples/build/fleet.env
+#   fleetctl status
+#
+# local      the fleet service of `make cloud-up` on this machine, with its
+#            admin token and CA from .fleetd/ (STATE_DIR).
+# openshift  the fleet service deployed with deploy/openshift in
+#            <namespace> of the cluster `oc` is logged in to: its route,
+#            and the admin token and CA from its Secrets, which are copied
+#            to examples/build/secrets/.
+#
+# It then asks the fleet service for its status, so a wrong address or
+# credential shows at once.
+. "$(dirname "$0")/lib.sh"
+
+need jq
+mkdir -p "$BUILD"
+case "${1:-}" in
+    local)
+        state=$ROOT/${STATE_DIR:-.fleetd}
+        [ -f "$state/admin-token" ] && [ -f "$state/ca.crt" ] ||
+            die "there is no $state/admin-token or ca.crt: start the local fleet service with ADMIN_EMAIL=you@example.com make cloud-up"
+        endpoint=https://localhost:8443
+        token_file=$state/admin-token
+        ca_file=$state/ca.crt
+        ;;
+    openshift)
+        namespace=${2:-}
+        [ -n "$namespace" ] || die "usage: connect openshift <namespace>"
+        need oc
+        host=$(oc get route fleetd -n "$namespace" -o jsonpath='{.spec.host}') ||
+            die "no route fleetd in the namespace $namespace: deploy the fleet service as docs/openshift.md says"
+        mkdir -p "$BUILD/secrets" && chmod 0700 "$BUILD/secrets"
+        token_file=$BUILD/secrets/admin-token
+        ca_file=$BUILD/secrets/ca.crt
+        (umask 077 &&
+            oc get secret fleetd-admin-token -n "$namespace" -o jsonpath='{.data.admin-token}' | base64 -d >"$token_file" &&
+            oc get secret fleetd-ca -n "$namespace" -o jsonpath='{.data.ca\.crt}' | base64 -d >"$ca_file") ||
+            die "cannot read the Secrets fleetd-admin-token and fleetd-ca of the namespace $namespace"
+        endpoint=https://$host
+        ;;
+    *)
+        die "usage: connect local | connect openshift <namespace>"
+        ;;
+esac
+
+cat >"$BUILD/fleet.env" <<ENV
+# Written by examples/bin/connect $*: the fleet service the examples use.
+export EXAMPLES_ENV=$1
+export FLEETCTL_ENDPOINT_URL=$endpoint
+export FLEETCTL_API_KEY="\$(cat '$token_file')"
+export FLEETCTL_CA_FILE='$ca_file'
+case ":\$PATH:" in *":$BUILD/bin:"*) ;; *) export PATH="$BUILD/bin:\$PATH" ;; esac
+ENV
+# shellcheck source=/dev/null
+. "$BUILD/fleet.env"
+fleetctl status >/dev/null || die "the fleet service at $endpoint does not answer fleetctl status"
+say "connected to $endpoint ($1); in your shell: . examples/build/fleet.env"

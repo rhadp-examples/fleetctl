@@ -1,0 +1,6 @@
+# What the image builds of containers/Containerfile do not send as context.
+target/
+build/
+bin/
+os/
+*.md

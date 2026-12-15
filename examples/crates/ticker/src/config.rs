@@ -1,14 +1,13 @@
-//! ticker's configuration file.
+//! The configuration file of a workload of this engine.
 
 use serde::Deserialize;
 
-/// Where the configuration is read from unless `--config` names a file.
-pub const DEFAULT_PATH: &str = "/etc/ticker/config.toml";
+use crate::Workload;
 
 /// The shortest and the longest interval between two lines, in seconds.
 const INTERVAL: std::ops::RangeInclusive<i64> = 1..=3600;
 
-/// What ticker reads from its TOML file.
+/// What the workload reads from its TOML file.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Config {
     /// What every line starts with.
@@ -21,35 +20,25 @@ pub struct Config {
     pub health_listen: String,
 }
 
-/// The file as it is written: every key but `message` has a default, and no
-/// other key is allowed.
+/// The file as it is written: every key but `message` has a default, the
+/// workload's for `name` and `health_listen`, and no other key is allowed.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
-    #[serde(default = "default_name")]
-    name: String,
+    name: Option<String>,
     message: String,
     #[serde(default = "default_interval")]
     interval_seconds: i64,
-    #[serde(default = "default_health_listen")]
-    health_listen: String,
-}
-
-fn default_name() -> String {
-    "ticker".into()
+    health_listen: Option<String>,
 }
 
 fn default_interval() -> i64 {
     10
 }
 
-fn default_health_listen() -> String {
-    "127.0.0.1:8080".into()
-}
-
-/// Reads a configuration from the text of a TOML file. The error is one
-/// line and names the key at fault where one key is.
-pub fn parse(text: &str) -> Result<Config, String> {
+/// Reads a configuration of `workload` from the text of a TOML file. The
+/// error is one line and names the key at fault where one key is.
+pub fn parse(workload: &Workload, text: &str) -> Result<Config, String> {
     let file: File = toml::from_str(text).map_err(|e| one_line(e.message()))?;
     if file.message.is_empty() {
         return Err("message: must not be empty".into());
@@ -66,17 +55,20 @@ pub fn parse(text: &str) -> Result<Config, String> {
             )
         })?;
     Ok(Config {
-        name: file.name,
+        name: file.name.unwrap_or_else(|| workload.name.into()),
         message: file.message,
         interval_seconds,
-        health_listen: file.health_listen,
+        health_listen: file
+            .health_listen
+            .unwrap_or_else(|| workload.health_listen.into()),
     })
 }
 
-/// Reads the configuration file at `path`. The error is one line.
-pub fn load(path: &str) -> Result<Config, String> {
+/// Reads the configuration of `workload` from the file at `path`. The error
+/// is one line.
+pub fn load(workload: &Workload, path: &str) -> Result<Config, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    parse(&text)
+    parse(workload, &text)
 }
 
 /// Folds a message of several lines into one.
@@ -87,6 +79,11 @@ fn one_line(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TICKER;
+
+    fn parse(text: &str) -> Result<Config, String> {
+        super::parse(&TICKER, text)
+    }
 
     #[test]
     fn names_only_a_message_and_gets_the_defaults() {
@@ -95,7 +92,27 @@ mod tests {
         assert_eq!(config.message, "hi");
         assert_eq!(config.interval_seconds, 10);
         assert_eq!(config.health_listen, "127.0.0.1:8080");
-        assert_eq!(DEFAULT_PATH, "/etc/ticker/config.toml");
+        assert_eq!(TICKER.config_path, "/etc/ticker/config.toml");
+    }
+
+    #[test]
+    fn takes_the_defaults_of_its_workload() {
+        let other = Workload {
+            program: "other",
+            config_path: "/etc/other/config.toml",
+            name: "other",
+            health_listen: "127.0.0.1:9000",
+        };
+        let config = super::parse(&other, "message = \"hi\"").expect("a config");
+        assert_eq!(config.name, "other");
+        assert_eq!(config.health_listen, "127.0.0.1:9000");
+        let config = super::parse(
+            &other,
+            "message = \"hi\"\nname = \"x\"\nhealth_listen = \"127.0.0.1:1\"",
+        )
+        .expect("a config");
+        assert_eq!(config.name, "x");
+        assert_eq!(config.health_listen, "127.0.0.1:1");
     }
 
     #[test]

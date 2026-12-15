@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# examples/bin/images <version>
+#
+# Builds the images of the three example workloads at <version>, from
+# examples/containers/Containerfile, for this machine's architecture, and
+# pushes them as REGISTRY/NAMESPACE/<program>:<version>:
+#
+#   ticker    the workload the OS image carries in QM
+#   tocker    the workload a release installs in QM
+#   watchdog  the workload the OS image carries on the host
+#
+# It records each image pinned by the digest the registry reported in
+# examples/build/images/<version>.json, which examples/bin/os-image and
+# examples/bin/release read, and prints that file on stdout. Podman needs a
+# login to REGISTRY that may push to NAMESPACE (podman login ghcr.io), and
+# the packages have to be public for the devices to pull them.
+#
+# PROGRAMS="tocker" builds only some of the three.
+. "$(dirname "$0")/lib.sh"
+
+version=${1:-}
+[ -n "$version" ] || die "usage: images <version>"
+printf '%s\n' "$version" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$' ||
+    die "version \"$version\" is no tag a registry takes"
+need podman jq
+
+mkdir -p "$BUILD/images"
+record=$BUILD/images/$version.json
+[ -f "$record" ] || echo '{}' >"$record"
+for program in ${PROGRAMS:-ticker tocker watchdog}; do
+    image=$REGISTRY/$NAMESPACE/$program
+    say "building $image:$version for linux/$PLATFORM_ARCH"
+    podman build --format docker --platform "linux/$PLATFORM_ARCH" \
+        -f "$EXAMPLES/containers/Containerfile" \
+        --build-arg PROGRAM="$program" --build-arg VERSION="$version" \
+        --tag "$image:$version" "$EXAMPLES" >&2
+    podman push --digestfile "$BUILD/images/.digest" "$image:$version" >&2 ||
+        die "cannot push $image:$version: log in with podman login $REGISTRY"
+    digest=$(cat "$BUILD/images/.digest")
+    rm -f "$BUILD/images/.digest"
+    jq --arg p "$program" --arg ref "$image@$digest" '.[$p] = $ref' "$record" >"$record.new"
+    mv "$record.new" "$record"
+    say "pushed $image:$version as $digest"
+done
+cat "$record"

@@ -1,5 +1,5 @@
-//! ticker run as a program: its lines, its health check, its refusals and
-//! its end.
+//! ticker run as a program: its lines, its start, its health check, its
+//! refusals and its end.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use testkit::{free_port, run, Program, SIGHUP, SIGINT, SIGTERM};
+use proctest::{free_port, run, Program, SIGHUP, SIGINT, SIGTERM};
 
 const TICKER: &str = env!("CARGO_BIN_EXE_ticker");
 
@@ -31,7 +31,7 @@ fn start(path: &Path) -> Program {
     Program::start(TICKER, [Path::new("--config"), path], &[])
 }
 
-fn health(path: &Path) -> testkit::Finished {
+fn health(path: &Path) -> proctest::Finished {
     run(
         TICKER,
         [Path::new("health"), Path::new("--config"), path],
@@ -169,10 +169,10 @@ fn keeps_the_config_it_has_when_the_one_it_is_told_to_read_cannot_be_used() {
     );
     ticker.signal(SIGHUP);
 
-    let refused = ticker
-        .wait_stderr(Duration::from_secs(2), |_| true)
-        .unwrap_or_else(|| panic!("nothing on stderr; stdout: {:?}", ticker.stdout()));
     let file = path.to_str().expect("a path");
+    let refused = ticker
+        .wait_stderr(Duration::from_secs(2), |line| line.contains(file))
+        .unwrap_or_else(|| panic!("no refusal on stderr; stdout: {:?}", ticker.stdout()));
     assert!(refused.text.contains(file), "{}", refused.text);
     assert!(
         refused.text.contains("interval_seconds"),
@@ -182,7 +182,8 @@ fn keeps_the_config_it_has_when_the_one_it_is_told_to_read_cannot_be_used() {
 
     thread::sleep(Duration::from_millis(2500));
     assert!(ticker.is_running(), "ticker ended");
-    assert_eq!(ticker.stderr().len(), 1, "{:?}", ticker.stderr());
+    // The line of its start, and the one of the refusal.
+    assert_eq!(ticker.stderr().len(), 2, "{:?}", ticker.stderr());
     let lines = ticker.stdout();
     for line in &lines {
         assert_eq!(line.text, "ticker: a");
@@ -195,6 +196,21 @@ fn keeps_the_config_it_has_when_the_one_it_is_told_to_read_cannot_be_used() {
     );
     let (status, _) = get_healthz(port);
     assert!(status.starts_with("HTTP/1.1 200"), "status line {status:?}");
+}
+
+#[test]
+fn says_on_stderr_which_version_started_and_where_it_answers() {
+    let port = free_port();
+    let (_dir, path) = config(&hello(port));
+    let ticker = start(&path);
+    let started = ticker
+        .wait_stderr(Duration::from_secs(2), |_| true)
+        .expect("a line of its start");
+    // A test build is not built with EXAMPLE_VERSION.
+    assert_eq!(
+        started.text,
+        format!("ticker dev: started, health check on 127.0.0.1:{port}")
+    );
 }
 
 #[test]
