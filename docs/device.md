@@ -2,12 +2,12 @@
 
 Everything that runs on a device is written in Rust and lives in one Cargo
 workspace: `Cargo.toml` at the repository's root, one crate per directory
-under `crates/`. This page describes the five programs the workspace builds
+under `crates/`. This page describes the four programs the workspace builds
 and how they talk to each other. Nothing in them names a vehicle: signals
-are `name=value` data, and `ticker` stands for any workload.
+are `name=value` data, and an app is whatever image a release names.
 
 `make image` builds them into a device image, a bootc system with a QM
-partition, and `make vm-up` starts devices from it in QEMU: see
+partition, and `make vm-run` boots a device from it in QEMU: see
 [The device image](#the-device-image) and what follows it. They also run
 where they are built, started by hand or by a test.
 
@@ -15,7 +15,6 @@ where they are built, started by hand or by a test.
 
 | Crate | What it is |
 |---|---|
-| `crates/ticker` | the program `ticker`, the demo workload |
 | `crates/device-state` | the program `device-state`, and as a library the client of its service |
 | `crates/hostlink` | the link between the two agents: names, operations, payloads, the socket, the Zenoh configuration, and the asking side (`Link`) |
 | `crates/host-agent` | the program `host-agent` |
@@ -23,6 +22,11 @@ where they are built, started by hand or by a test.
 | `crates/metrics-keeper` | the program `metrics-keeper`, which keeps the host's recording of metrics within its limits, and as a library the look at a recording's archives that it and the QM agent share ([The host's metrics](#the-hosts-metrics)) |
 | `crates/logline` | the log of the programs: one JSON object per line on stderr |
 | `crates/testkit` | what the tests of the programs share: a device in a temporary directory, starting a program, reading its lines, signals |
+
+`crates/ticker`, the demo workload, is no longer part of the workspace
+(`exclude` in `Cargo.toml`): nothing builds or ships it, the device image
+carries no workload, and it moves to a repository of examples
+([ADR 32](adr/32-build-the-device-image-with-aib-and-caib-from-the-makefile.md)).
 
 `cargo build` at the root builds all of them; `make build` runs
 `cargo build --workspace --release` after the Go builds and leaves the
@@ -41,45 +45,8 @@ clean environment, names the installation with `RUSTUP_HOME` and
 Every program exits 2 for a mistake in how it was called or configured, 1
 for a failure, and 0 when SIGTERM or SIGINT ends it, within 2 s
 (`metrics-keeper` within 5 s: it finishes the archive it is deleting).
-`ticker` writes its lines to stdout; the others log one JSON object per
-line on stderr, with `level`, `event` and the event's fields.
-
-## ticker
-
-```sh
-ticker [--config <path>]          # run; the default is /etc/ticker/config.toml
-ticker health [--config <path>]   # the health check
-```
-
-The config is a TOML file with these keys and no others:
-
-| Key | Default | |
-|---|---|---|
-| `message` | required, not empty | what every line says |
-| `name` | `ticker` | what every line starts with |
-| `interval_seconds` | `10` | 1 to 3600 |
-| `health_listen` | `127.0.0.1:8080` | the address the health check is answered on |
-
-`ticker` writes `<name>: <message>` to stdout at start and once per
-interval, and answers `GET /healthz` on `health_listen` with 200 and
-`{"name":"<name>","status":"ok"}`. `ticker health` asks that address and
-exits 0 on a 200 within 2 s; otherwise it exits 1 with one line on stderr
-naming the address. It is the command a container's health check runs, so
-the image needs no other tool.
-
-A config file that is missing, is not TOML, holds another key, has no
-`message` or an empty one, or an `interval_seconds` outside 1 to 3600 ends
-`ticker` with exit 2 and one line on stderr naming the file and the key,
-before anything is written or bound. A `health_listen` that cannot be bound
-ends it with exit 1 naming the address.
-
-On SIGHUP `ticker` reads its config file again and goes on, as the same
-process, with the new `name`, `message` and `interval_seconds` from its next
-line, which it writes within one old interval of the signal. `health_listen`
-is not read again: the health check keeps the address, and the name in its
-answer, that `ticker` started with. A config that cannot be used changes
-nothing: `ticker` writes one line on stderr naming the file and the key
-(`ticker: <path>: <what is wrong>`) and keeps running with the config it has.
+Each logs one JSON object per line on stderr, with `level`, `event` and the
+event's fields.
 
 ## The device-state service
 
@@ -252,7 +219,7 @@ Where the update stands is `os_update` of every status, null while there is
 none:
 
 ```json
-{"state": "RolledBack", "digest": "sha256:33…", "reason": "health-check-failed", "failed_checks": ["app-unhealthy:ticker"]}
+{"state": "RolledBack", "digest": "sha256:33…", "reason": "health-check-failed", "failed_checks": ["app-unhealthy:clock"]}
 ```
 
 `reason` and `failed_checks` are left out when there is none.
@@ -376,7 +343,7 @@ The device image's bootloader gives a new image 7 tries to boot before it
 returns to the one before.
 
 **The apps' health.** A read status request may carry
-`{"platform_apps":[{"name":"ticker","healthy":true}]}`. The host agent
+`{"platform_apps":[{"name":"clock","healthy":true}]}`. The host agent
 keeps the list of the last read status for the check after a reboot and
 uses it for nothing else; a request without the list names no apps, and the
 status is answered the same either way.
@@ -485,7 +452,7 @@ The three waits are options, whole seconds of at least 1:
 device keeps the defaults.
 
 With every read status it sends the platform-bound apps and whether each is
-healthy, `{"platform_apps":[{"name":"ticker","healthy":true}]}`, which the
+healthy, `{"platform_apps":[{"name":"clock","healthy":true}]}`, which the
 host agent needs after a reboot into a new OS image.
 
 ### The OS image
@@ -714,15 +681,15 @@ keeps the last one whole and shows it as the device's `actual`
  "os_update": {"state": "Updated", "digest": "sha256:22…", "reason": null, "failed_checks": []},
  "qm": "Running",
  "signals": {"state": "Known", "values": {"safe-to-update": "true"}},
- "apps": [{"name": "ticker-extra", "class": "independent", "revision": "sha256:5c…",
+ "apps": [{"name": "clock", "class": "independent", "revision": "sha256:5c…",
            "image_digest": "sha256:aa…", "image_revision": "1f0e9d2", "config_digest": "sha256:9d…",
            "unit_state": "active", "health": "healthy",
            "update": {"state": "Updated", "reason": null, "revision": "sha256:5c…", "failed_revision": null}}],
- "changes": [{"id": "app-ticker-extra-7a1b2c3d4e5f", "kind": "app", "target": "ticker-extra",
-              "summary": "restart ticker-extra for revision 7a1b2c3d4e5f",
+ "changes": [{"id": "app-clock-7a1b2c3d4e5f", "kind": "app", "target": "clock",
+              "summary": "restart clock for revision 7a1b2c3d4e5f",
               "state": "AwaitingApproval", "reason": "device-not-safe",
               "operator": "approved", "device": "not-safe"}],
- "features": [{"name": "ticker-ondemand", "state": "Staged", "reason": null,
+ "features": [{"name": "clock-ondemand", "state": "Staged", "reason": null,
                "signal": "accessory=connected", "revision": "sha256:3e…",
                "update": {"state": "Updated", "reason": null, "revision": "sha256:3e…", "failed_revision": null},
                "unit_state": "inactive", "health": "none"}],
@@ -827,8 +794,9 @@ It acts on QM by running `podman` and `systemctl` as it finds them on its
 its image and unit give it all three
 ([ADR 19](adr/19-show-the-qm-agent-qms-podman-and-systemd-and-signal-the-container.md)):
 
-- The image `fleet-qm-agent` holds both programs, as one layer, which is
-  what the image builder can copy into QM.
+- The image `ghcr.io/rhadp/qm-agent`, named `localhost/fleet-qm-agent` in
+  QM, holds both programs, as one layer, which is what the image builder can
+  copy into QM.
 - `podman` is Podman's client (`podman-remote`), which reaches QM's Podman
   at `CONTAINER_HOST=unix:///run/podman/podman.sock`. The unit mounts
   `/run/podman` and needs `podman.socket`.
@@ -839,8 +807,9 @@ its image and unit give it all three
   same path inside the container and in QM, so the files a unit names are
   where QM's Podman looks for them.
 
-The calls below were run on a device booted from the image, and `make
-e2e-device` holds a check of them (see [Checks on booted devices](#checks-on-booted-devices)).
+The calls below were run on a device booted from the image, and
+`test/e2e/apps_test.go`, one of the checks of booted devices that are
+unlinked for now, checks them (see [Checks on booted devices](#checks-on-booted-devices)).
 QM's `/etc` is an overlay that is lost when QM stops: a unit the agent wrote
 is gone after the device restarts, and nothing writes it again yet. QM's
 containers share QM's network, so two apps cannot listen on one port.
@@ -859,7 +828,7 @@ What the agent keeps and writes:
 | `<state-dir>/apps/<name>/revisions/<revision>/<path>` | the config files of the running revision, the one before and a staged one (`:` of the revision written as `_`) |
 | `<state-dir>/apps/<name>/config/<path>` | the config files in place: what the app's unit shows the container at `<path>`, read-only |
 | `<units-dir>/<name>.container` | the unit of an independent app: `ContainerName=<name>`, `Image=` by digest, `Pull=never`, one `Volume=` per config file |
-| `<units-dir>/<name>.container.d/10-fleet.conf` | the drop-in of a platform-bound app's baked unit, with one `Volume=` per config file; the baked unit and config are never changed. Where the baked unit mounts something at a config file's path, as `ticker`'s does, the drop-in begins with an empty `Volume=`, which clears the unit's volumes, and names the unit's others again: Podman refuses two mounts at one path |
+| `<units-dir>/<name>.container.d/10-fleet.conf` | the drop-in of a platform-bound app's baked unit, with one `Volume=` per config file; the baked unit and config are never changed. Where the baked unit mounts something at a config file's path, the drop-in begins with an empty `Volume=`, which clears the unit's volumes, and names the unit's others again: Podman refuses two mounts at one path |
 
 The agent writes, stops and deletes only units of its own, which begin with
 its header. An independent app whose name is that of a unit the agent did
@@ -1108,23 +1077,23 @@ it, is refused, and lists it `NotEntitled` until the signal turns off.
 A feature whose stop waits has the `update` state `AwaitingApproval` or
 `Denied` with the reason `removal`.
 
-**The demo's feature.** A release that lists a feature `ticker-ondemand`,
-with `ticker`'s image and the signal
+**A feature from start to stop.** A release that lists a feature
+`clock-ondemand`, with an image of the app and the signal
 `accessory=connected`, and an entitlement for the device, pre-stage it; the
 signal starts it, also without a connection to the broker:
 
 ```
-fleetctl release create release.json        # an app {"name": "ticker-ondemand", "class": "feature-on-demand", "signal": "accessory=connected", ...}
-fleetctl entitlement grant <did> ticker-ondemand
+fleetctl release create release.json        # an app {"name": "clock-ondemand", "class": "feature-on-demand", "signal": "accessory=connected", ...}
+fleetctl entitlement grant <did> clock-ondemand
 device-state set accessory=connected        # on the device: the feature starts
 device-state set accessory=disconnected     # the feature stops and stays installed
-fleetctl entitlement revoke <did> ticker-ondemand
+fleetctl entitlement revoke <did> clock-ondemand
 ```
 
 `test/device/features_test.go` runs this path with the built programs and
 the stand-ins for `podman` and `systemctl`, and
-`test/e2e/features_test.go` (`make e2e-device`) on two booted devices, with
-QM's own Podman and systemd.
+`test/e2e/features_test.go`, unlinked for now, on two booted devices, with
+QM's own Podman and systemd ([Checks on booted devices](#checks-on-booted-devices)).
 
 ### Metrics
 
@@ -1166,7 +1135,7 @@ The configuration is `<state-dir>/metrics/pmlogger.config` (directory mode
 they had; written whole and renamed into place), which QM's logger
 reads through the control file `/etc/pcp/pmlogger/control.d/local`. It logs
 every instance of these metrics `every <n> sec`; QM's root control group is
-QM as a whole, the others are its units (`/system.slice/ticker.service`):
+QM as a whole, the others are its units (`/system.slice/clock.service`):
 
 | Metric | What |
 |---|---|
@@ -1339,10 +1308,10 @@ and fails the step it was made for.
 and off with the built `fleetctl` and its waits, against a `systemctl`
 stand-in that keeps the units' states, and has a recording grow past its
 limits, with the test writing archives in the logger's place;
-`test/e2e/metrics_test.go` (`make e2e-device`) does it on a booted device,
-reads and converts the recording and reboots the device, and
-`test/e2e/os_test.go` keeps a recording through an OS update and its
-rollback. The keeping of the recording is
+`test/e2e/metrics_test.go` does it on a booted device, reads and converts
+the recording and reboots the device, and `test/e2e/os_test.go` keeps a
+recording through an OS update and its rollback; both are unlinked for now
+([Checks on booted devices](#checks-on-booted-devices)). The keeping of the recording is
 [ADR 28](adr/28-keep-the-metrics-recording-within-its-limits-in-the-qm-agent-and-convert-it-uninterpolated.md).
 
 ### Approvals
@@ -1498,8 +1467,9 @@ check after an OS update looks at it, and the entry is `Inactive`.
 
 `test/device/metrics_test.go` shows the entry for two devices, one whose
 host-metrics file says on and one off, against the host's `systemctl`
-stand-in; `test/e2e/metrics_test.go` boots devices from an image built with
-and without the option (see [Checks on booted devices](#checks-on-booted-devices)).
+stand-in; `test/e2e/metrics_test.go`, unlinked for now, boots devices from
+an image built with and without the option (see
+[Checks on booted devices](#checks-on-booted-devices)).
 
 ## Running the three programs by hand
 
@@ -1535,11 +1505,14 @@ make image DEVICE_TYPE=demo-a                   # writes images/demo-a-<arch>.qc
 make image DEVICE_TYPE=demo-a HOST_METRICS=on   # the same, its host recording metrics from boot
 ```
 
-`make image` builds the device image of one device type: a minimal AutoSD
-bootc image for QEMU with a QM partition, as a QCOW2 disk. `<arch>` is
-`aarch64` or `x86_64`, as the machine that builds is. The image's path is
-the last line of stdout; everything the build prints goes to stderr. The
-make targets run `bin/devkit` (`cmd/devkit`), the Go program behind them.
+`make image` builds the device image of one device type on this machine: a
+minimal AutoSD bootc image for QEMU with a QM partition, as a QCOW2 disk.
+`<arch>` is `aarch64` or `x86_64`, as the machine that builds is. The disk's
+path is the last line of stdout; everything the build prints goes to
+stderr. `make device-image` builds the same image on the cluster and pushes
+it ([The images a release names](#the-images-a-release-names)). Both are
+recipes of the `Makefile`
+([ADR 32](adr/32-build-the-device-image-with-aib-and-caib-from-the-makefile.md)).
 
 What the image holds, from `device/manifests/device.aib.yml` and the units
 under `device/units/`:
@@ -1553,68 +1526,73 @@ under `device/units/`:
 | host | `fleet-device-id.service`: at every boot it writes `fleet-device did=<machine id>` to every console of the kernel, so to the serial console |
 | host | `fleet-seed.service`: copies the device's seed to `/var/lib/fleet/seed`, once (see [Devices in QEMU](#devices-in-qemu)) |
 | host | `sshd` with root login, and `chronyd`: a QEMU device has no clock the kernel reads, and without the time of day it trusts no certificate |
-| QM | the container images `localhost/fleet-ticker` and `localhost/fleet-qm-agent`, started by the quadlets `ticker.container` (config `/etc/ticker/config.toml`, health check `ticker health`) and `qm-agent.container`, which shows the agent QM's Podman socket, QM's systemd, `/etc/containers/systemd` and the archive directory `/var/log/pcp/pmlogger/fleet` (see [The apps](#the-apps) and [Metrics](#metrics)) |
+| QM | the container image `localhost/fleet-qm-agent`, taken from `ghcr.io/rhadp/qm-agent:latest` when the image is built and started by the quadlet `qm-agent.container`, which shows the agent QM's Podman socket, QM's systemd, `/etc/containers/systemd` and the archive directory `/var/log/pcp/pmlogger/fleet` (see [The apps](#the-apps) and [Metrics](#metrics)) |
 | QM | Performance Co-Pilot (`pcp`) with `pmcd.service`, `pmlogger.service` and every timer of it disabled, and the control file `/etc/pcp/pmlogger/control.d/local` (`device/units/pcp-pmlogger-control`): one logger, which reads `/var/lib/qm-agent/metrics/pmlogger.config` and writes to `/var/log/pcp/pmlogger/fleet`, and none of PCP's compression or culling; the QM agent starts and stops it ([Metrics](#metrics)) |
 | QM | for the recording: `/usr/lib/tmpfiles.d/pcp-fleet-archives.conf`, which makes `/var/log/pcp/pmlogger/fleet` (0775, `pcp`) at every boot; `/etc/sysconfig/pmlogger_timers` (`pmlogger_daily -E -M`: no merge or rename); the label `/etc/pcp/labels/partition.json` (`{"partition":"qm"}`); the exporter `pcp-export-pcp2opentelemetry` with `python3-requests`, and `/usr/bin/fleet-pcp2opentelemetry`, which converts an archive ([Converting a recording to OpenTelemetry](#converting-a-recording-to-opentelemetry)) |
 | QM | of the host, `/run/hostlink` and, read-only at `/etc/fleet/seed`, `/var/lib/fleet/seed`, through `/etc/qmc.conf.d/fleet.conf`; nothing else of the host's `/run` |
 
+The image carries no workload: QM runs the QM agent alone until a release
+gives the device apps.
+
 The image ships no `/etc/machine-id`: every copy of the disk gets one of its
 own at its first boot, and that is the device's DID. Nothing but the device
 type differs between the images of two device types built with the same
-`HOST_METRICS`. The bootc container
-image the disk is made from stays in Podman's storage as
-`localhost/fleet-device-<type>:latest`, with the label `device.type=<type>`.
+`HOST_METRICS` from the same images of the host's programs and the QM
+agent. The bootc container image the disk is made from stays in Podman's
+storage as `localhost/fleet-device-<type>:latest`, with the label
+`device.type=<type>`.
 
 The image runs SELinux in permissive mode: QM's policy would deny the QM
 agent the host agent's socket and QM the seed
 ([ADR 10](adr/10-build-the-device-image-as-aib-builds-a-bootc-image.md)).
 Run a command in QM with `qmc exec -- <command>`.
 
-`HOST_METRICS` is `on` or `off`, `off` when not given; `make image` and
-`make device-images` pass it to `devkit` as `--host-metrics` only when it
-was given. A bootc manifest of the builder cannot read a variable, so with
-`off` the builder is given `device/manifests/device.aib.yml` exactly as
-without the option, and with `on` `devkit` writes
-`device/build/device.aib.yml`: that manifest with the lists of
-`device/manifests/host-metrics.aib.yml` added to the host's content
-([ADR 29](adr/29-build-the-host-metrics-image-from-a-manifest-devkit-writes.md)).
-An image built with the option is written to the same path as one built
-without, and replaces it.
+`HOST_METRICS` is `on` or `off`, `off` when not given. A bootc manifest of
+the builder cannot read a variable, so the value picks one of two complete
+manifests: `device/manifests/device.aib.yml` with `off`, and with `on`
+`device/manifests/device-host-metrics.aib.yml`, which is the first with the
+host's Performance Co-Pilot added. A change of one is made in the other
+too. An image built with `on` is written to the same path as one built with
+`off`, and replaces it.
 
-The build needs Podman and nothing else installed: the device programs are
-built for Linux in a container (`device/Containerfile`), and the image by
-`automotive-image-builder` in its own container
+Before the build, the target `device-build`, which `make device-image` runs
+as well, puts under `device/build/` what the manifests take from there:
+`device-state`, `host-agent` and `metrics-keeper`, copied out of the image
+`HOST_PROGRAMS_IMAGE` (`ghcr.io/rhadp/host-programs:latest` unless set) for
+the machine's architecture, and the files `device-type` and `host-metrics`,
+one line each. Podman pulls that image when the registry holds a newer one
+than its storage (`PULL=newer`, unless set); with `PULL=never` it takes the
+one in its storage, such as one built by hand from
+`containers/host-programs/Containerfile` and named `HOST_PROGRAMS_IMAGE`.
+The image builder takes the QM agent's image from
+`ghcr.io/rhadp/qm-agent:latest` itself. GitHub Actions builds both images,
+for amd64 and arm64, from `containers/`, and pushes them with `:latest` from
+`main`; the Makefile builds no container image
+([ADR 31](adr/31-build-the-container-images-in-github-actions-from-containers.md)).
+
+The build needs rootful Podman and nothing else installed: the image is
+built by `automotive-image-builder` in its own privileged container
 (`quay.io/centos-sig-automotive/automotive-image-builder:latest`), through
 `device/bin/auto-image-builder.sh`. On Linux Podman has to be able to run a
 privileged container; on macOS a rootful Podman machine has to be running
-(`podman machine set --rootful`, `podman machine start`). A first build
-takes about 20 minutes; `device/build/` holds what the manifest takes from
-the programs' build, and the file `lock`, which a build holds locked from
-its first step to its last: a `make image` or `make device-images` started
-while another runs waits for it, so that no image is built with the device
-type of another build. When the builder fails with `Unknown pipeline`, as it
-does at the first build after a file of the image changed, `devkit` runs its
-`build` once more and says so; any other failure of the builder is
-`devkit: build-failed: ...`.
+(`podman machine set --rootful`, `podman machine start`). The builder does
+not run inside a container: in a DevSpace, `make device-image` builds the
+image on the cluster instead.
 
-The exit codes in the tables of this page are those of `bin/devkit`. `make`
-itself exits 2 for any target that failed, whichever code `devkit` exited
-with, and adds a line of its own, `make: *** [...] Error <devkit's exit
-code>`, after `devkit`'s.
+| Refusal | stderr |
+|---|---|
+| `DEVICE_TYPE` not given | `DEVICE_TYPE is not set: ...` |
+| `DEVICE_TYPE` cannot be part of the name of a container image: more than 63 characters, or anything but parts of `a-z` and `0-9` that one `.`, one or two `_` or any number of `-` separate (`a..b`, `a.-b`, `a___b`, `-a`) | `DEVICE_TYPE "<type>" cannot be part of the name of a container image: ...` |
+| `HOST_METRICS` given as anything but `on` or `off`, an empty value included; nothing is built or written, an earlier image stays | `HOST_METRICS is "<value>": it is on or off` |
+| `podman` is not on `PATH` | `podman is not on PATH: ...` |
+| `HOST_PROGRAMS_IMAGE` cannot be pulled, or is not in Podman's storage with `PULL=never` | what Podman printed |
+| Podman is rootless, or works through a machine that does not run | `Podman is rootless: the image builder needs rootful Podman (podman machine set --rootful)` |
+| run inside a container | `This script is not to be run from within a container` |
+| a build step fails: the disk of that device type and architecture is deleted | the builder's output |
 
-| Refusal | Exit | stderr |
-|---|---|---|
-| `DEVICE_TYPE` missing or not a name of the catalog (1 to 63 of `a-z`, `0-9`, `.`, `_`, `-`, starting with a letter or digit) | 2 | `devkit: invalid-device-type: ...` |
-| `DEVICE_TYPE` is a name of the catalog that the name of a container image cannot hold: it ends with `.`, `_` or `-`, or separates letters and digits by anything but one `.`, one or two `_`, or `-` (`a..b`, `a.-b`, `a___b`) | 2 | `devkit: invalid-device-type: ...` |
-| `HOST_METRICS` (`--host-metrics`) given as anything but `on` or `off`, an empty value included; nothing is built or written, an earlier image stays | 2 | `devkit: invalid-host-metrics: HOST_METRICS (--host-metrics) is "<value>": it is on or off, and off when not given` |
-| `podman` is not on `PATH` | 1 | `devkit: missing-tool: ...` |
-| Podman works through a machine that does not run or is not rootful | 1 | `devkit: no-rootful-podman: ...` |
-| run inside a container | 1 | `devkit: inside-container: ...` |
-| a build step fails: every image of that device type under `images/` is deleted | 1 | the tool's output, then `devkit: build-failed: ...` |
-
-`DEVKIT_BUILDER` names a program to run instead of
-`device/bin/auto-image-builder.sh`, and `DEVKIT_AIR` one instead of
-`device/bin/air`; the tests of `make check` use them and build nothing.
+`make` exits 2 for each, and adds a line of its own,
+`make: *** [...] Error <n>`, after the message; a check that is made before
+anything runs prints its message as `Makefile:<line>: *** <message>.  Stop.`
 
 The two helpers under `device/bin/`, `auto-image-builder.sh` and `air`, are
 copied unchanged from
@@ -1624,236 +1602,100 @@ at commit 77bc8fd, where they are `bin/auto-image-builder.sh` and `bin/air`.
 ## The images a release names
 
 ```sh
-make device-images DEVICE_TYPE=demo-a VERSION=1   # REGISTRY=ghcr.io, NAMESPACE=rhadp-examples unless set; HOST_METRICS=on|off
+make device-image DEVICE_TYPE=demo-a TAG=1   # REGISTRY=ghcr.io, NAMESPACE=rhadp-examples unless set; HOST_METRICS=on|off
 ```
 
-The OS image is built as `make image` builds it, with `HOST_METRICS` by the
-same rules: a release's OS image records on the host exactly when it was
-built with `on`. What the command prints does not change with it.
-
-It builds the OS image of the device type as a bootc container image
-`<registry>/<ns>/<type>-os:<version>` with the labels `device.type=<type>`
-and `version=<version>`, names ticker's image `<registry>/<ns>/ticker:<version>`,
-pushes both with the login Podman already holds, and prints one JSON object,
-the only thing on stdout, once both pushes succeeded:
+`make device-image` has the cluster's build service build the device image
+of one device type with `caib`, from the manifest `make image` builds from,
+with `HOST_METRICS` by the same rules: a release's OS image records on the
+host exactly when it was built with `on`. The image is built for the
+architecture of the machine that runs `make`. caib pushes the bootc
+container image as `<registry>/<ns>/<type>-os:<tag>` and its disk as
+`<registry>/<ns>/<type>-os-disk:<tag>`, `TAG` being the short commit id
+unless set. caib sets no label, so the Makefile then pulls the OS image,
+labels it `device.type=<type>` and `version=<tag>`, pushes it again with the
+login Podman holds, and prints one JSON object, the only thing on stdout:
 
 ```json
-{
-  "device_type": "demo-a",
-  "version": "1",
-  "os_image": {"repository": "ghcr.io/<ns>/demo-a-os", "digest": "sha256:<64 hex>"},
-  "apps": [{"name": "ticker", "image": "ghcr.io/<ns>/ticker@sha256:<64 hex>"}]
-}
+{"device_type": "demo-a", "os_image": {"repository": "ghcr.io/<ns>/demo-a-os", "digest": "sha256:<64 hex>"}, "disk": "ghcr.io/<ns>/demo-a-os-disk:1"}
 ```
 
-Each digest is the one the registry reported for the push. The object feeds
-`fleetctl`'s files: `os_image.repository` is the device type's
-`os_image_repository`, `os_image.digest` the release's `os_image_digest`,
-and each entry of `apps` an app of the release, to which `class` and
-`activation` are added ([docs/cli.md](cli.md)).
+The digest is the one the registry reported for the push of the labelled
+image. The object feeds `fleetctl`'s files: `os_image.repository` is the
+device type's `os_image_repository` and `os_image.digest` the release's
+`os_image_digest` ([docs/cli.md](cli.md)). The host agent checks
+`device.type` before it stages an update, and reports `version` as the
+booted image's. The image carries no app: the images of a release's apps
+are built and pushed apart from it.
 
-`make device-images` refuses a `VERSION` that was not given or an empty
-`NAMESPACE` (`VERSION is not set: ...`, exit 2) before anything is built; `devkit
-device-images` itself exits 2 with `devkit: missing-variable: ...`. A push
-the registry refuses ends with what Podman printed and `devkit:
-push-refused: ...` naming the image, exit 1, and an empty stdout, also when
-the other image was pushed. The refusals of `make image` apply as well.
+What it needs, a login of `caib` and Podman's login to the registry, what it
+refuses, and its steps one by one are in
+[devspace-build.md](devspace-build.md).
 
 ## Devices in QEMU
 
 ```sh
 ADMIN_EMAIL=you@example.com make cloud-up
-FLEETCTL_API_KEY=$(cat .fleetd/admin-token) make vm-up N=2 DEVICE_TYPE=demo-a
-make vm-list
-make vm-down
+FLEETCTL_API_KEY=$(cat .fleetd/admin-token) make vm-run DEVICE_TYPE=demo-a
+FLEETCTL_API_KEY=$(cat .fleetd/admin-token) make vm-run DEVICE_TYPE=demo-a VM=2 SSH_PORT=2223   # in another terminal
 ```
 
-`make vm-up` starts `N` devices (1 to 8) from the image `make image` built,
-against the local fleet service of `STATE_DIR` (`.fleetd`) on port 8443. It
-needs `qemu-system-<arch>` on `PATH`. In this order, and before anything is
-created, it checks the count, QEMU, the image, `/readyz` of
-`https://localhost:8443` under the state directory's CA, that `.vms/` holds
-nothing of an earlier run, and that the devices' SSH ports are free. It then
-makes `.vms/` its own (see below), creates one enrollment token per device
-with the built
-`fleetctl enrollment token create`, with the caller's credential, which
-needs `enrollments:write`, and starts each device through `device/bin/air`.
-A device's files are under `.vms/<index>/`, the index counting from 1:
+`make vm-run` boots one device from the disk `make image` built for the
+device type, `images/<type>-<arch>.qcow2`, in QEMU through `device/bin/air`,
+in the foreground: the terminal is the device's serial console, and Ctrl-A
+X ends the device. It needs `qemu-system-<arch>` on `PATH` and, for a
+device's first run, the local fleet service of `STATE_DIR` (`.fleetd`) on
+port 8443. A device's files are under `.vms/<VM>/`, `VM` being `1` unless
+set:
 
 | File | |
 |---|---|
-| `disk.qcow2` | the device's own copy of the image, which stays unchanged |
-| `serial.log` | the device's serial console |
-| `seed/endpoint`, `seed/ca.crt`, `seed/token` | the seed: `https://10.0.2.2:8443` (QEMU's address for the machine that runs it, which the local server certificate names), the local CA certificate, and the device's one-time enrollment token |
-| `pid` | the process id of the device's `air` |
+| `disk.qcow2` | the device's own copy of the image's disk, made at its first run; the image's disk stays unchanged |
+| `seed/endpoint`, `seed/ca.crt`, `seed/token` | the seed: `https://10.0.2.2:8443` (QEMU's address for the machine that runs it, which the local server certificate names), the CA certificate of `STATE_DIR`, and the device's one-time enrollment token |
 
-`.vms/` itself holds the file `lock` beside the devices' directories. A
-`make vm-up` makes the directory, or takes one that holds nothing but that
-file, and holds the file locked until it returns; of two started at once,
-one starts its devices and the other is refused. `make vm-down` waits for
-the lock before it looks for devices, so it stops every device of a
-`make vm-up` that was still running. The file stays, unlocked, and is no
-device.
+At a device's first run `make vm-run` creates the token with the built
+`fleetctl enrollment token create`, with the caller's credential
+(`FLEETCTL_API_KEY` or fleetctl's configuration), which needs
+`enrollments:write`. A device that has its disk and its seed boots from
+them again, and no token is created. More devices run beside it, each with
+another `VM` and another `SSH_PORT` in a terminal of its own. `make clean`
+deletes `.vms/`.
 
-Device `<index>` has its SSH port forwarded to `2221 + <index>` of this
-machine. `make vm-up` refuses to start when one of these ports is taken:
-`air` would forward the next free port instead, and `ssh_port` below would
-be wrong. The device is given its seed directory at its first boot: on Linux
-shared through `air --sharedir`, elsewhere as a read-only drive with the
-label `FLEETSEED`. `fleet-seed.service` copies the three files to
-`/var/lib/fleet/seed`, where they stay, the token readable by root alone
-(mode 0600), and QM reads them at `/etc/fleet/seed`, read-only. The drive
-can appear after the unit started, so a device without a shared directory
-waits up to 10 s for it before it boots on as one without a seed. In this
-version the QM agent does not read them yet.
+The device has its SSH port forwarded to `SSH_PORT` of this machine,
+`2222` unless set; `air` forwards the next free port instead when that one
+is taken. The device is given its seed directory: on Linux shared through
+`air --sharedir`, elsewhere as a read-only drive with the label `FLEETSEED`.
+`fleet-seed.service` copies the three files to `/var/lib/fleet/seed` at the
+first boot, where they stay, the token readable by root alone (mode 0600),
+and QM reads them at `/etc/fleet/seed`, read-only. The drive can appear
+after the unit started, so a device without a shared directory waits up to
+10 s for it before it boots on as one without a seed. The device's DID is
+the machine id of the `fleet-device did=` line its serial console shows at
+every boot.
 
-`make vm-up` ends by printing what `make vm-list` prints, one JSON array in
-index order, `[]` without devices:
-
-```json
-[
-  {"index": 1, "did": "dea5284ef1994437915d709c76dcdd39", "state": "Running", "ssh_port": 2222, "log": ".vms/1/serial.log"},
-  {"index": 2, "did": null, "state": "Stopped", "ssh_port": 2223, "log": ".vms/2/serial.log"}
-]
-```
-
-`did` is the machine id of the last `fleet-device did=` line of the serial
-log, `null` while there is none; `state` is `Running` while the device's
-`air` lives. `make vm-down` stops every device, with SIGKILL for one that
-has not ended 10 s after SIGTERM, and deletes `.vms/`; the images and the
-enrollment tokens stay. A `.vms/` that holds no device's directory it leaves
-as it is and exits 0, except one that holds nothing, or nothing but the file
-`lock`, which it deletes.
-
-| Refusal of `make vm-up` | Exit | stderr |
-|---|---|---|
-| `N` above 8 | 2 | `devkit: too-many-devices: ...` |
-| `N` below 1 or not a whole number | 2 | `devkit: invalid-count: ...` |
-| no `qemu-system-<arch>` on `PATH` | 1 | `devkit: missing-tool: ...` |
-| no image for the device type | 1 | `devkit: no-image: ...`, naming the path and `make image` |
-| the local fleet service does not answer `/readyz` | 1 | `devkit: no-fleet-service: ...`, naming `make cloud-up` |
-| devices of an earlier `make vm-up` exist, or another `make vm-up` or `make vm-down` holds `.vms/lock` | 1 | `devkit: devices-exist: ...`, naming `make vm-down` |
-| `.vms/` holds something that is no device's and not the file `lock` | 1 | `devkit: devices-exist: ...`, naming what it holds; `.vms/` is left as it is |
-| one of the ports `2222` to `2221 + N` is taken, asked once `.vms/` is the run's | 1 | `devkit: port-in-use: ...`, naming the port and `make vm-down`; `.vms/` is deleted |
-| `fleetctl` created no tokens, as with a credential without `enrollments:write` | 1 | the fleet service's error envelope (`"error_type":"forbidden"`), then `devkit: no-tokens: ...`; `.vms/` is not created |
-| a device's `air` ends within 5 s of the run's last start | 1 | `devkit: start-failed: ...` with the device's index and the end of its serial log; every device of the run is stopped and `.vms/` deleted |
-
-The two waits are options of `devkit`, which the make targets do not pass:
-`devkit vm up --start-watch-seconds <n>` (default 5) is how long the started
-devices are watched for one whose `air` ends at once, and
-`devkit vm down --term-seconds <n>` (default 10) is how long a device has to
-end after SIGTERM. Both are whole seconds from 1 to 3600; another value is
-refused with exit 2 and `devkit: invalid-wait: ...`. The tests of
-`internal/devkit` shorten them.
+| Refusal of `make vm-run` | stderr |
+|---|---|
+| `DEVICE_TYPE` not given | `DEVICE_TYPE is not set: ...` |
+| no disk for the device type | `there is no images/<type>-<arch>.qcow2: build it with make image DEVICE_TYPE=<type>` |
+| no `qemu-system-<arch>` on `PATH` | `qemu-system-<arch> is not on PATH: ...` |
+| a device without a token, and no `ca.crt` in `STATE_DIR` | `there is no <state dir>/ca.crt: start the local fleet service with make cloud-up` |
+| `fleetctl` created no token, as with a credential without `enrollments:write` or a fleet service that does not answer | what `fleetctl` printed, then `fleetctl enrollment token create made no token: the credential needs the permission enrollments:write` |
 
 A state directory made before 10.0.2.2 was in the server certificate gets a
 new certificate, under the same CA, at the next `make cloud-up`.
 
 ### Checks on booted devices
 
-`make e2e-device DEVICE_TYPE=<type>` runs `make build` and then the tests of
-`./test/e2e/` with `FLEETD_E2E_DEVICE_TYPE="<type>"`, `go test ./test/e2e/
--count=1 -v -timeout 120m`. Of these, the check that builds the image and
-boots two devices (`test/e2e/device_test.go`), the check of the apps on
-booted devices (`test/e2e/apps_test.go`) and the two checks of the OS image,
-one of images that boot and one of an image that does not
-(`test/e2e/os_test.go`), and the checks of the metrics collection and of
-the host's metrics (`test/e2e/metrics_test.go`) run with that variable.
-`make e2e-device DEVICE_TYPE=<type> HOST_METRICS=on` also sets
-`FLEETD_E2E_HOST_METRICS=on`, and every image of the run, those of a release
-included, is built with `HOST_METRICS=on`; the check of the host's metrics
-then boots two devices and asserts that the host records from boot (the
-units, samples 10 s apart of the host and of `qm.service` and
-`host-agent.service`, the conversion, the archives kept across a reboot,
-`metrics.host` `Active`). Without the variable the same check asserts that
-the host holds no Performance Co-Pilot (`rpm -q pcp`, no `/var/log/pcp`,
-`metrics.host` `Inactive`) and that QM still holds it disabled. The
-OpenShift checks of the same directory that need a cluster read
-`FLEETD_E2E_NAMESPACE` and are skipped without it
-([docs/openshift.md](openshift.md)); the tests there that need neither run
-as well. `make check` sets neither variable, so it skips both. The device
-check also waits, for at most 180 s after `make vm-up` returned, until
-`fleetctl enrollment list` shows both devices' requests `Pending` with the
-device type of the build. It
-needs rootful Podman, QEMU, the ports 8080, 8443, 8883,
-2222 and 2223, an empty or missing `.vms/`, and network access for the build
-and for the devices' clocks.
-
-The check of the apps boots two devices of its own and has the QM agent of
-each apply releases with QM's own Podman and systemd. It runs a registry
-(`docker.io/library/registry:2`) as a container of the machine's Podman on a
-port of its own, builds two images from `localhost/fleet-ticker:latest`, one
-whose health check answers and one whose health check fails, and pushes
-them there. The devices reach the registry at `10.0.2.2`, without TLS, which
-the check allows in QM of each device with a file in
-`/etc/containers/registries.conf.d`. Then, as the operator:
-
-1. The fleet's first release gives `ticker` a config file; both approved
-   devices show `ticker` `Updated`.
-2. `fleetctl fleet set --release ... --wait` of a release with the app
-   `clock` from the first image and another config for `ticker` prints both
-   apps `Updated` on both devices. QM runs `clock` from that image, the
-   inventory names its digest, its revision label, `active` and `healthy`,
-   and `ticker` writes its new message without having been started again.
-3. A release with the second image ends with `clock` `RolledBack`, reason
-   `health-check-failed`, after the agent's 120 s, and QM runs the first
-   image again.
-
-It takes about six minutes beside the build of the image.
-
-The check of OS images that boot boots two devices of its own and builds
-two more OS images with the image's builder from the device's manifest:
-`second`, which differs from the device image in the file
-`/usr/lib/fleet/e2e-os` alone, and `unhealthy`, in which the health check of
-`ticker`'s unit always fails. It pushes both to a registry of its own, which
-the host of one device is told speaks no TLS; the host's `/etc` is the
-image's again after every boot, so the check tells it again before a release
-whose image is pulled. Then, as the operator:
-
-1. `fleetctl fleet set --release ... --wait` of a release with `second`
-   prints the device's OS `Updated`. The fleet service shows `second` booted
-   and the first image as the rollback; on the host, bootc names `second`
-   booted, the boot id is another one, and the host agent logged one
-   `post-boot-check` and one `updated`.
-2. The same for a release that names the first image's digest again. No
-   registry holds that image: the host agent queues it with one `bootc
-   rollback` (one `rollback-queued` and no `staging` in its log), and the
-   device ends `Updated` on its first image with `second` as the rollback.
-3. A release with `unhealthy` ends, without a wait and within 20 minutes,
-   with the device `Online` on its first image and the OS update
-   `RolledBack`, reason `health-check-failed`, failed check
-   `app-unhealthy:ticker`, after the host agent's 300 s.
-
-It takes about sixteen minutes beside the build of the device image.
-
-The check of an OS image that does not boot boots two devices of its own, builds a second OS
-image with the image's builder from the device's manifest and one unit
-more, which fails and reboots the host before it reaches its default
-target, and pushes it to a registry of its own, which the host of each
-device is told speaks no TLS. The operator sets a release with that image
-for the fleet. The device reports the OS update, reboots into the image, and
-the bootloader returns to the first image after its 7 tries; the check
-passes when the device is back `Online` with its first image booted and the
-OS update `RolledBack`, reason `boot-failed`, within 15 minutes. An OS image
-has to come from the builder: `bootc switch` refuses one layered with
-`podman build` on this image. The check takes about ten minutes.
-
-Two more checks of that file run `make device-images` against a registry,
-and only when `FLEETD_E2E_REGISTRY` and `FLEETD_E2E_REGISTRY_NAMESPACE` name
-one and a namespace of it, beside the device type:
-
-```sh
-make e2e-device DEVICE_TYPE=demo-a FLEETD_E2E_REGISTRY=<registry> FLEETD_E2E_REGISTRY_NAMESPACE=<ns>
-```
-
-The first pushes both images with the login Podman holds, pulls each from
-the registry by the digest that was printed and by its tag, reads the OS
-image's two labels, and has `fleetctl device-type create` and `fleetctl
-release create` take what was printed, at a local fleet service of its own.
-The second runs with `REGISTRY_AUTH_FILE` naming a file without a login and
-expects `devkit: push-refused: ...` and an empty stdout. The registry
-therefore has to refuse a push without a login. Each run pushes under a
-version of its own, `e2e-<n>`, and leaves those two tags in the registry.
+The checks of `test/e2e` that build the device image and boot devices from
+it, those of the device (`device_test.go`), the apps (`apps_test.go`), the
+features (`features_test.go`), the metrics (`metrics_test.go`) and the OS
+image (`os_test.go`), are unlinked: they drove devkit, which is gone, and
+the demo workload `ticker`, which is no longer built. They build only with
+`-tags booted`, nothing runs them, and they move to the repository of
+examples with `ticker`
+([ADR 32](adr/32-build-the-device-image-with-aib-and-caib-from-the-makefile.md)).
+The OpenShift checks of the same directory still run with
+`make e2e-openshift` ([docs/openshift.md](openshift.md)).
 
 ## Logging in
 

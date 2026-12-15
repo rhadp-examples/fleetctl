@@ -15,8 +15,9 @@ components:
       cpuRequest: "1"
       mountSources: true
       # Podman's storage (graphroot /home/user/.local/share/containers/storage)
-      # gets a volume of its own: the images of `make devspace-image` do not
-      # fit beside the sources on the workspace's volume.
+      # gets a volume of its own: the images `make device-image` pulls, the
+      # OS image it labels among them, do not fit beside the sources on the
+      # workspace's volume.
       volumeMounts:
         - name: container-storage
           path: /home/user/.local/share/containers

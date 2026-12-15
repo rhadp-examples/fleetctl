@@ -1,101 +1,105 @@
-# Building the device image on OpenShift from a DevSpace
+# Building the device image on the cluster with caib
 
 `make image DEVICE_TYPE=<type>` builds the device image on the machine it
-runs on, with rootful Podman and the image builder in a container
-([device.md](device.md#the-device-image)). On OpenShift the same image is
-built from an OpenShift Dev Spaces workspace (a DevSpace): the DevSpace
-builds the device programs and the images of QM's apps with its own Podman,
-and the cluster's build service, the automotive-dev-operator, builds the OS
-image and its disk from the device's manifest, through its CLI `caib`.
+runs on, with rootful Podman and the image builder in a container, and runs
+nowhere inside a container ([device.md](device.md#the-device-image)).
+`make device-image DEVICE_TYPE=<type>` has the cluster's build service, the
+automotive-dev-operator, build the same image from the same manifest
+through its CLI `caib`, and push the OS image and its disk to a registry.
+It builds no program and no container image itself, so it runs from an
+OpenShift Dev Spaces workspace (a DevSpace) as well as from any other
+machine with `caib`
+([ADR 32](adr/32-build-the-device-image-with-aib-and-caib-from-the-makefile.md)).
 
-`make devspace-image` does it in one command. The steps it runs follow
-below as commands to run by hand, which show which step fails. They follow
-`internal/devkit/image.go` and the Tekton tasks of the `rhas-bootc`
-repository (`.tekton/tasks/aib-build.yaml`). Neither has been run end to
-end on a cluster yet: where a step fails, the step and what it printed
-belong here.
+The steps it runs follow below as commands to run by hand, which show which
+step fails. They follow the recipe of `device-image` in the `Makefile`.
+Where a step fails on a cluster, the step and what it printed belong here.
 
-## `make devspace-image`
+## `make device-image`
 
-After the setup of [step 0](#0-set-up-the-devspace), in the DevSpace's
-checkout of the repository:
+After the setup of [Setting up](#setting-up), in a checkout of the
+repository:
 
 ```sh
-make devspace-image DEVICE_TYPE=demo-a                   # HOST_METRICS=on|off, default off
+make device-image DEVICE_TYPE=demo-a                   # HOST_METRICS=on|off, default off; NAMESPACE, TAG
 ```
 
-It runs `devkit devspace-image`, which does steps 1 to 6 below: it builds
-the programs and QM's images with Podman, pushes QM's images, writes
-`device/build/device.cluster.aib.yml`, has `caib` build the OS image and
-its disk, labels the OS image with its device type and pushes it again.
-What the tools print goes to stderr; stdout is one JSON object:
+It checks its variables and logins, copies the host's programs into
+`device/build/` as `make image` does, has `caib` build the OS image and its
+disk and push both, then pulls the OS image, labels it with its device type
+and version, and pushes it again. What the tools print goes to stderr;
+stdout is one JSON object, on one line:
 
 ```json
-{
-  "device_type": "demo-a",
-  "os_image": {"repository": "ghcr.io/rhadp-examples/fleet-device-demo-a", "digest": "sha256:<64 hex>"},
-  "disk": "ghcr.io/rhadp-examples/fleet-device-demo-a-disk:<tag>"
-}
+{"device_type": "demo-a", "os_image": {"repository": "ghcr.io/rhadp-examples/demo-a-os", "digest": "sha256:<64 hex>"}, "disk": "ghcr.io/rhadp-examples/demo-a-os-disk:<tag>"}
 ```
 
 `os_image.digest` is the labelled image's, the one a device type's
-`os_image_repository` and a release's `os_image_digest` name.
+`os_image_repository` and a release's `os_image_digest` name
+([The images a release names](device.md#the-images-a-release-names)).
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `DEVICE_TYPE` | none, required | A name of the catalog, as for `make image`. |
 | `NAMESPACE` | `rhadp-examples` | The registry's namespace; an empty one is refused. |
 | `REGISTRY` | `ghcr.io` | The registry. |
-| `TAG` | the short commit id | The tag of the OS image, of its disk and of QM's images, which are also pushed as `latest`. |
-| `HOST_METRICS` | `off` | `on` builds the host with Performance Co-Pilot, as `make image HOST_METRICS=on` does. |
+| `TAG` | the short commit id | The tag of the OS image and of its disk, and the OS image's label `version`. |
+| `HOST_METRICS` | `off` | `on` builds from `device/manifests/device-host-metrics.aib.yml`, the host with Performance Co-Pilot, as `make image HOST_METRICS=on` does. |
+| `HOST_PROGRAMS_IMAGE` | `ghcr.io/rhadp/host-programs:latest` | The image the host's programs are copied out of. |
+| `PULL` | `newer` | What Podman does about `HOST_PROGRAMS_IMAGE`: `newer` pulls it when the registry holds a newer one, `never` takes the one in Podman's storage. |
+| `AUTH_FILE` | see below | The file of the registry's login. |
 
-One file of the registry's login serves the whole build:
-`REGISTRY_AUTH_FILE` when set, else `$XDG_RUNTIME_DIR/containers/auth.json`
-or `~/.config/containers/auth.json`, whichever exists first. Podman's login
-check, its pushes and its pull are given it with `--authfile`, and `caib`
+One file of the registry's login serves the whole build: `AUTH_FILE` when
+set, else `REGISTRY_AUTH_FILE` when set, else
+`$XDG_RUNTIME_DIR/containers/auth.json` or
+`~/.config/containers/auth.json`, whichever exists first. Podman's login
+check, its pull and its push are given it with `--authfile`, and `caib`
 with `--registry-auth-file`: Podman on its own may read only the file of
-its runtime directory, and miss a login under HOME. `caib`'s
-build is named `fleet-<type>-<tag>-<UTC time>`, so the same commit can be
-built again. `DEVKIT_CAIB` names a program to run instead of `caib`; the
-tests use it.
+its runtime directory, and miss a login under HOME. `caib`'s build is named
+`fleet-<type>-<tag>-<UTC time>`, so the same commit can be built again.
 
-Unlike `make image`, it builds inside a container, as the DevSpace is one:
-it needs a Podman that answers `podman info`, not a rootful one, because
-the image builder runs on the cluster. Before anything runs it refuses an
-empty `NAMESPACE` or `TAG`, a `TAG` a registry does not take (exit 2,
-`devkit: missing-variable: ...` or `devkit: invalid-tag: ...`), and a
-missing `caib`, a Podman that cannot build, or a Podman without a login to
-`REGISTRY` (exit 1, `devkit: missing-tool: ...`, `devkit: no-podman: ...`
-or `devkit: no-login: ...`). The login is asked of
-`podman login --get-login`, which says that Podman holds one, not that it
-may push: a token without the right to push still fails at the first push,
-with `devkit: push-refused: ...`. A failed build
-of the cluster ends with `devkit: build-failed: ...`, exit 1, and the OS
-image is neither pulled nor labelled.
+The image is built for the architecture of the machine that runs `make`:
+`arm64` on an `aarch64` machine, `amd64` otherwise. Unlike `make image` it
+builds inside a container, as a DevSpace is one: it needs a Podman that can
+create a container and build and push an image, not a rootful one, because
+the image builder runs on the cluster.
+
+Before anything is built it refuses, in this order:
+
+| Refusal | stderr |
+|---|---|
+| an empty `NAMESPACE` | `NAMESPACE is not set: ...` |
+| a `TAG` a registry does not take: 1 to 128 of `A-Z`, `a-z`, `0-9`, `_`, `.` and `-`, not starting with `.` or `-` | `TAG "<tag>" is no tag a registry takes: ...` |
+| no `caib` on `PATH` | `caib is not on PATH: ...` |
+| no login of Podman to `REGISTRY` in the auth file | `Podman holds no login to <registry> in <auth file>: ...` |
+| a `DEVICE_TYPE`, a `HOST_METRICS` or a Podman that `make image` refuses | the same messages as there ([The device image](device.md#the-device-image)) |
+
+The login is asked of `podman login --get-login`, which says that Podman
+holds one, not that it may push: a token without the right to push still
+fails at the first push, with what `caib` or Podman printed. A failed build
+of the cluster ends with what `caib` printed, and the OS image is neither
+pulled nor labelled. `make` exits 2 for any of these, and stdout is empty.
 
 ## What differs from `make image`
 
-- **QM's images come from a registry.** The manifest
-  (`device/manifests/device.aib.yml`) takes `localhost/fleet-ticker` and
-  `localhost/fleet-qm-agent` from the local Podman's storage
-  (`containers-transport: containers-storage`). The build on the cluster
-  cannot read the DevSpace's storage, so the two images are pushed to the
-  registry and built from a copy of the manifest that pulls them from
-  there. Their names in the image stay `localhost/fleet-ticker:latest` and
-  `localhost/fleet-qm-agent:latest`, which the quadlets
-  `device/units/ticker.container` and `qm-agent.container` name.
+- **The manifest is the same.** Both take QM's image of the QM agent from
+  `ghcr.io/rhadp/qm-agent:latest` and name it
+  `localhost/fleet-qm-agent:latest` in the image, which the quadlet
+  `device/units/qm-agent.container` names, so the build on the cluster pulls
+  it from the registry as a local build does.
 - **The files of the manifest are uploaded.** `caib` uploads every file a
   `source_path` of `content.add_files` or `qm.content.add_files` names, the
   host's programs under `device/build/` and the units under `device/units/`
   included.
 - **The OS image is pushed, not kept.** It is pushed to the registry as
-  `<registry>/<namespace>/fleet-device-<type>:<commit>`, and the disk as an
-  OCI artifact beside it; `make image` keeps the container image as
-  `localhost/fleet-device-<type>:latest` and writes the disk to
-  `images/<type>-<arch>.qcow2`.
-- **The label is a step of its own.** devkit puts the label
-  `device.type=<type>` on the container image after the build; `caib` sets
-  no label, so step 6 adds it.
+  `<registry>/<namespace>/<type>-os:<tag>`, and the disk as an OCI artifact
+  beside it, `<registry>/<namespace>/<type>-os-disk:<tag>`; `make image`
+  keeps the container image as `localhost/fleet-device-<type>:latest` and
+  writes the disk to `images/<type>-<arch>.qcow2`.
+- **The labels are a step of their own.** `caib` sets no label, so the
+  Makefile adds `device.type=<type>` and `version=<tag>` to the pushed OS
+  image and pushes it again. `make image` puts `device.type=<type>` alone
+  on the image it keeps.
 - **The image builder differs.** `caib` runs the automotive-image-builder
   version the build service names (1.3.x by default, `--aib-image` names
   another); `make image` runs
@@ -103,167 +107,122 @@ image is neither pulled nor labelled.
 
 ## Prerequisites
 
-- A DevSpace from this repository's `.devfile.yaml`, whose image
-  (`ghcr.io/rhadp-examples/rhas-starter`) holds Rust, Go, Podman, `oc` and
-  `caib`, with container builds allowed in Dev Spaces. The devfile gives
-  Podman's storage an ephemeral volume of its own, 30Gi on the node's disk:
-  with Dev Spaces' `per-user` PVC strategy every persistent volume of a
-  workspace shares one PVC (10Gi here) with the sources, and the build's
-  layers and the OS image the label step pulls do not fit beside them. The
-  images are gone when the workspace restarts.
-- Go 1.27 or later, which `go.mod` requires. The image's Go comes from RHEL
-  and refuses to fetch a newer toolchain (`GOTOOLCHAIN=local`);
-  `go env -w GOTOOLCHAIN=go1.27.4` lets it.
-- The DevSpace runs on the devices' architecture, `aarch64`: nothing below
-  cross-compiles.
-- The automotive-dev-operator on the cluster, and a login to its build API.
+- `caib` on `PATH`, and a login of it to the build API of the
+  automotive-dev-operator on the cluster.
+- Podman, rootless or rootful, and network access to `ghcr.io/rhadp`, where
+  GitHub Actions pushes the image of the host's programs
+  ([ADR 31](adr/31-build-the-container-images-in-github-actions-from-containers.md)).
 - A login to the registry that may push to its namespace, for ghcr.io a
-  personal access token with `write:packages`. The build pulls QM's images
-  from there, and the devices pull the OS image: packages the build or the
-  devices cannot pull without credentials have to be public.
+  classic personal access token with `write:packages`. The devices pull the
+  OS image from there: packages the build or the devices cannot pull
+  without credentials have to be public.
+- In a DevSpace: one from this repository's `.devfile.yaml`, whose image
+  (`ghcr.io/rhadp-examples/rhas-starter`) holds Podman, `oc` and `caib`,
+  with container builds allowed in Dev Spaces. The devfile gives Podman's
+  storage an ephemeral volume of its own, 30Gi on the node's disk: with Dev
+  Spaces' `per-user` PVC strategy every persistent volume of a workspace
+  shares one PVC (10Gi here) with the sources, and the OS image the label
+  step pulls does not fit beside them. The images are gone when the
+  workspace restarts.
 
-## 0. Set up the DevSpace
+## Setting up
 
-Once per DevSpace, for `make devspace-image` too:
+Once per machine or DevSpace:
 
 ```sh
-cd /projects/fleetctl
-uname -m                                   # aarch64
+uname -m                                   # aarch64 builds the devices' arm64 image
 podman info >/dev/null && echo "podman ok"
 jmp-login                                  # or: caib login <build API URL>; writes ~/.config/caib/cli.json
 podman login ghcr.io --authfile ~/.config/containers/auth.json
 ```
 
-In every shell the steps run in:
+A plain `podman login` keeps the login in `$XDG_RUNTIME_DIR`, which a
+restarted DevSpace loses; `--authfile ~/.config/containers/auth.json`
+keeps it under HOME.
+
+For the steps by hand, in every shell they run in:
 
 ```sh
 DEVICE_TYPE=demo-a
 REG=ghcr.io/rhadp-examples
 TAG=$(git rev-parse --short HEAD)
 AUTH=~/.config/containers/auth.json
+ARCH=arm64                                 # amd64 on an x86_64 machine
 ```
 
 `DEVICE_TYPE` is a name of the catalog, as for `make image`; `REG` is the
-registry and namespace `make device-images` pushes to by default.
+registry and namespace `make device-image` pushes to by default.
 
-## 1. Build the device programs
-
-The three stages of `device/Containerfile` that `make image` builds: the
-host's programs, ticker and the QM agent.
-
-```sh
-for stage in host-programs ticker qm-agent; do
-  podman build --file device/Containerfile --ignorefile device/Containerfile.containerignore \
-    --target $stage --tag localhost/fleet-$stage:latest . || break
-done
-```
-
-The first run builds the whole Rust workspace in the container, OpenSSL and
-the Paho C client of the QM agent's MQTT transport included. Cargo's build
-directory, about 1.5 GB, and the crates it downloads are cache mounts of the
-build: they stay out of the image's layers, under `/var/tmp` on the
-container's own disk, and a later build in the same workspace reuses them.
-The devfile gives the DevSpace 4 GiB of memory; a build that is killed
-needs more, `memoryLimit: "8Gi"` in `.devfile.yaml` and a restarted
-workspace.
-
-## 2. Copy out the host's programs
+## 1. Copy out the host's programs
 
 The manifest adds the host's programs from `device/build/`, and two files
-that carry what the manifest cannot read as a variable: the device type
-and whether the host records metrics.
+that carry what the manifest cannot read as a variable: the device type and
+whether the host records metrics. `make device-build DEVICE_TYPE=...` does
+this step alone; by hand:
 
 ```sh
 mkdir -p device/build
-id=$(podman create localhost/fleet-host-programs:latest /usr/bin/device-state)
+id=$(podman create --pull=newer --platform linux/$ARCH ghcr.io/rhadp/host-programs:latest /usr/bin/host-agent)
 for p in device-state host-agent metrics-keeper; do
-  podman cp $id:/usr/bin/$p device/build/$p && chmod 755 device/build/$p
+  podman cp $id:/usr/bin/$p device/build/$p
 done
-podman rm -f $id
+podman rm $id
 echo $DEVICE_TYPE > device/build/device-type
 echo off > device/build/host-metrics
 ```
 
-`off` is `HOST_METRICS=off`, the default of `make image`. A build with the
-host's metrics also needs the manifest devkit writes from
-`device/manifests/host-metrics.aib.yml`, which these steps do not cover;
-`make devspace-image HOST_METRICS=on` does.
+`off` is `HOST_METRICS=off`, which builds from
+`device/manifests/device.aib.yml`; with `on`, the file says `on` and the
+next step builds from `device/manifests/device-host-metrics.aib.yml`.
 
-## 3. Push QM's images
-
-```sh
-for app in ticker qm-agent; do
-  for t in $TAG latest; do
-    podman tag localhost/fleet-$app:latest $REG/fleet-$app:$t
-    podman push --authfile $AUTH $REG/fleet-$app:$t
-  done
-done
-```
-
-The manifest's `tag` is the tag an image has in the OS image, and the
-quadlets name `:latest`, so the build pulls `latest`. The commit's tag
-records which build that was.
-
-## 4. Write the cluster's manifest
-
-A copy of the manifest that pulls QM's images from the registry. It goes
-under `device/build/`, which git ignores; `device/build/` and
-`device/manifests/` are siblings, so the copy's relative paths
-(`../build/...`, `../units/...`) name the same files as the original's.
+## 2. Build the OS image and its disk
 
 ```sh
-sed -E -e "s#source: localhost/fleet-(ticker|qm-agent)#source: $REG/fleet-\1#" \
-       -e '/containers-transport: containers-storage/d' \
-  device/manifests/device.aib.yml > device/build/device.cluster.aib.yml
-grep -A2 'source:' device/build/device.cluster.aib.yml
-```
-
-Each `source` names the registry, each `name` still `localhost/...`.
-
-## 5. Build the OS image and its disk
-
-```sh
-caib image build device/build/device.cluster.aib.yml \
-  -n fleet-$DEVICE_TYPE-$TAG \
-  --target qemu --arch arm64 --distro autosd \
-  --push $REG/fleet-device-$DEVICE_TYPE:$TAG \
-  --disk --format qcow2 --push-disk $REG/fleet-device-$DEVICE_TYPE-disk:$TAG \
+caib image build device/manifests/device.aib.yml \
+  --name fleet-$DEVICE_TYPE-$TAG-$(date -u +%Y%m%d%H%M%S) \
+  --target qemu --arch $ARCH --distro autosd \
+  --push $REG/$DEVICE_TYPE-os:$TAG \
+  --disk --format qcow2 --push-disk $REG/$DEVICE_TYPE-os-disk:$TAG \
   --registry-auth-file $AUTH \
   --follow
 ```
 
 `--target qemu` is the target of `make image`. The build's name has to be
-unique; a second build of the same commit needs another `-n`.
-`-o images/$DEVICE_TYPE-aarch64.qcow2` also downloads the disk into the
-DevSpace, to the path `make image` writes.
+unique, which the time makes it. `-o images/$DEVICE_TYPE-aarch64.qcow2`
+also downloads the disk, to the path `make image` writes.
 
-## 6. Label the OS image
+## 3. Label the OS image
 
 ```sh
-printf 'FROM %s\nLABEL device.type=%s\n' $REG/fleet-device-$DEVICE_TYPE:$TAG $DEVICE_TYPE \
-  | podman build -t $REG/fleet-device-$DEVICE_TYPE:$TAG -f - . \
-  && podman push --authfile $AUTH $REG/fleet-device-$DEVICE_TYPE:$TAG
+podman pull --authfile $AUTH $REG/$DEVICE_TYPE-os:$TAG
+printf 'FROM %s\n' $REG/$DEVICE_TYPE-os:$TAG \
+  | podman build --pull=never --label device.type=$DEVICE_TYPE --label version=$TAG \
+      --tag $REG/$DEVICE_TYPE-os:$TAG - \
+  && podman push --authfile $AUTH --digestfile device/build/os-image-digest $REG/$DEVICE_TYPE-os:$TAG
+cat device/build/os-image-digest
 ```
 
-A disk booted as it is does not need the label: the device reads its type
+The Containerfile comes on stdin without a context, as in the Makefile, so
+the build changes nothing in the image but its labels. The digest is the
+one the JSON object names.
+
+A disk booted as it is does not need the labels: the device reads its type
 from `/usr/lib/fleet/device-type`. An OS image a release names does: the
 host agent checks `device.type` before it stages an update
-([ADR 20](adr/20-update-the-os-image-through-the-host-agents-own-checks-and-state.md)),
-and `make device-images` also sets `version=<version>`. The label changes
-the image's digest, and the disk stays built from the image without it, as
-with `make image`.
+([ADR 20](adr/20-update-the-os-image-through-the-host-agents-own-checks-and-state.md)).
+The labels change the image's digest, and the disk stays built from the
+image without them.
 
 ## When a step fails
 
 | Symptom | Cause |
 |---|---|
-| `podman build` ends with `Killed` or exit 137 in `cargo build` | the DevSpace's memory limit; raise `memoryLimit` in `.devfile.yaml` |
-| `podman info` fails, or `podman build` cannot create a user namespace | container builds are not allowed in Dev Spaces |
-| `no space left on device` while a step is committed or an image pulled | Podman's storage is on the workspace's PVC: the workspace was started from a devfile without the volume `container-storage`; `podman info --format '{{.Store.GraphRoot}}'` and `df -h` on it show where it is |
-| `devkit: no-login: ...` | none of the three auth files holds a login to the registry (the message names the file it read); a plain `podman login` keeps it in `$XDG_RUNTIME_DIR`, which a restarted DevSpace loses: log in with `--authfile ~/.config/containers/auth.json` |
-| `devkit: push-refused: ...` after `Requesting bearer token: ... 403 Forbidden` | the login may not push to the namespace: for ghcr.io a classic personal access token with `write:packages`, authorized for the organization's SSO where it has one (fine-grained tokens do not work with ghcr.io) |
-| `go: go.mod requires go >= 1.27` | the image's Go is older and `GOTOOLCHAIN=local`: `go env -w GOTOOLCHAIN=go1.27.4` |
-| the binaries or images are `x86_64` | the DevSpace runs on an `amd64` node; the device images are `arm64` |
+| `podman info` fails, or `podman create` or `podman build` cannot create a user namespace | container builds are not allowed in Dev Spaces |
+| `no space left on device` while an image is pulled or committed | Podman's storage is on the workspace's PVC: the workspace was started from a devfile without the volume `container-storage`; `podman info --format '{{.Store.GraphRoot}}'` and `df -h` on it show where it is |
+| `Podman holds no login to ...` | none of the auth files holds a login to the registry (the message names the file it read); a plain `podman login` keeps it in `$XDG_RUNTIME_DIR`, which a restarted DevSpace loses: log in with `--authfile ~/.config/containers/auth.json` |
+| a push fails after `Requesting bearer token: ... 403 Forbidden` | the login may not push to the namespace: for ghcr.io a classic personal access token with `write:packages`, authorized for the organization's SSO where it has one (fine-grained tokens do not work with ghcr.io) |
+| `podman create` cannot pull `ghcr.io/rhadp/host-programs` | no network access to the registry, or no image for the machine's architecture; `PULL=never` with an image built by hand from `containers/host-programs/Containerfile` and named `HOST_PROGRAMS_IMAGE` builds without it |
+| the image is `amd64` | the machine runs on `x86_64`, as a DevSpace on an `amd64` node does; the devices are `arm64` |
 | `caib` cannot reach or authenticate to the build API | no `caib login` (`jmp-login`), or an expired token |
-| the build fails pulling `fleet-ticker` or `fleet-qm-agent` | the packages are private: make them public, or check the auth file `--registry-auth-file` names |
-| QM's units fail on the device with an image not found | the image's name or tag in the manifest's copy is not `localhost/fleet-...:latest` |
+| the build fails pulling `ghcr.io/rhadp/qm-agent` | the package is private: make it public, or check the auth file `--registry-auth-file` names |
+| QM's unit fails on the device with an image not found | the image's `name` in the manifest is not `localhost/fleet-qm-agent:latest`, the name `qm-agent.container` names |
