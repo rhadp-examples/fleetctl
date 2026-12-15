@@ -71,5 +71,9 @@ what you want to do.
 - [hostlink.md](hostlink.md): the host link between the QM agent and the
   host agent. The socket, the protocol, the six requests, and what to check
   when the QM agent cannot reach the host.
+- [uplink.md](uplink.md): the QM agent's conversation with the fleet
+  service over the broker. The connection, the messages and their wire
+  format, reconnecting, and what to check when a device does not take its
+  desired state.
 - [devspace-build.md](devspace-build.md): build the OS image a release
   rolls out, on OpenShift with caib.

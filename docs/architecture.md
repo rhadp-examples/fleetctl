@@ -103,7 +103,8 @@ An image built with host metrics also runs `metrics-keeper` on the host,
 which keeps the host's metrics recording within its limits.
 
 See [device.md](device.md) for the device side and [broker.md](broker.md)
-for the broker.
+for the broker. [uplink.md](uplink.md) describes what the QM agent and the
+fleet service say to each other through the broker.
 
 ## The model
 

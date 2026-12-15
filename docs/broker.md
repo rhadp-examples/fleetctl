@@ -270,7 +270,9 @@ The QM agent connects with the certificate enrollment gave it, to the
 `fleet/<did>` for the fleet service's answers, its nudges and its word to
 renew, and publishes on `<did>/fleet` its inventory, its requests for the
 desired state, for a feature and for a new certificate, and its responses to
-nudges. When the connection drops, it reconnects with back-off.
+nudges. When the connection drops, it reconnects with back-off. The
+messages, their payloads and time limits, the wire format and a
+connection's life are in [uplink.md](uplink.md).
 
 ## When a device does not connect
 
