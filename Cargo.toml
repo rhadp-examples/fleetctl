@@ -1,11 +1,11 @@
 # The Rust workspace: everything that runs on a device. One crate per
-# directory under crates/; `cargo build` here builds them all, but for
-# crates/ticker, the demo workload, which is no longer built or shipped and
-# moves to a repository of examples (docs/adr/32-build-the-device-image-with-aib-and-caib-from-the-makefile.md).
+# directory under crates/; `cargo build` here builds them all. The example
+# workloads are a workspace of their own, examples/Cargo.toml
+# (docs/adr/34-keep-the-example-scenarios-and-their-workloads-in-examples.md).
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-exclude = ["third_party", "crates/ticker"]
+exclude = ["third_party", "examples"]
 
 [workspace.package]
 version = "0.1.0"

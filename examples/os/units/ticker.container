@@ -1,0 +1,23 @@
+# ticker, the example workload that the OS image carries in QM: run by QM's
+# Podman from the image the OS image holds, under the name the image
+# builder gave it. The QM agent lists it as a platform-bound app at revision
+# baked, and the host agent's check after an OS update waits for it to be
+# healthy. A new ticker reaches a device only with a new OS image.
+
+[Unit]
+Description=ticker, the example workload of QM
+
+[Container]
+ContainerName=ticker
+Image=localhost/example-ticker:latest
+Pull=never
+HealthCmd=/usr/bin/workload health
+HealthInterval=30s
+HealthStartPeriod=10s
+
+[Service]
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

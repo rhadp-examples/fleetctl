@@ -1,0 +1,15 @@
+[package]
+name = "tocker"
+description = "ticker's variant, the example workload a release installs in QM"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ticker = { path = "../ticker" }
+
+[dev-dependencies]
+tempfile.workspace = true
+proctest = { path = "../proctest" }

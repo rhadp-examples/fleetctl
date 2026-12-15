@@ -44,8 +44,11 @@ what you want to do.
 
 ## Run the fleet service
 
-- [../README.md](../README.md): build the project, run everything locally,
-  and walk through a complete local fleet end to end.
+- [../README.md](../README.md): build the project and run everything
+  locally.
+- [../examples/README.md](../examples/README.md): example scenarios, end to
+  end, locally or on OpenShift: a fleet from scratch, an update of the full
+  OS, an update of one container in QM, and a feature on demand.
 - [openshift.md](openshift.md): deploy the fleet service and its broker on
   OpenShift, with cert-manager for the certificates.
 - [broker.md](broker.md): the MQTT broker. Who it admits, the topics, and

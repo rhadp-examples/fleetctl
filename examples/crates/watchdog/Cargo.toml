@@ -1,6 +1,6 @@
 [package]
-name = "ticker"
-description = "The demo workload: logs a message at an interval and answers a health check"
+name = "watchdog"
+description = "The example workload of the host: a container of the root partition that watches whether QM runs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,10 +9,10 @@ publish.workspace = true
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
 signal-hook.workspace = true
+ticker = { path = "../ticker" }
 toml.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-testkit = { path = "../testkit" }
+proctest = { path = "../proctest" }

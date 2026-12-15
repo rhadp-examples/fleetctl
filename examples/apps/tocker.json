@@ -1,0 +1,13 @@
+{
+  "name": "tocker",
+  "class": "independent",
+  "image": "tocker",
+  "config_files": [
+    {
+      "path": "/etc/tocker/config.toml",
+      "content": "name = \"tocker\"\nmessage = \"tock, installed by a release\"\ninterval_seconds = 10\nhealth_listen = \"127.0.0.1:8081\"\n"
+    }
+  ],
+  "activation": "restart",
+  "min_os_version": null
+}

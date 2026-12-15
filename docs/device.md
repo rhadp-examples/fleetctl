@@ -1036,8 +1036,8 @@ cloud side, `fleetctl device show <did>` shows the last inventory as
 The device programs are one Cargo workspace: `Cargo.toml` at the root and
 one crate per directory under `crates/`. Besides the four programs,
 `hostlink` is the link between the agents, `logline` the log format and
-`testkit` what the tests share. `crates/ticker`, the old demo workload, is
-excluded from the workspace.
+`testkit` what the tests share. The example workloads are a workspace of
+their own under `examples/` ([examples/README.md](../examples/README.md)).
 
 - `cargo build` builds them; `make build` builds them with `--release` into
   `target/release/`.

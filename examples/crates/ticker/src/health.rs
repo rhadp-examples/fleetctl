@@ -1,5 +1,5 @@
-//! ticker's health check: the answer to `GET /healthz`, and the command that
-//! asks for it.
+//! The health check of the example workloads: the answer to `GET /healthz`,
+//! and the command that asks for it.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -59,7 +59,7 @@ fn read_head(stream: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&head).into_owned())
 }
 
-/// Asks the ticker that listens on `address` for its health: `Ok` when it
+/// Asks the workload that listens on `address` for its health: `Ok` when it
 /// answers 200 within the limit, else a one-line error naming the address.
 pub fn check(address: &str) -> Result<(), String> {
     ask(address).map_err(|why| format!("unhealthy: {address}: {why}"))

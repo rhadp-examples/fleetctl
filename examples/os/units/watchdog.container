@@ -1,0 +1,30 @@
+# watchdog, the example workload of the host (the root partition, outside
+# QM): run by the host's Podman from the image the OS image holds, under the
+# name the image builder gave it. It reads whether QM runs from the host's
+# cgroup tree, read-only, and needs no network: its health check answers on
+# the loopback of its own namespace. It reads the host's state, so it runs
+# without an SELinux label of its own, which would keep it from reading the
+# cgroup tree on a host that enforces the policy. Neither agent manages it; a new
+# watchdog reaches a device only with a new OS image.
+
+[Unit]
+Description=watchdog, the example workload of the host
+After=qm.service
+
+[Container]
+ContainerName=watchdog
+Image=localhost/example-watchdog:latest
+Pull=never
+Network=none
+SecurityLabelDisable=true
+Volume=/sys/fs/cgroup:/run/host-cgroup:ro
+HealthCmd=/usr/bin/workload health
+HealthInterval=30s
+HealthStartPeriod=10s
+
+[Service]
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

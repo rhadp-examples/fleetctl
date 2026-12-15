@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# examples/bin/release <name> [--os <version>] [--app <app>=<version>]...
+#                             [--signal <app>=<name>=<value>] [--remove <app>]...
+#
+# Creates the release <name> of DEVICE_TYPE and prints it on stdout. It
+# starts from what the fleet FLEET runs now, its release's OS image and
+# apps, and changes only what the options name, so that everything else
+# stays as it is on the devices:
+#
+#   --os <version>         the OS image examples/bin/os-image built at
+#                          <version>; without a release to start from it is
+#                          required
+#   --app <app>=<version>  the app examples/apps/<app>.json, its image the one
+#                          examples/bin/images pushed at <version>, pinned
+#                          by digest; it replaces an app of that name
+#   --signal <app>=<name>=<value>
+#                          a feature that runs only while the device's signal
+#                          <name> is <value> (an app of class
+#                          feature-on-demand)
+#   --remove <app>         leaves out an app of the release it starts from
+#   --empty                starts from nothing instead of the fleet's release
+#
+# The apps of examples/apps:
+#
+#   tocker           an independent app, installed by the QM agent
+#   tocker-ondemand  a feature on demand: a device gets it only once it is
+#                    added to the device or its fleet (fleetctl feature add)
+. "$(dirname "$0")/lib.sh"
+
+name=${1:-}
+[ -n "$name" ] && [ "${name#-}" = "$name" ] || die "usage: release <name> [--os <version>] [--app <app>=<version>]... [--signal <app>=<name>=<value>] [--remove <app>]... [--empty]"
+shift
+need jq
+where >/dev/null
+
+os=
+empty=
+apps='[]'
+signals='{}'
+removed='[]'
+while [ $# -gt 0 ]; do
+    case $1 in
+        --os) os=${2:?--os needs a version}; shift 2 ;;
+        --app)
+            spec=${2:?--app needs <app>=<version>}; shift 2
+            app=${spec%%=*}; version=${spec#*=}
+            [ "$app" != "$spec" ] && [ -n "$version" ] || die "--app $spec: give <app>=<version>"
+            template=$EXAMPLES/apps/$app.json
+            [ -f "$template" ] || die "--app $app: there is no $template"
+            image=$(image_ref "$(jq -r .image "$template")" "$version")
+            apps=$(jq --argjson a "$(jq --arg i "$image" '.image = $i' "$template")" '. + [$a]' <<<"$apps")
+            ;;
+        --signal)
+            spec=${2:?--signal needs <app>=<name>=<value>}; shift 2
+            app=${spec%%=*}; signal=${spec#*=}
+            [ "$app" != "$spec" ] && [ "${signal#*=}" != "$signal" ] || die "--signal $spec: give <app>=<name>=<value>"
+            signals=$(jq --arg a "$app" --arg s "$signal" '.[$a] = $s' <<<"$signals")
+            ;;
+        --remove) removed=$(jq --arg a "${2:?--remove needs an app}" '. + [$a]' <<<"$removed"); shift 2 ;;
+        --empty) empty=1; shift ;;
+        *) die "unknown option $1" ;;
+    esac
+done
+
+# What the fleet runs now, if it has a release.
+base='{"os_image_digest": null, "apps": []}'
+if [ -z "$empty" ]; then
+    current=$(fleetctl fleet show "$FLEET" 2>/dev/null | jq -r '.release // empty' || true)
+    if [ -n "$current" ]; then
+        base=$(fleetctl release show "$current")
+        say "starting from $current, the release of the fleet $FLEET"
+    fi
+fi
+if [ -n "$os" ]; then
+    base=$(jq --arg d "$(os_json "$os" | jq -r .os_image.digest)" '.os_image_digest = $d' <<<"$base")
+fi
+[ "$(jq -r .os_image_digest <<<"$base")" != null ] ||
+    die "the fleet $FLEET has no release to start from: name the OS image with --os <version>"
+
+release=$(jq -n --arg n "$name" --arg t "$DEVICE_TYPE" --argjson base "$base" \
+    --argjson apps "$apps" --argjson signals "$signals" --argjson removed "$removed" '
+    ($apps | map(.name)) as $new
+    | {name: $n, device_type: $t, os_image_digest: $base.os_image_digest,
+       apps: ([$base.apps[] | select(.name as $a | ($new + $removed) | index($a) | not)] + $apps
+              | map(if $signals[.name] then .signal = $signals[.name] else . end))}')
+for app in $(jq -r 'keys[]' <<<"$signals"); do
+    jq -e --arg a "$app" '.apps[] | select(.name == $a and .class == "feature-on-demand")' <<<"$release" >/dev/null ||
+        die "--signal $app: the release has no feature $app"
+done
+if ! answer=$(fleetctl release create - <<<"$release" 2>&1); then
+    say "$answer"
+    die "the fleet service refused the release $name"
+fi
+say "created the release $name"
+printf '%s\n' "$release"

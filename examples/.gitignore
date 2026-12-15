@@ -1,0 +1,4 @@
+# What the examples make: records of the images they pushed, the OS images
+# and their disks, the devices' seeds and leases, the fleet service's
+# address and its secrets.
+/build/
