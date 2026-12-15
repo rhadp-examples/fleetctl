@@ -48,6 +48,8 @@ stdout is one JSON object, on one line:
 | `HOST_PROGRAMS_IMAGE` | `ghcr.io/rhadp/host-programs:latest` | The image the host's programs are copied out of. |
 | `PULL` | `newer` | What Podman does about `HOST_PROGRAMS_IMAGE`: `newer` pulls it when the registry holds a newer one, `never` takes the one in Podman's storage. |
 | `AUTH_FILE` | see below | The file of the registry's login. |
+| `AIB_IMAGE` | `quay.io/centos-sig-automotive/automotive-image-builder:1.3.8` | The image builder caib runs, the one `make image` runs too. |
+| `DISTRO` | `autosd` | The distro caib builds for, the one `make image` builds for too. |
 
 One file of the registry's login serves the whole build: `AUTH_FILE` when
 set, else `REGISTRY_AUTH_FILE` when set, else
@@ -100,10 +102,12 @@ pulled nor labelled. `make` exits 2 for any of these, and stdout is empty.
   Makefile adds `device.type=<type>` and `version=<tag>` to the pushed OS
   image and pushes it again. `make image` puts `device.type=<type>` alone
   on the image it keeps.
-- **The image builder differs.** `caib` runs the automotive-image-builder
-  version the build service names (1.3.x by default, `--aib-image` names
-  another); `make image` runs
-  `quay.io/centos-sig-automotive/automotive-image-builder:latest`.
+- **The image builder is the same.** Both build with `AIB_IMAGE` for
+  `DISTRO`: `caib` is given them as `--aib-image` and `--distro`, `make
+  image` runs that image for that distro. Two builder versions can build
+  different boot layouts, which bootc does not switch between, so a device
+  of `make image` could not take an OS image of another version
+  ([ADR 33](adr/33-build-every-device-image-with-one-pinned-image-builder.md)).
 
 ## Prerequisites
 
