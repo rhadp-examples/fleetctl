@@ -998,13 +998,14 @@ impl Inner {
         }
     }
 
-    /// The checks of the booted image that fail now: QM does not run, the
-    /// app agent has asked nothing, a platform-bound app is not healthy.
+    /// The checks of the booted image that fail now: QM does not run, on an
+    /// image built with QM, the app agent has asked nothing, a
+    /// platform-bound app is not healthy.
     async fn failed_checks(&self) -> Vec<String> {
         let qm = self.host.qm().await;
         let state = self.lock();
         let mut failed = Vec::new();
-        if qm != Qm::Running {
+        if qm != Qm::Running && qm != Qm::Absent {
             failed.push(QM_NOT_RUNNING.to_string());
         }
         if !state.asked {

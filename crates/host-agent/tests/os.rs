@@ -929,6 +929,31 @@ async fn reports_updated_once_qm_runs_its_agent_asked_and_every_platform_app_is_
     assert_eq!(calls(&host, "systemctl reboot"), Vec::<String>::new());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_updated_on_an_image_without_qm_once_its_agent_asked_and_its_apps_are_healthy() {
+    // The host agent was about to boot the image, it is the booted one, and
+    // the image has no QM: systemctl calls every unit failed.
+    let host = demo_a_device();
+    host.set_qm("off");
+    keep(&host, &about_to_boot(&host, &digest('b')));
+    host.reboot();
+    boots(&host, &asked_slot('b'), &first_slot());
+    systemctl_that_copies_the_state_file(&host, "failed");
+    let _agent = agent_that_checks_for(&host, 5);
+    let link = link(&host).await;
+
+    let apps = [app("ticker", true)];
+    let updated =
+        update_in_telling(&link, &apps, OsUpdateState::Updated, Duration::from_secs(5)).await;
+    assert_eq!(updated, OsUpdate::new(OsUpdateState::Updated, &digest('b')));
+    assert_eq!(read(&link, None).await["qm"], "absent");
+    assert_eq!(
+        calls(&host, "systemctl is-active qm.service"),
+        Vec::<String>::new()
+    );
+    assert_eq!(calls(&host, "systemctl reboot"), Vec::<String>::new());
+}
+
 /// The calls of the host's stand-ins so far that name a unit of Performance
 /// Co-Pilot.
 fn performance_co_pilot_calls(host: &Device) -> Vec<String> {

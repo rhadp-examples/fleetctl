@@ -411,6 +411,8 @@ pub enum Qm {
     Running,
     /// `qm.service` is anything else.
     Stopped,
+    /// The image has no QM: its `/usr/lib/fleet/qm` says `off`.
+    Absent,
     /// Nobody told: what a status without QM's state holds.
     #[default]
     Unknown,
@@ -423,6 +425,7 @@ impl Qm {
         match self {
             Qm::Running => "running",
             Qm::Stopped => "stopped",
+            Qm::Absent => "absent",
             Qm::Unknown => UNKNOWN,
         }
     }

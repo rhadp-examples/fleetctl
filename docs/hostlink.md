@@ -159,7 +159,8 @@ A status, as read status answers it:
  "qm": "running", "os_update": null, "rolled_back_digest": null, "metrics": {"state": "inactive"}}
 ```
 
-What each field means is in [device.md](device.md#the-host-agent). A field
+What each field means is in [device.md](device.md#the-host-agent); `qm`
+is `running`, `stopped`, `absent` on an image without QM, or `unknown`. A field
 that an older host agent does not send has a safe default: `os` is
 `{"state": "unknown", "reason": "not-reported"}`, `qm` is `unknown`,
 `metrics` is `inactive`, and the rest are `null`.

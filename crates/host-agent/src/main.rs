@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>]
-//!            [--device-type-file <path>] [--host-metrics-file <path>]
+//!            [--device-type-file <path>] [--host-metrics-file <path>] [--qm-file <path>]
 //!            [--bootc <program>] [--systemctl <program>]
 //!            [--skopeo <program>] [--state-dir <path>] [--boot-id-file <path>]
 //!            [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]
@@ -30,6 +30,13 @@
 //! anything else or that has none, it does not (`Inactive`), and nothing is
 //! asked. The host agent never starts, stops or changes Performance
 //! Co-Pilot, and the check after an OS update's reboot does not look at it.
+//!
+//! Whether the image has QM is read once at the start too, from the file
+//! `--qm-file` names (default `/usr/lib/fleet/qm`): only `off` on one line
+//! says that it has none, and then no status asks `systemctl` about QM,
+//! whose state is `absent`, and the check after an OS update's reboot does
+//! not look at it. A host without the file, or whose file holds anything
+//! else, has QM: an image whose QM failed is never taken for one without.
 //!
 //! Asked to stage an OS image, it takes only one that is pinned by digest
 //! and whose label `device.type`, which `skopeo inspect` reads from the
@@ -90,6 +97,10 @@ const DEVICE_TYPE_FILE: &str = "/usr/lib/fleet/device-type";
 /// `--host-metrics-file` names another: the image holds it.
 const HOST_METRICS_FILE: &str = "/usr/lib/fleet/host-metrics";
 
+/// The file that says whether the image has QM unless `--qm-file` names
+/// another: the image holds it.
+const QM_FILE: &str = "/usr/lib/fleet/qm";
+
 /// The program that tells the OS images unless `--bootc` names another.
 const BOOTC: &str = "bootc";
 
@@ -119,6 +130,7 @@ const POST_BOOT_TIMEOUT_SECONDS: u64 = 300;
 
 const USAGE: &str = "usage: host-agent [--socket <path>] [--device-state-socket <path>] \
 [--machine-id-file <path>] [--device-type-file <path>] [--host-metrics-file <path>] \
+[--qm-file <path>] \
 [--bootc <program>] [--systemctl <program>] [--skopeo <program>] [--state-dir <path>] \
 [--boot-id-file <path>] [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]";
 
@@ -130,6 +142,7 @@ struct Call {
     machine_id_file: Option<String>,
     device_type_file: Option<String>,
     host_metrics_file: Option<String>,
+    qm_file: Option<String>,
     bootc: Option<String>,
     systemctl: Option<String>,
     skopeo: Option<String>,
@@ -188,6 +201,7 @@ fn parse_args(args: &[String]) -> Result<Call, String> {
             "--machine-id-file" => &mut call.machine_id_file,
             "--device-type-file" => &mut call.device_type_file,
             "--host-metrics-file" => &mut call.host_metrics_file,
+            "--qm-file" => &mut call.qm_file,
             "--bootc" => &mut call.bootc,
             "--systemctl" => &mut call.systemctl,
             "--skopeo" => &mut call.skopeo,
@@ -251,6 +265,15 @@ fn read_host_metrics(file: &Path) -> bool {
     std::fs::read_to_string(file).is_ok_and(|text| text.strip_suffix('\n').unwrap_or(&text) == "on")
 }
 
+/// Whether the image has QM: unless its file holds `off` on one line, with
+/// or without the trailing newline. A host without the file, or whose file
+/// holds anything else or cannot be read, has QM.
+fn read_qm(file: &Path) -> bool {
+    std::fs::read_to_string(file).map_or(true, |text| {
+        text.strip_suffix('\n').unwrap_or(&text) != "off"
+    })
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -296,6 +319,7 @@ async fn main() -> ExitCode {
         PathBuf::from(call.bootc.as_deref().unwrap_or(BOOTC)),
         PathBuf::from(call.systemctl.as_deref().unwrap_or(SYSTEMCTL)),
         host_metrics,
+        read_qm(Path::new(call.qm_file.as_deref().unwrap_or(QM_FILE))),
     ));
     let state_dir = PathBuf::from(call.state_dir.as_deref().unwrap_or(STATE_DIR));
     let updates = update::Updates::new(
@@ -411,6 +435,8 @@ mod tests {
             "/t",
             "--host-metrics-file",
             "/h",
+            "--qm-file",
+            "/q",
             "--bootc",
             "/b",
             "--systemctl",
@@ -447,6 +473,7 @@ mod tests {
         assert_eq!(call.systemctl.as_deref(), Some("/c"));
         assert_eq!(call.device_type_file.as_deref(), Some("/t"));
         assert_eq!(call.host_metrics_file.as_deref(), Some("/h"));
+        assert_eq!(call.qm_file.as_deref(), Some("/q"));
         assert_eq!(call.socket.as_deref(), Some("/s"));
         assert_eq!(call.device_state_socket.as_deref(), Some("/d"));
         assert_eq!(call.machine_id_file.as_deref(), Some("/m"));
@@ -456,6 +483,7 @@ mod tests {
             &["--verbose", "x"],
             &["--bootc"],
             &["--host-metrics-file"],
+            &["--qm-file"],
             &["--skopeo"],
             &["--boot-id-file"],
             &["--pull-retry-seconds"],
@@ -463,6 +491,25 @@ mod tests {
         ] {
             assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn an_image_has_qm_unless_its_file_says_off() {
+        let file = std::env::temp_dir().join(format!("host-agent-qm-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        assert!(read_qm(&file), "no file");
+        for (text, qm) in [
+            ("off\n", false),
+            ("off", false),
+            ("on\n", true),
+            ("off\n\n", true),
+            (" off\n", true),
+            ("", true),
+        ] {
+            std::fs::write(&file, text).expect("the file");
+            assert_eq!(read_qm(&file), qm, "{text:?}");
+        }
+        std::fs::remove_file(&file).expect("the file removed");
     }
 
     #[test]
