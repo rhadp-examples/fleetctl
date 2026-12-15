@@ -1,8 +1,0 @@
-# The build of device/Containerfile reads the Rust workspace and nothing
-# else: without this file the whole repository, target/ and the device images
-# included, is sent to Podman for every build.
-*
-!Cargo.toml
-!Cargo.lock
-!crates
-!third_party
