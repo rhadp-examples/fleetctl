@@ -400,6 +400,8 @@ desired state both travel over that pair
 ([ADR 14](adr/14-report-and-reconcile-over-the-devices-one-topic-pair.md)).
 The agent reconnects itself after a loss
 ([ADR 12](adr/12-reconnect-to-the-broker-in-the-qm-agent-not-in-the-mqtt-transport.md)).
+Every message that goes over this connection, and how, is in
+[uplink.md](uplink.md).
 
 | Event | Level | When | Fields |
 |---|---|---|---|
