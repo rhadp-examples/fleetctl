@@ -18,3 +18,5 @@ admin-token
 ca.crt
 /secrets/
 hack.md
+/tmp/
+
