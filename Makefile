@@ -50,7 +50,8 @@ e2e-openshift: ## Run the OpenShift checks in FLEETD_E2E_NAMESPACE (FLEETD_E2E_I
 # with the host's Performance Co-Pilot, with HOST_METRICS=on (off unless
 # set). Before a build the Makefile puts under device/build what the manifest
 # takes from there: the host's programs, copied out of HOST_PROGRAMS_IMAGE,
-# and the files that hold the device type and HOST_METRICS. QM's image of the
+# and the files that hold the device type and HOST_METRICS; and the
+# repository of the device's own RPMs, with the digest of its image. QM's image of the
 # app agent the manifests take from ghcr.io/rhadp/app-agent. GitHub Actions
 # builds both images from containers/; the Makefile builds no container.
 #
@@ -66,6 +67,21 @@ HOST_PROGRAMS        = device-state host-agent metrics-keeper
 # as one built by hand from containers/host-programs/Containerfile.
 PULL                ?= newer
 MANIFEST             = device/manifests/$(if $(filter on,$(HOST_METRICS)),device-host-metrics,device).aib.yml
+# The device's own RPMs, fleet-selinux among them, come from an RPM
+# repository in an image (containers/fleet-rpms,
+# docs/adr/38-make-qm-images-enforcing-with-a-policy-module-of-the-fleet.md):
+# FLEET_RPMS_IMAGE, which GitHub Actions builds, or with FLEET_RPMS=build the
+# one Podman builds from this working tree as localhost/fleet-rpms:latest.
+# device-build copies the repository out to device/build/rpms, which `make
+# image` gives the image builder; `make device-image` gives caib the image
+# itself, pinned by the digest device-build read, and refuses FLEET_RPMS=build,
+# an image the cluster cannot pull. SELINUX is SELinux's mode on the device:
+# enforcing, or permissive, which logs what the policy would deny and denies
+# nothing.
+SELINUX             ?= enforcing
+FLEET_RPMS          ?= pull
+FLEET_RPMS_IMAGE    ?= ghcr.io/rhadp/fleet-rpms:latest
+RPMS_IMAGE           = $(if $(filter build,$(FLEET_RPMS)),localhost/fleet-rpms:latest,$(FLEET_RPMS_IMAGE))
 # The image builder and the distro of both builds, `make image` and `make
 # device-image`: images of two builder versions can have different boot
 # layouts, and bootc does not switch a device from one to the other. 1.3.8
@@ -83,6 +99,8 @@ DEVICE_TYPE_PATTERN  = ^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*$$
 device-build:
 	$(if $(strip $(DEVICE_TYPE)),,$(error DEVICE_TYPE is not set: give the device type to build the image of, DEVICE_TYPE=<device type>))
 	$(if $(filter on off,$(HOST_METRICS)),,$(error HOST_METRICS is "$(HOST_METRICS)": it is on or off))
+	$(if $(filter enforcing permissive,$(SELINUX)),,$(error SELINUX is "$(SELINUX)": it is enforcing or permissive))
+	$(if $(filter pull build,$(FLEET_RPMS)),,$(error FLEET_RPMS is "$(FLEET_RPMS)": it is pull or build))
 	@if [ $$(printf '%s' '$(DEVICE_TYPE)' | wc -c) -gt 63 ] || ! printf '%s\n' '$(DEVICE_TYPE)' | grep -Eq '$(DEVICE_TYPE_PATTERN)'; then \
 		echo 'DEVICE_TYPE "$(DEVICE_TYPE)" cannot be part of the name of a container image: a-z and 0-9 in parts that one ".", one or two "_" or any "-" separate, 63 characters at most' >&2; exit 2; fi
 	@command -v podman >/dev/null || { echo "podman is not on PATH: the host's programs are copied out of $(HOST_PROGRAMS_IMAGE) with Podman" >&2; exit 1; }
@@ -92,8 +110,16 @@ device-build:
 		podman rm $$id >/dev/null
 	@printf '%s\n' '$(DEVICE_TYPE)' > device/build/device-type
 	@printf '%s\n' '$(HOST_METRICS)' > device/build/host-metrics
+	@if [ '$(FLEET_RPMS)' = build ]; then \
+		podman build --ignorefile containers/fleet-rpms/Containerfile.dockerignore -f containers/fleet-rpms/Containerfile -t $(RPMS_IMAGE) . >&2 || exit 1; fi
+	@rm -rf device/build/rpms && mkdir -p device/build/rpms && \
+		id=$$(podman create --pull=$(if $(filter build,$(FLEET_RPMS)),never,$(PULL)) $(RPMS_IMAGE) /none) || exit 1; \
+		podman export $$id | tar -x -C device/build/rpms; copied=$$?; podman rm $$id >/dev/null; \
+		[ $$copied = 0 ] && [ -f device/build/rpms/repodata/repomd.xml ] || { echo "$(RPMS_IMAGE) holds no RPM repository" >&2; exit 1; }
+	@podman image inspect --format '{{.Digest}}' $(RPMS_IMAGE) > device/build/fleet-rpms-digest
 
-# `make image DEVICE_TYPE=<type> [HOST_METRICS=on|off]` builds the device
+# `make image DEVICE_TYPE=<type> [HOST_METRICS=on|off] [SELINUX=enforcing|permissive]
+# [FLEET_RPMS=pull|build]` builds the device
 # image locally, as the bootc container image localhost/fleet-device-<type>,
 # labelled device.type=<type>, and its disk DISK, with the image builder
 # AIB_IMAGE for DISTRO in a privileged container
@@ -102,18 +128,20 @@ device-build:
 # path as the last line of stdout; everything the build prints goes to
 # stderr. A failed build leaves no disk of that device type.
 .PHONY: image
-image: device-build ## Build the device image images/DEVICE_TYPE-<arch>.qcow2 locally with the image builder (DEVICE_TYPE=... required; HOST_METRICS=on|off, default off)
+image: device-build ## Build the device image images/DEVICE_TYPE-<arch>.qcow2 locally with the image builder (DEVICE_TYPE=... required; HOST_METRICS=on|off, default off; SELINUX; FLEET_RPMS)
 	@[ "$$(podman info --format '{{.Host.Security.Rootless}}')" = false ] || { echo "Podman is rootless: the image builder needs rootful Podman (podman machine set --rootful)" >&2; exit 1; }
 	@rm -f $(DISK) && mkdir -p images
 	@export AIB_LOCAL_CONTAINER_STORAGE="$$(podman info --format '{{.Store.GraphRoot}}')" && \
 		device/bin/auto-image-builder.sh -c $(AIB_IMAGE) build-builder --distro $(DISTRO) --if-needed >&2 && \
-		device/bin/auto-image-builder.sh -c $(AIB_IMAGE) build --distro $(DISTRO) --target qemu $(MANIFEST) localhost/fleet-device-$(DEVICE_TYPE):latest $(DISK) >&2 || \
+		device/bin/auto-image-builder.sh -c $(AIB_IMAGE) build --distro $(DISTRO) --target qemu \
+			--extra-repo file:///host/device/build/rpms --define selinux_mode=$(SELINUX) \
+			$(MANIFEST) localhost/fleet-device-$(DEVICE_TYPE):latest $(DISK) >&2 || \
 		{ rm -f $(DISK); exit 1; }
 	@test -f $(DISK) || { echo "the image builder wrote no $(DISK)" >&2; exit 1; }
 	@$(MAKE) --no-print-directory label-image LABEL_IMAGE=localhost/fleet-device-$(DEVICE_TYPE):latest LABELS="device.type=$(DEVICE_TYPE)"
 	@echo $(DISK)
 
-# `make device-image DEVICE_TYPE=<type> [HOST_METRICS=on|off] [TAG=<tag>]`
+# `make device-image DEVICE_TYPE=<type> [HOST_METRICS=on|off] [SELINUX=enforcing|permissive] [TAG=<tag>]`
 # has the cluster's build service build the device image with caib, with the
 # image builder AIB_IMAGE for DISTRO as `make image` does: the OS
 # image as OS_IMAGE and its disk as DISK_IMAGE, pushed there. caib sets no
@@ -130,7 +158,8 @@ AUTH_FILE ?= $(firstword $(REGISTRY_AUTH_FILE) $(wildcard $(XDG_RUNTIME_DIR)/con
 AUTH_FLAG  = $(if $(AUTH_FILE),--authfile $(AUTH_FILE))
 
 .PHONY: device-image
-device-image: ## Build the device image of DEVICE_TYPE on the cluster with caib and push it (DEVICE_TYPE=... required; NAMESPACE, TAG, HOST_METRICS)
+device-image: ## Build the device image of DEVICE_TYPE on the cluster with caib and push it (DEVICE_TYPE=... required; NAMESPACE, TAG, HOST_METRICS, SELINUX)
+	$(if $(filter build,$(FLEET_RPMS)),$(error FLEET_RPMS=build makes an image the cluster cannot pull: make device-image takes FLEET_RPMS_IMAGE from a registry))
 	$(if $(strip $(NAMESPACE)),,$(error NAMESPACE is not set: make device-image DEVICE_TYPE=<device type> NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/<device type>-os:$(TAG)))
 	@printf '%s\n' '$(TAG)' | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$$' || { echo 'TAG "$(TAG)" is no tag a registry takes: 1 to 128 of A-Z, a-z, 0-9, _, . and -, not starting with . or -' >&2; exit 2; }
 	@command -v caib >/dev/null || { echo "caib is not on PATH: the cluster's build service builds the device image through caib" >&2; exit 1; }
@@ -138,6 +167,7 @@ device-image: ## Build the device image of DEVICE_TYPE on the cluster with caib 
 	@$(MAKE) --no-print-directory device-build
 	@name=$$(printf 'fleet-%s-%s' '$(DEVICE_TYPE)' '$(TAG)' | tr 'A-Z' 'a-z' | sed -e 's/[^a-z0-9-][^a-z0-9-]*/-/g' | cut -c1-48 | sed -e 's/-*$$//')-$$(date -u +%Y%m%d%H%M%S) && \
 		caib image build $(MANIFEST) --name "$$name" --target qemu --arch $(PLATFORM_ARCH) --distro $(DISTRO) --aib-image $(AIB_IMAGE) \
+			--extra-repo oci:$(FLEET_RPMS_IMAGE)@$$(cat device/build/fleet-rpms-digest) --define selinux_mode=$(SELINUX) \
 			--push $(OS_IMAGE) --disk --format qcow2 --push-disk $(DISK_IMAGE) --follow \
 			$(if $(AUTH_FILE),--registry-auth-file $(AUTH_FILE)) >&2
 	@podman pull $(AUTH_FLAG) $(OS_IMAGE) >&2

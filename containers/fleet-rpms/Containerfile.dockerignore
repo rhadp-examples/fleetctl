@@ -1,0 +1,5 @@
+# The build reads the policy module and its spec and nothing else. BuildKit
+# reads this file beside the Containerfile; Podman takes it with
+# --ignorefile.
+*
+!device/selinux

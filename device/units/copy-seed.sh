@@ -19,9 +19,12 @@ seed=/var/lib/fleet/seed
 mnt=/run/fleet-seed
 drive=/dev/disk/by-label/FLEETSEED
 
-# QM's container mounts the directory, seed or no seed.
+# QM's container mounts the directory, seed or no seed. It has the type the
+# fleet's SELinux policy module gives it, which QM is let read, and what
+# is copied into it later takes the directory's type.
 mkdir -p "$seed"
 chmod 0755 "$seed"
+restorecon -R "$seed"
 
 if [ -e "$seed/endpoint" ] && [ -e "$seed/ca.crt" ] && [ -e "$seed/token" ]; then
     echo "copy-seed: $seed holds a seed already"
