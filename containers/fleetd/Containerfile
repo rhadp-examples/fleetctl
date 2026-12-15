@@ -1,9 +1,16 @@
-# The fleet service's image: fleetd and fleetctl on a small UBI runtime.
+# The fleet service's image, as the GitHub workflow builds it: fleetd and
+# fleetctl built with Red Hat's Go toolset, on a small UBI 10 runtime.
 #
-# `make images` builds it and passes the Makefile's own link flags, so the
-# binaries report the same version and commit as `make build`'s. The builder
-# runs on the build machine's platform and cross-compiles for the target's:
-# the SQLite driver is pure Go, so no C toolchain is needed.
+# Build it from the repository's root, which holds the module:
+#
+#   podman build -f containers/fleetd/Containerfile \
+#     --build-arg VERSION=... --build-arg COMMIT=... --build-arg BUILD_TIME=... .
+#
+# VERSION, COMMIT and BUILD_TIME go into the same link flags as the
+# Makefile's: fleetd reports them on /version, and fleetctl is apikit's CLI
+# with the token prefix fleetctl (FLEETCTL_* and ~/.fleetctl hold only in a
+# binary linked with that flag). The SQLite driver is pure Go, so no C
+# toolchain is needed.
 #
 # The image runs `fleetd serve` as any user id in group 0, as OpenShift
 # assigns one. Its one writable path is /var/lib/fleetd, the volume that
@@ -11,34 +18,40 @@
 
 FROM registry.redhat.io/ubi10/go-toolset:latest AS build
 
+ARG TARGETOS=linux
 ARG TARGETARCH
+ARG VERSION=dev
+ARG COMMIT=dev
+ARG BUILD_TIME=unknown
 
-ENV CGO_ENABLED=0 \
-    GOARCH=${TARGETARCH} \
-    ARCH=${TARGETARCH:-arm64}
-
-RUN VERSION="$(shell git describe --tags --always --dirty)" && \
-	COMMIT="$(git rev-parse --short HEAD)" && \
-	BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-# fleetctl is apikit's CLI with the token prefix fleetctl: FLEETCTL_* and
-# ~/.fleetctl hold only in a binary linked with these flags. Tests that build
-# fleetctl use the same ones.
-#RUN FLEETCTL_LDFLAGS = -X github.com/txsvc/apikit/internal/cli.TokenPrefix=fleetctl \
-#	-X github.com/txsvc/apikit/internal/cli.Version=$(VERSION) \
-#	-X github.com/txsvc/apikit/internal/cli.Build=$(COMMIT)
-
-# fleetd reports these on /version.
-#RUN FLEETD_LDFLAGS = -X github.com/txsvc/apikit.Version=$(VERSION) \
-#	-X github.com/txsvc/apikit.Commit=$(COMMIT) \
-#	-X github.com/txsvc/apikit.BuildTime=$(BUILD_TIME)
-    
-RUN echo "VERSION: $(VERSION)"
-RUN echo "COMMIT: $(COMMIT)"
-RUN echo "BUILD_TIME: $(BUILD_TIME)"
-
-COPY go.mod go.sum ./
+# The toolset runs as user 1001 in /opt/app-root/src.
+COPY --chown=1001:0 go.mod go.sum ./
 RUN go mod download
+COPY --chown=1001:0 cmd ./cmd
+COPY --chown=1001:0 internal ./internal
 
-RUN echo "pwd: $(pwd)"
-RUN echo "ls -la: $(ls -la)"
+ENV CGO_ENABLED=0
+RUN export GOOS="$TARGETOS" GOARCH="${TARGETARCH:-$(go env GOARCH)}" && \
+    go build -trimpath -o out/fleetd -ldflags "\
+      -X github.com/txsvc/apikit.Version=$VERSION \
+      -X github.com/txsvc/apikit.Commit=$COMMIT \
+      -X github.com/txsvc/apikit.BuildTime=$BUILD_TIME" ./cmd/fleetd && \
+    go build -trimpath -o out/fleetctl -ldflags "\
+      -X github.com/txsvc/apikit/internal/cli.TokenPrefix=fleetctl \
+      -X github.com/txsvc/apikit/internal/cli.Version=$VERSION \
+      -X github.com/txsvc/apikit/internal/cli.Build=$COMMIT" ./cmd/fleetctl && \
+    mkdir -p out/state
+
+FROM registry.access.redhat.com/ubi10/ubi-minimal:latest
+
+COPY --from=build /opt/app-root/src/out/fleetd /opt/app-root/src/out/fleetctl /usr/local/bin/
+COPY --from=build --chown=1001:0 --chmod=0770 /opt/app-root/src/out/state /var/lib/fleetd
+
+ENV FLEETD_ADDR=0.0.0.0:8080 \
+    FLEETD_DB=/var/lib/fleetd/fleetd.db \
+    XDG_CONFIG_HOME=/var/lib/fleetd
+
+USER 1001
+EXPOSE 8080
+ENTRYPOINT ["fleetd"]
+CMD ["serve"]

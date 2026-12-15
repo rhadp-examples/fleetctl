@@ -48,6 +48,17 @@ The image holds `fleetd` and `fleetctl` in `/usr/local/bin`, runs
 `XDG_CONFIG_HOME=/var/lib/fleetd`. `/var/lib/fleetd`, the volume, is its one
 writable path.
 
+GitHub Actions builds the same image a second way, from
+`containers/fleetd/Containerfile`: `.github/workflows/main.yaml` runs the
+reusable `.github/workflows/build.yaml` on a push to its branch or by hand.
+It builds from the repository's root with Red Hat's Go toolset on a UBI 10
+runtime, natively on an amd64 and an arm64 runner, with the same link flags
+as `make images`, and pushes `$(REGISTRY_ORG)/fleetd:<version>-<arch>` and
+then a manifest `$(REGISTRY_ORG)/fleetd:<version>` over both (`:latest` from
+`main`). `<version>` is `git describe --tags` without a leading `v`, or the
+short commit id; `REGISTRY_ORG` is the organization's Actions variable
+(`ghcr.io/rhadp`), which already holds the registry's host.
+
 ## The overlay
 
 `deploy/openshift/base` holds the manifests; an operator copies

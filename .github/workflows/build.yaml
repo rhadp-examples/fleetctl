@@ -8,8 +8,9 @@ on:
         required: true
         type: string
 
+# REGISTRY_ORG already holds the registry's host (ghcr.io/rhadp).
 env:
-  IMAGE_NAME: ${{ vars.REGISTRY }}/${{ vars.REGISTRY_ORG }}/${{ inputs.container_name }}
+  IMAGE_NAME: ${{ vars.REGISTRY_ORG }}/${{ inputs.container_name }}
 
 jobs:
   prepare:
@@ -17,6 +18,8 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       is_release: ${{ steps.version.outputs.is_release }}
+      commit: ${{ steps.version.outputs.commit }}
+      build_time: ${{ steps.version.outputs.build_time }}
     steps:
       - name: checkout repository
         uses: actions/checkout@v4
@@ -39,6 +42,8 @@ jobs:
           VERSION=${VERSION#v}
           echo "version=${VERSION}" >> $GITHUB_OUTPUT
           echo "is_release=${IS_RELEASE}" >> $GITHUB_OUTPUT
+          echo "commit=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+          echo "build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_OUTPUT
 
   build:
     needs: prepare
@@ -78,19 +83,22 @@ jobs:
       - id: metadata
         uses: docker/metadata-action@v5
         with:
-          images: ${{ vars.REGISTRY }}/${{ vars.REGISTRY_ORG }}/${{ inputs.container_name }}
+          images: ${{ env.IMAGE_NAME }}
 
       - name: build and push
         id: push
         uses: docker/build-push-action@v6
         with:
-          context: "containers/${{ inputs.container_name }}"
+          # The repository's root holds the Go module the image is built from.
+          context: .
           file: "containers/${{ inputs.container_name }}/Containerfile"
           tags: ${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.version }}-${{ matrix.suffix }}
           labels: ${{ steps.metadata.outputs.labels }}
           platforms: ${{ matrix.platform }}
           build-args: |
-            TARGETARCH=${{ matrix.suffix }}
+            VERSION=${{ needs.prepare.outputs.version }}
+            COMMIT=${{ needs.prepare.outputs.commit }}
+            BUILD_TIME=${{ needs.prepare.outputs.build_time }}
           cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:cache-${{ matrix.suffix }}
           cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-${{ matrix.suffix }},mode=max
           push: true
