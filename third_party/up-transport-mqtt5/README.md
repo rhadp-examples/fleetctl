@@ -1,5 +1,17 @@
 # Eclipse uProtocol MQTT 5 Transport Library for Rust
 
+> **Why this copy is here.** This is the published crate
+> `up-transport-mqtt5` 0.4.0 with one change: it also sets the MQTT client's
+> `verify` option, so that the client checks that the broker's certificate
+> names the address it connects to. Without it, a device would accept any
+> server with a certificate from the fleet's CA as its broker. The root
+> `Cargo.toml` puts this copy in place of the published crate
+> (`[patch.crates-io]`). It is not a member of the workspace: `make check`
+> builds it but does not format, lint or test it. See
+> [ADR 13](../../docs/adr/13-build-the-mqtt-transport-from-a-copy-that-checks-the-brokers-name.md).
+>
+> The rest of this file is the crate's own README, unchanged.
+
 This library provides a Rust based implementation of the [MQTT 5 uProtocol Transport v1.6.0-alpha.7](https://github.com/eclipse-uprotocol/up-spec/blob/v1.6.0-alpha.7/up-l1/mqtt_5.adoc).
 
 ## Getting Started
