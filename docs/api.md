@@ -310,9 +310,9 @@ The body of `POST /api/v1/releases` holds `name`, `device_type`,
 
 A name or a path outside these rules is 400 `invalid-request` naming the
 field (`apps[1].name`, `apps[2].config_files[0].path`): a device could not
-use it, and would report the app `Failed`, reason `stage-failed`. A name
+use it, and would report the app `failed`, reason `stage-failed`. A name
 that a unit of the OS image has too is not refused here; the device reports
-that app `Failed`, reason `unit-not-ours`.
+that app `failed`, reason `unit-not-ours`.
 
 In the answer, `config_files` is always a list and `image` and
 `min_os_version` are null when not given. An app of class
@@ -566,7 +566,7 @@ changes of each device's last report, with the decision stored for each.
                 "id": "app-ticker-extra-5c0f1e2d3a4b",
                 "kind": "app", "target": "ticker-extra",
                 "summary": "restart ticker-extra for revision 5c0f1e2d3a4b",
-                "state": "AwaitingApproval", "reason": "device-not-safe",
+                "state": "awaiting-approval", "reason": "device-not-safe",
                 "decision": "approved", "decided_by": "3f2c…",
                 "decided_at": "2026-12-12T09:30:00Z"}]}
 ```
@@ -576,7 +576,7 @@ the order of the DIDs and then of the ids; a device that is `offline` is
 listed with what its last report held. `did` narrows it to one device, and
 `limit` and `cursor` page it as the other [lists](#lists) do, with
 `next_cursor` beside `approvals` when there is a further page. `kind`,
-`target`, `summary`, `state` (`AwaitingApproval` or `Denied`) and `reason`
+`target`, `summary`, `state` (`awaiting-approval` or `denied`) and `reason`
 are the device's, as last reported. `decision` is `approved`, `denied` or
 null, `decided_by` the user's id, or `admin-token`, and `decided_at` when,
 RFC 3339 in UTC; both are null without a decision.
@@ -614,7 +614,7 @@ decision.
 A refusal stores nothing, records nothing and sends nothing. What a device
 lists is taken with limits: an entry of `changes` counts when its `id` is 1
 to 300 characters of letters, digits, `.`, `_` and `-` and its state is
-`AwaitingApproval` or `Denied`, the first 256 such entries of a report are
+`awaiting-approval` or `denied`, the first 256 such entries of a report are
 kept, and each text is cut to 256 characters. The ids of a device are
 known until the device is deleted, but past 1024 of them the ones whose
 change is over are forgotten, and then answer 404 `unknown-change`.
@@ -645,7 +645,7 @@ read, so the answer is 403 for a name that does not exist as well.
 The audit log holds, beside the update's own `device.update` or
 `fleet.update`, one `approval.force` for each device, on
 `approvals/<did>/<id>,<id>,…`: the ids of the changes that waited in
-`AwaitingApproval` in the device's last report, in their order, and
+`awaiting-approval` in the device's last report, in their order, and
 `approvals/<did>` when there was none. A change a device later reports as
 forced (`"forced": true` in an app's `update` or in `os_update`) that was
 not named there is recorded once as `approval.forced` on

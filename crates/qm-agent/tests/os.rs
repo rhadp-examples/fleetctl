@@ -383,14 +383,14 @@ async fn asks_once_to_stage_a_pinned_image_that_is_not_booted_and_for_nothing_it
         [(Operation::Stage, json!({"image": pinned('b')}))]
     );
     assert_eq!(first.change, 3);
-    assert_eq!(shown(&first), update("Staging", &digest('b')));
+    assert_eq!(shown(&first), update("staging", &digest('b')));
     assert_eq!(*reports.borrow(), first);
 
     // While the host agent stages it, and once it is staged, the next looks
     // ask for nothing.
     for _ in 0..2 {
         let again = round(&mut driver, &link, Some(&wanted)).await;
-        assert_eq!(shown(&again), update("Staging", &digest('b')));
+        assert_eq!(shown(&again), update("staging", &digest('b')));
     }
     host.tell_update(Some(OsUpdate::new(
         OsUpdateState::ReadyToActivate,
@@ -406,12 +406,12 @@ async fn asks_once_to_stage_a_pinned_image_that_is_not_booted_and_for_nothing_it
     host.tell_update(Some(OsUpdate::failed(&digest('b'), "pull-failed")));
     for _ in 0..3 {
         let failed = round(&mut driver, &link, Some(&wanted)).await;
-        assert_eq!(shown(&failed)["state"], "Failed");
+        assert_eq!(shown(&failed)["state"], "failed");
     }
     assert_eq!(host.asked().len(), 1, "{:?}", host.asked());
     driver.taken_in();
     let anew = round(&mut driver, &link, Some(&wanted)).await;
-    assert_eq!(shown(&anew), update("Staging", &digest('b')));
+    assert_eq!(shown(&anew), update("staging", &digest('b')));
     round(&mut driver, &link, Some(&wanted)).await;
     assert_eq!(
         host.asked(),
@@ -437,7 +437,7 @@ async fn asks_to_drop_what_the_host_has_queued_once_the_desired_state_names_it_n
         &digest('b'),
     )));
     let held = round(&mut driver, &link, Some(&wanted)).await;
-    assert_eq!(shown(&held), update("AwaitingApproval", &digest('b')));
+    assert_eq!(shown(&held), update("awaiting-approval", &digest('b')));
     assert_eq!(
         host.asked(),
         [(Operation::Stage, json!({"image": pinned('b')}))]
@@ -482,7 +482,7 @@ async fn asks_to_drop_what_the_host_has_queued_once_the_desired_state_names_it_n
     round(&mut driver, &link, None).await;
     host.tell_update(Some(OsUpdate::new(OsUpdateState::Staging, &digest('c'))));
     let busy = round(&mut driver, &link, Some(&none)).await;
-    assert_eq!(shown(&busy), update("Staging", &digest('c')));
+    assert_eq!(shown(&busy), update("staging", &digest('c')));
     host.tell_update(Some(OsUpdate::new(OsUpdateState::Activating, &digest('c'))));
     round(&mut driver, &link, Some(&back)).await;
     assert_eq!(host.asked().len(), 3, "{:?}", host.asked());
@@ -530,10 +530,10 @@ async fn asks_to_roll_back_when_the_desired_image_is_the_rollback_image() {
     assert_eq!(host.asked(), [(Operation::RollBack, Value::Null)]);
     assert_eq!(first.change, 4);
     // The host agent queued it; in safe mode the reboot is held.
-    assert_eq!(shown(&first), update("AwaitingApproval", ROLLBACK_DIGEST));
+    assert_eq!(shown(&first), update("awaiting-approval", ROLLBACK_DIGEST));
     for _ in 0..2 {
         let again = round(&mut driver, &link, Some(&wanted)).await;
-        assert_eq!(shown(&again), update("AwaitingApproval", ROLLBACK_DIGEST));
+        assert_eq!(shown(&again), update("awaiting-approval", ROLLBACK_DIGEST));
     }
     assert_eq!(host.asked().len(), 1, "{:?}", host.asked());
 
@@ -548,7 +548,7 @@ async fn asks_to_roll_back_when_the_desired_image_is_the_rollback_image() {
             (Operation::Activate, json!({"digest": ROLLBACK_DIGEST})),
         ]
     );
-    assert_eq!(shown(&activating), update("Activating", ROLLBACK_DIGEST));
+    assert_eq!(shown(&activating), update("activating", ROLLBACK_DIGEST));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -578,7 +578,7 @@ async fn reports_a_reference_that_is_not_pinned_as_failed_and_does_not_send_it()
             assert_eq!(report.change, change, "{image:?}");
             assert_eq!(
                 shown(&report),
-                json!({"state": "Failed", "digest": null, "reason": "not-pinned", "failed_checks": []}),
+                json!({"state": "failed", "digest": null, "reason": "not-pinned", "failed_checks": []}),
                 "{image:?}"
             );
         }
@@ -606,7 +606,7 @@ async fn does_not_ask_again_for_the_image_the_host_left_until_another_is_desired
         assert_eq!(report.change, 6);
         assert_eq!(
             shown(&report),
-            json!({"state": "RolledBack", "digest": digest('b'), "reason": "boot-failed", "failed_checks": []})
+            json!({"state": "rolled-back", "digest": digest('b'), "reason": "boot-failed", "failed_checks": []})
         );
     }
     assert_eq!(host.asked(), []);
@@ -614,7 +614,7 @@ async fn does_not_ask_again_for_the_image_the_host_left_until_another_is_desired
     // A status that tells the digest and no update of it says as much.
     host.tell_update(None);
     let report = round(&mut driver, &link, Some(&wanted)).await;
-    assert_eq!(shown(&report), update("RolledBack", &digest('b')));
+    assert_eq!(shown(&report), update("rolled-back", &digest('b')));
     assert_eq!(host.asked(), []);
 
     let other = desired(7, "automatic", Some(&pinned('c')));
@@ -623,7 +623,7 @@ async fn does_not_ask_again_for_the_image_the_host_left_until_another_is_desired
         host.asked(),
         [(Operation::Stage, json!({"image": pinned('c')}))]
     );
-    assert_eq!(shown(&staging), update("Staging", &digest('c')));
+    assert_eq!(shown(&staging), update("staging", &digest('c')));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -642,39 +642,39 @@ async fn shows_what_the_host_agent_tells_of_the_update_and_a_refusal_as_failed()
         (
             of(OsUpdateState::Staging),
             "automatic",
-            update("Staging", &b),
+            update("staging", &b),
         ),
-        (of(OsUpdateState::Staging), "safe", update("Staging", &b)),
+        (of(OsUpdateState::Staging), "safe", update("staging", &b)),
         (
             of(OsUpdateState::ReadyToActivate),
             "automatic",
-            update("ReadyToActivate", &b),
+            update("ready-to-activate", &b),
         ),
         (
             of(OsUpdateState::ReadyToActivate),
             "safe",
-            update("AwaitingApproval", &b),
+            update("awaiting-approval", &b),
         ),
         (
             of(OsUpdateState::Activating),
             "automatic",
-            update("Activating", &b),
+            update("activating", &b),
         ),
         (
             Some(OsUpdate::failed(&b, "pull-failed")),
             "automatic",
-            json!({"state": "Failed", "digest": b, "reason": "pull-failed", "failed_checks": []}),
+            json!({"state": "failed", "digest": b, "reason": "pull-failed", "failed_checks": []}),
         ),
         (
             Some(OsUpdate::failed(&b, "type-mismatch")),
             "safe",
-            json!({"state": "Failed", "digest": b, "reason": "type-mismatch", "failed_checks": []}),
+            json!({"state": "failed", "digest": b, "reason": "type-mismatch", "failed_checks": []}),
         ),
         (
             Some(OsUpdate::rolled_back(&b, "health-check-failed", &checks)),
             "automatic",
             json!({
-                "state": "RolledBack",
+                "state": "rolled-back",
                 "digest": b,
                 "reason": "health-check-failed",
                 "failed_checks": ["qm-not-running", "app-unhealthy:ticker"],
@@ -683,7 +683,7 @@ async fn shows_what_the_host_agent_tells_of_the_update_and_a_refusal_as_failed()
         (
             of(OsUpdateState::Updated),
             "automatic",
-            update("Updated", &b),
+            update("updated", &b),
         ),
     ];
     for (change, (told, mode, want)) in table.into_iter().enumerate() {
@@ -717,7 +717,7 @@ async fn shows_what_the_host_agent_tells_of_the_update_and_a_refusal_as_failed()
     // update it tells is the device's; after its restart it tells none.
     host.tell_update(Some(OsUpdate::new(OsUpdateState::Updated, BOOTED_DIGEST)));
     let report = round(&mut driver, &link, Some(&booted)).await;
-    assert_eq!(shown(&report), update("Updated", BOOTED_DIGEST));
+    assert_eq!(shown(&report), update("updated", BOOTED_DIGEST));
 
     // A stage request the host agent refuses is an update that failed, for
     // the reason the refusal names, and is not asked for with every look.
@@ -742,7 +742,7 @@ async fn shows_what_the_host_agent_tells_of_the_update_and_a_refusal_as_failed()
             assert_eq!(report.change, change, "{message}");
             assert_eq!(
                 shown(&report),
-                json!({"state": "Failed", "digest": digest('c'), "reason": message, "failed_checks": []})
+                json!({"state": "failed", "digest": digest('c'), "reason": message, "failed_checks": []})
             );
         }
         assert_eq!(host.asked().len(), before + 1, "{message}");
@@ -772,7 +772,7 @@ async fn asks_again_to_activate_an_image_whose_activation_the_host_agent_refused
     assert_eq!(
         shown(&refused),
         json!({
-            "state": "Failed",
+            "state": "failed",
             "digest": digest('b'),
             "reason": "bootc-unavailable",
             "failed_checks": [],
@@ -785,9 +785,12 @@ async fn asks_again_to_activate_an_image_whose_activation_the_host_agent_refused
     host.tell(|told| told.activate = None);
     let asked_again = round(&mut driver, &link, Some(&wanted)).await;
     assert_eq!(host.asked(), [activate.clone(), activate.clone()]);
-    assert_eq!(shown(&asked_again), update("ReadyToActivate", &digest('b')));
+    assert_eq!(
+        shown(&asked_again),
+        update("ready-to-activate", &digest('b'))
+    );
     let activating = round(&mut driver, &link, Some(&wanted)).await;
-    assert_eq!(shown(&activating), update("Activating", &digest('b')));
+    assert_eq!(shown(&activating), update("activating", &digest('b')));
     assert_eq!(host.asked().len(), 2, "{:?}", host.asked());
 }
 
@@ -805,18 +808,18 @@ async fn holds_a_staged_image_in_safe_mode_and_activates_it_once_the_mode_is_aut
         &mut driver,
         &link,
         &safe,
-        "AwaitingApproval",
+        "awaiting-approval",
         Duration::from_secs(10),
     )
     .await;
     assert_eq!(held.change, 8);
-    assert_eq!(shown(&held), update("AwaitingApproval", &digest('b')));
+    assert_eq!(shown(&held), update("awaiting-approval", &digest('b')));
 
     // For 5 s of looks the image stays staged: nothing asks for the reboot.
     let until = Instant::now() + Duration::from_secs(5);
     while Instant::now() < until {
         let report = round(&mut driver, &link, Some(&safe)).await;
-        assert_eq!(shown(&report), update("AwaitingApproval", &digest('b')));
+        assert_eq!(shown(&report), update("awaiting-approval", &digest('b')));
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert_eq!(calls(&host, "systemctl reboot"), [""; 0]);
@@ -841,7 +844,7 @@ async fn holds_a_staged_image_in_safe_mode_and_activates_it_once_the_mode_is_aut
         &mut driver,
         &link,
         &automatic,
-        "Activating",
+        "activating",
         Duration::from_secs(5),
     )
     .await;
@@ -873,7 +876,7 @@ async fn keeps_which_image_a_forced_desired_state_rebooted_into_for_the_driver_t
     let deadline = Instant::now() + Duration::from_secs(10);
     let activating = loop {
         let report = look(&mut driver, &link, &forcing, approval::Device::NotSafe).await;
-        if shown(&report)["state"] == "Activating" {
+        if shown(&report)["state"] == "activating" {
             break report;
         }
         assert!(
@@ -967,11 +970,11 @@ async fn holds_a_reboot_on_each_looks_approvals_and_keeps_it_held_while_the_host
         approval::Device::Approved,
     )
     .await;
-    assert_eq!(shown(&report), update("AwaitingApproval", &digest('b')));
+    assert_eq!(shown(&report), update("awaiting-approval", &digest('b')));
     assert_eq!(
         pending(&report),
         held(
-            "AwaitingApproval",
+            "awaiting-approval",
             "operator-approval-missing",
             "none",
             "approved"
@@ -988,7 +991,7 @@ async fn holds_a_reboot_on_each_looks_approvals_and_keeps_it_held_while_the_host
     assert_eq!(
         pending(&report),
         held(
-            "AwaitingApproval",
+            "awaiting-approval",
             "device-not-safe",
             "approved",
             "not-safe"
@@ -1002,10 +1005,10 @@ async fn holds_a_reboot_on_each_looks_approvals_and_keeps_it_held_while_the_host
         approval::Device::Approved,
     )
     .await;
-    assert_eq!(shown(&report), update("Denied", &digest('b')));
+    assert_eq!(shown(&report), update("denied", &digest('b')));
     assert_eq!(
         pending(&report),
-        held("Denied", "operator-denied", "denied", "approved")
+        held("denied", "operator-denied", "denied", "approved")
     );
     assert_eq!(host.asked(), []);
 
@@ -1013,22 +1016,22 @@ async fn holds_a_reboot_on_each_looks_approvals_and_keeps_it_held_while_the_host
     // with the operator's approval, and a denied one stays denied.
     let silent = driver.silent(Some(&decided(approved.clone())));
     assert_eq!(silent.change, 50);
-    assert_eq!(shown(&silent), update("AwaitingApproval", &digest('b')));
+    assert_eq!(shown(&silent), update("awaiting-approval", &digest('b')));
     assert_eq!(
         pending(&silent),
         held(
-            "AwaitingApproval",
+            "awaiting-approval",
             "device-state-unavailable",
             "approved",
             "unavailable"
         )
     );
     let silent = driver.silent(Some(&decided(denied)));
-    assert_eq!(shown(&silent), update("Denied", &digest('b')));
+    assert_eq!(shown(&silent), update("denied", &digest('b')));
     assert_eq!(
         pending(&silent),
         held(
-            "Denied",
+            "denied",
             "device-state-unavailable",
             "denied",
             "unavailable"
@@ -1053,7 +1056,7 @@ async fn holds_a_reboot_on_each_looks_approvals_and_keeps_it_held_while_the_host
     )
     .await;
     let silent = driver.silent(Some(&forced));
-    assert_eq!(shown(&silent), update("AwaitingApproval", &digest('b')));
+    assert_eq!(shown(&silent), update("awaiting-approval", &digest('b')));
     assert_eq!(pending(&silent), pending(&waiting));
     assert_ne!(pending(&silent), Value::Null);
     assert_eq!(host.asked(), []);
@@ -1067,7 +1070,7 @@ async fn holds_a_reboot_on_each_looks_approvals_and_keeps_it_held_while_the_host
     )
     .await;
     assert_eq!(pending(&report), Value::Null);
-    assert_eq!(shown(&report), update("ReadyToActivate", &digest('b')));
+    assert_eq!(shown(&report), update("ready-to-activate", &digest('b')));
     assert_eq!(
         host.asked(),
         [(Operation::Activate, json!({"digest": digest('b')}))]
@@ -1080,7 +1083,7 @@ async fn holds_a_reboot_on_each_looks_approvals_and_keeps_it_held_while_the_host
     };
     host.tell_update(None);
     let staging = look(&mut driver, &link, &other, approval::Device::Approved).await;
-    assert_eq!(shown(&staging), update("Staging", &digest('c')));
+    assert_eq!(shown(&staging), update("staging", &digest('c')));
     assert_eq!(pending(&staging), Value::Null);
 }
 

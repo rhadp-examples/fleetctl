@@ -83,7 +83,7 @@ impl Device {
 }
 
 /// The `state` of signals the host agent told.
-const KNOWN: &str = "Known";
+const KNOWN: &str = "known";
 
 /// The value of [`SIGNAL`] that approves.
 const APPROVES: &str = "true";
@@ -102,6 +102,7 @@ pub const OPERATOR_DENIED: &str = "operator-denied";
 
 /// The state of a change that is held back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum State {
     AwaitingApproval,
     Denied,
@@ -372,7 +373,7 @@ mod tests {
 
     #[test]
     fn the_device_approves_only_while_the_signals_are_known_and_safe_to_update_is_true() {
-        let known = |values: Value| json!({"state": "Known", "values": values});
+        let known = |values: Value| json!({"state": "known", "values": values});
         for (signals, device) in [
             (known(json!({"safe-to-update": "true"})), Device::Approved),
             (
@@ -392,16 +393,16 @@ mod tests {
                 Device::Unavailable,
             ),
             (
-                json!({"state": "Unknown", "reason": "device-state-unavailable"}),
+                json!({"state": "unknown", "reason": "device-state-unavailable"}),
                 Device::Unavailable,
             ),
             (
-                json!({"state": "Unknown", "reason": "host-agent-unreachable"}),
+                json!({"state": "unknown", "reason": "host-agent-unreachable"}),
                 Device::Unavailable,
             ),
             // Values nobody vouches for are no approval.
             (
-                json!({"state": "Unknown", "values": {"safe-to-update": "true"}}),
+                json!({"state": "unknown", "values": {"safe-to-update": "true"}}),
                 Device::Unavailable,
             ),
             (Value::Null, Device::Unavailable),
@@ -445,7 +446,7 @@ mod tests {
                 "kind": "app",
                 "target": "ticker-extra",
                 "summary": "restart ticker-extra for revision 222222222222",
-                "state": "Denied",
+                "state": "denied",
                 "reason": "operator-denied",
                 "operator": "denied",
                 "device": "approved",
@@ -465,7 +466,7 @@ mod tests {
                 "kind": "os",
                 "target": "os",
                 "summary": "reboot into 222222222222",
-                "state": "AwaitingApproval",
+                "state": "awaiting-approval",
                 "reason": "device-not-safe",
                 "operator": "approved",
                 "device": "not-safe",
@@ -497,7 +498,7 @@ mod tests {
                 "kind": "app",
                 "target": "ticker-extra",
                 "summary": "remove ticker-extra",
-                "state": "AwaitingApproval",
+                "state": "awaiting-approval",
                 "reason": "device-state-unavailable",
                 "operator": "none",
                 "device": "unavailable",

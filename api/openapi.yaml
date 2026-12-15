@@ -1376,7 +1376,7 @@ paths:
       summary: Deny a change a device holds back
       description: >-
         Needs approvals:write. fleetctl approval deny. As approve, with the
-        decision denied: the change stays staged on the device in Denied
+        decision denied: the change stays staged on the device in denied
         until it is approved or leaves the desired state. Audit action
         approval.deny, resource approvals/<did>/<change>.
       operationId: approval.deny
@@ -2073,7 +2073,7 @@ components:
         kind: {type: string, description: "app, feature or os, as the device reported it."}
         target: {type: string, description: "The app's name, or os."}
         summary: {type: string, description: "What the change would do, as the device reported it."}
-        state: {type: string, enum: [AwaitingApproval, Denied]}
+        state: {type: string, enum: [awaiting-approval, denied]}
         reason:
           type: [string, "null"]
           description: >-

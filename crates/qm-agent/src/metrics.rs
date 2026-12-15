@@ -300,6 +300,7 @@ struct Looked {
 
 /// Where the collection stands, as the inventory names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum State {
     /// The logger records, at the desired interval.
     Active,

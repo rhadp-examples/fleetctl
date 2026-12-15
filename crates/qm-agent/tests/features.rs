@@ -226,7 +226,7 @@ fn installs_and_starts_a_feature_without_a_signal_in_either_mode_and_holds_nothi
         assert_eq!(report.apps, [], "{mode}");
         let inventory = inventory_of(&qm, &report);
         assert_eq!(inventory["changes"], json!([]), "{mode}");
-        assert_eq!(inventory["features"][0]["state"], "Active", "{mode}");
+        assert_eq!(inventory["features"][0]["state"], "active", "{mode}");
 
         // The same desired state again finds the feature running.
         qm.stand_ins.forget_calls();
@@ -369,7 +369,7 @@ fn lists_each_feature_in_the_inventory_as_the_desired_state_names_it_and_none_am
 
     let update = |letter: char| {
         json!({
-            "state": "Updated",
+            "state": "updated",
             "reason": null,
             "revision": sha256(letter),
             "failed_revision": null,
@@ -380,7 +380,7 @@ fn lists_each_feature_in_the_inventory_as_the_desired_state_names_it_and_none_am
         json!([
             {
                 "name": "cabin-scent",
-                "state": "Active",
+                "state": "active",
                 "reason": null,
                 "signal": null,
                 "revision": sha256('1'),
@@ -390,7 +390,7 @@ fn lists_each_feature_in_the_inventory_as_the_desired_state_names_it_and_none_am
             },
             {
                 "name": "heated-seats",
-                "state": "Staged",
+                "state": "staged",
                 "reason": null,
                 "signal": "a=1",
                 "revision": sha256('2'),
@@ -400,7 +400,7 @@ fn lists_each_feature_in_the_inventory_as_the_desired_state_names_it_and_none_am
             },
             {
                 "name": "mood-lights",
-                "state": "Staged",
+                "state": "staged",
                 "reason": null,
                 "signal": "b=1",
                 "revision": sha256('3'),
@@ -492,7 +492,7 @@ fn stops_a_feature_whose_first_revision_is_not_healthy_in_time_and_does_not_try_
         inventory_of(&qm, &report)["features"],
         json!([{
             "name": "cabin-scent",
-            "state": "Failed",
+            "state": "failed",
             "reason": "health-check-failed",
             "signal": null,
             "revision": sha256('1'),
@@ -807,7 +807,7 @@ impl Agent {
     fn signals(&self, pairs: &[(&str, &str)]) {
         let values: std::collections::BTreeMap<&str, &str> = pairs.iter().copied().collect();
         self.reading.send_replace(Reading {
-            signals: json!({"state": "Known", "values": values}),
+            signals: json!({"state": "known", "values": values}),
             ..Reading::unreachable()
         });
     }
@@ -954,7 +954,7 @@ async fn starts_a_staged_feature_when_its_signal_turns_on_with_or_without_a_conn
             fleet.connect();
         }
         let inventory = inventory_of(&agent.qm, &report);
-        assert_eq!(inventory["features"][0]["state"], "Active");
+        assert_eq!(inventory["features"][0]["state"], "active");
         assert_eq!(inventory["changes"], json!([]));
         // Nobody is asked for a feature that is installed.
         agent.quiet().await;
@@ -1030,7 +1030,7 @@ async fn stops_a_feature_whose_signal_turns_off_and_keeps_it_staged_in_safe_mode
         assert_eq!(report.pending, [], "{case}");
         let inventory = inventory_of(&agent.qm, &report);
         assert_eq!(inventory["changes"], json!([]), "{case}");
-        assert_eq!(inventory["features"][0]["state"], "Staged", "{case}");
+        assert_eq!(inventory["features"][0]["state"], "staged", "{case}");
 
         // The signal turns on again, and the feature runs again.
         agent.signals(&[("safe-to-update", "false"), ("a", "1")]);
@@ -1133,7 +1133,7 @@ async fn lists_a_refused_feature_as_not_entitled_while_its_signal_is_on_and_asks
         inventory_of(&agent.qm, &report)["features"],
         json!([{
             "name": "web-radio",
-            "state": "NotEntitled",
+            "state": "not-entitled",
             "reason": null,
             "signal": "c=1",
             "revision": null,
@@ -1221,7 +1221,7 @@ async fn waits_for_the_connection_before_it_asks_for_a_feature_whose_signal_turn
         inventory_of(&agent.qm, &report)["features"][0],
         json!({
             "name": "mood-lights",
-            "state": "Pending",
+            "state": "pending",
             "reason": "offline",
             "signal": "b=1",
             "revision": sha256('2'),
@@ -1482,7 +1482,7 @@ async fn holds_the_stop_of_a_running_feature_in_safe_mode_until_both_approve_or_
                 "kind": "feature",
                 "target": "heated-seats",
                 "summary": "stop heated-seats",
-                "state": "AwaitingApproval",
+                "state": "awaiting-approval",
                 "reason": "device-not-safe",
                 "operator": "none",
                 "device": "not-safe",
@@ -1497,7 +1497,7 @@ async fn holds_the_stop_of_a_running_feature_in_safe_mode_until_both_approve_or_
             [held_stop("heated-seats", signal, '1')],
             "{case}"
         );
-        assert_eq!(inventory["features"][0]["state"], "Active", "{case}");
+        assert_eq!(inventory["features"][0]["state"], "active", "{case}");
         agent.quiet().await;
         assert_eq!(starts_and_stops(&agent.qm), [""; 0], "{case}");
         // Nothing of it is deleted: the inventory alone asked QM of it.

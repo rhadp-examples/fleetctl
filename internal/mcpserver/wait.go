@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/rhadp/fleetctl/internal/devicestate"
 )
 
 // waitSecondsName is the name of the argument that makes a tool wait, and
@@ -31,9 +32,9 @@ var waitSecondsArg = Arg{
 	Maximum: func() *int64 { n := maxWaitSeconds; return &n }(),
 	Description: fmt.Sprintf("With release: wait at most this many seconds, %d to %d, until every member of the fleet "+
 		"shows a desired state that has taken the change in and rests: the member never reported, or is offline and was "+
-		"not Activating an OS image when it last reported (such a member is away for the reboot), or its "+
-		"report names the change of its desired state, every app's update in it is Updated, RolledBack, Failed, "+
-		"Blocked, AwaitingApproval or Denied, and its OS update is one of these but Blocked. Returns the fleet with each "+
+		"not activating an OS image when it last reported (such a member is away for the reboot), or its "+
+		"report names the change of its desired state, every app's update in it is updated, rolled-back, failed, "+
+		"blocked, awaiting-approval or denied, and its OS update is one of these but blocked. Returns the fleet with each "+
 		"member's did, state, desired_release, done and updates, the updates of its OS image, as the target os, and "+
 		"of its apps as {target, state, reason}; when the seconds run out first, the timeout error with "+
 		"the members as reached so far, the change staying accepted. Not sent to the fleet service; without release, or "+
@@ -50,8 +51,8 @@ var metricsWaitSecondsArg = Arg{
 	Maximum: func() *int64 { n := maxWaitSeconds; return &n }(),
 	Description: fmt.Sprintf("Wait at most this many seconds, %d to %d, until every device the change concerns, the fleet's "+
 		"members or the one device, is done: its desired state shows the change, and it never reported or is offline, or its "+
-		"last report names the change of its desired state and its metrics collection in QM, metrics.qm, as Active, Inactive "+
-		"or Failed; the updates of its apps and of its OS image are not looked at. Returns the fleet or the device with each "+
+		"last report names the change of its desired state and its metrics collection in QM, metrics.qm, as active, inactive "+
+		"or failed; the updates of its apps and of its OS image are not looked at. Returns the fleet or the device with each "+
 		"device's did, state, done and metrics, the metrics.qm of its last report or null; when the seconds run out first, "+
 		"the timeout error with the devices as last read, the change staying accepted. Not sent to the fleet service.",
 		minWaitSeconds, maxWaitSeconds),
@@ -109,20 +110,20 @@ const (
 // AwaitingApproval and Denied are the two of a change held back in safe
 // mode: it waits for an approval, or the operator denied it.
 var restingStates = map[string]bool{
-	"Updated": true, "RolledBack": true, "Failed": true, "Blocked": true, "AwaitingApproval": true, "Denied": true,
+	"updated": true, "rolled-back": true, "failed": true, "blocked": true, "awaiting-approval": true, "denied": true,
 }
 
 // restingOSStates are the states of the OS update in which nothing more
 // happens to the OS image until the desired state changes or somebody acts.
 // Blocked is not one of them: only an app waits for a newer OS image.
 var restingOSStates = map[string]bool{
-	"Updated": true, "RolledBack": true, "Failed": true, "AwaitingApproval": true, "Denied": true,
+	"updated": true, "rolled-back": true, "failed": true, "awaiting-approval": true, "denied": true,
 }
 
 // activatingState is the state of an OS update whose device reboots into the
 // image, or checks it after the reboot: a device that is Offline with it is
 // away for the update and comes back with its end, so it does not rest.
-const activatingState = "Activating"
+const activatingState = "activating"
 
 // targetOS is the target of the OS update among a device's updates; no app
 // has that name on a device that names its OS update.
@@ -173,6 +174,7 @@ func (d listedDevice) waited(change int64) waitDevice {
 	rebooting := false
 	if readable {
 		if os := report.OSUpdate; os != nil {
+			os.State = devicestate.Normalize(os.State)
 			out.Updates = append(out.Updates, waitUpdate{Target: targetOS, State: os.State, Reason: os.Reason})
 			rests = rests && restingOSStates[os.State]
 			rebooting = os.State == activatingState
@@ -181,6 +183,7 @@ func (d listedDevice) waited(change int64) waitDevice {
 			if app.Update == nil {
 				continue
 			}
+			app.Update.State = devicestate.Normalize(app.Update.State)
 			out.Updates = append(out.Updates, waitUpdate{Target: app.Name, State: app.Update.State, Reason: app.Update.Reason})
 			rests = rests && restingStates[app.Update.State]
 		}
@@ -494,7 +497,7 @@ type metricsDevice struct {
 // collectionStates are the states of the metrics collection in QM in which
 // a device says where its collection stands: it records, it records
 // nothing, or it could not do what its desired state says.
-var collectionStates = map[string]bool{"Active": true, "Inactive": true, "Failed": true}
+var collectionStates = map[string]bool{"active": true, "inactive": true, "failed": true}
 
 // metricsWaited returns the device as the wait for change of a metrics tool
 // returns it, by the rule of fleetctl's --wait of the metrics commands. The
@@ -520,7 +523,7 @@ func (d listedDevice) metricsWaited(change int64) metricsDevice {
 		var qm struct {
 			State string `json:"state"`
 		}
-		stands = json.Unmarshal(report.Metrics.QM, &qm) == nil && collectionStates[qm.State] && report.DesiredChange >= d.Desired.Change
+		stands = json.Unmarshal(report.Metrics.QM, &qm) == nil && collectionStates[devicestate.Normalize(qm.State)] && report.DesiredChange >= d.Desired.Change
 	}
 	away := d.State == stateEnrolled || d.State == stateOffline
 	out.Done = d.Desired.Change >= change && (away || stands)

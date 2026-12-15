@@ -78,9 +78,9 @@ func held(id, kind, target, summary, state, reason string) string {
 
 // The held changes of the tests, waiting for the operator.
 var (
-	heldWeb = held(webChange, "app", "web", "restart web for revision 0123456789ab", "AwaitingApproval", "operator-approval-missing")
-	heldAPI = held(apiChange, "app", "api", "restart api for revision ba9876543210", "AwaitingApproval", "device-not-safe")
-	heldOS  = held(osChange, "os", "os", "reboot into aaaaaaaaaaaa", "AwaitingApproval", "operator-approval-missing")
+	heldWeb = held(webChange, "app", "web", "restart web for revision 0123456789ab", "awaiting-approval", "operator-approval-missing")
+	heldAPI = held(apiChange, "app", "api", "restart api for revision ba9876543210", "awaiting-approval", "device-not-safe")
+	heldOS  = held(osChange, "os", "os", "reboot into aaaaaaaaaaaa", "awaiting-approval", "operator-approval-missing")
 )
 
 // holding is a report of the device did whose changes are the entries
@@ -310,7 +310,7 @@ func TestListsTheHeldChangesOfTheDevicesLastReportsInTheOrderOfDeviceAndChange(t
 	// The first device holds two changes and the second one. The entry a
 	// device lists for a desired state it could not read is no held change.
 	reports(t, first, holding(firstApproved, heldWeb, heldOS,
-		`{"kind":"desired-state","state":"Failed","reason":"invalid-desired-state"}`))
+		`{"kind":"desired-state","state":"failed","reason":"invalid-desired-state"}`))
 	reports(t, second, holding(secondApproved, heldAPI))
 	want := []string{secondApproved + "/" + apiChange, firstApproved + "/" + webChange, firstApproved + "/" + osChange}
 	sort.Strings(want)
@@ -322,9 +322,9 @@ func TestListsTheHeldChangesOfTheDevicesLastReportsInTheOrderOfDeviceAndChange(t
 		listed[e.name()] = e
 	}
 	for _, w := range []approvalEntry{
-		{DID: firstApproved, ID: webChange, Kind: "app", Target: "web", Summary: "restart web for revision 0123456789ab", State: "AwaitingApproval", Reason: reason("operator-approval-missing")},
-		{DID: firstApproved, ID: osChange, Kind: "os", Target: "os", Summary: "reboot into aaaaaaaaaaaa", State: "AwaitingApproval", Reason: reason("operator-approval-missing")},
-		{DID: secondApproved, ID: apiChange, Kind: "app", Target: "api", Summary: "restart api for revision ba9876543210", State: "AwaitingApproval", Reason: reason("device-not-safe")},
+		{DID: firstApproved, ID: webChange, Kind: "app", Target: "web", Summary: "restart web for revision 0123456789ab", State: "awaiting-approval", Reason: reason("operator-approval-missing")},
+		{DID: firstApproved, ID: osChange, Kind: "os", Target: "os", Summary: "reboot into aaaaaaaaaaaa", State: "awaiting-approval", Reason: reason("operator-approval-missing")},
+		{DID: secondApproved, ID: apiChange, Kind: "app", Target: "api", Summary: "restart api for revision ba9876543210", State: "awaiting-approval", Reason: reason("device-not-safe")},
 	} {
 		if got := listed[w.name()]; !reflect.DeepEqual(got, w) {
 			t.Errorf("the change %s is listed as %+v (reason %v), want %+v with no decision", w.name(), got, got.Reason, w)
@@ -388,16 +388,16 @@ func TestTakesAsHeldOnlyTheWellFormedChangesOfAReportAndNoMoreThanItsLimit(t *te
 	// held change has, is taken, and its texts are cut.
 	long := strings.Repeat("a", 300)
 	reports(t, device, holding(firstApproved,
-		held("app-a/b", "app", "a", "restart a", "AwaitingApproval", "operator-approval-missing"),
-		held("app a", "app", "a", "restart a", "AwaitingApproval", "operator-approval-missing"),
-		held("", "app", "a", "restart a", "AwaitingApproval", "operator-approval-missing"),
-		held(long+"a", "app", "a", "restart a", "AwaitingApproval", "operator-approval-missing"),
-		held("app-running-000000000000", "app", "a", "restart a", "Activating", "operator-approval-missing"),
-		`{"id":7,"state":"AwaitingApproval"}`, `"app-text"`, `null`,
-		held(long, "app", "a", strings.Repeat("s", 5000), "AwaitingApproval", "operator-approval-missing"),
-		held("app-denied-000000000000", "app", "denied", "restart denied", "Denied", "operator-denied"),
-		held("app-denied-000000000000", "app", "again", "listed twice", "AwaitingApproval", "operator-approval-missing"),
-		`{"id":"app-bare-000000000000","state":"AwaitingApproval","kind":7,"summary":null}`,
+		held("app-a/b", "app", "a", "restart a", "awaiting-approval", "operator-approval-missing"),
+		held("app a", "app", "a", "restart a", "awaiting-approval", "operator-approval-missing"),
+		held("", "app", "a", "restart a", "awaiting-approval", "operator-approval-missing"),
+		held(long+"a", "app", "a", "restart a", "awaiting-approval", "operator-approval-missing"),
+		held("app-running-000000000000", "app", "a", "restart a", "activating", "operator-approval-missing"),
+		`{"id":7,"state":"awaiting-approval"}`, `"app-text"`, `null`,
+		held(long, "app", "a", strings.Repeat("s", 5000), "awaiting-approval", "operator-approval-missing"),
+		held("app-denied-000000000000", "app", "denied", "restart denied", "denied", "operator-denied"),
+		held("app-denied-000000000000", "app", "again", "listed twice", "awaiting-approval", "operator-approval-missing"),
+		`{"id":"app-bare-000000000000","state":"awaiting-approval","kind":7,"summary":null}`,
 	))
 	entries := waitForApprovals(t, svc,
 		firstApproved+"/"+long, firstApproved+"/app-bare-000000000000", firstApproved+"/app-denied-000000000000")
@@ -407,17 +407,17 @@ func TestTakesAsHeldOnlyTheWellFormedChangesOfAReportAndNoMoreThanItsLimit(t *te
 	if e := entries[1]; e.Kind != "" || e.Target != "" || e.Summary != "" || e.Reason != nil {
 		t.Errorf("an entry without texts is listed as %+v, want empty texts and no reason", e)
 	}
-	if e := entries[2]; e.State != "Denied" || e.Target != "denied" {
+	if e := entries[2]; e.State != "denied" || e.Target != "denied" {
 		t.Errorf("an id listed twice is listed as %+v, want its first entry, Denied", e)
 	}
 
 	// A report whose changes are no list holds none.
-	reports(t, device, report(firstApproved, `"changes":{"id":"app-web-0123456789ab","state":"AwaitingApproval"}`))
+	reports(t, device, report(firstApproved, `"changes":{"id":"app-web-0123456789ab","state":"awaiting-approval"}`))
 	waitForApprovals(t, svc)
 
 	many := []string{}
 	for i := range 300 {
-		many = append(many, held(fmt.Sprintf("app-n%03d-000000000000", i), "app", "n", "restart n", "AwaitingApproval", "operator-approval-missing"))
+		many = append(many, held(fmt.Sprintf("app-n%03d-000000000000", i), "app", "n", "restart n", "awaiting-approval", "operator-approval-missing"))
 	}
 	reports(t, device, holding(firstApproved, many...))
 	deadline := time.Now().Add(reportPatience)
@@ -855,7 +855,7 @@ func updateAnswered(t *testing.T, svc *fleetdtest.Service, path, token string, b
 // the device activated without approval: of the revision, or the digest,
 // under the key named.
 func forcedUpdate(key, value string) string {
-	return fmt.Sprintf(`{"state":"Updated","reason":null,%q:%q,"forced":true}`, key, value)
+	return fmt.Sprintf(`{"state":"updated","reason":null,%q:%q,"forced":true}`, key, value)
 }
 
 // worksIn has the device report a change it holds back that no report
@@ -863,14 +863,14 @@ func forcedUpdate(key, value string) string {
 // the device sent before is worked in by then.
 func worksIn(t *testing.T, svc *fleetdtest.Service, device *fleetdtest.Client, id string, more ...string) {
 	t.Helper()
-	marker := held(id, "app", "marker", "restart marker", "AwaitingApproval", "operator-approval-missing")
+	marker := held(id, "app", "marker", "restart marker", "awaiting-approval", "operator-approval-missing")
 	reports(t, device, report(device.CommonName, append(more, `"changes":[`+marker+`]`)...))
 	waitForApprovals(t, svc, device.CommonName+"/"+id)
 }
 
 func TestAForcedUpdateOnDemandHasEachDeviceActivateWithoutApprovalUntilItsDesiredStateChangesAndRecordsWhatItForces(t *testing.T) {
 	clock := newStepClock()
-	deniedAPI := held(apiChange, "app", "api", "restart api for revision ba9876543210", "Denied", "operator-denied")
+	deniedAPI := held(apiChange, "app", "api", "restart api for revision ba9876543210", "denied", "operator-denied")
 	b, svc, device := startHolding(t, clock, heldWeb, heldOS, deniedAPI)
 	waitForApprovals(t, svc, firstApproved+"/"+apiChange, firstApproved+"/"+webChange, firstApproved+"/"+osChange)
 	createRelease(t, svc, "r1", osDigest("a"))
@@ -1038,10 +1038,10 @@ func TestAChangeAReportShowsAsForcedIsRecordedOnceForItsDeviceUnlessTheCommandNa
 		`"apps":[` + strings.Join([]string{
 			`{"name":"web","update":` + forcedUpdate("revision", sha("0123456789ab")) + `}`,
 			`{"name":"api","update":` + forcedUpdate("revision", sha("ba9876543210")) + `}`,
-			`{"name":"quiet","update":{"state":"Updated","revision":"` + sha("cccccccccccc") + `"}}`,
-			`{"name":"said","update":{"state":"Updated","revision":"` + sha("dddddddddddd") + `","forced":"true"}}`,
+			`{"name":"quiet","update":{"state":"updated","revision":"` + sha("cccccccccccc") + `"}}`,
+			`{"name":"said","update":{"state":"updated","revision":"` + sha("dddddddddddd") + `","forced":"true"}}`,
 			`{"name":"not/a name","update":` + forcedUpdate("revision", sha("eeeeeeeeeeee")) + `}`,
-			`{"name":"unnamed","update":{"state":"Updated","revision":7,"forced":true}}`,
+			`{"name":"unnamed","update":{"state":"updated","revision":7,"forced":true}}`,
 			`{"update":` + forcedUpdate("revision", sha("ffffffffffff")) + `}`,
 			`"api"`,
 		}, ",") + `]`,
@@ -1082,7 +1082,7 @@ func TestAChangeAReportShowsAsForcedIsRecordedOnceForItsDeviceUnlessTheCommandNa
 
 	// An app the device removed without approval is the change of its
 	// removal.
-	gone := `"apps":[{"name":"old","update":{"state":"Activating","reason":"removal","revision":null,"forced":true}}]`
+	gone := `"apps":[{"name":"old","update":{"state":"activating","reason":"removal","revision":null,"forced":true}}]`
 	worksIn(t, svc, device, "app-marker-000000000005", gone)
 	want = append(want, "approvals/"+firstApproved+"/app-old-removal")
 	check("after a forced removal")

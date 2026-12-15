@@ -60,14 +60,14 @@ func TestADeviceInSafeModeRestartsAnAppOnlyOnceTheOperatorAndTheDeviceHaveBothAp
 	c.CreateReleaseOf(t, "r0", bakedApp("ticker", "reload", "message = \"zero\"\n"))
 	c.CreateFleet(t, "r0")
 	d, qm, _ := connectedDevice(t, c, "--health-timeout-seconds", "3")
-	qm.Wait(t, 20*time.Second, "app-update", map[string]any{"app": "ticker", "state": "Updated"})
+	qm.Wait(t, 20*time.Second, "app-update", map[string]any{"app": "ticker", "state": "updated"})
 	d.AnswerStandIn(t, inspectCall(first), 0, "sha256:"+strings.Repeat("a", 64)+" 1f0e9d2")
 	d.AnswerStandIn(t, inspectCall(second), 0, "sha256:"+strings.Repeat("b", 64)+" 2a1b0c3")
 
 	// The app runs at its first revision before the fleet turns to safe
 	// mode, and the device says that it is not safe to disturb.
 	c.CreateReleaseOf(t, "r1", independentApp(app, first, "message = \"one\"\n"), bakedApp("ticker", "reload", "message = \"zero\"\n"))
-	if updates := c.SetAndWait(t, "r1", d.DID); updates[app] != "Updated" {
+	if updates := c.SetAndWait(t, "r1", d.DID); updates[app] != "updated" {
 		t.Fatalf("fleet set --release r1 --wait printed the updates %v, want %s Updated; the agent's log:\n%s", updates, app, qm.Log())
 	}
 	d.Set(t, "safe-to-update=false")
@@ -80,7 +80,7 @@ func TestADeviceInSafeModeRestartsAnAppOnlyOnceTheOperatorAndTheDeviceHaveBothAp
 
 	// A release with a new image: the wait ends with the app's restart held.
 	c.CreateReleaseOf(t, "r2", independentApp(app, second, "message = \"one\"\n"), bakedApp("ticker", "reload", "message = \"zero\"\n"))
-	if updates := c.SetAndWait(t, "r2", d.DID); updates[app] != "AwaitingApproval" {
+	if updates := c.SetAndWait(t, "r2", d.DID); updates[app] != "awaiting-approval" {
 		t.Fatalf("fleet set --release r2 --wait printed the updates %v, want %s AwaitingApproval; the agent's log:\n%s", updates, app, qm.Log())
 	}
 	if n := restarts(); n != 0 {
@@ -102,7 +102,7 @@ func TestADeviceInSafeModeRestartsAnAppOnlyOnceTheOperatorAndTheDeviceHaveBothAp
 		return ""
 	})
 	if got := listed[0]; got.DID != d.DID || got.ID != change || got.Kind != "app" || got.Target != app ||
-		got.Summary != "restart "+app+" for revision "+short || got.State != "AwaitingApproval" || got.Decision != nil {
+		got.Summary != "restart "+app+" for revision "+short || got.State != "awaiting-approval" || got.Decision != nil {
 		t.Fatalf("fleetctl approval list prints %+v, want the change %s of %s, 'restart %s for revision %s', AwaitingApproval, with no decision",
 			got, change, d.DID, app, short)
 	}
@@ -141,7 +141,7 @@ func TestADeviceInSafeModeRestartsAnAppOnlyOnceTheOperatorAndTheDeviceHaveBothAp
 	})
 	eventually(t, 10*time.Second, func() string {
 		extra, _ := c.Show(t, d.DID).App(t, app)
-		if extra.state() != "Updated" || text(extra.Revision) != revisions[app] {
+		if extra.state() != "updated" || text(extra.Revision) != revisions[app] {
 			return fmt.Sprintf("fleetctl device show prints %s as %+v, want Updated at the revision %s", app, extra, revisions[app])
 		}
 		if left := c.held(t, approver, d.DID); len(left) != 0 {

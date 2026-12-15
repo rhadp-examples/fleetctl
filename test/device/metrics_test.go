@@ -173,7 +173,7 @@ func TestAnOperatorSwitchesMetricsOnForAFleetOffForOneDeviceAndBackWithoutAnAppR
 	takenIn(t, c, d.DID, reconcileLimit)
 	// The app's first activation has settled before the record is read, so
 	// that a restart after it can only come of switching metrics.
-	qm.Wait(t, 20*time.Second, "app-update", map[string]any{"app": "gateway", "state": "Updated"})
+	qm.Wait(t, 20*time.Second, "app-update", map[string]any{"app": "gateway", "state": "updated"})
 	before := len(d.StandInCalls(t))
 
 	// The operator switches collection on for the fleet at 5 s: the device
@@ -260,16 +260,16 @@ func TestAnOperatorSwitchesCollectionOnToAnotherIntervalAndOffAndWaitsForEach(t 
 	d.KeepPCPUnitStates(t)
 	takenIn(t, c, d.DID, reconcileLimit)
 	// The app runs before the operator switches anything.
-	qm.Wait(t, 20*time.Second, "app-update", map[string]any{"app": app, "state": "Updated"})
+	qm.Wait(t, 20*time.Second, "app-update", map[string]any{"app": app, "state": "updated"})
 	before := len(d.StandInCalls(t))
 
 	for _, step := range []struct {
 		args []string
 		want map[string]any
 	}{
-		{[]string{"enable", d.DID, "--interval", "5"}, collectionEntry("Active", float64(5), nil)},
-		{[]string{"enable", d.DID, "--interval", "2"}, collectionEntry("Active", float64(2), nil)},
-		{[]string{"disable", d.DID}, collectionEntry("Inactive", nil, nil)},
+		{[]string{"enable", d.DID, "--interval", "5"}, collectionEntry("active", float64(5), nil)},
+		{[]string{"enable", d.DID, "--interval", "2"}, collectionEntry("active", float64(2), nil)},
+		{[]string{"disable", d.DID}, collectionEntry("inactive", nil, nil)},
 	} {
 		command := "fleetctl device metrics " + strings.Join(step.args, " ") + " --wait 60"
 		stdout, exit, took := c.FleetctlWaiting(t, append(append([]string{"device", "metrics"}, step.args...), "--wait", "60")...)
@@ -314,7 +314,7 @@ func TestAnOperatorSwitchesCollectionOnToAnotherIntervalAndOffAndWaitsForEach(t 
 
 	shown := showMetrics(t, c, d.DID)
 	entry, _ := json.Marshal(shown.Actual["metrics"])
-	if want, _ := json.Marshal(map[string]any{"qm": collectionEntry("Inactive", nil, nil), "host": map[string]any{"state": "Inactive"}}); string(entry) != string(want) {
+	if want, _ := json.Marshal(map[string]any{"qm": collectionEntry("inactive", nil, nil), "host": map[string]any{"state": "inactive"}}); string(entry) != string(want) {
 		t.Errorf("fleetctl device show prints actual.metrics %s, want %s", entry, want)
 	}
 	noneDropped(t, c, qm)
@@ -481,7 +481,7 @@ func TestAnOperatorSeesTheRecordingCutBackToItsLimitWhileOnAndGoneOnceItPassesIt
 		return printed.Devices[0]
 	}
 
-	active := collectionEntry("Active", float64(1), nil)
+	active := collectionEntry("active", float64(1), nil)
 	if on := waited("enable", d.DID, "--interval", "1"); !on.Done || !reflect.DeepEqual(on.Metrics, active) {
 		t.Fatalf("the enable printed %+v, want done with the metrics %v", on, active)
 	}
@@ -515,7 +515,7 @@ func TestAnOperatorSeesTheRecordingCutBackToItsLimitWhileOnAndGoneOnceItPassesIt
 		}
 	}
 
-	inactive := collectionEntry("Inactive", nil, nil)
+	inactive := collectionEntry("inactive", nil, nil)
 	if off := waited("disable", d.DID); !off.Done || !reflect.DeepEqual(off.Metrics, inactive) {
 		t.Fatalf("the disable printed %+v, want done with the metrics %v", off, inactive)
 	}
@@ -580,17 +580,17 @@ func TestAnOperatorSeesInTheInventoryWhetherTheHostOfEachDeviceRecords(t *testin
 	c := startCloud(t)
 	on, onQM := connectedDeviceWithHostMetrics(t, c, "on")
 	off, offQM := connectedDeviceWithHostMetrics(t, c, "off")
-	qm := collectionEntry("Inactive", nil, nil)
+	qm := collectionEntry("inactive", nil, nil)
 	host := func(state string) map[string]any {
 		return map[string]any{"qm": qm, "host": map[string]any{"state": state}}
 	}
 
-	showsMetrics(t, c, on, "the device built with host metrics", host("Active"))
-	showsMetrics(t, c, off, "the device built without", host("Inactive"))
+	showsMetrics(t, c, on, "the device built with host metrics", host("active"))
+	showsMetrics(t, c, off, "the device built without", host("inactive"))
 
 	// The host's logger stops.
 	on.AnswerHostStandIn(t, loggerQuestion, 3, "inactive")
-	showsMetrics(t, c, on, "after its logger stopped", host("Inactive"))
+	showsMetrics(t, c, on, "after its logger stopped", host("inactive"))
 
 	for _, call := range off.HostStandInCalls(t) {
 		if strings.Contains(call, "pmlogger.service") {

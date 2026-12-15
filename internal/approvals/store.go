@@ -34,6 +34,7 @@ import (
 
 	"github.com/txsvc/apikit"
 
+	"github.com/rhadp/fleetctl/internal/devicestate"
 	"github.com/rhadp/fleetctl/internal/fleets"
 )
 
@@ -44,10 +45,12 @@ const (
 )
 
 // The states a change a device holds back is reported in: waiting for an
-// approval, or denied by the operator and staged still.
+// approval, or denied by the operator and staged still. A report of an
+// earlier agent, which wrote them capitalized, is read as if lowercase
+// (devicestate.Normalize).
 const (
-	StateAwaitingApproval = "AwaitingApproval"
-	StateDenied           = "Denied"
+	StateAwaitingApproval = "awaiting-approval"
+	StateDenied           = "denied"
 )
 
 // What a device reports is the device's word, and its ids end up in URLs
@@ -157,6 +160,11 @@ func NewStore(db *apikit.DB, now func() time.Time) (*Store, error) {
 	)`); err != nil {
 		return nil, fmt.Errorf("creating approvals table: %w", err)
 	}
+	// A database of the time the states were capitalized holds them so.
+	if _, err := db.SqlDB.Exec(`UPDATE approvals SET state = CASE state WHEN 'AwaitingApproval' THEN ? ELSE ? END
+		WHERE state IN ('AwaitingApproval', 'Denied')`, StateAwaitingApproval, StateDenied); err != nil {
+		return nil, fmt.Errorf("lowercasing the states of the approvals: %w", err)
+	}
 	return &Store{db: db, now: now}, nil
 }
 
@@ -182,8 +190,9 @@ func worksOutNothing(report []byte) bool {
 // heldChanges returns the held changes the report lists under changes, in
 // their order: each entry that is an object with a string id of 1 to
 // MaxIDLength of the characters A-Z, a-z, 0-9, ".", "_" and "-" and the
-// state AwaitingApproval or Denied. Any other entry is none, as is every
-// entry after MaxChanges of them and one whose id an earlier entry has. Of
+// state awaiting-approval or denied, or either as an earlier agent wrote
+// it. Any other entry is none, as is every entry after MaxChanges of them
+// and one whose id an earlier entry has. Of
 // its kind, target, summary and reason, each is taken when it is a string,
 // cut to maxTextLength characters. A report that is no object, or whose
 // changes are no list, lists none.
@@ -209,6 +218,7 @@ func heldChanges(report []byte) []held {
 			continue
 		}
 		state, _ := text(entry["state"])
+		state = devicestate.Normalize(state)
 		if state != StateAwaitingApproval && state != StateDenied {
 			continue
 		}

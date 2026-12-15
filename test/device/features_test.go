@@ -101,8 +101,8 @@ func TestADeviceAsksForAFeatureAnOperatorAddedWhenItsSignalTurnsOnAndInstallsAnd
 	// The signal turns on: the device asks, is granted the feature, pulls
 	// and starts it, and says so.
 	d.Set(t, signal)
-	shown := featureShown(t, c, d, qm, feature, "Active", 30*time.Second)
-	if listed, _ := shown.Feature(t, feature); listed.State != "Active" || text(listed.Signal) != signal {
+	shown := featureShown(t, c, d, qm, feature, "active", 30*time.Second)
+	if listed, _ := shown.Feature(t, feature); listed.State != "active" || text(listed.Signal) != signal {
 		t.Errorf("fleetctl device show prints the feature as %+v, want Active with the signal %s", listed, signal)
 	}
 	calls := d.StandInCalls(t)
@@ -133,8 +133,8 @@ func TestAnEntitledFeatureIsStagedStartsOnItsSignalWithoutTheBrokerAndIsDeletedO
 	// The operator grants the feature: the device pulls it, writes its unit
 	// and does not start it.
 	c.Fleetctl(t, "entitlement", "grant", d.DID, feature)
-	shown := featureShown(t, c, d, qm, feature, "Staged", 30*time.Second)
-	if listed, _ := shown.Feature(t, feature); listed.State != "Staged" || text(listed.Signal) != signal {
+	shown := featureShown(t, c, d, qm, feature, "staged", 30*time.Second)
+	if listed, _ := shown.Feature(t, feature); listed.State != "staged" || text(listed.Signal) != signal {
 		t.Errorf("fleetctl device show prints the feature as %+v, want Staged with the signal %s", listed, signal)
 	}
 	calls := d.StandInCalls(t)
@@ -158,8 +158,8 @@ func TestAnEntitledFeatureIsStagedStartsOnItsSignalWithoutTheBrokerAndIsDeletedO
 
 	// The device says so once it is connected again.
 	c.Broker.Start(t)
-	shown = featureShown(t, c, d, qm, feature, "Active", 30*time.Second)
-	if listed, _ := shown.Feature(t, feature); listed.State != "Active" {
+	shown = featureShown(t, c, d, qm, feature, "active", 30*time.Second)
+	if listed, _ := shown.Feature(t, feature); listed.State != "active" {
 		t.Errorf("fleetctl device show prints the feature as %+v, want Active", listed)
 	}
 	if calls := d.StandInCalls(t); count(calls, start) != 1 || count(calls, stop) != 0 {
@@ -171,7 +171,7 @@ func TestAnEntitledFeatureIsStagedStartsOnItsSignalWithoutTheBrokerAndIsDeletedO
 	// the device may list it as one it is not entitled to.
 	c.Fleetctl(t, "entitlement", "revoke", d.DID, feature)
 	gone := func(s shownDevice) string {
-		if listed, ok := s.Feature(t, feature); ok && (listed.State != "NotEntitled" || listed.Revision != nil || listed.UnitState != "") {
+		if listed, ok := s.Feature(t, feature); ok && (listed.State != "not-entitled" || listed.Revision != nil || listed.UnitState != "") {
 			return fmt.Sprintf("the device lists the feature as %+v, want no installed feature", listed)
 		}
 		return ""

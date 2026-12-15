@@ -74,7 +74,7 @@ impl Agent {
     async fn runs_the_first_revision(&self) {
         self.take_in(desired(1, "automatic", None, &[extra('a', "one\n", '1')]));
         self.until("the first revision runs", SOON, |inventory| {
-            update(inventory)["state"] == "Updated" && update(inventory)["revision"] == sha256('1')
+            update(inventory)["state"] == "updated" && update(inventory)["revision"] == sha256('1')
         })
         .await;
         self.stand_ins.forget_calls();
@@ -299,14 +299,14 @@ async fn lists_a_held_restart_and_a_held_reboot_with_what_each_would_do_and_why_
         json!([
             held_restart(
                 '2',
-                "AwaitingApproval",
+                "awaiting-approval",
                 "device-not-safe",
                 "none",
                 "not-safe"
             ),
             held_reboot(
                 'b',
-                "AwaitingApproval",
+                "awaiting-approval",
                 "device-not-safe",
                 "none",
                 "not-safe"
@@ -317,7 +317,7 @@ async fn lists_a_held_restart_and_a_held_reboot_with_what_each_would_do_and_why_
     assert_eq!(
         update(&inventory),
         &json!({
-            "state": "AwaitingApproval",
+            "state": "awaiting-approval",
             "reason": null,
             "revision": sha256('2'),
             "failed_revision": null,
@@ -326,7 +326,7 @@ async fn lists_a_held_restart_and_a_held_reboot_with_what_each_would_do_and_why_
     assert_eq!(
         inventory["os_update"],
         json!({
-            "state": "AwaitingApproval",
+            "state": "awaiting-approval",
             "digest": digest('b'),
             "reason": null,
             "failed_checks": [],
@@ -363,7 +363,7 @@ async fn lists_the_held_removal_of_a_running_app_and_removes_it_once_both_approv
             "kind": "app",
             "target": EXTRA,
             "summary": format!("remove {EXTRA}"),
-            "state": "AwaitingApproval",
+            "state": "awaiting-approval",
             "reason": "operator-approval-missing",
             "operator": "none",
             "device": "approved",
@@ -372,7 +372,7 @@ async fn lists_the_held_removal_of_a_running_app_and_removes_it_once_both_approv
     assert_eq!(
         update(&inventory),
         &json!({
-            "state": "AwaitingApproval",
+            "state": "awaiting-approval",
             "reason": "removal",
             "revision": null,
             "failed_revision": null,
@@ -422,7 +422,7 @@ async fn a_forced_desired_state_removes_a_running_app_whose_removal_nobody_appro
             "kind": "app",
             "target": EXTRA,
             "summary": format!("remove {EXTRA}"),
-            "state": "AwaitingApproval",
+            "state": "awaiting-approval",
             "reason": "device-not-safe",
             "operator": "none",
             "device": "not-safe",
@@ -501,7 +501,7 @@ async fn takes_the_devices_word(signals: &[&str], says: &str) {
         agent.until_called(RESTART, SOON).await;
         let inventory = agent
             .until(&case, SOON, |inventory| {
-                update(inventory)["state"] == "Updated"
+                update(inventory)["state"] == "updated"
             })
             .await;
         assert_eq!(update(&inventory)["revision"], sha256('2'), "{case}");
@@ -513,7 +513,7 @@ async fn takes_the_devices_word(signals: &[&str], says: &str) {
     } else {
         "device-state-unavailable"
     };
-    let held = held_restart('2', "AwaitingApproval", reason, "approved", says);
+    let held = held_restart('2', "awaiting-approval", reason, "approved", says);
     agent
         .until(&case, SOON, |inventory| {
             inventory["changes"] == json!([held])
@@ -544,7 +544,7 @@ async fn takes_the_devices_word(signals: &[&str], says: &str) {
     assert!(took <= SOON, "restarted after {took:?}");
     let inventory = agent
         .until(&case, SOON, |inventory| {
-            update(inventory)["state"] == "Updated"
+            update(inventory)["state"] == "updated"
         })
         .await;
     assert_eq!(update(&inventory)["revision"], sha256('2'));
@@ -569,7 +569,7 @@ async fn keeps_a_change_waiting_while_the_signals_are_unknown_or_safe_to_update_
         .collect();
     let held = held_restart(
         '2',
-        "AwaitingApproval",
+        "awaiting-approval",
         "device-state-unavailable",
         "approved",
         "unavailable",
@@ -633,14 +633,14 @@ async fn keeps_a_change_waiting_while_the_signals_are_unknown_or_safe_to_update_
     for Waiting { case, agent, .. } in &devices {
         let inventory = agent.inventory();
         assert_eq!(inventory["changes"], json!([held]), "{case}");
-        assert_eq!(update(&inventory)["state"], "AwaitingApproval", "{case}");
+        assert_eq!(update(&inventory)["state"], "awaiting-approval", "{case}");
         // A service that holds no signal is known, and says nothing.
         let signals = match *case {
-            "never set" => json!({"state": "Known", "values": {}}),
+            "never set" => json!({"state": "known", "values": {}}),
             "the service stopped" => {
-                json!({"state": "Unknown", "reason": "device-state-unavailable"})
+                json!({"state": "unknown", "reason": "device-state-unavailable"})
             }
-            _ => json!({"state": "Unknown", "reason": "host-agent-unreachable"}),
+            _ => json!({"state": "unknown", "reason": "host-agent-unreachable"}),
         };
         assert_eq!(inventory["signals"], signals, "{case}");
     }
@@ -665,7 +665,7 @@ async fn keeps_a_change_waiting_while_the_signals_are_unknown_or_safe_to_update_
         agent.until_called(RESTART, SOON).await;
         let inventory = agent
             .until(case, SOON, |inventory| {
-                update(inventory)["state"] == "Updated"
+                update(inventory)["state"] == "updated"
             })
             .await;
         assert_eq!(inventory["changes"], json!([]), "{case}");
@@ -719,8 +719,8 @@ async fn activates_on_the_second_approval(second: &str) {
         ("operator-approval-missing", "none", "approved")
     };
     let waiting = json!([
-        held_restart('2', "AwaitingApproval", reason, operator, says),
-        held_reboot('b', "AwaitingApproval", reason, operator, says),
+        held_restart('2', "awaiting-approval", reason, operator, says),
+        held_reboot('b', "awaiting-approval", reason, operator, says),
     ]);
     agent
         .until(second, Duration::from_secs(20), |inventory| {
@@ -754,8 +754,8 @@ async fn activates_on_the_second_approval(second: &str) {
     let inventory = agent
         .until(second, SOON, |inventory| {
             inventory["changes"] == json!([])
-                && update(inventory)["state"] == "Updated"
-                && inventory["os_update"]["state"] == "Activating"
+                && update(inventory)["state"] == "updated"
+                && inventory["os_update"]["state"] == "activating"
         })
         .await;
     assert_eq!(update(&inventory)["revision"], sha256('2'), "{second}");
@@ -777,7 +777,7 @@ async fn a_denied_change_stays_staged_until_it_is_approved_or_leaves_the_desired
 
     agent.take_in(decision(2, &second, '2', "denied"));
 
-    let denied = held_restart('2', "Denied", "operator-denied", "denied", "approved");
+    let denied = held_restart('2', "denied", "operator-denied", "denied", "approved");
     let inventory = agent
         .until("the change is denied", SOON, |inventory| {
             inventory["changes"] == json!([denied])
@@ -786,7 +786,7 @@ async fn a_denied_change_stays_staged_until_it_is_approved_or_leaves_the_desired
     assert_eq!(
         update(&inventory),
         &json!({
-            "state": "Denied",
+            "state": "denied",
             "reason": null,
             "revision": sha256('2'),
             "failed_revision": null,
@@ -800,7 +800,7 @@ async fn a_denied_change_stays_staged_until_it_is_approved_or_leaves_the_desired
     }
     let inventory = agent.inventory();
     assert_eq!(inventory["changes"], json!([denied]));
-    assert_eq!(update(&inventory)["state"], "Denied");
+    assert_eq!(update(&inventory)["state"], "denied");
     assert_eq!(agent.called("podman pull").len(), 1);
 
     // An approval takes the denial back.
@@ -808,7 +808,7 @@ async fn a_denied_change_stays_staged_until_it_is_approved_or_leaves_the_desired
     agent.until_called(RESTART, SOON).await;
     let inventory = agent
         .until("the approved change runs", SOON, |inventory| {
-            update(inventory)["state"] == "Updated"
+            update(inventory)["state"] == "updated"
         })
         .await;
     assert_eq!(update(&inventory)["revision"], sha256('2'));
@@ -819,7 +819,7 @@ async fn a_denied_change_stays_staged_until_it_is_approved_or_leaves_the_desired
     // revision named in its place is a change nobody decided yet.
     let third = [extra('d', "three\n", '3')];
     agent.take_in(decision(3, &third, '3', "denied"));
-    let denied = held_restart('3', "Denied", "operator-denied", "denied", "approved");
+    let denied = held_restart('3', "denied", "operator-denied", "denied", "approved");
     agent
         .until("the next change is denied", SOON, |inventory| {
             inventory["changes"] == json!([denied])
@@ -831,7 +831,7 @@ async fn a_denied_change_stays_staged_until_it_is_approved_or_leaves_the_desired
 
     let undecided = held_restart(
         '4',
-        "AwaitingApproval",
+        "awaiting-approval",
         "operator-approval-missing",
         "none",
         "approved",
@@ -841,7 +841,7 @@ async fn a_denied_change_stays_staged_until_it_is_approved_or_leaves_the_desired
             inventory["changes"] == json!([undecided])
         })
         .await;
-    assert_eq!(update(&inventory)["state"], "AwaitingApproval");
+    assert_eq!(update(&inventory)["state"], "awaiting-approval");
     assert_eq!(update(&inventory)["revision"], sha256('4'));
     assert_eq!(agent.called("systemctl restart"), [""; 0]);
 }
@@ -863,7 +863,7 @@ async fn asks_for_no_approval_in_automatic_mode_for_what_restarts_nothing_and_fo
     agent.until_called(RESTART, SOON).await;
     let inventory = agent
         .until("the image change runs", SOON, |inventory| {
-            update(inventory)["state"] == "Updated" && update(inventory)["revision"] == sha256('2')
+            update(inventory)["state"] == "updated" && update(inventory)["revision"] == sha256('2')
         })
         .await;
     assert_eq!(inventory["changes"], json!([]));
@@ -875,7 +875,7 @@ async fn asks_for_no_approval_in_automatic_mode_for_what_restarts_nothing_and_fo
     let inventory = agent
         .until("the config change is reloaded", SOON, |inventory| {
             assert_eq!(inventory["changes"], json!([]));
-            update(inventory)["state"] == "Updated" && update(inventory)["revision"] == sha256('3')
+            update(inventory)["state"] == "updated" && update(inventory)["revision"] == sha256('3')
         })
         .await;
     assert_eq!(inventory["update_mode"], "safe");
@@ -903,7 +903,7 @@ async fn asks_for_no_approval_in_automatic_mode_for_what_restarts_nothing_and_fo
                     restarted = true;
                     device.stand_ins().answer("podman healthcheck run", 0, "");
                 }
-                update(inventory)["state"] == "RolledBack"
+                update(inventory)["state"] == "rolled-back"
             },
         )
         .await;
@@ -924,7 +924,7 @@ async fn activates_every_held_and_later_change_of_a_desired_state_that_carries_f
     agent.take_in(desired(2, "safe", None, &[extra('b', "two\n", '2')]));
     let waiting = held_restart(
         '2',
-        "AwaitingApproval",
+        "awaiting-approval",
         "device-not-safe",
         "none",
         "not-safe",
@@ -951,13 +951,13 @@ async fn activates_every_held_and_later_change_of_a_desired_state_that_carries_f
     assert!(took <= SOON, "restarted after {took:?}");
     let inventory = agent
         .until("the forced change runs", SOON, |inventory| {
-            update(inventory)["state"] == "Updated" && update(inventory)["revision"] == sha256('2')
+            update(inventory)["state"] == "updated" && update(inventory)["revision"] == sha256('2')
         })
         .await;
     assert_eq!(
         update(&inventory),
         &json!({
-            "state": "Updated",
+            "state": "updated",
             "reason": null,
             "revision": sha256('2'),
             "failed_revision": null,
@@ -977,17 +977,17 @@ async fn activates_every_held_and_later_change_of_a_desired_state_that_carries_f
                 assert_eq!(change(inventory, &more_change), &Value::Null);
                 let state = &update_of(inventory, MORE)["state"];
                 assert!(
-                    state != "AwaitingApproval" && state != "Denied",
+                    state != "awaiting-approval" && state != "denied",
                     "{inventory:#}"
                 );
-                state == "Updated"
+                state == "updated"
             },
         )
         .await;
     assert_eq!(
         update_of(&inventory, MORE),
         &json!({
-            "state": "Updated",
+            "state": "updated",
             "reason": null,
             "revision": sha256('7'),
             "failed_revision": null,
@@ -1014,8 +1014,8 @@ async fn activates_every_held_and_later_change_of_a_desired_state_that_carries_f
     agent.take_in(forcing(3, "safe", None, &both, &[]));
     let inventory = agent
         .until("the agent that started again reports", SOON, |inventory| {
-            update(inventory)["state"] == "Updated"
-                && update_of(inventory, MORE)["state"] == "Updated"
+            update(inventory)["state"] == "updated"
+                && update_of(inventory, MORE)["state"] == "updated"
         })
         .await;
     assert_eq!(update(&inventory)["forced"], true);
@@ -1032,7 +1032,7 @@ async fn activates_every_held_and_later_change_of_a_desired_state_that_carries_f
     ));
     let waiting = held_restart(
         '3',
-        "AwaitingApproval",
+        "awaiting-approval",
         "device-not-safe",
         "none",
         "not-safe",
@@ -1045,7 +1045,7 @@ async fn activates_every_held_and_later_change_of_a_desired_state_that_carries_f
     assert_eq!(
         update(&inventory),
         &json!({
-            "state": "AwaitingApproval",
+            "state": "awaiting-approval",
             "reason": null,
             "revision": sha256('3'),
             "failed_revision": null,
@@ -1069,12 +1069,12 @@ async fn a_forced_desired_state_reboots_into_a_held_image_marks_the_os_update_an
     let os_image = pinned('b');
 
     agent.take_in(decided(2, "safe", Some(&os_image), &apps, Some(&decisions)));
-    let denied = held_restart('2', "Denied", "device-not-safe", "denied", "not-safe");
+    let denied = held_restart('2', "denied", "device-not-safe", "denied", "not-safe");
     let waiting = json!([
         denied,
         held_reboot(
             'b',
-            "AwaitingApproval",
+            "awaiting-approval",
             "device-not-safe",
             "none",
             "not-safe"
@@ -1103,7 +1103,7 @@ async fn a_forced_desired_state_reboots_into_a_held_image_marks_the_os_update_an
     }
     let inventory = agent
         .until("the reboot is under way", SOON, |inventory| {
-            inventory["os_update"]["state"] == "Activating"
+            inventory["os_update"]["state"] == "activating"
                 && inventory["changes"] == json!([denied])
         })
         .await;
@@ -1112,7 +1112,7 @@ async fn a_forced_desired_state_reboots_into_a_held_image_marks_the_os_update_an
     assert_eq!(
         update(&inventory),
         &json!({
-            "state": "Denied",
+            "state": "denied",
             "reason": null,
             "revision": sha256('2'),
             "failed_revision": null,

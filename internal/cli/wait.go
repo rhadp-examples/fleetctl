@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rhadp/fleetctl/internal/apierr"
+	"github.com/rhadp/fleetctl/internal/devicestate"
 	"github.com/spf13/cobra"
 	"github.com/txsvc/apikit"
 )
@@ -64,20 +65,20 @@ const (
 // AwaitingApproval and Denied are the two of a change held back in safe
 // mode: it waits for an approval, or the operator denied it.
 var restingStates = map[string]bool{
-	"Updated": true, "RolledBack": true, "Failed": true, "Blocked": true, "AwaitingApproval": true, "Denied": true,
+	"updated": true, "rolled-back": true, "failed": true, "blocked": true, "awaiting-approval": true, "denied": true,
 }
 
 // restingOSStates are the states of the OS update in which nothing more
 // happens to the OS image until the desired state changes or somebody acts.
 // Blocked is not one of them: only an app waits for a newer OS image.
 var restingOSStates = map[string]bool{
-	"Updated": true, "RolledBack": true, "Failed": true, "AwaitingApproval": true, "Denied": true,
+	"updated": true, "rolled-back": true, "failed": true, "awaiting-approval": true, "denied": true,
 }
 
 // activatingState is the state of an OS update whose device reboots into the
 // image, or checks it after the reboot: a device that is Offline with it is
 // away for the update and comes back with its end, so it does not rest.
-const activatingState = "Activating"
+const activatingState = "activating"
 
 // targetOS is the target of the OS update among a device's updates; no app
 // has that name on a device that names its OS update.
@@ -127,6 +128,7 @@ func (d listedDevice) waited(change int64) waitDevice {
 	rebooting := false
 	if readable {
 		if os := report.OSUpdate; os != nil {
+			os.State = devicestate.Normalize(os.State)
 			out.Updates = append(out.Updates, waitUpdate{Target: targetOS, State: os.State, Reason: os.Reason})
 			rests = rests && restingOSStates[os.State]
 			rebooting = os.State == activatingState
@@ -135,6 +137,7 @@ func (d listedDevice) waited(change int64) waitDevice {
 			if app.Update == nil {
 				continue
 			}
+			app.Update.State = devicestate.Normalize(app.Update.State)
 			out.Updates = append(out.Updates, waitUpdate{Target: app.Name, State: app.Update.State, Reason: app.Update.Reason})
 			rests = rests && restingStates[app.Update.State]
 		}
@@ -261,7 +264,7 @@ type metricsDevice struct {
 // collectionStates are the states of the metrics collection in QM in which
 // a device says where its collection stands: it records, it records
 // nothing, or it could not do what its desired state says.
-var collectionStates = map[string]bool{"Active": true, "Inactive": true, "Failed": true}
+var collectionStates = map[string]bool{"active": true, "inactive": true, "failed": true}
 
 // metricsWaited returns the device as the wait for change of a metrics
 // command prints it. The device is done when its desired state was worked
@@ -286,7 +289,7 @@ func (d listedDevice) metricsWaited(change int64) metricsDevice {
 		var qm struct {
 			State string `json:"state"`
 		}
-		stands = json.Unmarshal(report.Metrics.QM, &qm) == nil && collectionStates[qm.State] && report.DesiredChange >= d.Desired.Change
+		stands = json.Unmarshal(report.Metrics.QM, &qm) == nil && collectionStates[devicestate.Normalize(qm.State)] && report.DesiredChange >= d.Desired.Change
 	}
 	away := d.State == stateEnrolled || d.State == stateOffline
 	out.Done = d.Desired.Change >= change && (away || stands)

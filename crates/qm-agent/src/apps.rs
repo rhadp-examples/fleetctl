@@ -464,17 +464,27 @@ impl Config {
     }
 }
 
-/// Where an app's update stands.
+/// Where an app's update stands. Each is read under its name of before the
+/// names were lowercase too, as an agent of then kept it in [`STATE`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum UpdateState {
+    #[serde(alias = "Staging")]
     Staging,
+    #[serde(alias = "Activating")]
     Activating,
+    #[serde(alias = "Updated")]
     Updated,
+    #[serde(alias = "RolledBack")]
     RolledBack,
+    #[serde(alias = "Failed")]
     Failed,
+    #[serde(alias = "Blocked")]
     Blocked,
+    #[serde(alias = "AwaitingApproval")]
     AwaitingApproval,
     /// Held as in `AwaitingApproval`, after an operator denied the change.
+    #[serde(alias = "Denied")]
     Denied,
 }
 
@@ -3289,6 +3299,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reads_the_update_states_an_agent_kept_capitalized_and_keeps_them_lowercase() {
+        let kept: Kept = serde_json::from_value(json!({
+            "running": null, "previous": null, "staged": null, "remove_images": [],
+            "failed": [
+                {"revision": "a", "state": "RolledBack", "reason": "health-check-failed"},
+                {"revision": "b", "state": "Failed", "reason": "pull-failed"},
+                {"revision": "c", "state": "rolled-back", "reason": "health-check-failed"},
+            ],
+        }))
+        .expect("a state file of an earlier agent");
+        let states: Vec<_> = kept.failed.iter().map(|f| f.state).collect();
+        assert_eq!(
+            states,
+            [
+                UpdateState::RolledBack,
+                UpdateState::Failed,
+                UpdateState::RolledBack
+            ]
+        );
+        let written = serde_json::to_value(&kept).expect("JSON");
+        assert_eq!(written["failed"][0]["state"], "rolled-back");
+        assert_eq!(written["failed"][1]["state"], "failed");
+    }
+
+    #[test]
     fn compares_versions_field_by_field_as_whole_numbers() {
         for (booted, min, is_older) in [
             ("1.2", "1.10", Some(true)),
@@ -3441,7 +3476,7 @@ mod tests {
     /// What the host agent answered with these signals, known.
     fn reading(signals: serde_json::Value) -> Reading {
         Reading {
-            signals: json!({"state": "Known", "values": signals}),
+            signals: json!({"state": "known", "values": signals}),
             ..Reading::unreachable()
         }
     }

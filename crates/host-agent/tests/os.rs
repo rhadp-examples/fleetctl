@@ -143,7 +143,7 @@ async fn stages_a_pinned_image_of_the_booted_device_type_beside_the_booted_one()
         "answered after {:?}",
         asked.elapsed()
     );
-    assert_eq!(answer, json!({"state": "Staging", "digest": digest('b')}));
+    assert_eq!(answer, json!({"state": "staging", "digest": digest('b')}));
 
     // While the image is pulled the status says so, and the OS images are
     // the ones from before.
@@ -182,7 +182,7 @@ async fn stages_a_pinned_image_of_the_booted_device_type_beside_the_booted_one()
     let read: Value = serde_json::from_slice(&answer.payload()).expect("JSON");
     assert_eq!(
         read["os_update"],
-        json!({"state": "ReadyToActivate", "digest": digest('b')})
+        json!({"state": "ready-to-activate", "digest": digest('b')})
     );
     assert_eq!(
         read["os"]["booted"],
@@ -334,7 +334,7 @@ async fn fails_an_image_that_is_not_of_the_booted_device_type_without_staging_it
         let answer = stage(&link, &pinned('b')).await.expect("an answer");
         assert_eq!(
             answer,
-            json!({"state": "Staging", "digest": digest('b')}),
+            json!({"state": "staging", "digest": digest('b')}),
             "{case}"
         );
         let failed = update_in(&link, OsUpdateState::Failed, Duration::from_secs(5)).await;
@@ -359,7 +359,7 @@ async fn fails_an_image_that_is_not_of_the_booted_device_type_without_staging_it
         let again = stage(&link, &pinned('b')).await.expect("an answer");
         assert_eq!(
             again,
-            json!({"state": "Failed", "digest": digest('b'), "reason": "type-mismatch"}),
+            json!({"state": "failed", "digest": digest('b'), "reason": "type-mismatch"}),
             "{case}"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -371,7 +371,7 @@ async fn fails_an_image_that_is_not_of_the_booted_device_type_without_staging_it
         let other = stage(&link, &pinned('c')).await.expect("an answer");
         assert_eq!(
             other,
-            json!({"state": "Staging", "digest": digest('c')}),
+            json!({"state": "staging", "digest": digest('c')}),
             "{case}"
         );
         let failed = update_in(&link, OsUpdateState::Failed, Duration::from_secs(5)).await;
@@ -410,7 +410,7 @@ async fn gives_up_on_an_image_after_three_attempts_and_starts_anew_when_asked_ag
 
     // An image that cannot be pulled.
     let answer = stage(&link, &pinned('b')).await.expect("an answer");
-    assert_eq!(answer, json!({"state": "Staging", "digest": digest('b')}));
+    assert_eq!(answer, json!({"state": "staging", "digest": digest('b')}));
     let switches = seen(&host, "bootc switch", 3, Duration::from_secs(8)).await;
     assert_a_second_and_two_apart(&switches, "bootc switch");
     let failed = update_in(&link, OsUpdateState::Failed, Duration::from_secs(3)).await;
@@ -427,7 +427,7 @@ async fn gives_up_on_an_image_after_three_attempts_and_starts_anew_when_asked_ag
     stand_ins.answer("skopeo inspect", 1, "");
     stand_ins.forget_calls();
     let answer = stage(&link, &pinned('b')).await.expect("an answer");
-    assert_eq!(answer, json!({"state": "Staging", "digest": digest('b')}));
+    assert_eq!(answer, json!({"state": "staging", "digest": digest('b')}));
     let inspections = seen(&host, "skopeo inspect", 3, Duration::from_secs(8)).await;
     assert_a_second_and_two_apart(&inspections, "skopeo inspect");
     let failed = update_in(&link, OsUpdateState::Failed, Duration::from_secs(3)).await;
@@ -441,7 +441,7 @@ async fn gives_up_on_an_image_after_three_attempts_and_starts_anew_when_asked_ag
     stand_ins.answer("bootc switch", 0, "");
     stand_ins.forget_calls();
     let answer = stage(&link, &pinned('b')).await.expect("an answer");
-    assert_eq!(answer, json!({"state": "Staging", "digest": digest('b')}));
+    assert_eq!(answer, json!({"state": "staging", "digest": digest('b')}));
     let ready = update_in(
         &link,
         OsUpdateState::ReadyToActivate,
@@ -464,7 +464,7 @@ async fn answers_a_repeated_stage_request_with_its_state_and_refuses_another_ima
     let agent = host.host_agent();
     let link = link(&host).await;
 
-    let staging = json!({"state": "Staging", "digest": digest('b')});
+    let staging = json!({"state": "staging", "digest": digest('b')});
     assert_eq!(
         stage(&link, &pinned('b')).await.expect("an answer"),
         staging
@@ -500,7 +500,7 @@ async fn answers_a_repeated_stage_request_with_its_state_and_refuses_another_ima
     .await;
     assert_eq!(
         stage(&link, &pinned('b')).await.expect("an answer"),
-        json!({"state": "ReadyToActivate", "digest": digest('b')})
+        json!({"state": "ready-to-activate", "digest": digest('b')})
     );
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
@@ -513,7 +513,7 @@ async fn answers_a_repeated_stage_request_with_its_state_and_refuses_another_ima
     // place.
     assert_eq!(
         stage(&link, &pinned('c')).await.expect("an answer"),
-        json!({"state": "Staging", "digest": digest('c')})
+        json!({"state": "staging", "digest": digest('c')})
     );
     let ready = update_in(
         &link,
@@ -733,7 +733,7 @@ async fn records_the_digest_it_is_about_to_boot_answers_and_then_asks_for_the_re
     let answer: Value = serde_json::from_slice(&answer.payload()).expect("JSON");
     assert_eq!(
         answer,
-        json!({"state": "Activating", "digest": digest('b')})
+        json!({"state": "activating", "digest": digest('b')})
     );
 
     // When the reboot was asked for, the file already named the image to
@@ -856,7 +856,7 @@ async fn reports_updated_once_qm_runs_its_agent_asked_and_every_platform_app_is_
     let read = read(&link, None).await;
     assert_eq!(
         read["os_update"],
-        json!({"state": "Updated", "digest": digest('b')})
+        json!({"state": "updated", "digest": digest('b')})
     );
     assert_eq!(read["os"]["booted"]["digest"], digest('b'));
     assert_eq!(read["os"]["rollback"]["digest"], BOOTED_DIGEST);
@@ -1115,7 +1115,7 @@ async fn leaves_an_image_that_fails(
     assert_eq!(
         read["os_update"],
         json!({
-            "state": "RolledBack",
+            "state": "rolled-back",
             "digest": digest('b'),
             "reason": "health-check-failed",
             "failed_checks": [check],
@@ -1168,7 +1168,7 @@ async fn reports_an_image_it_was_about_to_boot_and_did_not_as_rolled_back() {
     let first = read(&link, None).await;
     assert_eq!(
         first["os_update"],
-        json!({"state": "RolledBack", "digest": digest('b'), "reason": "boot-failed"})
+        json!({"state": "rolled-back", "digest": digest('b'), "reason": "boot-failed"})
     );
     assert_eq!(first["rolled_back_digest"], digest('b'));
     assert_eq!(first["os"]["booted"]["digest"], BOOTED_DIGEST);
@@ -1278,7 +1278,7 @@ async fn queues_the_rollback_image_when_asked_to_roll_back_and_boots_it_when_act
     assert_eq!(calls(&host, "bootc rollback"), ["bootc rollback"]);
     assert_eq!(
         read(&link, None).await["os_update"],
-        json!({"state": "ReadyToActivate", "digest": ROLLBACK_DIGEST})
+        json!({"state": "ready-to-activate", "digest": ROLLBACK_DIGEST})
     );
 
     // Asked again, it answers the same and queues nothing a second time:
@@ -1363,7 +1363,7 @@ async fn queues_the_rollback_image_no_second_time_when_asked_again_after_a_resta
     let link = link(&host).await;
     assert_eq!(
         read(&link, None).await["os_update"],
-        json!({"state": "ReadyToActivate", "digest": ROLLBACK_DIGEST})
+        json!({"state": "ready-to-activate", "digest": ROLLBACK_DIGEST})
     );
 
     // Asked again, it answers that the image is ready and runs no second
@@ -1371,7 +1371,7 @@ async fn queues_the_rollback_image_no_second_time_when_asked_again_after_a_resta
     assert_eq!(link.roll_back().await.expect("an answer"), ready);
     assert_eq!(
         read(&link, None).await["os_update"],
-        json!({"state": "ReadyToActivate", "digest": ROLLBACK_DIGEST})
+        json!({"state": "ready-to-activate", "digest": ROLLBACK_DIGEST})
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(calls(&host, "bootc rollback"), ["bootc rollback"]);
@@ -1497,7 +1497,7 @@ async fn reports_an_image_it_was_about_to_boot_as_ready_when_the_host_never_rebo
     let first = read(&asking, None).await;
     assert_eq!(
         first["os_update"],
-        json!({"state": "ReadyToActivate", "digest": digest('b')})
+        json!({"state": "ready-to-activate", "digest": digest('b')})
     );
     assert_eq!(first["rolled_back_digest"], Value::Null);
     // It is queued still, and no longer one the host agent asked to boot.
@@ -1527,7 +1527,7 @@ async fn reports_an_image_it_was_about_to_boot_as_ready_when_the_host_never_rebo
     let read = read(&link, None).await;
     assert_eq!(
         read["os_update"],
-        json!({"state": "RolledBack", "digest": digest('b'), "reason": "boot-failed"})
+        json!({"state": "rolled-back", "digest": digest('b'), "reason": "boot-failed"})
     );
     assert_eq!(read["rolled_back_digest"], digest('b'));
 }
@@ -1673,7 +1673,7 @@ async fn refuses_to_drop_a_staged_image_on_a_host_without_a_rollback_image_and_k
     // into it is checked.
     assert_eq!(
         read(&link, None).await["os_update"],
-        json!({"state": "ReadyToActivate", "digest": digest('b')})
+        json!({"state": "ready-to-activate", "digest": digest('b')})
     );
     assert_eq!(kept(&host), queued_for_the_next_boot(&host, &digest('b')));
 }
@@ -1697,7 +1697,7 @@ async fn answers_drop_failed_when_bootc_does_not_roll_back_and_keeps_the_image_n
     assert_eq!(kept(&host), queued_for_the_next_boot(&host, &digest('b')));
     assert_eq!(
         read(&link, None).await["os_update"],
-        json!({"state": "ReadyToActivate", "digest": digest('b')})
+        json!({"state": "ready-to-activate", "digest": digest('b')})
     );
     assert!(
         agent
@@ -1796,7 +1796,7 @@ async fn tells_a_queued_image_as_ready_after_a_restart_and_forgets_one_that_is_q
     let asking = link(&host).await;
     assert_eq!(
         read(&asking, None).await["os_update"],
-        json!({"state": "ReadyToActivate", "digest": digest('b')})
+        json!({"state": "ready-to-activate", "digest": digest('b')})
     );
     assert_eq!(read(&asking, None).await["rolled_back_digest"], Value::Null);
     // The file names it in the boot the host is in now.

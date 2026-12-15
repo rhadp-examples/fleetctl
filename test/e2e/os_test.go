@@ -424,7 +424,7 @@ func (o operator) setOSAndWait(t *testing.T, root, release string, d listedDevic
 		"fleet", "set", appsFleet, "--release", release, "--wait", strconv.Itoa(osUpdateWait))
 	testutil.DecodeOneJSON(t, out, &printed)
 	ok := len(printed.Devices) == 1 && printed.Devices[0].DID == *d.DID && printed.Devices[0].Done && printed.Devices[0].State == "online" &&
-		len(printed.Devices[0].Updates) == 1 && printed.Devices[0].Updates[0].Target == "os" && printed.Devices[0].Updates[0].State == "Updated"
+		len(printed.Devices[0].Updates) == 1 && printed.Devices[0].Updates[0].Target == "os" && printed.Devices[0].Updates[0].State == "updated"
 	if !ok {
 		logAgentJournals(t, []listedDevice{d}, 40)
 		logHost(t, root, d)
@@ -538,7 +538,7 @@ func TestADeviceWhoseNewOSImageDoesNotBootReturnsToItsFirstImageByItselfAndRepor
 		if shown.Actual != nil {
 			u = shown.Actual
 		}
-		if shown.State == "online" && u != nil && u.OSUpdate != nil && u.OSUpdate.State == "RolledBack" {
+		if shown.State == "online" && u != nil && u.OSUpdate != nil && u.OSUpdate.State == "rolled-back" {
 			if text(u.OSUpdate.Reason) != "boot-failed" || text(u.OSUpdate.Digest) != broken || shown.booted() != first {
 				logHost(t, root, d)
 				t.Fatalf("device %d: its inventory names the OS update %s with the booted image %q, want RolledBack for boot-failed of %s with the first image, %s, booted",
@@ -652,7 +652,7 @@ func TestADeviceUpdatesToAHealthyOSImageReturnsToItsFirstOnRequestAndLeavesOneWh
 	// The operator switches metrics on before the first update, and the
 	// device records for 30 s: the recording in QM is to outlive the
 	// updates and the return.
-	waitForMetrics(t, op, *d.DID, collectionEntry("Active", convertedInterval, nil),
+	waitForMetrics(t, op, *d.DID, collectionEntry("active", convertedInterval, nil),
 		"enable", *d.DID, "--interval", strconv.Itoa(convertedInterval))
 	time.Sleep(35 * time.Second)
 	recorded, writing := listArchives(t, inTheQM, d)
@@ -669,7 +669,7 @@ func TestADeviceUpdatesToAHealthyOSImageReturnsToItsFirstOnRequestAndLeavesOneWh
 	onImage := func(shown osDevice, release, digest, name, before, lastBoot string) (boot string) {
 		t.Helper()
 		a := shown.Actual
-		if a == nil || a.OSUpdate == nil || a.OSUpdate.State != "Updated" || text(a.OSUpdate.Digest) != digest ||
+		if a == nil || a.OSUpdate == nil || a.OSUpdate.State != "updated" || text(a.OSUpdate.Digest) != digest ||
 			shown.booted() != digest || slot(a.OS.Rollback) != before || a.OS.Staged != nil {
 			logHost(t, root, d)
 			t.Fatalf("device %d: after the release %s, fleetctl device show prints the OS update %s with the booted image %q, the rollback %q and the staged %+v, want Updated of %s with it booted, %s as the rollback and nothing staged",
@@ -733,18 +733,18 @@ func TestADeviceUpdatesToAHealthyOSImageReturnsToItsFirstOnRequestAndLeavesOneWh
 			u = shown.Actual
 		}
 		if u != nil && u.OSUpdate != nil && text(u.OSUpdate.Digest) == unhealthy {
-			if u.OSUpdate.State == "Activating" && shown.booted() == unhealthy && !sawActivating {
+			if u.OSUpdate.State == "activating" && shown.booted() == unhealthy && !sawActivating {
 				sawActivating = true
 				t.Logf("device %d: %s after the release was set, its inventory names the image booted and the OS update %s", d.Index, time.Since(set).Round(time.Second), shown.update())
 			}
-			if u.OSUpdate.State == "Updated" || u.OSUpdate.State == "Failed" {
+			if u.OSUpdate.State == "updated" || u.OSUpdate.State == "failed" {
 				logAgentJournals(t, devices[:1], 40)
 				logHost(t, root, d)
 				t.Fatalf("device %d: %s after the release was set, its inventory names the OS update %s with the booted image %q, want it RolledBack for health-check-failed",
 					d.Index, time.Since(set).Round(time.Second), shown.update(), shown.booted())
 			}
 		}
-		if shown.State == "online" && u != nil && u.OSUpdate != nil && u.OSUpdate.State == "RolledBack" {
+		if shown.State == "online" && u != nil && u.OSUpdate != nil && u.OSUpdate.State == "rolled-back" {
 			if text(u.OSUpdate.Reason) != "health-check-failed" || text(u.OSUpdate.Digest) != unhealthy || shown.booted() != first ||
 				!contains(u.OSUpdate.FailedChecks, "app-unhealthy:ticker") {
 				logHost(t, root, d)

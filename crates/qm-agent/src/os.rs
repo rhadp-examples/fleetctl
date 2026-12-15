@@ -56,6 +56,7 @@ use crate::state::State;
 /// reboot, `Denied` for an image that is staged while the device holds the
 /// reboot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum UpdateState {
     Staging,
     ReadyToActivate,

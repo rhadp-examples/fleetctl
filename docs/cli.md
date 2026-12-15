@@ -203,22 +203,22 @@ it shows a desired state worked out under that number or a later one
 ([Change numbers](desired-state.md#change-numbers)), and it rests. A device
 rests when its state is `enrolled` (it never reported), when its state is
 `offline` and its last report does not name an OS update that is
-`Activating`, or when its last report names the change of its desired state or a later one
-(`actual.desired_change`), every app's `update` in it is null, `Updated`,
-`RolledBack`, `Failed`, `Blocked`, `AwaitingApproval` or `Denied`
+`activating`, or when its last report names the change of its desired state or a later one
+(`actual.desired_change`), every app's `update` in it is null, `updated`,
+`rolled-back`, `failed`, `blocked`, `awaiting-approval` or `denied`
 ([device.md](device.md#the-apps)), and its OS update (`actual.os_update`) is
-null, `Updated`, `RolledBack`, `Failed`, `AwaitingApproval` or `Denied`
-([device.md](device.md#the-os-image)). An app or an OS image in `Staging` or
-`Activating`, an OS image in `ReadyToActivate`, and a report that is no
+null, `updated`, `rolled-back`, `failed`, `awaiting-approval` or `denied`
+([device.md](device.md#the-os-image)). An app or an OS image in `staging` or
+`activating`, an OS image in `ready-to-activate`, and a report that is no
 inventory, keep the wait going. So does a device that went `offline` while
-its OS update was `Activating`: it is away for the reboot and reports the
+its OS update was `activating`: it is away for the reboot and reports the
 update's end when it is back, so the wait goes on until it does or the
 seconds run out. It then prints:
 
 ```json
 {"fleet": { … }, "devices": [{"did": "…", "state": "online", "desired_release": "r1", "done": true,
-  "updates": [{"target": "os", "state": "Updated", "reason": null},
-              {"target": "ticker-extra", "state": "Updated", "reason": null}]}]}
+  "updates": [{"target": "os", "state": "updated", "reason": null},
+              {"target": "ticker-extra", "state": "updated", "reason": null}]}]}
 ```
 
 `updates` holds the OS update first, when the report has one, with the
@@ -237,7 +237,7 @@ error and exits 1; the change itself stays accepted:
 ```json
 {"error": {"code": 1, "message": "1 of 2 members of fleet \"f1\", as last listed, had taken change 9 in and come to rest when 60 s ran out; the change stays accepted", "error_type": "timeout"},
  "devices": [{"did": "…", "state": "online", "desired_release": "r1", "done": false,
-   "updates": [{"target": "ticker-extra", "state": "Activating", "reason": null}]}, …]}
+   "updates": [{"target": "ticker-extra", "state": "activating", "reason": null}]}, …]}
 ```
 
 A device in `fleet-conflict` is no member and is not waited for; a member
@@ -275,12 +275,12 @@ members (`GET /api/v1/devices?fleet=<name>`, every page), or the one device
 state shows the change's number or a later one, and its state is `enrolled`
 or `offline`, or its last report names the change of its desired state or a
 later one and carries `metrics.qm` ([device.md](device.md#the-inventory))
-with the `state` `Active`, `Inactive` or `Failed`. Apps and the OS image are
+with the `state` `active`, `inactive` or `failed`. Apps and the OS image are
 not looked at. It then prints:
 
 ```json
 {"fleet": { … }, "devices": [{"did": "…", "state": "online", "done": true,
-  "metrics": {"state": "Active", "interval_seconds": 5, "reason": null}}]}
+  "metrics": {"state": "active", "interval_seconds": 5, "reason": null}}]}
 ```
 
 with `"device"` in place of `"fleet"` for a device's command. A device's

@@ -21,7 +21,7 @@ func newApprovalCmd() *cobra.Command {
 		newApprovalDecideCmd("approve",
 			"Approve a change a device holds back; the device activates it once it approves too"),
 		newApprovalDecideCmd("deny",
-			"Deny a change a device holds back; it stays staged in Denied until it is approved or leaves the desired state"),
+			"Deny a change a device holds back; it stays staged in denied until it is approved or leaves the desired state"),
 	)
 	return cmd
 }
