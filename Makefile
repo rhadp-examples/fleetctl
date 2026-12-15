@@ -88,12 +88,12 @@ device-build:
 	@printf '%s\n' '$(HOST_METRICS)' > device/build/host-metrics
 
 # `make image DEVICE_TYPE=<type> [HOST_METRICS=on|off]` builds the device
-# image locally, as the bootc container image localhost/fleet-device-<type>
-# and its disk DISK, with the image builder in a privileged container
-# (device/bin/auto-image-builder.sh), which needs rootful Podman and runs
-# nowhere inside a container. It prints the disk's path as the last line of
-# stdout; everything the build prints goes to stderr. A failed build leaves
-# no disk of that device type.
+# image locally, as the bootc container image localhost/fleet-device-<type>,
+# labelled device.type=<type>, and its disk DISK, with the image builder in
+# a privileged container (device/bin/auto-image-builder.sh), which needs
+# rootful Podman and runs nowhere inside a container. It prints the disk's
+# path as the last line of stdout; everything the build prints goes to
+# stderr. A failed build leaves no disk of that device type.
 .PHONY: image
 image: device-build ## Build the device image images/DEVICE_TYPE-<arch>.qcow2 locally with the image builder (DEVICE_TYPE=... required; HOST_METRICS=on|off, default off)
 	@[ "$$(podman info --format '{{.Host.Security.Rootless}}')" = false ] || { echo "Podman is rootless: the image builder needs rootful Podman (podman machine set --rootful)" >&2; exit 1; }
@@ -103,6 +103,7 @@ image: device-build ## Build the device image images/DEVICE_TYPE-<arch>.qcow2 lo
 		device/bin/auto-image-builder.sh build --target qemu $(MANIFEST) localhost/fleet-device-$(DEVICE_TYPE):latest $(DISK) >&2 || \
 		{ rm -f $(DISK); exit 1; }
 	@test -f $(DISK) || { echo "the image builder wrote no $(DISK)" >&2; exit 1; }
+	@$(MAKE) --no-print-directory label-image LABEL_IMAGE=localhost/fleet-device-$(DEVICE_TYPE):latest LABELS="device.type=$(DEVICE_TYPE)"
 	@echo $(DISK)
 
 # `make device-image DEVICE_TYPE=<type> [HOST_METRICS=on|off] [TAG=<tag>]`
@@ -130,13 +131,18 @@ device-image: ## Build the device image of DEVICE_TYPE on the cluster with caib 
 			--push $(OS_IMAGE) --disk --format qcow2 --push-disk $(DISK_IMAGE) --follow \
 			$(if $(AUTH_FILE),--registry-auth-file $(AUTH_FILE)) >&2
 	@podman pull $(AUTH_FLAG) $(OS_IMAGE) >&2
-	@dir=$$(mktemp -d) && printf 'FROM %s\n' '$(OS_IMAGE)' > $$dir/Containerfile && \
-		podman build --pull=never --label device.type=$(DEVICE_TYPE) --label version=$(TAG) --tag $(OS_IMAGE) $$dir >&2; \
-		status=$$?; rm -rf $$dir; exit $$status
-	@digest=$$(mktemp) && podman push $(AUTH_FLAG) --digestfile $$digest $(OS_IMAGE) >&2 && \
-		printf '{"device_type": "%s", "os_image": {"repository": "%s", "digest": "%s"}, "disk": "%s"}\n' \
-			'$(DEVICE_TYPE)' '$(REGISTRY)/$(NAMESPACE)/$(DEVICE_TYPE)-os' "$$(cat $$digest)" '$(DISK_IMAGE)'; \
-		status=$$?; rm -f $$digest; exit $$status
+	@$(MAKE) --no-print-directory label-image LABEL_IMAGE=$(OS_IMAGE) LABELS="device.type=$(DEVICE_TYPE) version=$(TAG)"
+	@podman push $(AUTH_FLAG) --digestfile device/build/os-image-digest $(OS_IMAGE) >&2
+	@printf '{"device_type": "%s", "os_image": {"repository": "%s", "digest": "%s"}, "disk": "%s"}\n' \
+		'$(DEVICE_TYPE)' '$(REGISTRY)/$(NAMESPACE)/$(DEVICE_TYPE)-os' "$$(cat device/build/os-image-digest)" '$(DISK_IMAGE)'
+
+# label-image puts LABELS, each key=value, on the image LABEL_IMAGE in
+# Podman's storage. No key of a manifest sets a label, so the image is built
+# once more from itself, a Containerfile on stdin without a context, which
+# changes nothing else in it.
+.PHONY: label-image
+label-image:
+	@printf 'FROM %s\n' '$(LABEL_IMAGE)' | podman build --pull=never $(addprefix --label ,$(LABELS)) --tag $(LABEL_IMAGE) - >&2
 
 # A device on this machine: `make vm-run DEVICE_TYPE=<type> [VM=<name>]
 # [SSH_PORT=<port>]` boots the disk `make image` built in QEMU with
