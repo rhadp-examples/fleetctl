@@ -933,8 +933,9 @@ make device-image DEVICE_TYPE=demo-a TAG=1   # REGISTRY=ghcr.io, NAMESPACE=rhadp
 It builds the same manifest as `make image` with `caib`, for your machine's
 architecture, and pushes the bootc image as `<registry>/<ns>/<type>-os:<tag>`
 and its disk as `<registry>/<ns>/<type>-os-disk:<tag>` (`TAG` defaults to
-the short commit id). It then labels the OS image `device.type=<type>` and
-`version=<tag>`, pushes it again, and prints one JSON object on stdout:
+the short commit id). It then labels the OS image `device.type=<type>`,
+`org.opencontainers.image.version=<tag>` and `version=<tag>`, pushes it
+again, and prints one JSON object on stdout:
 
 ```json
 {"device_type": "demo-a", "os_image": {"repository": "ghcr.io/<ns>/demo-a-os", "digest": "sha256:<64 hex>"}, "disk": "ghcr.io/<ns>/demo-a-os-disk:1"}
@@ -942,9 +943,11 @@ the short commit id). It then labels the OS image `device.type=<type>` and
 
 Use `os_image.repository` as the device type's `os_image_repository` and
 `os_image.digest` as the release's `os_image_digest` ([cli.md](cli.md)). The
-host agent stages the image only if `device.type` matches, and reports
-`version` as the booted version, which apps compare with their
-`min_os_version`. The image carries no app. What the command needs and
+host agent stages the image only if `device.type` matches, and reports the
+booted version as bootc reports it, from the label
+`org.opencontainers.image.version`; apps compare it with their
+`min_os_version`. The image builder sets that label to `unversioned`, which
+is what a device booted from a `make image` disk reports. The image carries no app. What the command needs and
 refuses is in [devspace-build.md](devspace-build.md).
 
 ## Devices in QEMU
