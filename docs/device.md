@@ -1,58 +1,82 @@
-# The programs that run on a device
+# Devices: what runs on a device and how it works
 
-Everything that runs on a device is written in Rust and lives in one Cargo
-workspace: `Cargo.toml` at the repository's root, one crate per directory
-under `crates/`. This page describes the four programs the workspace builds
-and how they talk to each other. Nothing in them names a vehicle: signals
-are `name=value` data, and an app is whatever image a release names.
+A device is an AutoSD system with two partitions: the host, which owns the
+OS image, and QM, where the apps run. fleetctl puts a few programs on it.
+They enroll the device with the fleet service, keep one connection to the
+cloud, report what the device runs, and bring it to the desired state an
+operator chose: an OS image, apps, features and a metrics setting. The
+device checks every change itself and undoes it when it fails, without help
+from the cloud or a person.
 
-`make image` builds them into a device image, a bootc system with a QM
-partition, and `make vm-run` boots a device from it in QEMU: see
-[The device image](#the-device-image) and what follows it. They also run
-where they are built, started by hand or by a test.
+Read this page if you run devices, in QEMU or on real hardware, and want to
+know what runs on them, how an update proceeds, and how to build, boot and
+troubleshoot one. For the overall picture, read
+[architecture.md](architecture.md) first.
 
-## The workspace
+## Contents
 
-| Crate | What it is |
-|---|---|
-| `crates/device-state` | the program `device-state`, and as a library the client of its service |
-| `crates/hostlink` | the link between the two agents: names, operations, payloads, the socket, the Zenoh configuration, and the asking side (`Link`) |
-| `crates/host-agent` | the program `host-agent` |
-| `crates/qm-agent` | the program `qm-agent` |
-| `crates/metrics-keeper` | the program `metrics-keeper`, which keeps the host's recording of metrics within its limits, and as a library the look at a recording's archives that it and the QM agent share ([The host's metrics](#the-hosts-metrics)) |
-| `crates/logline` | the log of the programs: one JSON object per line on stderr |
-| `crates/testkit` | what the tests of the programs share: a device in a temporary directory, starting a program, reading its lines, signals |
+- [The programs on a device](#the-programs-on-a-device): what runs where,
+  and how the parts talk.
+- [The device-state service](#the-device-state-service): the device's own
+  signals, such as `safe-to-update`.
+- [The host agent](#the-host-agent): the host's status, and
+  [the OS update](#the-os-update) with bootc.
+- [The QM agent](#the-qm-agent): the device's side of the fleet.
+  - [Enrolling](#enrolling), [the connection to the broker](#the-connection-to-the-broker)
+    and [renewing the certificate](#renewing-the-certificate).
+  - [The inventory](#the-inventory) it reports and
+    [the desired state](#the-desired-state) it applies.
+  - [The OS image](#the-os-image), [the apps](#the-apps),
+    [features](#features) and [metrics](#metrics).
+  - [Approvals](#approvals): holding disruptive changes in update mode `safe`.
+- [The host's metrics](#the-hosts-metrics): a recording on the host from boot.
+- [The device image](#the-device-image): building a bootable disk.
+- [The images a release names](#the-images-a-release-names): building and
+  pushing an OS image for a release.
+- [Devices in QEMU](#devices-in-qemu): booting devices on your machine.
+- [Logging in and troubleshooting](#logging-in-and-troubleshooting): SSH,
+  logs, `bootc status`, `qmc exec`.
+- [Developing the device programs](#developing-the-device-programs): building,
+  testing and running the programs by hand.
 
-`crates/ticker`, the demo workload, is no longer part of the workspace
-(`exclude` in `Cargo.toml`): nothing builds or ships it, the device image
-carries no workload, and it moves to a repository of examples
-([ADR 32](adr/32-build-the-device-image-with-aib-and-caib-from-the-makefile.md)).
+## The programs on a device
 
-`cargo build` at the root builds all of them; `make build` runs
-`cargo build --workspace --release` after the Go builds and leaves the
-programs under `target/release/`. `make check` runs, after `gofmt` and
-`go vet` and at the same time as the Go tests, the targets `rust-fmt-check`
-(`cargo fmt --all --check`), `rust-clippy`
-(`cargo clippy --workspace --all-targets -- -D warnings`) and `rust-test`
-(`cargo test --workspace`), one after the other; each can be run alone
-([ADR 25](adr/25-run-the-go-tests-and-the-rust-checks-of-make-check-at-the-same-time.md)).
+| Program | Runs in | What it does |
+|---|---|---|
+| `device-state` | host, `device-state.service` | holds the device's signals, `name=value` pairs the vehicle's own software sets |
+| `host-agent` | host, `host-agent.service` | answers the QM agent's questions about the host, and changes the OS image with bootc |
+| `qm-agent` | QM, the container `qm-agent` | enrolls the device, holds its broker connection, reports the inventory, applies the desired state |
+| `metrics-keeper` | host, only on images built with host metrics | keeps the host's metrics recording within its limits |
 
-Where Rust is installed with rustup, `cargo` finds its toolchain under the
-user's home directory. A run with another `HOME`, such as a check in a
-clean environment, names the installation with `RUSTUP_HOME` and
-`CARGO_HOME`.
+The QM agent is the only program that talks to the cloud. It cannot change
+the host itself: it asks the host agent, which runs only its own programs
+with arguments it has checked. Nothing in these programs knows a vehicle:
+signals are plain `name=value` data, and an app is whatever image a release
+names.
 
-Every program exits 2 for a mistake in how it was called or configured, 1
-for a failure, and 0 when SIGTERM or SIGINT ends it, within 2 s
-(`metrics-keeper` within 5 s: it finishes the archive it is deleting).
-Each logs one JSON object per line on stderr, with `level`, `event` and the
-event's fields.
+The two agents talk uProtocol over Zenoh on one Unix socket,
+`/run/hostlink/hostlink.sock`, which QM is shown. There is no network
+address and no peer discovery. The QM agent learns the device's DID from
+the host agent over this link.
+
+Every program exits 2 for a mistake in how it was called, 1 for a failure,
+and 0 when SIGTERM or SIGINT ends it. Each logs one JSON object per line on
+stderr, with `level`, `event` and the event's fields; on a device that is
+the journal ([Logging in and troubleshooting](#logging-in-and-troubleshooting)).
+This page lists the events you are likely to look for.
 
 ## The device-state service
 
-The service holds the device's signals in memory. A signal has no meaning
-to it. Signals do not outlive the service: one that is started again holds
-none.
+The device-state service holds the device's signals in memory. Other
+software on the device sets them; the QM agent reads them through the host
+agent. Two kinds of signal matter to fleetctl:
+
+- `safe-to-update=true` is the device's approval of disruptive changes in
+  update mode `safe` ([Approvals](#approvals)).
+- A feature's signal, such as `accessory=connected`, starts and stops that
+  feature ([Features](#features)).
+
+Signals do not outlive the service: one that starts again holds none.
 
 ```sh
 device-state serve [--socket <path>]
@@ -60,619 +84,359 @@ device-state set <name>=<value>... [--socket <path>]
 device-state get [--socket <path>]
 ```
 
-The socket is `--socket`, else `$DEVICE_STATE_SOCKET`, else
-`/run/device-state/device-state.sock`. The service creates the socket's
-directory when it is missing and the socket with mode 0600, replaces a
-socket file left by a service that is gone, and exits 1 when a running
-service answers on the path.
-
-`set` stores every pair it is given, replacing the value a name had, and
-`get` reads; both print every signal the service holds as one JSON object,
-the names in ascending order:
-
 ```sh
 $ device-state set safe-to-update=true accessory=connected
 {"signals":{"accessory":"connected","safe-to-update":"true"}}
 ```
 
-An argument is split at its first `=`. A name is a lowercase letter
-followed by up to 63 lowercase letters, digits and hyphens; a value is 1 to
-256 characters with no control character. The service holds at most 256
-signals.
+`set` stores the pairs, replacing earlier values; `set` and `get` print
+every signal the service holds. The socket is `--socket`, else
+`$DEVICE_STATE_SOCKET`, else `/run/device-state/device-state.sock` (mode
+0600). A name is a lowercase letter and up to 63 lowercase letters, digits
+and hyphens; a value is 1 to 256 characters without control characters; the
+service holds at most 256 signals.
 
 | Outcome | Exit | stderr |
 |---|---|---|
-| `set` with no pair or an invalid one: nothing of the call is stored | 2 | names the argument |
-| a `set` that would hold more than 256 signals: nothing of the call is stored | 1 | `device-state: too-many-signals: the service holds at most 256 signals` |
-| no service answers on the socket within 2 s | 1 | `device-state service unreachable at <socket>` |
-
-On the socket, each connection carries one request as one line of JSON,
-`{"op":"get"}` or `{"op":"set","signals":{...}}`, and is answered with one
-line: `{"signals":{...}}` or `{"error":{"type":...,"message":...}}`. The
-service logs the names a `set` changed, never the values.
-
-## The link between the host agent and the QM agent
-
-The two agents exchange uProtocol messages over Zenoh on one Unix socket,
-which the host agent listens on and the QM agent connects to: `--socket`,
-else `$HOSTLINK_SOCKET`, else `/run/hostlink/hostlink.sock`. Neither side
-uses a network address, and both have Zenoh's multicast and gossip scouting
-off, so neither finds a peer its configuration does not name.
-
-| | Authority | Entity | Version |
-|---|---|---|---|
-| host agent | `host` | 1 | 1 |
-| QM agent | `qm` | 2 | 1 |
-
-The DID is not the authority here: the QM agent learns the DID over this
-link.
+| `set` with no pair or an invalid one; nothing is stored | 2 | names the argument |
+| `set` would hold more than 256 signals; nothing is stored | 1 | `device-state: too-many-signals: the service holds at most 256 signals` |
+| no service answers within 2 s | 1 | `device-state service unreachable at <socket>` |
 
 ## The host agent
 
-```sh
-host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>] [--device-type-file <path>]
-           [--host-metrics-file <path>]
-           [--bootc <program>] [--systemctl <program>] [--skopeo <program>] [--state-dir <path>]
-           [--boot-id-file <path>] [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]
-```
+The host agent is the QM agent's only way to the host. It answers six
+requests and refuses anything else (`PERMISSION_DENIED`,
+`operation-not-allowed`, logged as `refused`):
 
-The host agent answers these requests, the resources 1 to 6 of its entity,
-and nothing else. Answers carry JSON.
-
-| Resource | Operation | Answer |
-|---|---|---|
-| 1 | read status | `{"did":"<machine id>","architecture":"aarch64","device_type":"demo-a","os":{...},"qm":"running","os_update":null,"rolled_back_digest":null,"metrics":{"state":"inactive"}}` (or `x86_64`; `device_type` is `null` without a device-type file; `os`, `qm` and `metrics` are described below, `os_update` and `rolled_back_digest` under [The OS update](#the-os-update)) |
-| 2 | stage, with `{"image":"<repository>@sha256:<64 hex>"}` | the update, `{"state":"staging","digest":"sha256:…"}` |
-| 3 | activate, with `{"digest":"sha256:…"}` | the update, `{"state":"activating","digest":"sha256:…"}` |
-| 4 | roll back | the update to the rollback image, `{"state":"ready-to-activate","digest":"sha256:…"}` |
-| 5 | read signals | `{"signals":{...}}`, what the device-state service holds |
-| 6 | drop | `{"digest":"sha256:…"}`, the image that was queued for the next boot and no longer is, or `{"digest":null}` when none was |
-| any other | | status `PERMISSION_DENIED`, message `operation-not-allowed`, and a log line with the event `refused` and the `resource_id` |
-
-Stage, activate, roll back and drop change the host's OS image or what it
-boots next, each after checks of the host agent's own: see [The OS update](#the-os-update). Whatever a
-request's payload says, the host agent runs only its own programs, with
-arguments it has checked, and writes one file, `os-update.json` in its state
-directory.
-
-The DID is the content of the machine-id file (`--machine-id-file`, default
-`/etc/machine-id`): 32 lowercase hexadecimal characters. A file that is
-missing or holds anything else ends the host agent with exit 1 naming the
-file, before it creates the socket.
-
-The device type is the one line of the device-type file
-(`--device-type-file`, default `/usr/lib/fleet/device-type`, which the device
-image holds), read once at the start. Without the file the answer's
-`device_type` is `null`. A file that exists and does not hold one name of the
-catalog on one line (1 to 63 characters of `a-z`, `0-9`, `.`, `_` and `-`,
-starting with a letter or a digit) ends the host agent with exit 1 naming the
-file, before it creates the socket.
-
-Read signals asks the device-state service (`--device-state-socket`, else
-`$DEVICE_STATE_SOCKET`, else its default). When the service does not answer
-within 2 s, the answer is the status `UNAVAILABLE` with the message
-`device-state-unavailable`, and the other operations keep working.
-
-Whether the image was built with host metrics is the host-metrics file
-(`--host-metrics-file`, default `/usr/lib/fleet/host-metrics`, which the
-device image holds with `on` or `off`), read once at the start. Only a file
-that holds the one line `on` counts as on; `off`, a missing or unreadable
-file and anything else count as off and do not stop the agent.
-
-For every read status the host agent runs these programs of the host, side
-by side, with these arguments and no others, and gives each 3 s:
-
-| Program | Flag (default) | Answer |
-|---|---|---|
-| `bootc status --json` | `--bootc` (`bootc`) | `os` |
-| `systemctl is-active qm.service` | `--systemctl` (`systemctl`) | `qm` |
-| `systemctl is-active pmlogger.service`, only on an image built with host metrics | `--systemctl` (`systemctl`) | `metrics` |
-
-`os` holds the image of each of the host's three slots, as bootc's
-`status.booted`, `status.staged` and `status.rollback` name them: the
-image's reference (`image.image.image`), its digest (`image.imageDigest`)
-and its version (`image.version`, null for an image without one). A slot
-that is null or left out is null:
+| Request | What it does |
+|---|---|
+| read status | the host's DID, device type, architecture, OS images, QM's state, OS update and metrics state |
+| read signals | what the device-state service holds (`UNAVAILABLE`, `device-state-unavailable` when it does not answer in 2 s) |
+| stage, activate, roll back, drop | change the OS image or what boots next ([The OS update](#the-os-update)) |
 
 ```json
-{"booted": {"image": "ghcr.io/ns/demo-a-os:2", "digest": "sha256:22…", "version": "2.0"},
- "staged": null,
- "rollback": {"image": "ghcr.io/ns/demo-a-os:1", "digest": "sha256:11…", "version": null}}
+{"did": "0123456789abcdef0123456789abcdef", "architecture": "aarch64", "device_type": "demo-a",
+ "os": {"booted":   {"image": "ghcr.io/ns/demo-a-os:2", "digest": "sha256:22…", "version": "2.0"},
+        "staged":   null,
+        "rollback": {"image": "ghcr.io/ns/demo-a-os:1", "digest": "sha256:11…", "version": null}},
+ "qm": "running", "os_update": null, "rolled_back_digest": null, "metrics": {"state": "inactive"}}
 ```
 
-When `bootc` cannot be started, exits non-zero, does not end within 3 s (it
-is killed) or prints anything that is not its status, `os` is
-`{"state":"unknown","reason":"bootc-unavailable"}` and everything else of
-the status is answered as usual. The host agent logs the event
-`bootc-unavailable` (level `warn`, with `bootc` and a `reason`:
-`not-started`, `failed`, `no-answer`, `not-read` or `no-status`, and for
-`failed` the end of what bootc wrote to its standard error as `stderr`) when
-that begins and `bootc-available` when it ends, not with every status.
+- `did` is `/etc/machine-id`, and `device_type` the one line of
+  `/usr/lib/fleet/device-type`, which the device image holds (`null`
+  without it). A machine id or device type that is not valid stops the
+  agent with exit 1.
+- `os` is what `bootc status --json` names as booted, staged and rollback.
+  When bootc cannot be run, fails or takes more than 3 s, it is
+  `{"state":"unknown","reason":"bootc-unavailable"}`.
+- `qm` is `running` when `qm.service` is active, else `stopped`.
+- `metrics` is `{"state":"active"}` when the image was built with host
+  metrics and `pmlogger.service` is active, else `{"state":"inactive"}`
+  ([The host's metrics](#the-hosts-metrics)).
 
-`qm` is `running` when `systemctl` prints `active`, and `stopped` for
-anything else, a `systemctl` that cannot be run included.
+```sh
+host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>]
+           [--device-type-file <path>] [--host-metrics-file <path>]
+           [--bootc <program>] [--systemctl <program>] [--skopeo <program>]
+           [--state-dir <path>] [--boot-id-file <path>]
+           [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]
+```
 
-`metrics` is `{"state":"active"}` when the image was built with host
-metrics and `systemctl` prints `active` for `pmlogger.service`, and
-`{"state":"inactive"}` otherwise: on an image built without them (no call
-names the logger), and for anything else `systemctl` prints, a non-zero exit
-or a call that did not end in 3 s. An answer without the key, as from a host
-agent of before, reads as `inactive`. The host agent never starts, stops,
-restarts, enables or configures Performance Co-Pilot, and no check after an
-OS update's boot looks at it: a logger that did not start costs the update
-nothing ([The host's metrics](#the-hosts-metrics)).
-
-At its end the host agent removes the socket file.
+The defaults are what a device uses: the socket `$HOSTLINK_SOCKET`, else
+`/run/hostlink/hostlink.sock`; the files named above and
+`/usr/lib/fleet/host-metrics`; `bootc`, `systemctl` and `skopeo` from
+`PATH`; the state directory `/var/lib/host-agent`; the boot id from
+`/proc/sys/kernel/random/boot_id`; a pull retry wait of 5 s and a post-boot
+check of 300 s.
 
 ### The OS update
 
-The host agent changes the OS image at the QM agent's request, with three
-more calls of the host's programs:
+An OS update replaces the host's image with bootc and reboots into it. The
+host agent checks before and after: it stages only an image built for its
+device type, and after the reboot it checks the device's health and goes
+back to the previous image when the check fails. Nobody in the cloud or in
+QM can stop that return
+([ADR 20](adr/20-update-the-os-image-through-the-host-agents-own-checks-and-state.md)).
+The QM agent decides *when* to ask ([The OS image](#the-os-image)); the host
+agent decides *whether* it can.
 
-| Program | Flag (default) | When | Limit |
-|---|---|---|---|
-| `skopeo inspect docker://<image>` | `--skopeo` (`skopeo`) | before an image is staged, to read its label `device.type` | 60 s |
-| `bootc switch <image>` | `--bootc` | to stage an image beside the booted one | 1800 s |
-| `bootc rollback` | `--bootc` | to queue the rollback image for the next boot | 60 s |
-| `systemctl reboot` | `--systemctl` | to boot what is staged or queued | 60 s |
+```mermaid
+sequenceDiagram
+    participant F as fleet service
+    participant QA as qm-agent
+    participant HA as host-agent
+    participant H as skopeo / bootc / systemctl
+    F->>QA: desired state names os_image repo@sha256:…
+    QA->>HA: stage repo@sha256:…
+    HA-->>QA: staging
+    HA->>H: skopeo inspect: label device.type matches?
+    HA->>H: bootc switch image
+    Note over HA: ready-to-activate
+    QA->>QA: update mode safe? wait for approvals
+    QA->>HA: activate sha256:…
+    HA->>HA: record the digest in os-update.json
+    HA-->>QA: activating
+    HA->>H: systemctl reboot
+    Note over HA,H: the device boots the new image
+    HA->>HA: post-boot check, up to 300 s
+    alt qm.service active, QM agent connected, platform apps healthy
+        Note over HA: updated
+    else the check fails in time
+        HA->>H: bootc rollback, systemctl reboot
+        Note over HA: rolled-back (health-check-failed)
+    end
+    QA->>F: inventory with os_update
+```
 
-Where the update stands is `os_update` of every status, null while there is
-none:
+The update's state is `os_update` in every status and inventory, `null`
+while there is none:
 
 ```json
 {"state": "rolled-back", "digest": "sha256:33…", "reason": "health-check-failed", "failed_checks": ["app-unhealthy:clock"]}
 ```
 
-`reason` and `failed_checks` are left out when there is none.
-
-| State | Meaning | Reasons |
-|---|---|---|
-| `staging` | the label is being read or the image pulled | |
-| `ready-to-activate` | `bootc switch` or `bootc rollback` has queued the image for the next boot | |
-| `activating` | the reboot was asked for, or the image is booted and the check after the reboot runs | |
-| `updated` | the image is booted and passed the check | |
-| `failed` | nothing was staged | `type-mismatch`, `pull-failed`, `rollback-failed` |
-| `rolled-back` | the host left the image again | `health-check-failed` with `failed_checks`, `boot-failed` |
-
-**Stage.** The image has to be `<repository>@sha256:<64 lowercase
-hexadecimal characters>`, the repository beginning with a letter or a digit
-and holding only letters, digits and `.`, `_`, `-`, `/`, `:`. Anything else,
-a payload without an `image` included, is refused with `INVALID_ARGUMENT`,
-message `not-pinned`, and neither program is run. A pinned image is answered
-`staging` at once; the rest follows in the background. The host agent reads
-the image's label `device.type` and stages only an image whose label is the
-device type of its device-type file: a label that is missing or another, or
-a host without a device type, ends as `failed`, reason `type-mismatch`, and
-`bootc` is not run. A label that cannot be read, or a `bootc switch` that
-fails, is tried 3 times in all, after `--pull-retry-seconds` (default 5) and
-then twice that, and ends as `failed`, reason `pull-failed`. The booted
-image is untouched by all of it.
-
-A stage request for the digest of the update that is there is answered with
-that update, and starts anew only after `pull-failed` or `rollback-failed`.
-One for another digest replaces the update, unless the first is `staging` or
-`activating`: then it is refused with `ABORTED`, message `busy`.
-
-**Activate.** For the digest that is `ready-to-activate`, the host agent
-writes the digest, the booted digest and the host's boot id to
-`os-update.json`, answers `activating`, and then runs `systemctl reboot`.
-The boot id is the one line of `--boot-id-file` (default
-`/proc/sys/kernel/random/boot_id`, which the kernel fills anew with every
-boot); a file that cannot be read, or is empty, is a boot id that is not
-known. Any other request is refused with `FAILED_PRECONDITION`, message
-`not-staged`: no digest, another digest, nothing staged, an image still
-`staging`. When the file cannot be written, the request is refused with
-`INTERNAL`, message `state-not-written`, and no reboot is asked for. A repeated request for the digest that is `activating` is
-answered again and reboots no second time.
-
-When `systemctl reboot` fails or does not end within its limit, the update
-is `ready-to-activate` again, so that the next activate request runs it again,
-and `os-update.json` keeps the digest as pending: if the host reboots all
-the same, the image is checked as after any activation.
-
-**Drop.** A drop request takes back what is queued for the next boot, so
-that the host boots the image it runs. bootc 1.17.5 has no command for
-that, and `bootc switch` to the booted image is refused and drops nothing;
-`bootc rollback` does it:
-
-- A rollback image that is queued (`status.rollbackQueued`) is taken back
-  with one `bootc rollback`, which undoes the first.
-- A staged image is dropped with two: the first discards the staged image
-  and queues the rollback image, the second undoes that.
-- A host with a staged image and no rollback image, one that never updated,
-  cannot drop it: the request is refused with `FAILED_PRECONDITION`,
-  message `no-rollback-image`, and the image stays staged.
-- With nothing queued, nothing is run and the answer names no digest.
-
-A `bootc rollback` that fails is answered with `INTERNAL`, message
-`drop-failed`; after the first of two, the rollback image is then the one
-queued, and the next drop request takes it back. While an image is `staging`
-or `activating`, or another drop is being answered, the request is refused
-with `ABORTED`, message `busy`. Once an image is dropped, the update of it
-is no longer told, an activate request for it is refused with `not-staged`,
-and it can be staged again.
-
-**A boot nobody asked for.** Once an image is queued for the next boot, by a
-stage or a roll back request, `os-update.json` names it as `staged`, with
-the booted digest and the host's boot id. A host that reboots then, with no
-activate request, boots that image all the same. A host agent that starts
-with such a record looks at what is booted:
-
-- The image of the record is booted: it is checked as after an activation,
-  with the same time, the same three checks, and the same way back when
-  they fail. The record becomes `pending` for as long as the check runs.
-- Another image is booted and the image is still what bootc boots next: the
-  update is `ready-to-activate`, and the record names the boot the host is in
-  now. That holds after a reboot too: bootc lists a staged image as staged
-  after a power cut, when the host never tried it, as it does for one the
-  bootloader gave up on, so a host agent that did not ask for the reboot
-  does not tell the image as one that did not boot.
-- Else the image is queued no more: the record goes, and no update is told.
-
-**After the reboot.** A host agent that starts with a digest it was about to
-boot looks at what is booted:
-
-- Another image is booted, and the host's boot id is the one the file
-  names: the host never rebooted. Nothing is pending any more. The update is
-  `ready-to-activate` when the digest is still what bootc boots next, its
-  staged image, or its rollback image while `status.rollbackQueued` is
-  true; else there is none. No program is run.
-- Another image is booted, and the boot id is another one or not known, in
-  the file or now: the bootloader did not get the new image up and returned
-  to the one before. The update is `rolled-back`, reason `boot-failed`, and
-  no program is run. bootc still lists such an image as staged, which is
-  why the boot id decides.
-- A third image is booted, neither the pending one nor the one booted when
-  the file was written, in another boot: another image was staged in the
-  pending one's place and the host rebooted into it. Nothing is pending any
-  more, there is no update, and the pending image was not left: it can be
-  staged again. No program is run. With either digest not known, the case
-  above holds.
-- The image is booted: for `--post-boot-timeout-seconds` (default 300) from
-  its start, at once and then every 2 s, the host agent checks that
-  `systemctl is-active qm.service` prints `active`, that the QM agent has
-  sent it a request since the start, and that the QM agent's last read
-  status named no platform-bound app that is not healthy. When all three
-  hold, the update is `updated`. When the time ends first, it runs `bootc
-  rollback`, writes the digest as rolled back with the reason
-  `health-check-failed` and the checks that failed (`qm-not-running`,
-  `qm-agent-not-connected`, `app-unhealthy:<name>`), and runs `systemctl
-  reboot`; after that reboot the update is `rolled-back` with them. Nothing
-  of this asks QM, the fleet service or a person.
-
-The device image's bootloader gives a new image 7 tries to boot before it
-returns to the one before.
-
-**The apps' health.** A read status request may carry
-`{"platform_apps":[{"name":"clock","healthy":true}]}`. The host agent
-keeps the list of the last read status for the check after a reboot and
-uses it for nothing else; a request without the list names no apps, and the
-status is answered the same either way.
-
-**The image the host left.** While a digest is recorded as rolled back,
-every status names it as `rolled_back_digest`, and a stage request for it,
-and a roll back request that would boot it, is refused with
-`FAILED_PRECONDITION`, message `rolled-back`. The record goes when another
-digest is `updated`.
-
-**Roll back.** With a rollback image and nothing `staging` or `activating`,
-the host agent runs `bootc rollback` and answers `ready-to-activate` with the
-rollback image's digest; an activate request for that digest boots it.
-`bootc rollback` run a second time would queue the booted image again, so a
-request that finds the rollback image already queued runs nothing and
-answers the same: when the update is `ready-to-activate` for that digest, and
-when bootc's `status.rollbackQueued` is true, which a host agent that was
-started again reads instead of the update it has forgotten (a status
-without the key reads as false). Without a rollback image the request is refused with `FAILED_PRECONDITION`,
-message `no-rollback-image`; while an update is `staging` or `activating`,
-with `ABORTED`, `busy`.
-
-While `bootc` does not tell its status, activate and roll back are refused
-with `UNAVAILABLE`, message `bootc-unavailable`.
-
-**The state file.** `os-update.json` in `--state-dir` (default
-`/var/lib/host-agent`, made when the file is first written) is written
-whole, by a rename:
-
-```json
-{"pending": {"digest": "sha256:33…", "booted_digest": "sha256:22…", "boot_id": "6c0b9f0e-…"},
- "rolled_back": {"digest": "sha256:44…", "reason": "boot-failed", "failed_checks": []},
- "staged": {"digest": "sha256:55…", "booted_digest": "sha256:22…", "boot_id": "6c0b9f0e-…"}}
+```mermaid
+stateDiagram-v2
+    state "staging" as staging
+    state "ready-to-activate" as ready
+    state "activating" as activating
+    state "updated" as updated
+    state "failed" as failed
+    state "rolled-back" as rolledback
+    [*] --> staging: stage
+    staging --> ready: bootc switch succeeded
+    staging --> failed: type-mismatch, pull-failed
+    [*] --> ready: roll back (bootc rollback)
+    [*] --> failed: rollback-failed
+    ready --> activating: activate, reboot
+    ready --> [*]: drop
+    activating --> ready: systemctl reboot failed
+    activating --> updated: post-boot check passed
+    activating --> rolledback: health-check-failed, boot-failed
 ```
 
-`pending` is the digest the host agent was about to boot, the one that was
-booted then and the host's boot id then (null when it was not known). It is
-null once a host agent that started has seen what is booted and the update
-is settled, and not before: a `systemctl reboot` that failed leaves it.
-`rolled_back` is the image it left, or null. `staged` is the image the host
-agent queued for the next boot and was not asked to boot, in the form of
-`pending`; the key is left out when there is none, and it goes when the
-image is activated, dropped, or no longer what bootc boots next. `updated` is not kept: a host agent that starts on an image
-that passed its check tells no update.
+`activating` covers both the reboot and the check after it. In update mode
+`safe` the QM agent reports a `ready-to-activate` image as
+`awaiting-approval` or `denied` until it may activate it
+([Approvals](#approvals)).
+
+**Stage.** The image must be pinned, `<repository>@sha256:<64 lowercase
+hex>`. The host agent reads its label `device.type` with `skopeo inspect`
+and stages only an image whose label is its own device type (else
+`failed`, `type-mismatch`, and bootc is not run). A label that cannot be
+read or a `bootc switch` that fails is tried 3 times, 5 s and 10 s apart,
+then the update is `failed`, `pull-failed`. The booted image is never
+touched. `bootc switch` has 1800 s.
+
+**Activate.** The host agent records the digest, the booted digest and the
+boot id in `os-update.json`, answers `activating`, and runs `systemctl
+reboot`. When the reboot fails, the update is `ready-to-activate` again and
+the next activate tries again.
+
+**The post-boot check.** For up to 300 s after the reboot, every 2 s, the
+host agent checks that:
+
+- `qm.service` is active (else `qm-not-running`);
+- the QM agent has sent it a request since it started (else
+  `qm-agent-not-connected`);
+- every platform-bound app is healthy, as the QM agent last reported
+  (else `app-unhealthy:<name>`).
+
+When all hold, the update is `updated`. When time runs out, the host agent
+runs `bootc rollback` and reboots, and the update is `rolled-back`,
+`health-check-failed`, with the checks that failed.
+
+**Other cases.**
+
+- *A boot that failed.* The bootloader gives a new image 7 tries before it
+  returns to the one before. The host agent sees the old image in a new
+  boot (by the boot id) and reports `rolled-back`, `boot-failed`.
+- *A reboot nobody asked for.* A host that reboots while an image is
+  queued boots that image. The host agent notices at start
+  (`booted-unasked`) and runs the same check with the same way back.
+- *The image the host left* is reported as `rolled_back_digest`, and is
+  not staged again until another image is `updated`.
+- *Roll back* queues the rollback image with `bootc rollback`; it is then
+  `ready-to-activate`, and an activate boots it.
+- *Drop* takes back whatever is queued for the next boot, with one or two
+  `bootc rollback`s. A host with a staged image and no rollback image (one
+  that never updated) cannot drop it.
+
+`os-update.json` in the state directory is what lets the host agent tell,
+after any reboot, an update that passed from one that failed to boot or
+never rebooted.
+
+**Refusals.** The QM agent reports a refusal as the update's `failed`
+reason.
+
+| Message | Status | When |
+|---|---|---|
+| `not-pinned` | `INVALID_ARGUMENT` | stage with an image not pinned by digest |
+| `busy` | `ABORTED` | an image is `staging` or `activating`, or a drop is in progress |
+| `not-staged` | `FAILED_PRECONDITION` | activate for a digest that is not `ready-to-activate` |
+| `rolled-back` | `FAILED_PRECONDITION` | stage or roll back to the image the host left |
+| `no-rollback-image` | `FAILED_PRECONDITION` | roll back or drop without a rollback image |
+| `bootc-unavailable` | `UNAVAILABLE` | activate or roll back while `bootc status` fails |
+| `state-not-written` | `INTERNAL` | `os-update.json` could not be written; no reboot |
+| `drop-failed` | `INTERNAL` | a `bootc rollback` of a drop failed |
+
+**Log events** of `host-agent.service`:
 
 | Event | Level | When |
 |---|---|---|
-| `refused` | warn | a request was refused; with `operation` and `reason`, and for `type-mismatch` both device types |
-| `staging`, `staged` | info | an image's staging began, and `bootc switch` succeeded |
-| `program-failed` | warn | a `bootc switch`, `bootc rollback` or `systemctl reboot` exited other than 0; with `program`, `args`, `code` (null when a signal ended it) and `stderr`, the last 4096 bytes of what it wrote to its standard error. The line that tells what that means for the update follows it |
-| `stage-retry`, `stage-failed` | warn | an attempt failed, and the last one |
-| `activating`, `rebooting` | info | the state file is written, and the reboot is asked for |
-| `never-booted` | warn | a host agent started with a pending digest in another boot, on an image that is neither that one nor the one booted then; with `booted_digest` |
-| `not-rebooted` | info | a host agent started with a pending digest in the boot the file names; with `queued`, whether bootc still boots the digest next |
-| `post-boot-check`, `updated` | info | the check after a reboot began, and passed |
-| `post-boot-check-failed`, `rolled-back` | warn | the check's time ended, and an image was left |
-| `booted-unasked` | warn | a host agent started on the image its file names as queued: the host rebooted into it and nobody had asked; the check follows |
-| `queued-image` | info | a host agent started with a queued image on another image; with `queued`, whether bootc still boots the digest next |
-| `dropped` | info | a drop request took back what was queued; with the digest |
-| `drop-failed` | error | a `bootc rollback` of a drop request failed; with `run` and `of` |
-| `rollback-queued` | info | the `bootc rollback` of a roll back request succeeded, or, with `already`, bootc told the rollback image as queued and nothing was run |
-| `rollback-failed`, `reboot-failed`, `state-not-read`, `state-not-written` | warn or error | a program or the state file failed |
+| `refused` | warn | a request was refused; with `operation`, `reason`, and for `type-mismatch` both device types |
+| `bootc-unavailable`, `bootc-available` | warn, info | `bootc status` began or stopped failing; with `reason` (`not-started`, `failed`, `no-answer`, `not-read`, `no-status`) and, for `failed`, bootc's `stderr` |
+| `program-failed` | warn | `bootc switch`, `bootc rollback` or `systemctl reboot` exited non-zero; with `program`, `args`, `code` (null when a signal ended it) and `stderr`, the last 4096 bytes it wrote to stderr. The line saying what that means for the update follows. |
+| `staging`, `staged`, `stage-retry`, `stage-failed` | info, warn | staging began, succeeded, failed an attempt, failed |
+| `activating`, `rebooting` | info | the state file was written; the reboot was asked for |
+| `post-boot-check`, `updated` | info | the check began; it passed |
+| `post-boot-check-failed`, `rolled-back` | warn | the check timed out; the host went back |
+| `booted-unasked`, `not-rebooted`, `never-booted`, `queued-image` | warn, info | what the host agent found at start: an unrequested boot into the queued image, no reboot, a third image booted, an image still queued |
+| `rollback-queued`, `dropped`, `drop-failed` | info, error | a roll back or a drop was done, or a drop failed |
+| `rollback-failed`, `reboot-failed`, `state-not-read`, `state-not-written` | warn, error | a program or the state file failed |
 
 ## The QM agent
 
-```sh
-qm-agent [--socket <path>] [--answer-limit-seconds <n>] [--ask-again-seconds <n>] [--poll-interval-seconds <n>]
-         [--seed-dir <path>] [--state-dir <path>]
-         [--outcome-interval-seconds <n>] [--rejected-interval-seconds <n>] [--retry-cap-seconds <n>]
-         [--renewal-limit-seconds <n>]
-         [--inventory-interval-seconds <n>] [--reconcile-interval-seconds <n>]
-         [--units-dir <path>] [--health-timeout-seconds <n>] [--pull-retry-seconds <n>]
-         [--metrics-dir <path>] [--metrics-look-seconds <n>] [--metrics-max-megabytes <n>]
-         [--metrics-max-age-seconds <n>] [--metrics-min-free-megabytes <n>]
-```
+The QM agent is the device's side of the fleet. It reads the host's status
+and signals every 2 s, enrolls the device with its seed, and from the
+approval on holds the device's one connection to the cloud: the MQTT
+broker. Over it, it reports the inventory and fetches the desired state,
+and it brings QM's apps and the host's OS image to what that state names.
+It listens on nothing, and connects only to the seed's endpoint and the
+broker.
 
-The QM agent reads the host agent's status and signals, enrolls the device
-with the seed it was given, and from the approval on holds the device's one
-connection to the cloud, to the MQTT broker. Over that connection it sends
-the device's inventory and asks for the device's desired state, and it
-brings the apps in QM to the revisions that desired state names and asks
-the host agent for the OS image it names. It listens
-on nothing, and opens no network connection but to the seed's endpoint and
-to the broker.
-
-### The link to the host agent
-
-It asks the host agent for its status and its signals every 2 s, for as long
-as it runs, keeps the last answers for the inventory, and logs an answer
-when it differs from the one it logged last:
-
-```json
-{"architecture":"aarch64","device_type":"demo-a","did":"0123456789abcdef0123456789abcdef","event":"host-status","level":"info","os":{"booted":{...},"staged":null,"rollback":null},"qm":"running","os_update":null,"rolled_back_digest":null,"metrics":{"state":"inactive"}}
-{"event":"signals","level":"info","signals":{"accessory":"connected","safe-to-update":"true"}}
-```
-
-When the host agent does not answer within 5 s, or the socket cannot be
-connected in that time, it logs the event `host-agent-unreachable` with
-level `warn`, keeps running, holds nothing of the host for known, and asks
-again over a new connection after 10 s. A read signals answered
-`UNAVAILABLE` is logged as `signals-unavailable` (once, until the signals
-are told again); the status is kept all the same.
-
-The three waits are options, whole seconds of at least 1:
-`--answer-limit-seconds` (default 5), `--ask-again-seconds` (default 10) and
-`--poll-interval-seconds` (default 2). The agent's own tests shorten them; a
-device keeps the defaults.
-
-With every read status it sends the platform-bound apps and whether each is
-healthy, `{"platform_apps":[{"name":"clock","healthy":true}]}`, which the
-host agent needs after a reboot into a new OS image.
-
-### The OS image
-
-In every round of its questions the agent compares the OS image of its
-desired state (`os_image`, `<repository>@sha256:<digest>`) with the host
-agent's status, and sends one request at most:
-
-- Nothing, when the digest is the one being staged, or the one the host
-  left again (`rolled_back_digest`).
-- Drop, when the desired state names no OS image, or the digest is the
-  booted one, and the host still has an image queued for the next boot: a
-  staged one, or one it tells as `ready-to-activate`. Without anything queued,
-  nothing. Nothing is dropped while there is no desired state at all, and
-  nothing while the host agent stages or activates an image.
-- Nothing, for a reference that is not pinned by digest: it is reported as
-  `failed`, reason `not-pinned`, and never reaches the host agent.
-- Roll back, when the digest is the rollback image's.
-- Stage, for any other digest, unless the host agent is staging or
-  activating another image, or cannot read its OS images: then nothing is
-  asked in that round, and the second shows as `failed` with the host's
-  reason while it lasts.
-- Activate, once the host agent tells the digest as `ready-to-activate` and
-  the device's update mode is `automatic`. In update mode `safe` the image
-  stays staged and is reported as `awaiting-approval`, or `denied`, until
-  the operator and the device have approved the reboot or the desired state
-  carries `force` ([Approvals](#approvals)); each round decides anew. An
-  activation that was forced is told as `"forced": true` in `os_update`,
-  and the digest is kept in the file `os-forced` of the state directory, so
-  that the agent that starts after the reboot still says it.
-
-A request the host agent refuses is reported as `failed` with the refusal's
-message as the reason (`busy`, `rolled-back`, `not-staged`,
-`no-rollback-image`, `bootc-unavailable`, `state-not-written`). A refused
-activate is reported so for that round only: while the host agent still
-tells the digest as `ready-to-activate` and the mode is `automatic`, a later
-round sends it again. After a refused stage or roll back, and for an image
-that failed, the agent does not ask again until it takes a desired state in
-again. For the image the host left it does not ask at all while the host
-agent names it as `rolled_back_digest`. A refused drop (`no-rollback-image`,
-`drop-failed`, `busy`, `bootc-unavailable`) changes nothing in the report,
-whose `os.staged` still names the image; it is logged, and sent again only
-once a desired state is taken in again.
-
-| Event | Level | When |
+| Flag | Default | What |
 |---|---|---|
-| `os-stage`, `os-roll-back`, `os-activate`, `os-drop` | info | the request was sent |
-| `os-request-refused` | warn | the host agent refused it; with the reason |
-| `os-request-unanswered` | warn | it was not answered; it is sent again |
-| `os-update` | info | what the inventory says of the update changed |
+| `--socket` | `$HOSTLINK_SOCKET`, else `/run/hostlink/hostlink.sock` | the host agent's socket |
+| `--seed-dir` | `/etc/fleet/seed` | the seed: `endpoint`, `ca.crt`, `token` |
+| `--state-dir` | `/var/lib/qm-agent` | key, certificate, desired state, app state |
+| `--units-dir` | `/etc/containers/systemd` | QM's quadlet units |
+| `--poll-interval-seconds`, `--answer-limit-seconds`, `--ask-again-seconds` | 2, 5, 10 | how often it asks the host agent, how long it waits, and the wait after no answer |
+| `--outcome-interval-seconds`, `--rejected-interval-seconds` | 10, 300 | how often it asks for the enrollment outcome, and after a rejection |
+| `--retry-cap-seconds` | 300 | the longest back-off for the fleet service, the broker and renewals |
+| `--renewal-limit-seconds` | 60 | how long a certificate renewal waits for its answer |
+| `--inventory-interval-seconds` | 60 | between inventories when nothing changed |
+| `--reconcile-interval-seconds` | 900 | between asks for the desired state when nothing nudges |
+| `--health-timeout-seconds` | 120 | how long an app revision has to become healthy |
+| `--pull-retry-seconds` | 5 | the wait before the second pull of an app image (twice that before the third) |
+| `--metrics-dir` | `/var/log/pcp/pmlogger/fleet` | the metrics archive directory |
+| `--metrics-look-seconds`, `--metrics-max-megabytes`, `--metrics-max-age-seconds`, `--metrics-min-free-megabytes` | 30, 50, 86400, 20 | the recording's limits ([Metrics](#metrics)); 0 turns the free-space check off |
+
+When the host agent does not answer, the QM agent logs
+`host-agent-unreachable`, keeps running, and treats nothing of the host as
+known until it answers again. It logs `host-status` and `signals` whenever
+they change.
 
 ### Enrolling
 
-The seed is the three files `endpoint` (an `https://` URL), `ca.crt` and
-`token` in `--seed-dir` (default `/etc/fleet/seed`). With a seed, a device
-type in the host agent's status and no certificate of its own, the agent
-makes an ECDSA P-256 key, stores it, and sends `POST <endpoint>/enroll/requests`
-with the token, the DID, the device type, the architecture and a certificate
-request for the key ([enrollment.md](enrollment.md)). It trusts only the
-seed's `ca.crt`, and sends nothing to a server whose certificate does not
-verify under it. Then it asks for the outcome with the signed
-`GET <endpoint>/enroll/requests/<did>` every `--outcome-interval-seconds`
-(default 10) until the request is approved.
+A device enrolls once, with a one-time token, and an operator approves it
+([enrollment.md](enrollment.md)). The seed is three files in `--seed-dir`:
+`endpoint` (an `https://` URL), `ca.crt` (the only CA trusted for it) and
+`token`.
+
+```mermaid
+sequenceDiagram
+    participant QA as qm-agent
+    participant F as fleet service
+    actor O as operator
+    participant B as MQTT broker
+    QA->>QA: make a P-256 key and a CSR, store both
+    QA->>F: POST /enroll/requests (token, DID, device type, architecture, CSR)
+    F-->>QA: pending
+    O->>F: fleetctl enrollment approve DID
+    loop every 10 s until approved
+        QA->>F: GET /enroll/requests/DID, signed with the key
+        F-->>QA: pending / rejected / approved
+    end
+    F-->>QA: approved: certificate, CA certificates, broker address
+    QA->>B: connect with the certificate (client id = DID)
+    QA->>B: inventory, then ask for the desired state
+```
+
+The agent enrolls once it has a seed, a device type from the host agent and
+no certificate. Until the fleet service answers, it resends the stored
+request unchanged, also after a restart, so a request whose answer was lost
+is not refused. When the seed holds a new token, at the start or after the
+broker refused the device, it discards what it had and enrolls with a new
+key: that is how a deleted device joins again. A device that cannot enroll
+still runs, without any network socket.
 
 | Event | Level | When | Fields |
 |---|---|---|---|
 | `enrollment-requested` | info | the fleet service took the request | `did` |
-| `enrolled` | info | the outcome is `approved` and what it holds is stored | `did`, `broker` |
-| `enrollment-rejected` | warn | the outcome is `rejected`; logged once per rejection, and the agent asks again every `--rejected-interval-seconds` (default 300), so a reopened and approved request still reaches it | `reason` |
-| `enrollment-refused` | error | the request was refused, as a revoked or used token is with 401 `invalid-enrollment-token`; logged once, and nothing more is sent until the seed holds another token, by an agent that is started again either | `status`, `error_type`, `message` |
-| `fleet-service-unreachable` | warn | no connection, a certificate that does not verify, or an answer the agent retries; the waits are 1 s, 2 s, 4 s and so on up to `--retry-cap-seconds` (default 300) | `reason` (`connect`, `untrusted-certificate`, `status-<code>` or `invalid-answer`), `retry_seconds`, `error` |
-| `not-enrolled` | info | the agent cannot enroll; it looks again every 10 s and logs when the reason changes | `reason`: `no-seed`, `incomplete-seed` with the `file`, or `device-type-unknown` |
+| `enrolled` | info | approved, and the result stored | `did`, `broker` |
+| `enrollment-rejected` | warn | rejected; asked again every 300 s, so a reopened request still gets through | `reason` |
+| `enrollment-refused` | error | refused, such as a used or revoked token (401 `invalid-enrollment-token`); nothing more is sent until the seed holds another token | `status`, `error_type`, `message` |
+| `fleet-service-unreachable` | warn | no connection, an untrusted certificate, or an answer to retry; back-off 1 s, 2 s, 4 s … up to 300 s | `reason` (`connect`, `untrusted-certificate`, `status-<code>`, `invalid-answer`), `retry_seconds`, `error` |
+| `not-enrolled` | info | the agent cannot enroll; it looks again every 10 s | `reason`: `no-seed`, `incomplete-seed` (with `file`), `device-type-unknown` |
 
-A device that cannot enroll behaves as one without the fleet: it reads the
-host agent's status and signals and holds no network socket.
-
-The agent keeps what it got in `--state-dir` (default `/var/lib/qm-agent`,
-mode 0711, so that Performance Co-Pilot's logger can reach the
-configuration the agent writes under `metrics/`, see [Metrics](#metrics)),
-each file with mode 0600 but that configuration, `metrics/pmlogger.config`,
-which has mode 0644 in a directory of mode 0755:
+**The state directory** is QM's `/var/lib/qm-agent`, mounted into the
+agent's container, so it survives the container and OS updates. Its files
+are the agent's alone (mode 0600):
 
 | File | Content |
 |---|---|
-| `device.key` | the device's key, PKCS#8 PEM; written before the request is sent |
-| `device.csr` | the certificate request for the key, PEM, as it is sent; written before the request is sent |
-| `request.sha256` | the SHA-256 of the token the certificate request is sent with, 64 hexadecimal characters; written before the request is sent |
-| `device.crt` | the device's certificate, PEM; its common name is the DID |
-| `ca.crt` | the CA certificates of the approved outcome, or of the last renewal's answer, PEM |
-| `device.key.next`, `device.crt.next`, `ca.crt.next` | a new key, certificate and CA certificates the agent is not connected with yet ([below](#renewing-the-certificate)) |
-| `broker` | the broker's address as the fleet service gave it, `tls://host:port` |
-| `token.sha256` | the SHA-256 of the token the request was sent with, 64 hexadecimal characters; written when the fleet service has taken the request |
-| `refused.sha256` | the SHA-256 of the token the fleet service refused, 64 hexadecimal characters |
-| `desired.json` | the desired state the device last took in, as the fleet service answered it ([below](#the-desired-state)) |
-
-What the state directory holds counts for one token. Until the fleet service
-has answered the request, the agent sends the stored request again
-unchanged, after a restart as well: the fleet service takes a request for a
-token that is used up only as a repeat of the one that used it, so a request
-whose answer was lost is not refused. Started with a key, no certificate and
-the token whose request was taken, the agent asks for the outcome and sends
-no new request. When the seed holds another token, at the start or when the
-broker refuses the device, it discards the files and enrolls with a new key:
-that is how a deleted device joins again.
-
-On a device the state directory is QM's `/var/lib/qm-agent`, mounted into
-the agent's container, so it outlasts the container and an update of the OS
-image.
+| `device.key`, `device.csr`, `device.crt`, `ca.crt` | the device's key, its certificate request, its certificate (common name = DID) and the CAs it trusts |
+| `*.next` | a renewed key, certificate and CAs not yet connected with |
+| `broker` | the broker's address, `tls://host:port` |
+| `request.sha256`, `token.sha256`, `refused.sha256` | hashes of the token a request was made with, taken or refused |
+| `desired.json` | the desired state last taken in |
+| `apps/<name>/` | each app's state and config files |
+| `metrics/pmlogger.config` | QM's metrics logger configuration (mode 0644) |
 
 ### The connection to the broker
 
-With a certificate and a broker address, the agent connects to the broker as
-a uProtocol MQTT 5 transport (`up-transport-mqtt5`, off-vehicle mode) whose
-authority and MQTT client id are the DID, with `device.crt` and `device.key`,
-trusting the certificates of the stored `ca.crt` and no others. The
-connection is up within 30 s of the operator's approval and within 10 s of a
-start with a stored certificate. A device may publish on `<did>/fleet` and
-subscribe to `fleet/<did>` ([broker.md](broker.md)): what it sends and takes
-there is the inventory and the desired state, below.
+With a certificate and a broker address, the agent connects as a uProtocol
+MQTT 5 client whose client id is the DID. It presents `device.crt`, trusts
+only `ca.crt`, and checks that the broker's certificate names the address
+it connects to
+([ADR 13](adr/13-build-the-mqtt-transport-from-a-copy-that-checks-the-brokers-name.md)).
+The connection is up within 30 s of the approval, and within 10 s of a
+start with a stored certificate. The device publishes on `<did>/fleet` and
+subscribes to `fleet/<did>` ([broker.md](broker.md)); the inventory and the
+desired state both travel over that pair
+([ADR 14](adr/14-report-and-reconcile-over-the-devices-one-topic-pair.md)).
+The agent reconnects itself after a loss
+([ADR 12](adr/12-reconnect-to-the-broker-in-the-qm-agent-not-in-the-mqtt-transport.md)).
 
 | Event | Level | When | Fields |
 |---|---|---|---|
 | `connected` | info | the broker admitted the device | `did`, `broker` |
-| `broker-unreachable` | warn | the broker cannot be reached, the connection was lost, or the broker did not take the agent's subscription within 5 s and the agent gave the connection up; the agent tries again after 1 s, 2 s, 4 s and so on up to `--retry-cap-seconds` | `reason` (`connect`, `connection-lost`, `not-listening`, `invalid-address` or `client`), `retry_seconds`, `error` |
-| `broker-refused` | warn | the broker answered and refused the connection: the device counts as not enrolled. The agent keeps its key and certificate, keeps trying with the same waits, sends nothing to the fleet service, and looks at its seed's token every 10 s | `broker`, `retry_seconds` |
-| `broker-unknown` | warn | the device is enrolled and its approval named no broker; logged once. The agent connects to nothing and looks at its seed's token every 10 s | `did` |
-
-The broker's certificate must be under the stored CA and name the host or
-the address the device connects to; a server that fails either is
-`broker-unreachable` with the reason `connect`, and no MQTT is sent to it
-([ADR 13](adr/13-build-the-mqtt-transport-from-a-copy-that-checks-the-brokers-name.md)).
-
-Two things differ from what one might expect
-([ADR 12](adr/12-reconnect-to-the-broker-in-the-qm-agent-not-in-the-mqtt-transport.md)):
-every refusal of the broker is `broker-refused`, since the MQTT client does
-not tell the reason; and a loss the transport repairs by itself within
-250 ms is not logged.
+| `broker-unreachable` | warn | the broker cannot be reached or verified, the connection was lost, or the subscription was not taken in 5 s; back-off up to 300 s | `reason` (`connect`, `connection-lost`, `not-listening`, `invalid-address`, `client`), `retry_seconds`, `error` |
+| `broker-refused` | warn | the broker refused the device, which then counts as not enrolled; the agent keeps trying and checks its seed for a new token every 10 s | `broker`, `retry_seconds` |
+| `broker-unknown` | warn | enrolled, but the approval named no broker | `did` |
 
 ### Renewing the certificate
 
-The agent replaces its certificate by itself, without an enrollment. It
-looks at the stored `device.crt` whenever a connection has its listener and
-once an hour after, and renews when less than 30 days are left of it, or at
-once when the fleet service tells it to: a notification from
-`//fleet/1/1/8002` to the device's resource 0 with the payload exactly
-`{"renew": true}`. A renewal:
+The agent renews its own certificate over the broker connection, without a
+new enrollment ([enrollment.md](enrollment.md#renewing-a-certificate)). It
+renews when fewer than 30 days are left (it checks at each connection and
+hourly), or at once when the fleet service sends `{"renew": true}`. It makes
+a new key, gets a certificate from the fleet service, reconnects with the
+new files, and keeps them only once the broker admits it; from then on it
+trusts exactly the CAs of the answer
+([ADR 23](adr/23-renew-over-the-one-connection-and-refuse-certificates-at-the-connect.md)).
+Whatever fails, it goes back to the key and certificate it had and tries
+again with its back-off: a device is never left offline with a certificate
+the broker would admit.
 
-1. makes a new ECDSA P-256 key and sends a request to the method
-   `//fleet/1/1/3` with `{"csr": "<PEM>"}`, a certificate request for that
-   key with the DID as common name, and waits `--renewal-limit-seconds`
-   (default 60, also the request's time to live) for the answer
-   ([enrollment.md](enrollment.md#renewing-a-certificate));
-2. takes only an answer that is exactly `{"certificate", "ca_certificates"}`
-   with one certificate for the DID and the new key and at least one CA
-   certificate, and writes the three beside what it has, as
-   `device.key.next`, `ca.crt.next` and `device.crt.next`;
-3. closes its connection and connects with the new files; once the broker
-   admitted it, renames them over `ca.crt`, `device.key` and `device.crt`.
-   From then on it trusts exactly the CAs of the answer.
-
-Whatever fails leaves the agent with the key and certificate it had: no
-answer in time, an answer with an error status, an answer it cannot take,
-new files it cannot write, or a broker that refuses the new certificate,
-after which it removes the new files and connects with the old ones. It then
-asks again after 1 s, 2 s, 4 s and so on up to `--retry-cap-seconds`, with a
-new key each time, and goes on reporting and reconciling meanwhile. Being
-told to renew while a renewal is under way or waits out a back-off starts no
-second one.
-
-A broker that gives the new files no answer says nothing about the
-certificate, and it may be the new files that keep the agent from it, as CA
-certificates do that the broker's certificate is not under. The agent logs
-`broker-unreachable` with `retry_seconds` 0 and tries the old files at once.
-When the broker admits those, the renewal failed with the reason
-`broker-unreachable-with-new`: the new files are removed, the agent stays
-connected as before and asks again with its back-off. When the broker gives
-the old files no answer either, it is not there: the agent keeps both, and
-tries the new and then the old files after each wait of its back-off, until
-one of the two connects. A device is never left offline with a key and
-certificate in its state directory that the broker admits.
-
-After a renewal the agent looks at the certificate's expiry next an hour
-later, not at the next connection, which the renewal itself causes: a new
-certificate that is due already, because the signer issues certificates of
-less than 30 days or the device's clock is ahead, is renewed once an hour
-and not in a loop. Being told to renew still renews at once.
-
-The three renames are not one step. Before every attempt to connect with the
-files it has, the agent finishes a rename that had begun, so that
-`device.key` and `device.crt` are always a pair. When it starts to hold its
-connection, new files that are whole (a key, one certificate for that key
-and the DID, and at least one CA certificate) are what an agent left that
-was stopped between the answer and the connection: the fleet service has
-recorded that certificate, so the agent connects with them first, as in
-step 3, and logs `certificate-renewed` or `renewal-failed` as for a renewal
-of its own. New files that are anything else are removed.
+A device whose certificate expired, or whose CA the broker no longer
+trusts, cannot renew. Only a new token in its seed, after the operator
+deleted the device, brings it back
+([enrollment.md](enrollment.md#replacing-the-ca)).
 
 | Event | Level | When | Fields |
 |---|---|---|---|
-| `renewal-requested` | info | the broker took the request for a new certificate | `did` |
-| `certificate-renewed` | info | the agent is connected with the new certificate and keeps it | `did`, `not_after` (RFC 3339, UTC) |
-| `renewal-failed` | warn | a renewal did not end with a new certificate | `did`, `reason` (`no-answer`, `status-<CODE>` such as `status-UNAVAILABLE`, `invalid-answer`, `wrong-certificate`, `broker-refused`, `broker-unreachable-with-new`, `connection-given-up`, `not-kept`, `no-key`), `retry_seconds`, and with `not-kept`, for new files that could not be written, `error` |
-| `certificate-unreadable` | warn | the stored certificate cannot be read; logged once, and the agent renews only when told | `did`, `reason` |
-| `renewal-not-kept` | error | the new files could not be renamed over the old ones once the agent was connected with them; the rename is finished before the next attempt to connect | `reason` |
-
-A device whose certificate expired, or is under a CA the broker no longer
-trusts, cannot renew: the broker refuses it, the agent logs `broker-refused`
-and behaves as any refused device, and only a new token in its seed, after
-the operator deleted the device, brings it back
-([enrollment.md](enrollment.md#replacing-the-ca)).
+| `renewal-requested` | info | the request was sent | `did` |
+| `certificate-renewed` | info | connected with the new certificate, which is kept | `did`, `not_after` |
+| `renewal-failed` | warn | a renewal ended without a new certificate | `did`, `reason` (`no-answer`, `status-<CODE>`, `invalid-answer`, `wrong-certificate`, `broker-refused`, `broker-unreachable-with-new`, `connection-given-up`, `not-kept`, `no-key`), `retry_seconds` |
+| `certificate-unreadable`, `renewal-not-kept` | warn, error | the certificate cannot be read; the new files could not be renamed into place | `reason` |
 
 ### The inventory
 
-The inventory is what the device tells the fleet service of itself: one JSON
-object, sent as a uProtocol notification from the device's resource
-`//<did>/2/1/8001` to the fleet service's `//fleet/1/1/0`. The fleet service
-keeps the last one whole and shows it as the device's `actual`
-([api.md](api.md#devices)).
+The inventory is what the device tells the fleet service about itself. The
+fleet service keeps the last one and shows it as the device's `actual`
+([api.md](api.md#devices); `fleetctl device show <did>`).
 
 ```json
 {"did": "0123456789abcdef0123456789abcdef",
@@ -701,390 +465,211 @@ keeps the last one whole and shows it as the device's `actual`
 
 | Key | Content |
 |---|---|
-| `did` | the device's DID |
-| `sent_at` | when it was sent, RFC 3339 in UTC |
-| `desired_change`, `update_mode` | the change number and the update mode of the desired state the device last took in; `0` and `automatic` before the first. `desired_change` is never later than the change `apps` and `os_update` were worked out for: a desired state the device took in is named once its reconcile has reported, a round with the host agent has looked at its OS image and `metrics.qm` tells of its metrics setting, so an inventory that names change N lists the apps, the OS update and the collection of N |
-| `os` | the host agent's `os`, as it answered it |
-| `os_update` | null, or where the update to the desired state's OS image stands: `state` (`staging`, `ready-to-activate`, `activating`, `updated`, `failed`, `rolled-back` as the host agent tells them, `failed` as the QM agent found it for a reference that is not pinned, a refused request or a host whose OS images cannot be read, or `awaiting-approval` or `denied` for a staged image the device holds in update mode `safe`), `digest` (null for a reference that names none), `reason` and `failed_checks`, and `"forced": true` for an activation that was forced: see [The OS image](#the-os-image) |
-| `qm` | `running`, `stopped`, or `unknown` |
-| `signals` | `{"state":"known","values":{...}}` with every signal the device-state service holds, by name, or `{"state":"unknown","reason":"device-state-unavailable"}` |
-| `changes` | the entry `{"kind":"desired-state","state":"failed","reason":"invalid-desired-state"}` while the fleet service's last answer was no desired state the device could take in, then one entry for each change the device holds back in update mode `safe`, the apps' before the OS image's: see [Approvals](#approvals) |
-| `apps` | one entry for each app of class platform-bound or independent that the desired state names, whose removal waits in update mode `safe`, or that QM runs from a unit of the OS image: see [The apps](#the-apps) |
-| `features` | one entry for each feature of the desired state that is installed, asked for or refused, and for one whose stop waits in update mode `safe`: see [Features](#features) |
-| `metrics` | where the recording of resource metrics stands, read by the waits of the metrics commands and tools ([cli.md](cli.md#fleets-and-devices), [mcp.md](mcp.md#waiting-for-metrics)): `metrics.qm` is `{"state": "active", "inactive" or "failed", "interval_seconds": <n or null>, "reason": <a string or null>}` (see [Metrics](#metrics)), and `metrics.host` the host agent's `metrics`, `{"state": "active"}` or `{"state": "inactive"}`, or `{"state": "unknown", "reason": "host-agent-unreachable"}` while the host agent is silent (see [The host's metrics](#the-hosts-metrics)); never a metric's value |
+| `desired_change`, `update_mode` | of the desired state last taken in (`0` and `automatic` before the first). An inventory names change N only once its apps, OS update and metrics reflect N, so a wait for a change can trust it. |
+| `os`, `os_update` | the host's OS images, and the OS update ([The OS update](#the-os-update), [The OS image](#the-os-image)) |
+| `qm` | `running`, `stopped` or `unknown` |
+| `signals` | `{"state":"known","values":{…}}`, or `unknown` with reason `device-state-unavailable` |
+| `apps`, `features` | [The apps](#the-apps), [Features](#features) |
+| `changes` | what is held in update mode `safe` ([Approvals](#approvals)); also an entry of kind `desired-state`, `failed`, `invalid-desired-state` while the last answer could not be taken in |
+| `metrics` | where QM's and the host's collections stand ([Metrics](#metrics), [The host's metrics](#the-hosts-metrics)); never a metric's value. The metrics waits of `fleetctl` and the MCP tools read it ([cli.md](cli.md#metrics), [mcp.md](mcp.md#waiting-for-metrics)). |
 
 While the host agent is silent, `os`, `signals` and `metrics.host` are
 `{"state":"unknown","reason":"host-agent-unreachable"}` and `qm` is
-`unknown`: nothing of the host is told as known from an earlier answer. The
-agent names signals as it holds them and knows none from another.
+`unknown`: the agent never reports stale host data.
 
-It is sent when a connection to the broker begins, within 5 s of a change of
-its content (anything but `sent_at`), and every
-`--inventory-interval-seconds` (default 60) when nothing changed. Without a
-connection nothing is sent or kept for later; the next connection begins
-with an inventory.
-
-| Event | Level | When | Fields |
-|---|---|---|---|
-| `inventory-sent` | info | the broker took an inventory | `did`, `why` (`connected`, `changed` or `interval`) |
-| `inventory-not-sent` | warn | an inventory could not be sent over a connection that is up; it is sent again after 5 s, and a change in between waits for that | `did`, `reason` |
+An inventory is sent when a connection begins, within 5 s of any change,
+and every 60 s otherwise; nothing is queued while offline. The agent logs
+`inventory-sent` (with `why`: `connected`, `changed`, `interval`) and
+`inventory-not-sent` (retried after 5 s).
 
 ### The desired state
 
-The agent asks the fleet service for the device's desired state
-([desired-state.md](desired-state.md#delivering-it-to-the-device)) when a
-connection to the broker begins, when the fleet service nudges it, and when
-it has not asked for `--reconcile-interval-seconds` (default 900). The
-request goes from `//<did>/2/1/0` to the fleet service's method
-`//fleet/1/1/1`, and the answer has 5 s.
+The desired state is what the fleet service worked out for the device: a
+release (OS image and apps), features, an update mode, approvals and a
+metrics setting ([desired-state.md](desired-state.md)). The agent asks for
+it when a connection begins, when the fleet service nudges it (`fleetctl
+device update <did> --now`), and every 900 s
+([desired-state.md](desired-state.md#delivering-it-to-the-device)). It
+answers a nudge at once, which is how the fleet service knows the device
+heard it.
 
-An answer is taken in whole or not at all. One that is the desired state's
-whole shape, with no key missing, none unknown and every value of its type,
-is kept in memory and, as it was answered, in `desired.json` of the state
-directory (mode 0600), and the next inventory names its `change` and its
-`update_mode`. Any other answer changes nothing the device holds: the event
-`invalid-desired-state` is logged, and the inventory's `changes` say so
-until a later answer is taken in. These keys may be left out: `approvals`, a
-list of `{"id", "decision"}` with the decision `approved` or `denied`, which
-is none without the key, `force`, a boolean that is false without it
-([Approvals](#approvals)), and `metrics`, which is off at 10 s without it.
-With any of them of another shape the answer is no desired state.
-`metrics` is `{"enabled": <true or false>, "interval_seconds": <a whole
-number from 1 to 10>}` and nothing else: the agent keeps it with the
-desired state, in `desired.json` too, and a `desired.json` kept before
-there were metrics settings reads as off at 10 s. The setting
-switches Performance Co-Pilot in QM ([Metrics](#metrics)); it restarts no
-app and is no change held in update mode `safe`. An agent that starts reads `desired.json`
-and names that desired state until the fleet service answers.
-
-The apps of a desired state are applied: see [The apps](#the-apps). An
-agent that starts applies the desired state it kept. The OS image of a
-desired state is not staged in this version.
-
-A nudge is a request to the device's method `//<did>/2/1/1`. The agent
-responds at once, before it asks for anything: the response is what tells
-the fleet service that the device heard it. A nudge that arrives while the
-agent waits for an answer is responded to, and the agent asks once more
-after that answer. The broker lets a device subscribe to `fleet/<did>` only,
-so the agent listens there for everything and tells the responses to its own
-requests from the nudges itself
-([ADR 14](adr/14-report-and-reconcile-over-the-devices-one-topic-pair.md)).
+An answer is taken in whole or not at all. A valid one is applied and
+stored in `desired.json`; an agent that starts applies that file until the
+fleet service answers, so a device keeps working offline. Anything else
+changes nothing and is logged as `invalid-desired-state`.
 
 | Event | Level | When | Fields |
 |---|---|---|---|
 | `nudged` | info | a nudge arrived | `did` |
-| `desired-state-taken` | info | an answer was taken in | `did`, `why` (`connected`, `nudge` or `interval`), `change`, `update_mode` |
-| `invalid-desired-state` | warn | an answer was no desired state | `did`, `why`, `reason` |
-| `desired-state-unavailable` | warn | the request could not be sent, was answered with a status that is not OK (`status-<name>`, as `status-INTERNAL`), or was not answered within 5 s (`no-answer`), and the next nudge, connection or interval is the next try; or the agent could not listen on a new connection: one whose broker did not take the subscription within 5 s is replaced (`broker-unreachable` with `not-listening`), and any other is tried again after 5 s | `did`, `why`, `reason` |
-| `desired-state-not-kept` | warn | `desired.json` could not be written; the desired state is held in memory all the same | `did`, `reason` |
-| `nudge-not-acknowledged` | warn | the response to a nudge could not be sent | `did`, `reason` |
-| `message-dropped` | warn | the fleet service sent something that is neither a nudge nor an answer the agent waits for | `did`, `reason` (`unexpected-message`), `source`, `sink` |
+| `desired-state-taken` | info | an answer was taken in | `did`, `why` (`connected`, `nudge`, `interval`), `change`, `update_mode` |
+| `invalid-desired-state` | warn | an answer was not a valid desired state | `did`, `why`, `reason` |
+| `desired-state-unavailable` | warn | the request failed, was refused (`status-<name>`) or got no answer in 5 s (`no-answer`); the next nudge, connection or interval tries again | `did`, `why`, `reason` |
+| `desired-state-not-kept`, `nudge-not-acknowledged`, `message-dropped` | warn | `desired.json` could not be written; a nudge could not be answered; an unexpected message arrived | `did`, `reason` |
+
+### The OS image
+
+Every 2 s the agent compares the desired state's `os_image` with the
+host's status and sends the host agent at most one request:
+
+| When the host… | Request |
+|---|---|
+| has neither booted nor queued the image | stage |
+| has the image as its rollback image | roll back |
+| tells the image as `ready-to-activate` | activate, in update mode `automatic`; in `safe` only once approved or forced ([Approvals](#approvals)) |
+| has another image queued, while the desired state names the booted image or none | drop |
+| is staging or activating, has left this image (`rolled_back_digest`), or cannot read its OS images | none |
+
+A reference not pinned by digest never reaches the host agent: it is
+reported as `failed`, `not-pinned`. A refusal is reported as `failed` with
+the refusal's message ([Refusals](#the-os-update)). A refused activate is
+sent again later; after a refused stage or roll back, or a failed image, the
+agent waits for a new desired state. An activation by force shows as
+`"forced": true` in `os_update`, also after the reboot.
+
+The agent logs `os-stage`, `os-roll-back`, `os-activate` and `os-drop` when
+it sends a request, `os-request-refused` and `os-request-unanswered` when
+one fails, and `os-update` when the reported state changes.
 
 ### The apps
 
-The agent brings each app of class `platform-bound` or `independent` to the
-`revision` its desired state names: the app's image together with its config
-files. The apps of class `feature-on-demand` are the desired state's
-`features`, which it handles with the same steps ([Features](#features)). It does so on a
-thread of its own, so nudges are answered while an app is on its way; a
-desired state that arrives meanwhile is applied next, and of several the
-latest only. Each app is decided without regard to the others.
+An app is a container image plus config files, brought to the `revision`
+the desired state names ([desired-state.md](desired-state.md)):
 
-It acts on QM by running `podman` and `systemctl` as it finds them on its
-`PATH`, and by writing units into `--units-dir` (default
-`/etc/containers/systemd`). On a device the agent is a container of QM, and
-its image and unit give it all three
-([ADR 19](adr/19-show-the-qm-agent-qms-podman-and-systemd-and-signal-the-container.md)):
-
-- The image `ghcr.io/rhadp/qm-agent`, named `localhost/fleet-qm-agent` in
-  QM, holds both programs, as one layer, which is what the image builder can
-  copy into QM.
-- `podman` is Podman's client (`podman-remote`), which reaches QM's Podman
-  at `CONTAINER_HOST=unix:///run/podman/podman.sock`. The unit mounts
-  `/run/podman` and needs `podman.socket`.
-- `systemctl` reaches QM's systemd over `/run/systemd`, which the unit
-  mounts, from QM's PID namespace (`PodmanArgs=--pid=host`): systemd
-  answers no caller of another.
-- The unit mounts `/etc/containers/systemd`. The state directory is at the
-  same path inside the container and in QM, so the files a unit names are
-  where QM's Podman looks for them.
-
-The calls below were run on a device booted from the image, and
-`test/e2e/apps_test.go`, one of the checks of booted devices that are
-unlinked for now, checks them (see [Checks on booted devices](#checks-on-booted-devices)).
-QM's `/etc` is an overlay that is lost when QM stops: a unit the agent wrote
-is gone after the device restarts, and nothing writes it again yet. QM's
-containers share QM's network, so two apps cannot listen on one port.
-
-| Flag | Default | |
+| Class | What it is | How the agent runs it |
 |---|---|---|
-| `--units-dir` | `/etc/containers/systemd` | where QM's quadlet units are |
-| `--health-timeout-seconds` | `120` | how long an activated revision has to be running and healthy |
-| `--pull-retry-seconds` | `5` | the wait before the second pull of an image; the wait before the third is twice that |
+| `platform-bound` | baked into the OS image, with its own unit | never pulled; config files are added through the drop-in `<units-dir>/<name>.container.d/10-fleet.conf`; the baked unit is never changed |
+| `independent` | installed by the fleet | pulls the image and writes the quadlet unit `<units-dir>/<name>.container` |
+| `feature-on-demand` | started by a signal | as an independent app, see [Features](#features) |
 
-What the agent keeps and writes:
+The agent runs QM's own `podman` and `systemctl` from inside its container
+([ADR 16](adr/16-apply-app-revisions-with-qms-own-programs-and-report-them-from-the-inventory.md),
+[ADR 19](adr/19-show-the-qm-agent-qms-podman-and-systemd-and-signal-the-container.md)).
+It works on a thread of its own, so nudges are answered while an app
+updates, and handles each app on its own. It changes only units it wrote:
+an app whose unit someone else wrote is `failed`, `unit-not-ours`.
 
-| Path | Content |
-|---|---|
-| `<state-dir>/apps/<name>/state.json` | the app's `class`, its `running` revision, the `previous` one and a `staged` one (each with `revision`, `image`, `config_digest` and the `paths` of its config files, or null), the `failed` revisions with their `state` and `reason`, `remove_images`, images still to remove, and `activating`, the revision whose activation began and has not settled, or null |
-| `<state-dir>/apps/<name>/revisions/<revision>/<path>` | the config files of the running revision, the one before and a staged one (`:` of the revision written as `_`) |
-| `<state-dir>/apps/<name>/config/<path>` | the config files in place: what the app's unit shows the container at `<path>`, read-only |
-| `<units-dir>/<name>.container` | the unit of an independent app: `ContainerName=<name>`, `Image=` by digest, `Pull=never`, one `Volume=` per config file |
-| `<units-dir>/<name>.container.d/10-fleet.conf` | the drop-in of a platform-bound app's baked unit, with one `Volume=` per config file; the baked unit and config are never changed. Where the baked unit mounts something at a config file's path, the drop-in begins with an empty `Volume=`, which clears the unit's volumes, and names the unit's others again: Podman refuses two mounts at one path |
+**How an app update proceeds:**
 
-The agent writes, stops and deletes only units of its own, which begin with
-its header. An independent app whose name is that of a unit the agent did
-not write, and a platform-bound app whose `10-fleet.conf` is not the
-agent's, is `failed`, reason `unit-not-ours`: nothing is pulled or written,
-and it is looked at again at each reconcile. What the desired state gives is
-checked before it reaches a unit or a command line: an app's name is
-letters, digits, `.`, `_` and `-` and begins with a letter or digit or `_`;
-a config file's path is absolute, without `.` or `..`, and holds no control
-character, white space or `:`; an image is not empty, does not begin with
-`-` and holds no white space or control character. An app that fails this
-is `failed`, reason `stage-failed`, with nothing written.
-
-Every call of `podman` and `systemctl` has a limit, after which the program
-is killed with what it started and the call counts as failed: 10 s for a
-question (`is-active`, `healthcheck run`, `image inspect`, `image exists`),
-120 s for a change (`daemon-reload`, `restart`, `stop`, `kill`, `rmi`,
-`volume rm`), and 1800 s for each `pull`.
-
-A reconcile first removes what left the desired state, then brings each app
-that stays:
-
-1. **Hold.** An app with a `min_os_version` higher than the booted OS
-   image's `version` is `blocked`, reason `os-too-old`; when either is not
-   dot-separated whole numbers (digits only), or the booted version is not
-   known, `blocked`, reason `os-version-unknown`. Fields are compared as
-   numbers and missing ones count as 0, so `1.10` is above `1.9.9` and
-   `1.0.0` equals `1.0`. Nothing is staged, and the app is applied at the
-   first reconcile after the booted version is high enough; a change of the
-   booted version starts one.
-2. **Stage.** An independent app's image is pulled when `podman image exists
-   <image>` says QM's storage lacks it: `podman pull <image>`, 3 attempts
-   with waits of `--pull-retry-seconds` and twice that. After the third the
-   app is `failed`, reason `pull-failed`; nothing running was touched, and
-   the revision is not tried again until the desired state names another
-   revision for the app, whatever becomes of that one. A
-   platform-bound app is never pulled and an image in its desired state is
-   ignored. The config files are written beside the running revision's.
-3. **Activate.** The config files are put in place, each written into the
-   file that is there, so that a running container, which was shown that
-   file, sees the change (an app that reads it during the write can read
-   part of each content), and the unit or drop-in is written when it
-   differs. A changed unit
-   (another image, another set of config paths, or the first config of a
-   platform-bound app, which adds the drop-in) takes `systemctl
-   daemon-reload` and `systemctl restart <name>.service`. A change of the
-   files' content alone follows the app's activation mode: `restart`
-   restarts, `reload` runs `podman kill --signal=SIGHUP <name>`, which
-   signals the container's first process and not conmon beside it,
-   `none` does nothing more. In update mode `safe`, whatever would restart
-   the app is staged and held in `awaiting-approval`, or `denied`, until the
-   operator and the device have approved it, the desired state carries
-   `force`, or the mode is `automatic` ([Approvals](#approvals)). A held
-   revision that the desired state names no more is dropped. A revision that
-   changes neither the unit nor a file in place is `updated` at once, with
-   nothing told to systemd. An activation that fails half way puts the
-   running revision's files and unit back. One that was interrupted, as by
-   the agent's end, is finished by the next reconcile with `daemon-reload`
-   and `restart`, in either update mode.
-4. **Check.** The app has `--health-timeout-seconds` to be running and
-   healthy: `systemctl is-active <name>.service` prints `active`, and
-   `podman healthcheck run <name>` exits 0 or says the container has no
-   health check (exit code 125, or a message that holds `no healthcheck`,
-   `no defined healthcheck` or `no health check`). The agent asks at once
-   and then every 2 s; the app is `activating` meanwhile, and `updated` with
-   the new revision when both pass.
+1. **Hold.** An app whose `min_os_version` is above the booted OS image's
+   `version` is `blocked`, `os-too-old` (or `os-version-unknown`). It is
+   applied once the booted version is high enough.
+2. **Stage.** An independent app's image is pulled if QM lacks it (3
+   attempts, then `failed`, `pull-failed`). The config files are written
+   beside the running revision's. A name, path or image that cannot go
+   into a unit is `failed`, `stage-failed`.
+3. **Activate.** The config files and the unit are put in place. A changed
+   unit means a daemon-reload and a restart. A change of config content
+   alone follows the app's activation mode: `restart` restarts it,
+   `reload` sends the container SIGHUP, `none` does nothing. In update mode
+   `safe`, anything that restarts the app waits for approval.
+4. **Check.** The app has 120 s to be active and pass `podman healthcheck
+   run` (no health check counts as passing). It is `activating` meanwhile.
 5. **Return.** An app that is not healthy in time gets its previous
-   revision's unit and config back and is restarted, in either update mode
-   and whatever activated the revision. Healthy within the time, it is
-   `rolled-back`, reason `health-check-failed`, with `failed_revision`, and
-   its `revision` is the previous one. Not healthy either, or without a
-   previous revision: a platform-bound app loses its drop-in and its config
-   and is restarted with what the OS image holds; an independent app is
-   stopped and its unit removed; the state is `failed`, reason
-   `health-check-failed`, and the agent keeps no revision of the app. A
-   revision that failed is not tried again while the desired state names
-   it, also after the agent restarted; it is tried again once the desired
-   state has named another.
+   revision back, in either update mode: `rolled-back`,
+   `health-check-failed`. When that fails too, or there is none, a
+   platform-bound app falls back to what the OS image holds and an
+   independent app is stopped: `failed`, `health-check-failed`. A failed
+   revision is not tried again until the desired state names another.
 
-The agent keeps the running revision and the one before, and removes the
-images (`podman rmi`) and config of older ones.
+```mermaid
+stateDiagram-v2
+    state "blocked" as blocked
+    state "staging" as staging
+    state "awaiting-approval" as awaiting
+    state "denied" as denied
+    state "activating" as activating
+    state "updated" as updated
+    state "rolled-back" as rolledback
+    state "failed" as failed
+    [*] --> blocked: min_os_version not met
+    blocked --> staging: booted OS new enough
+    [*] --> staging: new revision
+    staging --> failed: pull-failed, stage-failed, unit-not-ours
+    staging --> awaiting: mode safe, and the change restarts the app
+    awaiting --> denied: operator denies
+    denied --> awaiting: operator approves later
+    awaiting --> activating: both approvals, force, or mode automatic
+    staging --> activating: mode automatic, or nothing to restart
+    activating --> updated: active and healthy in time
+    activating --> rolledback: previous revision healthy again
+    activating --> failed: health-check-failed, activation-failed
+```
 
-An independent app the agent brought somewhere (it has a directory under
-`<state-dir>/apps`) that the desired state names no more is removed: when it
-has a unit of the agent's, it is stopped (`systemctl stop <name>.service`)
-and the unit and the volume `<name>-data` (`podman volume rm`) are deleted;
-its config and its images (`podman rmi`) are deleted, the state directory
-last; it leaves the inventory. A unit the agent did not write is neither
-stopped nor deleted. An image or volume that cannot be removed is not tried
-again; a unit that cannot be deleted keeps the state directory, and the
-removal is tried again at the next reconcile. A platform-bound
-app that left loses its drop-in and config, is restarted when it had a
-drop-in, and keeps running from its baked unit. A desired state without apps
-removes every installed app; a device that holds no desired state removes
-nothing.
+The agent keeps the running revision and the one before, and deletes older
+images and config. An independent app that leaves the desired state is
+stopped and its unit, config, images and volume `<name>-data` deleted; a
+platform-bound app that leaves loses its drop-in and runs from its baked
+unit. A desired state without apps removes every installed app; a device
+with no desired state removes nothing. In update mode `safe`, removing a
+running app is held like a restart
+([ADR 17](adr/17-hold-a-removal-that-stops-or-restarts-an-app-in-safe-mode.md)).
 
-In update mode `safe`, a removal that would stop or restart what runs is
-held: that of an app with a running revision and a unit of the agent's (an
-independent app) or a drop-in of the agent's (a platform-bound app). Nothing
-of the app is stopped, restarted or deleted, and it stays in the inventory,
-after the apps of the desired state, with the revision that runs and the
-update `{"state": "awaiting-approval", "reason": "removal", "revision":
-null}`, or `denied` in place of `awaiting-approval`. The removal is done once
-the operator and the device have approved it, the desired state carries
-`force`, or the mode is `automatic` ([Approvals](#approvals)), and dropped
-when the desired state names the app again.
-An independent app that never ran, and a platform-bound app without a
-drop-in, are removed at once in either mode.
+Limitations today: QM's `/etc` is lost when QM stops, so units the agent
+wrote are gone after the device restarts and nothing writes them again yet.
+QM's containers share one network, so two apps cannot listen on one port.
 
-An entry of the inventory's `apps`:
-
-| Key | Content |
-|---|---|
-| `name`, `class` | the app's name and `platform-bound` or `independent` |
-| `revision` | the revision that runs; `baked` for a platform-bound app the fleet gave no revision; null for an independent app that does not run |
-| `image_digest`, `image_revision` | of the image the app's unit names: its digest and its label `org.opencontainers.image.revision`, read with `podman image inspect`; null when there is no unit, the image cannot be inspected, or it has no such label |
-| `config_digest` | the `config_digest` of the revision that runs, or null |
-| `unit_state` | what `systemctl is-active <name>.service` prints; `unknown` when it prints nothing or cannot be run |
-| `health` | `healthy`, `unhealthy`, or `none` for a container without a health check and for a unit that is not `active` |
-| `update` | null, or `{"state", "reason", "revision", "failed_revision"}`: `state` is `staging`, `activating`, `updated`, `rolled-back`, `failed`, `blocked`, `awaiting-approval` or `denied`; `revision` is the one the update is for; `"forced": true` is there beside them for a revision that was activated by force |
-
-Every unit of the units directory that the agent did not write and that no
-desired state names is listed as a platform-bound app at revision `baked`
-with `update` null. An inventory is sent whenever an entry's `update` or
-`revision` changes; `image_digest`, `image_revision`, `unit_state` and
-`health` are read when an inventory is made, so a change of those alone
-shows with the next inventory, after `--inventory-interval-seconds` at the
-latest: a wake-up that changed nothing the inventory is made of asks QM
-nothing. When the listing itself fails (`apps-not-listed`, error), the
-entries go out with `image_digest` and `image_revision` null, `unit_state`
-`unknown` and `health` `none`.
+**In the inventory**, an `apps` entry has the app's `name` and `class`; its
+running `revision` (`baked` for a platform-bound app the fleet gave none,
+null for an independent app that does not run); `image_digest` and
+`image_revision` (the label `org.opencontainers.image.revision`) of its
+image; its `config_digest`; `unit_state` as `systemctl is-active` prints it
+(`unknown` when unreadable); `health` (`healthy`, `unhealthy` or `none`);
+and `update`, null or `{"state", "reason", "revision", "failed_revision"}`,
+plus `"forced": true` when forced. Units in the units directory that the
+agent did not write and no desired state names are listed as platform-bound
+apps at revision `baked`.
 
 | Event | Level | When | Fields |
 |---|---|---|---|
 | `app-update` | info | an app's update ended, in whatever state | `app`, `revision`, `state`, `reason` |
-| `app-removed` | info | an app that left the desired state was removed; warn, with a `reason`, when its state directory could not be deleted, and it is then removed again at the next reconcile | `app`, `class`, `reason` |
-| `app-not-healthy` | warn | an app was not running and healthy within the time | `app`, `seconds` |
-| `app-call-failed` | warn | a call that changes something (`pull`, `rmi`, `daemon-reload`, `restart`, `stop`, `kill`) exited non-zero or could not be run; questions and `volume rm` are not logged | `program`, `args`, `code`, `reason` |
-| `app-call-timed-out` | warn | a call was killed at its limit | `program`, `args`, `seconds` |
-| `app-not-staged`, `app-not-activated` | warn | a revision could not be staged or activated: its name, a path or its image does not fit a unit, its unit is not the agent's, or its files or unit could not be written; the app is `failed`, reason `stage-failed`, `unit-not-ours` or `activation-failed`, and the revision is tried again at the next reconcile | `app`, `revision`, `reason` |
-| `app-not-restored` | warn | the previous revision's files or unit could not be put back | `app`, `revision`, `reason` |
-| `app-state-unreadable`, `app-state-not-kept` | warn | `state.json` could not be read or written | `app`, `reason` |
-| `apps-not-reconciled` | error | a reconcile ended abnormally; the next desired state, or the next one taken in again, is reconciled anew | `reason` |
-| `apps-not-listed` | error | the apps could not be listed for an inventory | `reason` |
-| `features-not-listed` | error | the features could not be listed for an inventory | `reason` |
+| `app-removed` | info | an app that left the desired state was removed | `app`, `class` |
+| `app-not-healthy` | warn | an app was not healthy in time | `app`, `seconds` |
+| `app-call-failed`, `app-call-timed-out` | warn | a `podman` or `systemctl` call failed, or was killed at its limit (1800 s per pull) | `program`, `args` |
+| `app-not-staged`, `app-not-activated`, `app-not-restored` | warn | a revision could not be staged, activated or put back | `app`, `revision`, `reason` |
+| `apps-not-reconciled`, `apps-not-listed`, `features-not-listed` | error | a reconcile or an inventory listing ended abnormally | `reason` |
 
 ### Features
 
-A feature is an app of class `feature-on-demand` that the desired state
-names in `features` ([desired-state.md](desired-state.md#features)). It may
-name a signal, one `name=value` of the device-state service
-([above](#the-device-state-service)). Nothing in the agent knows a
-feature's or a signal's name: both are data of the release.
+A feature is an app of class `feature-on-demand` that runs only while one
+of the device's signals is on, for example an accessory's app that runs
+while `accessory=connected`. The desired state lists the features the
+device is entitled to ([desired-state.md](desired-state.md#features)); the
+agent knows no feature or signal by name
+([ADR 22](adr/22-install-features-through-the-app-reconciler-and-the-fleets-work-out.md)).
 
-**Installing.** The app reconciler installs a feature as it installs an
-independent app, after the apps: it pulls the image, writes the config files
-and the unit `<units-dir>/<name>.container`, and keeps what it knows in
-`<state-dir>/apps/<name>/`. What it does then depends on the signal:
+The agent installs a feature like an independent app, after the apps:
 
 | The feature | The agent | State |
 |---|---|---|
-| names no signal | installs it and starts it (`systemctl restart`), and checks its health as an app's | `active` |
-| names a signal, and is pre-staged (`prestage`), entitled (`entitled`) or installed already | installs it without starting it | `staged` |
-| names a signal, and is neither | does nothing until its signal turns on | not listed |
+| names no signal | installs and starts it, and checks its health | `active` |
+| names a signal, and is pre-staged, entitled or installed | installs it without starting it | `staged` |
+| names a signal, and is neither | waits for its signal | not listed |
 
-The first revision of a feature, and every revision put in place without a
-start, waits for no approval in either update mode. A later revision of a
-feature that runs restarts it, and is held in update mode `safe` as an app's
-restart is (`app-<name>-<revision>`, kind `app`). The unit of a feature with
-a signal has no `[Install]` section: systemd does not start it at boot, only
-`systemctl start` does. A feature without a signal whose revision is not
-healthy within `--health-timeout-seconds`, with no healthy revision to
-return to, is stopped and is `failed`, reason `health-check-failed`; the
-revision is not tried again until the desired state names another.
+A signal is on while the device-state service holds the name with exactly
+that value. When it turns on, the agent starts a `staged` feature
+(`active`), with no broker connection needed. When it turns off, the agent
+stops it, and it stays installed (`staged`). Neither needs an approval: the
+device asked. While signals are unknown, nothing is switched. A feature's
+unit is not started at boot; the agent starts it when its signal is on.
 
-**Signals.** A feature's signal is on while the device-state service holds
-the name with exactly that value. The agent compares when the signals it
-reads from the host agent (every `--poll-interval-seconds`, 2 s) change:
+When the signal turns on for a feature the device does not have, the agent
+asks the fleet service for it. If it is in the device's desired state the
+answer is `granted` and the agent installs and starts it; otherwise nothing
+is pulled and the feature is listed as `not-entitled` while the signal
+stays on. Without a connection it is `pending`, `offline`, and asked for
+again.
 
-- the signal of a `staged` feature turns on: `systemctl start
-  <name>.service`, and the feature is `active`. No connection to the broker
-  is needed; the next inventory tells the fleet service. The start is not
-  health-checked.
-- the signal of an `active` feature that names one turns off, by another
-  value or by the name being gone: `systemctl stop <name>.service`. The
-  feature stays installed, `staged`. No approval is needed, in either update
-  mode: the device's own signal asked for it.
-- the signals are unknown, because the host agent or the device-state
-  service does not answer: nothing is switched.
+A feature that leaves the desired state is removed like an app. In update
+mode `safe`, stopping an `active` one is held as the change
+`feature-<name>-stop` ([Approvals](#approvals)).
 
-A `systemctl start` or `stop` by signal that fails leaves the feature as it
-was and is tried again every 5 s, until it is done or the signal asks for it
-no more. A feature put in place without a start whose unit systemd could
-not read (`daemon-reload` failed) is `failed`, reason `activation-failed`,
-and is tried again at the next reconcile.
+A `features` entry has `name`, `state` (`active`, `staged`, `pending`,
+`not-entitled` or `failed`), `reason` (for `pending`: `installing`,
+`offline`, `os-too-old`, `os-version-unknown`; for `failed`, as for an app),
+`signal`, `revision`, and, while installed, `update`, `unit_state` and
+`health` as for an app.
 
-An agent that starts issues the start again for every installed feature
-whose signal is on.
-
-**Asking.** When the signal turns on for a feature that is not installed,
-one of `features` that is neither pre-staged nor entitled or one of
-`available_features`, the agent asks the fleet service for it: a uProtocol
-request to the method `//fleet/1/1/2` with the payload `{"feature":
-"<name>"}`. The fleet service answers `{"state": "granted"}` when the
-feature is in the device's desired state, and else refuses with the status
-PERMISSION_DENIED and the payload `{"message": "not-entitled"}`.
-
-- granted: the agent fetches its desired state, installs the feature and
-  starts it.
-- refused: nothing is pulled. The feature is listed as `not-entitled` while
-  its signal is on and leaves the list when the signal turns off. The agent
-  asks again only when the signal turns on anew or the desired state
-  changes.
-- no connection, or no answer within 5 s: the feature is listed as
-  `pending`, reason `offline`, and asked for again 5 s after a failed
-  request, or when the connection is up again, while the signal is still on.
-
-The agent keeps a grant and a refusal in memory only: after a start it asks
-again. A grant holds while the signal stays on, until the feature is
-installed or a desired state of another change number names the feature in
-its `features` no more; the feature is then asked for again.
-
-**Removing.** A feature the agent has installed that the desired state's
-`features` name no more is removed, first in the reconcile, as an
-independent app that left is: `systemctl stop <name>.service`, the unit, the
-config files, `podman rmi` of its images, `podman volume rm <name>-data` and
-the state directory. In update mode `safe` the stop of a feature that runs
-(`active`) is a disruptive change: the feature is not touched and keeps its
-entry until the change `feature-<name>-stop` has both approvals or the
-desired state is forced ([Approvals](#approvals)). A feature that is only
-`staged` is removed at once in either mode. A feature that was removed while
-its signal is still on is one the device does not have: the agent asks for
-it, is refused, and lists it `not-entitled` until the signal turns off.
-
-**In the inventory.** An entry of `features`:
-
-| Key | Content |
-|---|---|
-| `name` | the feature's name |
-| `state` | `active` (running), `staged` (installed, not started), `pending`, `not-entitled` or `failed` |
-| `reason` | null, or for `pending` `installing`, `offline`, `os-too-old` or `os-version-unknown`, and for `failed` the reason an app's update has |
-| `signal` | the feature's signal, null for none |
-| `revision` | the revision in place; for a feature that is not installed the one the desired state names, null for a feature the desired state names only as available |
-| `update`, `unit_state`, `health` | as an app's entry has them, and only while a revision is in place |
-
-A feature whose stop waits has the `update` state `awaiting-approval` or
-`denied` with the reason `removal`.
-
-**A feature from start to stop.** A release that lists a feature
-`clock-ondemand`, with an image of the app and the signal
-`accessory=connected`, and an entitlement for the device, pre-stage it; the
-signal starts it, also without a connection to the broker:
-
-```
+```sh
 fleetctl release create release.json        # an app {"name": "clock-ondemand", "class": "feature-on-demand", "signal": "accessory=connected", ...}
 fleetctl entitlement grant <did> clock-ondemand
 device-state set accessory=connected        # on the device: the feature starts
@@ -1092,388 +677,376 @@ device-state set accessory=disconnected     # the feature stops and stays instal
 fleetctl entitlement revoke <did> clock-ondemand
 ```
 
-`test/device/features_test.go` runs this path with the built programs and
-the stand-ins for `podman` and `systemctl`, and
-`test/e2e/features_test.go`, unlinked for now, on two booted devices, with
-QM's own Podman and systemd ([Checks on booted devices](#checks-on-booted-devices)).
-
 ### Metrics
 
-The agent records resource metrics in QM with Performance Co-Pilot (PCP)
-while the desired state's `metrics` is on, and stops when it is off or the
-agent holds no desired state (`crates/qm-agent/src/metrics.rs`). It runs
-beside the apps' reconciler and apart from it: it starts, stops and
-restarts no app or feature, holds nothing in update mode `safe`, is no part
-of a health check or of the check after a reboot, and a `systemctl` that
-hangs for it holds no app or OS update up
+The QM agent records QM's resource metrics with Performance Co-Pilot (PCP)
+while the desired state's `metrics` is on (for example `fleetctl fleet
+metrics enable <fleet> --interval 5`, [cli.md](cli.md#metrics)) and stops
+when it is off. The recording stays on the device; nothing sends it
+anywhere. It runs beside the apps: it restarts no app, is never held in
+update mode `safe`, and plays no part in health checks
 ([ADR 27](adr/27-switch-the-collection-of-metrics-beside-the-apps-and-ask-systemd-whether-the-logger-is-there.md)).
 
-The image's QM content holds PCP stopped and disabled
-([The device image](#the-device-image)). Whenever the agent takes in a
-desired state, at its start from the one it kept, also without a
-connection, it compares `metrics` with QM's `systemctl is-active
-pmlogger.service` and the interval of the configuration it wrote; on an
-image whose QM it found without PCP (`metrics-unavailable` below) it does so
-again, without a desired state, as soon as the host agent names another
-booted OS image:
-
-| Desired | Found | What the agent does |
-|---|---|---|
-| on at `<n>` | the logger not active | writes the configuration, then `systemctl start --no-block pmcd.service` and `pmlogger.service`; logs `metrics-started`. Nothing is started while the archives' file system has too little free ([A full storage](#a-full-storage)) |
-| on at `<n>` | the logger active at another interval | asks `systemctl show --property=InvocationID --value pmlogger.service`, the id of the logger's run, writes the configuration, then `systemctl restart --no-block pmlogger.service` alone; logs `metrics-started` |
-| on at `<n>` | the logger active at `<n>` | nothing |
-| off | `pmlogger.service` or `pmcd.service` active | `systemctl stop pmlogger.service`, then `pmcd.service`; logs `metrics-stopped`. No file of the recording is deleted |
-| off | neither active | nothing |
-
-Before the first start on a booted OS image it asks
-`systemctl show --property=LoadState --value pmlogger.service`; anything
-but `loaded` means the image's QM has no PCP. That image is the booted
-digest the host agent named when the agent asked; while the host agent
-names none, the image counts as the one asked on, and a digest named after
-none counts as another image.
-
-The configuration is `<state-dir>/metrics/pmlogger.config` (directory mode
-0755, file 0644, set on both before every start and restart whatever modes
-they had; written whole and renamed into place), which QM's logger
-reads through the control file `/etc/pcp/pmlogger/control.d/local`. It logs
-every instance of these metrics `every <n> sec`; QM's root control group is
-QM as a whole, the others are its units (`/system.slice/clock.service`):
+The image ships QM's PCP stopped. With each desired state, the agent writes
+the logger's configuration and starts `pmcd.service` and
+`pmlogger.service`, restarts the logger for a new interval, or stops both
+when `metrics` is off; it logs `metrics-started` or `metrics-stopped`.
+Every `<n>` seconds (1 to 10) QM records, for QM as a whole and for each of
+its units:
 
 | Metric | What |
 |---|---|
-| `cgroup.cpu.stat`, `cgroup.cpu.stat.usage` | CPU time of each control group |
-| `cgroup.memory.current` | memory of each control group |
-| `cgroup.io.stat.rbytes`, `cgroup.io.stat.wbytes` | bytes read and written by each control group: the disk |
+| `cgroup.cpu.stat`, `cgroup.cpu.stat.usage` | CPU time |
+| `cgroup.memory.current` | memory |
+| `cgroup.io.stat.rbytes`, `cgroup.io.stat.wbytes` | bytes read from and written to disk |
 | `network.interface.in.bytes`, `network.interface.out.bytes` | bytes per network interface QM sees |
 
-The recording is PCP's archive files in QM's `/var/log/pcp/pmlogger/fleet`,
-on the host `/var/qm/log/pcp/pmlogger/fleet`, in QM's `/var`, which is no
-part of the OS image: the files stay through a reboot, an OS update and an
-OS rollback. An archive is a set of files with one base name, the minute it
-began (`%Y%m%d.%H.%M`, with `-00`, `-01` for a second one in the same
-minute): `<base>.meta`, `<base>.index` and the volumes `<base>.0`, `<base>.1`
-and so on, any of them possibly compressed (`.xz`, `.lzma`, `.bz2`, `.gz`,
-`.z`, `.Z`). QM's tmpfiles.d makes the directory at every boot
-(`d /var/log/pcp/pmlogger/fleet 0775 pcp pcp -`), and the agent's container
-mounts it read-write at the same path. PCP's own housekeeping, which
-`pmlogger.service` runs with itself, leaves the archives as the logger
-wrote them: the control file sets `$PCP_COMPRESSAFTER=never` and
-`$PCP_CULLAFTER=never`, and `/etc/sysconfig/pmlogger_timers` gives
-`pmlogger_daily` `-E -M`, so nothing is compressed, culled, merged or
-renamed. Read them in QM with PCP's tools, as
-`qmc exec -- pmdumplog -z -a <archive>`.
+**Where the recording is.** PCP archives in QM's
+`/var/log/pcp/pmlogger/fleet` (on the host,
+`/var/qm/log/pcp/pmlogger/fleet`), outside the OS image, so they survive
+reboots, OS updates and rollbacks. Each archive is a set of files named
+after the minute it began (`20261211.09.40.meta`, `.index`, `.0`, …). Read
+one with PCP's tools, for example `qmc exec -- pmdumplog -z -a <archive>`.
 
-Its options, which the image sets none of:
-
-| Option | Default | What |
-|---|---|---|
-| `--metrics-dir <path>` | `/var/log/pcp/pmlogger/fleet` | the directory of the archives |
-| `--metrics-look-seconds <n>` | 30 | the time between two looks at it, at least 1 |
-| `--metrics-max-megabytes <n>` | 50 | how much the archives may take together, at least 1 |
-| `--metrics-max-age-seconds <n>` | 86400 | how old an archive may get, at least 1 |
-| `--metrics-min-free-megabytes <n>` | 20 | how much its file system must have free for the logger to record; 0 turns the check off |
-
-#### Keeping the recording within 24 h and 50 MB
-
-The agent looks at the directory when it starts and then every
-`--metrics-look-seconds` (30 s) for as long as the directory held an
-archive at the last look or the desired state has `metrics` on, whether
-the collection is on or off; it starts nothing for it and asks QM's
-`systemctl` nothing unless it rolls or stops the logger. It counts and
-touches only the archives' regular files directly in the directory: no
-other file (`pmlogger.log`, `Latest`), no subdirectory, nothing a symbolic
-link names. An archive's size is the sum of its files', its age that of its
-newest file's modification time, and the archive being written is the one
-modified last. A megabyte is 1 000 000 bytes. At each look, in this order:
-
-1. Every archive last written more than `--metrics-max-age-seconds`
-   (86400, 24 h) ago is deleted, all its files.
-2. While the archives left take more than `--metrics-max-megabytes` (50)
-   less 10 MB together, the oldest is deleted, all its files; the archive
-   being written goes last. The 10 MB are room for what the logger writes
-   until the next look, so the directory stays within the limit.
-3. While the collection is `active`, the free space of the directory's
-   file system (`statvfs`, the space a process other than root may use; of
-   its nearest existing ancestor while it does not exist) is read: below
-   `--metrics-min-free-megabytes` (20) the logger is stopped (see below).
-4. While the collection is `active`, when the archive being written has
-   reached 5 MB the agent asks
-   `systemctl kill --kill-whom=main --signal=SIGUSR2 pmlogger.service`:
-   the logger, the unit's main process, ends that archive and re-executes
-   itself into a new one in the same directory, without a restart of its
-   unit. It asks once per archive.
-
-A start of the agent deletes nothing the two limits do not ask for, so
-archives are kept across starts; after the collection is switched off the archives
-stay until they are 24 h old and are gone within one look after. A file
-that cannot be deleted is logged and tried again at the next look; the
-size rule then passes over its archive, counting what is left of it, and
-deletes the next older one in its place, never the archive being
-written, so that the directory stays within its limit as far as what can
-be deleted allows
-([errata](errata/18_metrics_recordings.md)).
-
-#### A full storage
-
-QM's storage is shared with the apps, and the recording gives way first.
-When a look finds less than `--metrics-min-free-megabytes` (20 MB) free
-while the collection is `active`, the agent stops `pmlogger.service` alone
-(not `pmcd.service`, no app, no feature) and reports `metrics.qm`
-`{"state": "failed", "interval_seconds": null, "reason": "storage-full"}`;
-the archives stay, and the looks keep them within their limits. Before a
-start of a logger that is not active the floor is read too: while it is not
-met nothing is started, and the reason is `storage-full`, not
-`metrics-start-failed`; so is the reason of a start or restart whose logger
-fails, or is not active after 60 s, while it is not met. A failed
-collection is switched again at every desired state, so the first reconcile
-(`--reconcile-interval-seconds`, or a nudge of the fleet service) that
-finds 20 MB or more free starts it as for a desired state that switches it
-on. Space is freed by the agent's own deletions, as archives pass 24 h, or
-by whatever else frees QM's `/var`. A floor of 0 turns the check off; a
-free space that cannot be read is logged as `metrics-look-failed` and
-counts as enough.
+**Limits.** Every 30 s the agent deletes archives older than 24 h, then the
+oldest until the rest take less than 50 MB (minus 10 MB of headroom), never
+the one being written; at 5 MB it tells the logger to begin a new archive.
+When less than 20 MB is free, the recording gives way to the apps: the
+agent stops `pmlogger.service` and reports `failed`, `storage-full`, and
+the first desired state that finds enough space starts it again. The
+limits are the `--metrics-*` options
+([ADR 28](adr/28-keep-the-metrics-recording-within-its-limits-in-the-qm-agent-and-convert-it-uninterpolated.md)).
 
 #### Converting a recording to OpenTelemetry
 
-QM holds PCP's OpenTelemetry exporter (`pcp-export-pcp2opentelemetry` and
-`python3-requests`, which it imports), and a context label of PCP,
-`/etc/pcp/labels/partition.json` (`{"partition":"qm"}`), which the logger
-records with every metric. Log in to the device and convert an archive in
-QM, by its base name:
+Log in to the device and convert an archive in QM by its base name:
 
 ```sh
 qmc exec -- fleet-pcp2opentelemetry -a /var/log/pcp/pmlogger/fleet/<base> -r cgroup network > recording.json
 ```
 
-It prints one OpenTelemetry metrics object in JSON (OTLP JSON) per record
-of the archive, one per line: every metric with its name and unit, every
-data point with the sample's raw value (`-r`; counters as monotonic sums,
-instant metrics as gauges) and its time (`timeUnixNano`, to well under a
-millisecond), the control group as the data point attribute `instname`,
-and `partition` `qm` as a resource attribute. It takes the exporter's
-options and metric names, `-S` and `-T` to narrow the time; `-t` does
-nothing here. Do not give `-F`: the exporter then writes the objects with
-nothing between them. `fleet-pcp2opentelemetry`
-(`device/units/fleet-pcp2opentelemetry`) runs the exporter's own code with
-interpolation off: `pcp2opentelemetry` itself replays an archive on a grid
-of its own from the archive's start (10 s by default) with interpolated
-values, so its data points are not the recording's samples
-([errata](errata/18_metrics_recordings.md)). One line, cut to one data
-point:
+It prints one OTLP JSON metrics object per record, one per line: each
+metric with its name and unit, each data point with the sample's raw value
+(`-r`: counters as monotonic sums, instant metrics as gauges) and its time,
+the control group as the attribute `instname`, and the resource attribute
+`partition` `qm`. It takes the exporter's options and metric names; `-S`
+and `-T` narrow the time. Do not pass `-F`, which runs the objects
+together. Use this wrapper, not `pcp2opentelemetry` itself: the exporter
+replays an archive on its own time grid with interpolated values, which
+are not the recorded samples ([errata](errata/18_metrics_recordings.md)).
 
 ```json
-{"resourceMetrics": [{"resource": {"attributes": [{"key": "domainname","value": {"stringValue": "localdomain"}},{"key": "groupid","value": {"stringValue": "994"}},{"key": "hostname","value": {"stringValue": "qm"}},{"key": "machineid","value": {"stringValue": "6396d41f37594404baf175b688146eb6"}},{"key": "partition","value": {"stringValue": "qm"}},{"key": "userid","value": {"stringValue": "994"}}]},"scopeMetrics": [{"scope": {"name": "performance-co-pilot","version": "7.2.3"},"metrics": [{"name": "cgroup.memory.current","unit": "By","description": "The total amount of memory currently being used by the cgroup and its descendants","gauge": {"dataPoints": [{"asInt": 270368768,"timeUnixNano": "1797190166833422080","attributes": [{"key": "semantics","value": {"stringValue": "instant"}},{"key": "type","value": {"stringValue": "u64"}},{"key": "agent","value": {"stringValue": "proc"}},{"key": "device_type","value": {"stringValue": "memory"}},{"key": "pmid","value": {"stringValue": "3.45.90"}},{"key": "instname","value": {"stringValue": "/"}},{"key": "instid","value": {"stringValue": "0"}},{"key": "indom","value": {"stringValue": "3.24"}}]}]}}]}]}]}
+{"resourceMetrics": [{"resource": {"attributes": [{"key": "hostname","value": {"stringValue": "qm"}},{"key": "partition","value": {"stringValue": "qm"}}, …]},"scopeMetrics": [{"scope": {"name": "performance-co-pilot","version": "7.2.3"},"metrics": [{"name": "cgroup.memory.current","unit": "By","gauge": {"dataPoints": [{"asInt": 270368768,"timeUnixNano": "1797190166833422080","attributes": [{"key": "instname","value": {"stringValue": "/"}}, …]}]}}]}]}]}
 ```
 
-Nothing sends the converted metrics anywhere.
+#### Where the collection stands
 
-
-Where the collection stands is the inventory's `metrics.qm`:
+The inventory's `metrics.qm`:
 
 | `state` | `interval_seconds` | `reason` | When |
 |---|---|---|---|
-| `active` | the interval | null | `pmlogger.service` is active and the configuration has the desired interval |
-| `inactive` | null | null | `metrics` is off and neither unit is active, or the image has no PCP and `metrics` is off |
-| `failed` | null | `metrics-start-failed` | the configuration cannot be written or given its modes, a start exits non-zero, or `pmlogger.service` is `failed` or not active 60 s after the start was asked for, or a switch on or a look after a start panicked; a configuration written for a start or restart that exits non-zero, or that cannot be given its modes, is replaced by the one there before (or removed when there was none), so that a logger running on at the interval before is not taken for one at the new interval; the start is asked for again at the next desired state |
-| `failed` | null | `metrics-unavailable` | `metrics` is on and QM's systemd has no `pmlogger.service` loaded; nothing of PCP is asked again until the host agent names another booted OS image |
-| `failed` | null | `storage-full` | `metrics` is on and the file system of the archive directory has less than `--metrics-min-free-megabytes` free: a look stopped `pmlogger.service`, or a start was not asked for ([A full storage](#a-full-storage)); the first desired state that finds enough free starts the collection again |
-| `failed` | null | `metrics-stop-failed` | `metrics` is off and a stop exits non-zero or a unit is still active after it, or the switch off panicked; the stop is tried again at the next desired state |
+| `active` | the interval | null | the logger runs at the desired interval |
+| `inactive` | null | null | `metrics` is off and nothing runs |
+| `failed` | null | `metrics-start-failed` | the start failed, or the logger was not active 60 s later; tried again at the next desired state |
+| `failed` | null | `metrics-unavailable` | the OS image's QM has no PCP; not tried again until another OS image is booted |
+| `failed` | null | `storage-full` | too little free space |
+| `failed` | null | `metrics-stop-failed` | the stop failed; tried again at the next desired state |
 
-A start is asked for without waiting for it. While its outcome is open the
-entry stays as it was and the inventory names the change before
-(`desired_change`, [The inventory](#the-inventory)); the agent looks at
-`pmlogger.service` every 5 s until it is active, and for 60 s at most.
-After a restart the logger counts as active only once
-`systemctl show --property=InvocationID --value pmlogger.service` names
-another run than the one before the restart: until systemd has taken the
-restart up, the run from before it is still active. A desired state with
-the same setting that arrives while a start is open asks for no new start:
-the agent looks at the logger at once, for that desired state's change,
-and the 60 s still count from the start, so that reconciles that come more
-often hold no change back for longer. One with another setting is switched
-to at once. Every call for PCP is ended after 30 s, with what it started,
-and fails the step it was made for.
-
-| Event | Level | When | Fields |
-|---|---|---|---|
-| `metrics-started` | info | a start or a restart for another interval was asked for | `interval_seconds` |
-| `metrics-stopped` | info | the units were stopped | `interval_seconds`, of the configuration on disk |
-| `metrics-rolled` | info | the logger was told to begin a new archive | `archive` (the base name of the one it ended), `bytes` |
-| `metrics-roll-failed` | warn | the call to tell it exited non-zero; asked again at the next look | `archive`, `output` |
-| `metrics-pruned` | info | a look deleted archives, once per rule | `archives` (their base names), `why` (`age` or `size`) |
-| `metrics-prune-failed` | warn | a file of an archive could not be deleted; tried again at the next look, `metrics.qm` unchanged | `file`, `error` |
-| `metrics-look-failed` | warn | the archive directory or its free space could not be read (error: the look panicked); looked at again | `reason` |
-| `metrics-failed` | warn | the collection is `failed` | `reason`, `output` (what the program printed, or why the call could not run or did not end) |
-| `metrics-not-switched` | error | a switch or a look at the logger after a start panicked; the entry is then `failed` for the desired state's change, with `metrics-start-failed` while `metrics` is on and `metrics-stop-failed` while it is off (logged as `metrics-failed` too), and the next desired state switches again | `reason` |
-
-`test/device/metrics_test.go` switches collection on, to another interval
-and off with the built `fleetctl` and its waits, against a `systemctl`
-stand-in that keeps the units' states, and has a recording grow past its
-limits, with the test writing archives in the logger's place;
-`test/e2e/metrics_test.go` does it on a booted device, reads and converts
-the recording and reboots the device, and `test/e2e/os_test.go` keeps a
-recording through an OS update and its rollback; both are unlinked for now
-([Checks on booted devices](#checks-on-booted-devices)). The keeping of the recording is
-[ADR 28](adr/28-keep-the-metrics-recording-within-its-limits-in-the-qm-agent-and-convert-it-uninterpolated.md).
+While a start is in progress, the inventory keeps naming the change before,
+so a wait for the new change ends only once the logger runs. Events:
+`metrics-started`, `metrics-stopped`, `metrics-pruned` (with `archives` and
+`why`: `age` or `size`), `metrics-rolled`, and, at warn or error,
+`metrics-failed` (with `reason` and the program's `output`),
+`metrics-prune-failed`, `metrics-roll-failed`, `metrics-look-failed` and
+`metrics-not-switched`.
 
 ### Approvals
 
-In update mode `safe` the agent holds back every disruptive change: an
-app's restart, the removal of a running app, the stop of a running feature
-that left the desired state, and the reboot into a staged OS image. Each waits for two approvals, in either order:
+In update mode `safe` the agent holds back every disruptive change until
+both the operator and the device approve it
+([ADR 21](adr/21-hold-disruptive-changes-on-the-devices-word-and-the-operators-stored-decision.md)):
+an app's restart for a new revision, the removal of a running app, the
+stop of a running feature, and the reboot into a staged OS image.
 
-- the operator's: the desired state the device holds carries the decision
-  `approved` for the change's id in its `approvals`
-  ([api.md](api.md#approvals));
-- the device's: the signal `safe-to-update` has the value `true`, exactly.
-  Any other value (`false`, `TRUE`, `1`) is not safe, and no other signal
-  counts. While the signals are unknown, because the host agent or the
-  device-state service does not answer, or the signal was never set, the
-  device's approval is unavailable: the change waits however long that
-  lasts and whatever the operator approved.
+- **The operator's approval**: the desired state carries `approved` for the
+  change's id (`fleetctl approval approve <did> <change>`,
+  [cli.md](cli.md#approvals), [api.md](api.md#approvals)).
+- **The device's approval**: the signal `safe-to-update` is exactly `true`
+  (`device-state set safe-to-update=true`). `false`, `TRUE` or `1` are not
+  safe. While signals are unknown or the signal was never set, the change
+  waits, whatever the operator approved.
 
-A change with both is activated: an app within one reconcile, which runs
-again when the device's word is no longer the one the change was decided
-with, and the OS image with the next round with the host agent, so within
-10 s of the second approval at the default `--poll-interval-seconds`. The
-apps are reconciled one at a time: a change whose turn comes after an app
-whose image is being pulled, or whose health is awaited, is activated after
-that, and is listed as held until then. It
-then leaves `changes` and takes the usual course to `updated`, `rolled-back`
-or `failed`. Update mode `automatic`, a change that restarts nothing (a
-`reload` or `none` change of config files the unit already shows), and the
-return after a failed health check or a failed boot check ask for no
-approval and list nothing.
+With both approvals, an app's change is activated within one reconcile and
+an OS reboot within 10 s. Update mode `automatic`, a change that restarts
+nothing, and the return after a failed health or boot check need no
+approval. A denied change stays staged, in `denied`, until a later desired
+state approves it or no longer names it. Another revision or image is a new
+change, with no decision.
 
 An entry of the inventory's `changes`:
 
 | Key | Content |
 |---|---|
-| `id` | `app-<name>-<the first 12 hexadecimal digits of the revision>`, `app-<name>-removal`, `feature-<name>-stop`, or `os-<the first 12 hexadecimal digits of the digest>` |
-| `kind`, `target` | `app` and the app's name, `feature` and the feature's name, or `os` and `os` |
-| `summary` | `restart <app> for revision <12 digits>`, `remove <app>`, `stop <feature>`, or `reboot into <12 digits>` |
-| `state` | `awaiting-approval`, or `denied` once the operator denied it; the app's `update.state`, or `os_update.state`, is the same |
-| `reason` | why it waits: `device-state-unavailable` when the device's approval cannot be read, else `device-not-safe` when the signal is not `true`, else `operator-approval-missing`, or `operator-denied` for a denied change the device approves |
-| `operator` | `approved`, `denied` or `none`: the decision of the desired state for this id |
-| `device` | `approved`, `not-safe` or `unavailable` |
+| `id` | `app-<name>-<12 hex of the revision>`, `app-<name>-removal`, `feature-<name>-stop`, or `os-<12 hex of the digest>` |
+| `kind`, `target` | `app` and the app, `feature` and the feature, or `os` and `os` |
+| `summary` | `restart <app> for revision <12 hex>`, `remove <app>`, `stop <feature>`, or `reboot into <12 hex>` |
+| `state` | `awaiting-approval` or `denied` |
+| `reason` | `device-state-unavailable`, else `device-not-safe`, else `operator-approval-missing`; `operator-denied` for a denied change |
+| `operator`, `device` | `approved`, `denied` or `none`; `approved`, `not-safe` or `unavailable` |
 
-A denied change stays staged in `denied` until a later desired state
-carries `approved` for it or asks for it no more; another revision or image
-is another change, with no decision.
-
-**Force.** A desired state that carries `"force": true`
-([api.md](api.md#forcing)) has the agent activate every change it holds in
-`awaiting-approval`, and every disruptive change of that desired state it
-stages later, without the operator's approval and whatever `safe-to-update`
-says; a change in `denied` stays denied. A desired state taken in later
-comes without `force` unless an operator forced that one too. What force
-activated is marked: the app's `update`, or `os_update`, carries `"forced":
-true` for as long as it is for that revision or image, also after the agent
-restarts. A change both had approved is activated as approved and is not
-marked, and a forced removal leaves no entry to mark.
-
-To try it by hand, set the signal with the device-state service
-([above](#the-device-state-service)): `device-state set safe-to-update=true`.
+**Force.** A desired state with `"force": true` (`fleetctl device update
+<did> --now --force`, [api.md](api.md#forcing)) activates every change
+held in `awaiting-approval`, and every disruptive change of that desired
+state staged later, without either approval. A `denied` change stays
+denied. What force activated is marked `"forced": true` in the app's
+`update` or in `os_update`.
 
 ## The host's metrics
 
 An image built with `HOST_METRICS=on` ([The device image](#the-device-image))
-records resource metrics on the host with Performance Co-Pilot from boot, at
-a fixed 10 s, with nothing to switch: not the host agent, not the fleet
-service, not the desired state. Only another OS image changes it; an image
-built without the option holds no Performance Co-Pilot on the host at all.
-
-What the host records (`/etc/pcp/pmlogger/fleet.config`,
-`device/units/host-pcp-pmlogger.config`), every 10 s, into
-`/var/log/pcp/pmlogger/fleet` on the host:
+records the host's resource metrics with PCP from boot, every 10 s. Nothing
+switches it: not the host agent, the fleet service or the desired state;
+only another OS image changes it. An image built without the option has no
+PCP on the host.
 
 | Metric | What |
 |---|---|
-| `kernel.all.cpu` | the host's CPU time, by state |
-| `mem.util` | the host's memory use |
-| `disk.all` | the host's disk reads and writes |
-| `network.interface.in.bytes`, `network.interface.out.bytes` | the bytes of every network interface, QM's `qm-veth` among them |
-| `cgroup.cpu.stat.usage`, `cgroup.memory.current` | the CPU time and the memory of every control group, one instance each: `/system.slice/host-agent.service`, `/qm.service` (QM's unit is not in `system.slice`) and QM's own groups below it |
+| `kernel.all.cpu`, `mem.util`, `disk.all` | the host's CPU time, memory and disk |
+| `network.interface.in.bytes`, `network.interface.out.bytes` | bytes per network interface, QM's `qm-veth` among them |
+| `cgroup.cpu.stat.usage`, `cgroup.memory.current` | CPU time and memory of `host-agent.service`, `qm.service` and QM's groups below it |
 
-`pmcd.service` and `pmlogger.service` are enabled; the control file
-`/etc/pcp/pmlogger/control.d/local` (`device/units/host-pcp-pmlogger-control`)
-has one logger, the primary one, read that configuration, and keeps PCP's
-compression and culling off, and `/etc/sysconfig/pmlogger_timers` has
-`pmlogger_daily` neither merge nor rename the archives, as in QM. The label
-`/etc/pcp/labels/partition.json` is `{"partition":"host"}`. The archives
-are kept across reboots and OS updates; the first archive of a boot is
-named by the clock the image was built with, until chrony sets the time
+The archives are in the host's `/var/log/pcp/pmlogger/fleet` and survive
+reboots and OS updates. The first archive of a boot is named by the clock
+the image was built with, until chrony sets the time
 ([ADR 29](adr/29-build-the-host-metrics-image-from-a-manifest-devkit-writes.md)).
-
-`metrics-keeper.service` keeps the recording within 24 h and 50 MB with the
-same look the QM agent applies to QM's ([Keeping the recording within 24 h
-and 50 MB](#keeping-the-recording-within-24-h-and-50-mb)), from the library
-of `crates/metrics-keeper`, without the free-space rule: on the host the two
-limits alone bound the recording, and nothing stops the logger. It is
-started at boot and again whenever it ends (`Restart=always`).
+`metrics-keeper.service` keeps them within 24 h and 50 MB, by the QM
+agent's rules without the free-space check:
 
 ```sh
 metrics-keeper [--dir <path>] [--look-seconds <n>] [--max-megabytes <n>]
                [--max-age-seconds <n>] [--systemctl <program>]
 ```
 
-| Option | Default | What |
-|---|---|---|
-| `--dir` | `/var/log/pcp/pmlogger/fleet` | the archive directory |
-| `--look-seconds` | 30 | the time between two looks, at least 1; it also looks at its start |
-| `--max-megabytes` | 50 | the size limit, in megabytes of 1 000 000 bytes; a look deletes the oldest archives until 10 MB less are left |
-| `--max-age-seconds` | 86400 | an archive last written longer ago is deleted |
-| `--systemctl` | `systemctl` | the program it asks `kill --kill-whom=main --signal=SIGUSR2 pmlogger.service` once the archive being written has reached 5 MB, so that the logger begins a new one; once per archive, again at the next look when the call failed |
+Its defaults are `/var/log/pcp/pmlogger/fleet`, 30 s, 50 MB and 86400 s. It
+logs `started`, `stopped` and the QM agent's `metrics-pruned`,
+`metrics-rolled` and failure events.
 
-A wrong option, or `--look-seconds 0`, exits 2 with one line
-`metrics-keeper: <error>; usage: ...`. SIGTERM or SIGINT ends it with exit
-code 0: a look under way finishes the archive it is deleting and begins no
-other, so no archive is left with some of its files deleted, and a call of
-`systemctl` under way is killed with whatever it started, without a
-`metrics-roll-failed`. A call that has not ended after 30 s is killed in
-the same way and counts as failed.
-
-| Event | Level | When | Fields |
-|---|---|---|---|
-| `started` | info | it started | `dir`, `look_seconds`, `max_megabytes`, `max_age_seconds` |
-| `metrics-pruned` | info | a look deleted archives, once per rule | `archives`, `why` (`age` or `size`) |
-| `metrics-prune-failed` | warn | a file of an archive could not be deleted; tried again at the next look | `file`, `error` |
-| `metrics-rolled` | info | the logger was told to begin a new archive | `archive`, `bytes` |
-| `metrics-roll-failed` | warn | that call failed; asked again at the next look | `archive`, `output` |
-| `metrics-look-failed` | warn | the directory is not there, is no directory or cannot be read; it looks again at the next interval and runs on | `path`, `error` |
-| `stopped` | info | a signal ended it | |
-
-The host converts its recording as QM does
-([Converting a recording to OpenTelemetry](#converting-a-recording-to-opentelemetry)):
-the image's host holds the exporter, `python3-requests` and
-`/usr/bin/fleet-pcp2opentelemetry`, and on the host
+Convert the host's recording as QM's, but on the host (`partition` is
+`host`); add `kernel.all.cpu mem.util disk.all` to convert those too:
 
 ```sh
 fleet-pcp2opentelemetry -a /var/log/pcp/pmlogger/fleet/<base> -r cgroup network > recording.json
 ```
 
-prints the same objects, with `partition` `host`, for the metrics it names:
-the control groups' and the network's, which the booted check converts. The
-host's recording also holds `kernel.all.cpu`, `mem.util` and `disk.all`;
-name them too to convert them.
+The inventory's `metrics.host` is `{"state": "active"}` while the host's
+logger runs, else `{"state": "inactive"}`, or `unknown` while the host agent
+is silent. A logger that does not run costs the device nothing: no unit
+needs it, and no check after an OS update looks at it.
 
-The host agent tells whether the host records as `metrics` of read status,
-and the QM agent sends it as the inventory's `metrics.host`
-(`fleetctl device show <did>` shows it as `actual.metrics.host`):
-`{"state": "active"}` while `pmlogger.service` is active on an image built
-with the option, `{"state": "inactive"}` otherwise, and
-`{"state": "unknown", "reason": "host-agent-unreachable"}` while the host
-agent is silent. A logger that did not start or stopped costs the device
-nothing: no unit requires it, the boot, the host agent and QM go on, no
-check after an OS update looks at it, and the entry is `inactive`.
+## The device image
 
-`test/device/metrics_test.go` shows the entry for two devices, one whose
-host-metrics file says on and one off, against the host's `systemctl`
-stand-in; `test/e2e/metrics_test.go`, unlinked for now, boots devices from
-an image built with and without the option (see
-[Checks on booted devices](#checks-on-booted-devices)).
+```sh
+make image DEVICE_TYPE=demo-a                   # writes images/demo-a-<arch>.qcow2
+make image DEVICE_TYPE=demo-a HOST_METRICS=on   # the same, with the host recording metrics from boot
+```
 
-## Running the three programs by hand
+`make image` builds the device image of one device type on your machine: a
+minimal AutoSD bootc image for QEMU with a QM partition, as a QCOW2 disk
+for your machine's architecture (`aarch64` or `x86_64`). The disk's path is
+the last line of stdout; the build's output goes to stderr. A failed build
+leaves no disk
+([ADR 32](adr/32-build-the-device-image-with-aib-and-caib-from-the-makefile.md)).
+
+It needs rootful Podman and nothing else: `automotive-image-builder` runs
+in its own privileged container. On macOS run a rootful Podman machine
+(`podman machine set --rootful`, `podman machine start`). The builder does
+not run inside a container; in a DevSpace, use `make device-image`
+([devspace-build.md](devspace-build.md)).
+
+| Variable | Default | What |
+|---|---|---|
+| `DEVICE_TYPE` | required | the device type; must also be valid in an image name ([ADR 11](adr/11-build-only-device-types-that-are-image-names.md)) |
+| `HOST_METRICS` | `off` | `on` builds `device/manifests/device-host-metrics.aib.yml` instead of `device/manifests/device.aib.yml` |
+| `HOST_PROGRAMS_IMAGE` | `ghcr.io/rhadp/host-programs:latest` | where the host's programs are copied from |
+| `PULL` | `newer` | `never` uses the `HOST_PROGRAMS_IMAGE` in Podman's storage, such as one built from `containers/host-programs/Containerfile` |
+| `AIB_IMAGE`, `DISTRO` | `quay.io/centos-sig-automotive/automotive-image-builder:1.3.8`, `autosd` | the image builder and distro |
+
+The QM agent comes from `ghcr.io/rhadp/qm-agent:latest`. GitHub Actions
+builds both container images from `containers/` on `main`
+([ADR 31](adr/31-build-the-container-images-in-github-actions-from-containers.md)).
+`make image` and `make device-image` share one pinned builder, because
+bootc cannot switch a device between images with different boot layouts
+([ADR 33](adr/33-build-every-device-image-with-one-pinned-image-builder.md)).
+The two manifests are full copies of each other apart from the host's PCP:
+change one, change both.
+
+**What the image holds:**
+
+| Where | What |
+|---|---|
+| host | `device-state.service` and `host-agent.service`; `/usr/lib/fleet/device-type` and `/usr/lib/fleet/host-metrics` |
+| host | `fleet-device-id.service`, which prints `fleet-device did=<machine id>` to the console at every boot |
+| host | `fleet-seed.service`, which copies the seed to `/var/lib/fleet/seed` once ([Devices in QEMU](#devices-in-qemu)) |
+| host | `sshd` with root login, and `chronyd` (without the time, the device trusts no certificate) |
+| host, with `HOST_METRICS=on` | PCP, `metrics-keeper.service` and `fleet-pcp2opentelemetry` |
+| QM | the QM agent's container `localhost/fleet-qm-agent`, run by the quadlet `qm-agent.container` |
+| QM | PCP, stopped, and `fleet-pcp2opentelemetry` |
+| QM | of the host's files, only `/run/hostlink` and the seed (read-only at `/etc/fleet/seed`) |
+
+The image carries no workload: QM runs only the QM agent until a release
+gives the device apps. It ships no `/etc/machine-id`, so each copy of the
+disk gets its own at first boot, and that is the device's DID. The bootc
+image stays in Podman's storage as `localhost/fleet-device-<type>:latest`,
+labelled `device.type=<type>`. SELinux is permissive, because QM's policy
+would deny the QM agent the host agent's socket and QM the seed
+([ADR 10](adr/10-build-the-device-image-as-aib-builds-a-bootc-image.md)).
+
+| Refusal | stderr |
+|---|---|
+| `DEVICE_TYPE` not given | `DEVICE_TYPE is not set: ...` |
+| `DEVICE_TYPE` cannot be part of an image name (over 63 characters, or not `a-z0-9` parts joined by `.`, `_`, `__` or `-`) | `DEVICE_TYPE "<type>" cannot be part of the name of a container image: ...` |
+| `HOST_METRICS` is not `on` or `off` | `HOST_METRICS is "<value>": it is on or off` |
+| `podman` is not on `PATH` | `podman is not on PATH: ...` |
+| `HOST_PROGRAMS_IMAGE` cannot be pulled, or is missing with `PULL=never` | what Podman printed |
+| Podman is rootless, or its machine is not running | `Podman is rootless: the image builder needs rootful Podman (podman machine set --rootful)` |
+| run inside a container | `This script is not to be run from within a container` |
+| a build step fails | the builder's output |
+
+`device/bin/auto-image-builder.sh` and `device/bin/air` are copied unchanged
+from
+[github.com/rhadp-examples/autosd-example](https://github.com/rhadp-examples/autosd-example)
+at commit 77bc8fd.
+
+## The images a release names
+
+A release names an OS image by repository and digest. Build one and push it
+with the cluster's build service:
+
+```sh
+make device-image DEVICE_TYPE=demo-a TAG=1   # REGISTRY=ghcr.io, NAMESPACE=rhadp-examples unless set; HOST_METRICS=on|off
+```
+
+It builds the same manifest as `make image` with `caib`, for your machine's
+architecture, and pushes the bootc image as `<registry>/<ns>/<type>-os:<tag>`
+and its disk as `<registry>/<ns>/<type>-os-disk:<tag>` (`TAG` defaults to
+the short commit id). It then labels the OS image `device.type=<type>` and
+`version=<tag>`, pushes it again, and prints one JSON object on stdout:
+
+```json
+{"device_type": "demo-a", "os_image": {"repository": "ghcr.io/<ns>/demo-a-os", "digest": "sha256:<64 hex>"}, "disk": "ghcr.io/<ns>/demo-a-os-disk:1"}
+```
+
+Use `os_image.repository` as the device type's `os_image_repository` and
+`os_image.digest` as the release's `os_image_digest` ([cli.md](cli.md)). The
+host agent stages the image only if `device.type` matches, and reports
+`version` as the booted version, which apps compare with their
+`min_os_version`. The image carries no app. What the command needs and
+refuses is in [devspace-build.md](devspace-build.md).
+
+## Devices in QEMU
+
+```sh
+ADMIN_EMAIL=you@example.com make cloud-up
+make image DEVICE_TYPE=demo-a
+FLEETCTL_API_KEY=$(cat .fleetd/admin-token) make vm-run DEVICE_TYPE=demo-a
+FLEETCTL_API_KEY=$(cat .fleetd/admin-token) make vm-run DEVICE_TYPE=demo-a VM=2 SSH_PORT=2223   # in another terminal
+```
+
+`make vm-run` boots one device from `images/<type>-<arch>.qcow2` in QEMU, in
+the foreground: the terminal is the serial console, and Ctrl-A X ends the
+device. It needs `qemu-system-<arch>` on `PATH` and, for a first run, the
+local fleet service (`make cloud-up`) on port 8443.
+
+At a device's first run it copies the disk to `.vms/<VM>/disk.qcow2` (`VM`
+is `1` unless set) and writes a seed beside it: the endpoint
+`https://10.0.2.2:8443` (QEMU's address for your machine), the local CA
+certificate, and a one-time token made with `fleetctl enrollment token
+create` and your credential, which needs `enrollments:write`. Later runs
+boot from the same disk and seed. Run more devices side by side, each with
+its own `VM` and `SSH_PORT`. `make clean` deletes `.vms/`.
+
+The seed reaches the device as a shared directory on Linux, elsewhere as a
+read-only drive labelled `FLEETSEED` (the device waits up to 10 s for it).
+`fleet-seed.service` copies it to `/var/lib/fleet/seed` at first boot, and
+QM sees it read-only at `/etc/fleet/seed`.
+
+The device then enrolls: approve it with `fleetctl enrollment list --state
+pending` and `fleetctl enrollment approve <did>` ([cli.md](cli.md#enrollment)).
+Its DID is the machine id that the console shows as `fleet-device did=…` at
+every boot.
+
+| Refusal of `make vm-run` | stderr |
+|---|---|
+| `DEVICE_TYPE` not given | `DEVICE_TYPE is not set: ...` |
+| no disk for the device type | `there is no images/<type>-<arch>.qcow2: build it with make image DEVICE_TYPE=<type>` |
+| no `qemu-system-<arch>` on `PATH` | `qemu-system-<arch> is not on PATH: ...` |
+| no token yet, and no local fleet service state | `there is no <state dir>/ca.crt: start the local fleet service with make cloud-up` |
+| no token was made (no `enrollments:write`, or no fleet service) | what `fleetctl` printed, then `fleetctl enrollment token create made no token: the credential needs the permission enrollments:write` |
+
+## Logging in and troubleshooting
+
+The device image is a development image: `root` logs in on the serial
+console and over SSH with the password `password`. The manifests hold it as
+the hash `auth.root_password`:
+
+```yaml
+auth:
+  root_password: $6$xoLqEUz0cGGJRx01$H3H/bFm0myJPULNMtbSsOFd/2BnHqHkMD92Sfxd.EKM9hXTWSmELG8cf205l6dktomuTcgKGGtGDgtvHVXSWU.
+```
+
+A QEMU device forwards SSH to `SSH_PORT` (`2222` unless set; `air` picks the
+next free port when it is taken):
+
+```sh
+ssh -p 2222 root@localhost
+```
+
+On the device:
+
+| To see | Run |
+|---|---|
+| the host agent's log, with `program-failed` and bootc's stderr | `journalctl -b -o cat -u host-agent` |
+| the log of the boot before, such as one that rolled back | `journalctl -b -1 -o cat -u host-agent` |
+| the QM agent's log | `qmc exec -- journalctl -b -o cat -u qm-agent` |
+| the OS images: booted, staged, rollback | `bootc status` |
+| the device's signals | `device-state get` |
+| the apps in QM | `qmc exec -- podman ps`, `qmc exec -- podman logs <app>`, `qmc exec -- systemctl status <app>` |
+| the host's metrics logger | `journalctl -b -o cat -u pmlogger -u pmcd -u metrics-keeper` |
+
+`qmc exec -- <command>` runs a command in QM. Log lines are JSON, so
+`grep '"event":"<name>"'` finds an event from the tables above. From the
+cloud side, `fleetctl device show <did>` shows the last inventory as
+`actual`.
+
+| Symptom | Look for |
+|---|---|
+| the device never shows up as a pending enrollment | `not-enrolled` or `fleet-service-unreachable` in the QM agent's log |
+| enrolled, but never online | `broker-unreachable`, `broker-refused` or `broker-unknown` |
+| an OS update ends `failed`, `pull-failed` | `program-failed` for `bootc switch` in the host agent's log; its `stderr` says why |
+| an OS update ends `rolled-back` | `failed_checks` in `os_update`, and `post-boot-check-failed` in the boot before |
+| a change stays `awaiting-approval` | the change's `reason` in `changes`: `device-not-safe` means `safe-to-update` is not `true` |
+| metrics `failed` | `metrics.qm.reason`, and `metrics-failed` with its `output` |
+
+## Developing the device programs
+
+The device programs are one Cargo workspace: `Cargo.toml` at the root and
+one crate per directory under `crates/`. Besides the four programs,
+`hostlink` is the link between the agents, `logline` the log format and
+`testkit` what the tests share. `crates/ticker`, the old demo workload, is
+excluded from the workspace.
+
+- `cargo build` builds them; `make build` builds them with `--release` into
+  `target/release/`.
+- `make check` runs `cargo fmt --all --check`, `cargo clippy --workspace
+  --all-targets -- -D warnings` and `cargo test --workspace` beside the Go
+  checks ([ADR 25](adr/25-run-the-go-tests-and-the-rust-checks-of-make-check-at-the-same-time.md));
+  `make rust-fmt-check`, `make rust-clippy` and `make rust-test` run each
+  alone.
+- Where Rust comes from rustup, a run with another `HOME` must set
+  `RUSTUP_HOME` and `CARGO_HOME`.
+
+To run the programs by hand, point their paths at a scratch directory, and
+keep socket paths short (about 100 characters at most):
 
 ```sh
 make build
@@ -1487,230 +1060,18 @@ target/release/device-state set safe-to-update=true accessory=connected --socket
 target/release/qm-agent --socket /tmp/dev/link.sock --seed-dir /tmp/dev/seed --state-dir /tmp/dev/state
 ```
 
-Keep socket paths short: a Unix socket's path is limited to about 100
-characters.
-
-## Running a test as evidence
+Without a device type in `/tmp/dev/device-type` and a seed in
+`/tmp/dev/seed`, the QM agent does not enroll.
 
 `go run ./internal/evidencetests <identifier>...` runs tests by identifier
-and prints one JSON line per test, `{"test": <identifier>, "status":
-"pass" | "fail" | "error" | "missing" | "skipped"}`; it is the
-`evidence_tests` command of the specification packages whose tests are not
-all Go tests. `cargo:<crate>:<target>:<test>` is a Rust test, the target
-being `lib`, `bin` or the name of a file under the crate's `tests/`; any
-other identifier is a Go test, `<package>:<Test>[/<subtest>]`.
+and prints one JSON line each, `{"test": <identifier>, "status": "pass" |
+"fail" | "error" | "missing" | "skipped"}`. `cargo:<crate>:<target>:<test>`
+is a Rust test (`<target>` is `lib`, `bin` or a file under `tests/`);
+anything else is a Go test, `<package>:<Test>[/<subtest>]`.
 
-## The device image
-
-```sh
-make image DEVICE_TYPE=demo-a                   # writes images/demo-a-<arch>.qcow2
-make image DEVICE_TYPE=demo-a HOST_METRICS=on   # the same, its host recording metrics from boot
-```
-
-`make image` builds the device image of one device type on this machine: a
-minimal AutoSD bootc image for QEMU with a QM partition, as a QCOW2 disk.
-`<arch>` is `aarch64` or `x86_64`, as the machine that builds is. The disk's
-path is the last line of stdout; everything the build prints goes to
-stderr. `make device-image` builds the same image on the cluster and pushes
-it ([The images a release names](#the-images-a-release-names)). Both are
-recipes of the `Makefile`
+The checks under `test/e2e` that boot devices (device, apps, features,
+metrics, OS image) are unlinked for now: they build only with `-tags
+booted`, nothing runs them, and they move to an examples repository
 ([ADR 32](adr/32-build-the-device-image-with-aib-and-caib-from-the-makefile.md)).
-
-What the image holds, from `device/manifests/device.aib.yml` and the units
-under `device/units/`:
-
-| Where | What |
-|---|---|
-| host | `device-state.service` (`device-state serve`, socket `/run/device-state/device-state.sock`) and `host-agent.service` (socket `/run/hostlink/hostlink.sock`), enabled at boot |
-| host | `/usr/lib/fleet/device-type`: one line, the device type the image was built for |
-| host | `/usr/lib/fleet/host-metrics`: one line, `on` or `off`, as the image was built ([The host's metrics](#the-hosts-metrics)) |
-| host, only with `HOST_METRICS=on` | Performance Co-Pilot (`pcp`, `pcp-export-pcp2opentelemetry`, `python3-requests`) with `pmcd.service` and `pmlogger.service` enabled and its other units and timers disabled, the logger's control file and configuration (10 s), `/usr/lib/tmpfiles.d/pcp-fleet-archives.conf`, `/etc/sysconfig/pmlogger_timers`, the label `{"partition":"host"}`, `/usr/bin/fleet-pcp2opentelemetry`, and `/usr/bin/metrics-keeper` with `metrics-keeper.service` enabled ([The host's metrics](#the-hosts-metrics)) |
-| host | `fleet-device-id.service`: at every boot it writes `fleet-device did=<machine id>` to every console of the kernel, so to the serial console |
-| host | `fleet-seed.service`: copies the device's seed to `/var/lib/fleet/seed`, once (see [Devices in QEMU](#devices-in-qemu)) |
-| host | `sshd` with root login, and `chronyd`: a QEMU device has no clock the kernel reads, and without the time of day it trusts no certificate |
-| QM | the container image `localhost/fleet-qm-agent`, taken from `ghcr.io/rhadp/qm-agent:latest` when the image is built and started by the quadlet `qm-agent.container`, which shows the agent QM's Podman socket, QM's systemd, `/etc/containers/systemd` and the archive directory `/var/log/pcp/pmlogger/fleet` (see [The apps](#the-apps) and [Metrics](#metrics)) |
-| QM | Performance Co-Pilot (`pcp`) with `pmcd.service`, `pmlogger.service` and every timer of it disabled, and the control file `/etc/pcp/pmlogger/control.d/local` (`device/units/pcp-pmlogger-control`): one logger, which reads `/var/lib/qm-agent/metrics/pmlogger.config` and writes to `/var/log/pcp/pmlogger/fleet`, and none of PCP's compression or culling; the QM agent starts and stops it ([Metrics](#metrics)) |
-| QM | for the recording: `/usr/lib/tmpfiles.d/pcp-fleet-archives.conf`, which makes `/var/log/pcp/pmlogger/fleet` (0775, `pcp`) at every boot; `/etc/sysconfig/pmlogger_timers` (`pmlogger_daily -E -M`: no merge or rename); the label `/etc/pcp/labels/partition.json` (`{"partition":"qm"}`); the exporter `pcp-export-pcp2opentelemetry` with `python3-requests`, and `/usr/bin/fleet-pcp2opentelemetry`, which converts an archive ([Converting a recording to OpenTelemetry](#converting-a-recording-to-opentelemetry)) |
-| QM | of the host, `/run/hostlink` and, read-only at `/etc/fleet/seed`, `/var/lib/fleet/seed`, through `/etc/qmc.conf.d/fleet.conf`; nothing else of the host's `/run` |
-
-The image carries no workload: QM runs the QM agent alone until a release
-gives the device apps.
-
-The image ships no `/etc/machine-id`: every copy of the disk gets one of its
-own at its first boot, and that is the device's DID. Nothing but the device
-type differs between the images of two device types built with the same
-`HOST_METRICS` from the same images of the host's programs and the QM
-agent. The bootc container image the disk is made from stays in Podman's
-storage as `localhost/fleet-device-<type>:latest`, with the label
-`device.type=<type>`.
-
-The image runs SELinux in permissive mode: QM's policy would deny the QM
-agent the host agent's socket and QM the seed
-([ADR 10](adr/10-build-the-device-image-as-aib-builds-a-bootc-image.md)).
-Run a command in QM with `qmc exec -- <command>`.
-
-`HOST_METRICS` is `on` or `off`, `off` when not given. A bootc manifest of
-the builder cannot read a variable, so the value picks one of two complete
-manifests: `device/manifests/device.aib.yml` with `off`, and with `on`
-`device/manifests/device-host-metrics.aib.yml`, which is the first with the
-host's Performance Co-Pilot added. A change of one is made in the other
-too. An image built with `on` is written to the same path as one built with
-`off`, and replaces it.
-
-Before the build, the target `device-build`, which `make device-image` runs
-as well, puts under `device/build/` what the manifests take from there:
-`device-state`, `host-agent` and `metrics-keeper`, copied out of the image
-`HOST_PROGRAMS_IMAGE` (`ghcr.io/rhadp/host-programs:latest` unless set) for
-the machine's architecture, and the files `device-type` and `host-metrics`,
-one line each. Podman pulls that image when the registry holds a newer one
-than its storage (`PULL=newer`, unless set); with `PULL=never` it takes the
-one in its storage, such as one built by hand from
-`containers/host-programs/Containerfile` and named `HOST_PROGRAMS_IMAGE`.
-The image builder takes the QM agent's image from
-`ghcr.io/rhadp/qm-agent:latest` itself. GitHub Actions builds both images,
-for amd64 and arm64, from `containers/`, and pushes them with `:latest` from
-`main`; the Makefile builds no container image
-([ADR 31](adr/31-build-the-container-images-in-github-actions-from-containers.md)).
-
-The build needs rootful Podman and nothing else installed: the image is
-built by `automotive-image-builder` in its own privileged container
-(`AIB_IMAGE`, `quay.io/centos-sig-automotive/automotive-image-builder:1.3.8`
-unless set), for the distro `DISTRO` (`autosd` unless set), through
-`device/bin/auto-image-builder.sh`. `make device-image` has caib build with
-the same two, so that a device of `make image` can take a release's OS
-image: images of two builder versions can have different boot layouts
-(Aboot or not), and bootc does not switch a device from one to the other
-([ADR 33](adr/33-build-every-device-image-with-one-pinned-image-builder.md)). On Linux Podman has to be able to run a
-privileged container; on macOS a rootful Podman machine has to be running
-(`podman machine set --rootful`, `podman machine start`). The builder does
-not run inside a container: in a DevSpace, `make device-image` builds the
-image on the cluster instead.
-
-| Refusal | stderr |
-|---|---|
-| `DEVICE_TYPE` not given | `DEVICE_TYPE is not set: ...` |
-| `DEVICE_TYPE` cannot be part of the name of a container image: more than 63 characters, or anything but parts of `a-z` and `0-9` that one `.`, one or two `_` or any number of `-` separate (`a..b`, `a.-b`, `a___b`, `-a`) | `DEVICE_TYPE "<type>" cannot be part of the name of a container image: ...` |
-| `HOST_METRICS` given as anything but `on` or `off`, an empty value included; nothing is built or written, an earlier image stays | `HOST_METRICS is "<value>": it is on or off` |
-| `podman` is not on `PATH` | `podman is not on PATH: ...` |
-| `HOST_PROGRAMS_IMAGE` cannot be pulled, or is not in Podman's storage with `PULL=never` | what Podman printed |
-| Podman is rootless, or works through a machine that does not run | `Podman is rootless: the image builder needs rootful Podman (podman machine set --rootful)` |
-| run inside a container | `This script is not to be run from within a container` |
-| a build step fails: the disk of that device type and architecture is deleted | the builder's output |
-
-`make` exits 2 for each, and adds a line of its own,
-`make: *** [...] Error <n>`, after the message; a check that is made before
-anything runs prints its message as `Makefile:<line>: *** <message>.  Stop.`
-
-The two helpers under `device/bin/`, `auto-image-builder.sh` and `air`, are
-copied unchanged from
-[github.com/rhadp-examples/autosd-example](https://github.com/rhadp-examples/autosd-example)
-at commit 77bc8fd, where they are `bin/auto-image-builder.sh` and `bin/air`.
-
-## The images a release names
-
-```sh
-make device-image DEVICE_TYPE=demo-a TAG=1   # REGISTRY=ghcr.io, NAMESPACE=rhadp-examples unless set; HOST_METRICS=on|off
-```
-
-`make device-image` has the cluster's build service build the device image
-of one device type with `caib`, from the manifest `make image` builds from,
-with `HOST_METRICS` by the same rules: a release's OS image records on the
-host exactly when it was built with `on`. The image is built for the
-architecture of the machine that runs `make`. caib pushes the bootc
-container image as `<registry>/<ns>/<type>-os:<tag>` and its disk as
-`<registry>/<ns>/<type>-os-disk:<tag>`, `TAG` being the short commit id
-unless set. caib sets no label, so the Makefile then pulls the OS image,
-labels it `device.type=<type>` and `version=<tag>`, pushes it again with the
-login Podman holds, and prints one JSON object, the only thing on stdout:
-
-```json
-{"device_type": "demo-a", "os_image": {"repository": "ghcr.io/<ns>/demo-a-os", "digest": "sha256:<64 hex>"}, "disk": "ghcr.io/<ns>/demo-a-os-disk:1"}
-```
-
-The digest is the one the registry reported for the push of the labelled
-image. The object feeds `fleetctl`'s files: `os_image.repository` is the
-device type's `os_image_repository` and `os_image.digest` the release's
-`os_image_digest` ([docs/cli.md](cli.md)). The host agent checks
-`device.type` before it stages an update, and reports `version` as the
-booted image's. The image carries no app: the images of a release's apps
-are built and pushed apart from it.
-
-What it needs, a login of `caib` and Podman's login to the registry, what it
-refuses, and its steps one by one are in
-[devspace-build.md](devspace-build.md).
-
-## Devices in QEMU
-
-```sh
-ADMIN_EMAIL=you@example.com make cloud-up
-FLEETCTL_API_KEY=$(cat .fleetd/admin-token) make vm-run DEVICE_TYPE=demo-a
-FLEETCTL_API_KEY=$(cat .fleetd/admin-token) make vm-run DEVICE_TYPE=demo-a VM=2 SSH_PORT=2223   # in another terminal
-```
-
-`make vm-run` boots one device from the disk `make image` built for the
-device type, `images/<type>-<arch>.qcow2`, in QEMU through `device/bin/air`,
-in the foreground: the terminal is the device's serial console, and Ctrl-A
-X ends the device. It needs `qemu-system-<arch>` on `PATH` and, for a
-device's first run, the local fleet service of `STATE_DIR` (`.fleetd`) on
-port 8443. A device's files are under `.vms/<VM>/`, `VM` being `1` unless
-set:
-
-| File | |
-|---|---|
-| `disk.qcow2` | the device's own copy of the image's disk, made at its first run; the image's disk stays unchanged |
-| `seed/endpoint`, `seed/ca.crt`, `seed/token` | the seed: `https://10.0.2.2:8443` (QEMU's address for the machine that runs it, which the local server certificate names), the CA certificate of `STATE_DIR`, and the device's one-time enrollment token |
-
-At a device's first run `make vm-run` creates the token with the built
-`fleetctl enrollment token create`, with the caller's credential
-(`FLEETCTL_API_KEY` or fleetctl's configuration), which needs
-`enrollments:write`. A device that has its disk and its seed boots from
-them again, and no token is created. More devices run beside it, each with
-another `VM` and another `SSH_PORT` in a terminal of its own. `make clean`
-deletes `.vms/`.
-
-The device has its SSH port forwarded to `SSH_PORT` of this machine,
-`2222` unless set; `air` forwards the next free port instead when that one
-is taken. The device is given its seed directory: on Linux shared through
-`air --sharedir`, elsewhere as a read-only drive with the label `FLEETSEED`.
-`fleet-seed.service` copies the three files to `/var/lib/fleet/seed` at the
-first boot, where they stay, the token readable by root alone (mode 0600),
-and QM reads them at `/etc/fleet/seed`, read-only. The drive can appear
-after the unit started, so a device without a shared directory waits up to
-10 s for it before it boots on as one without a seed. The device's DID is
-the machine id of the `fleet-device did=` line its serial console shows at
-every boot.
-
-| Refusal of `make vm-run` | stderr |
-|---|---|
-| `DEVICE_TYPE` not given | `DEVICE_TYPE is not set: ...` |
-| no disk for the device type | `there is no images/<type>-<arch>.qcow2: build it with make image DEVICE_TYPE=<type>` |
-| no `qemu-system-<arch>` on `PATH` | `qemu-system-<arch> is not on PATH: ...` |
-| a device without a token, and no `ca.crt` in `STATE_DIR` | `there is no <state dir>/ca.crt: start the local fleet service with make cloud-up` |
-| `fleetctl` created no token, as with a credential without `enrollments:write` or a fleet service that does not answer | what `fleetctl` printed, then `fleetctl enrollment token create made no token: the credential needs the permission enrollments:write` |
-
-A state directory made before 10.0.2.2 was in the server certificate gets a
-new certificate, under the same CA, at the next `make cloud-up`.
-
-### Checks on booted devices
-
-The checks of `test/e2e` that build the device image and boot devices from
-it, those of the device (`device_test.go`), the apps (`apps_test.go`), the
-features (`features_test.go`), the metrics (`metrics_test.go`) and the OS
-image (`os_test.go`), are unlinked: they drove devkit, which is gone, and
-the demo workload `ticker`, which is no longer built. They build only with
-`-tags booted`, nothing runs them, and they move to the repository of
-examples with `ticker`
-([ADR 32](adr/32-build-the-device-image-with-aib-and-caib-from-the-makefile.md)).
-The OpenShift checks of the same directory still run with
-`make e2e-openshift` ([docs/openshift.md](openshift.md)).
-
-## Logging in
-
-The device image is a development image: `root` logs in on the serial
-console and over SSH with the password `password`. The manifest,
-`device/manifests/device.aib.yml`, holds it as the hash `auth.root_password`:
-
-```yaml
-auth:
-  root_password: $6$xoLqEUz0cGGJRx01$H3H/bFm0myJPULNMtbSsOFd/2BnHqHkMD92Sfxd.EKM9hXTWSmELG8cf205l6dktomuTcgKGGtGDgtvHVXSWU.
-```
+The OpenShift checks there still run with `make e2e-openshift`
+([openshift.md](openshift.md)).

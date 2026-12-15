@@ -1,189 +1,240 @@
 # Running the fleet service on OpenShift
 
-The fleet service runs in one namespace of an OpenShift cluster from the
-Kustomize manifests in `deploy/openshift`: one `oc apply -k` brings it up,
-and nothing is done by hand afterwards. cert-manager makes and renews the
-certificate authority and the server certificate, an edge route presents the
-server certificate, and device certificates are signed by cert-manager, so
-the CA's private key never enters the fleet service.
+This guide is for you if you deploy the fleet service (`fleetd`) and its
+MQTT broker to an OpenShift cluster. The Kustomize manifests in
+`deploy/openshift` bring up everything with one `oc apply -k`, and nothing
+needs to be done by hand afterwards. cert-manager creates and renews the
+fleet's certificate authority (CA) and signs every certificate under it,
+including the device certificates, so the CA's private key never enters the
+fleet service. For how the fleet service, the broker and the devices fit
+together, see [architecture.md](architecture.md).
+
+## Contents
+
+- [Prerequisites](#prerequisites): what the cluster and your machine need.
+- [Deploying step by step](#deploying-step-by-step): from the overlay to
+  your first `fleetctl` command.
+- [How it works](#how-it-works): what the manifests create, how TLS is
+  set up, and which rights each service account gets.
+- [The first start: `fleetd bootstrap`](#the-first-start-fleetd-bootstrap):
+  how the one-time Job creates the admin token, and what it does when run
+  again.
+- [Reaching the fleet service](#reaching-the-fleet-service): getting the
+  admin token and the CA certificate out of the cluster.
+- [The image](#the-image): where the container image comes from and how to
+  build it yourself.
+- [Applying again](#applying-again): upgrades, and what survives them.
+- [Device certificates through cert-manager](#device-certificates-through-cert-manager):
+  how an approved device gets its certificate.
+- [Replacing the CA](#replacing-the-ca): what happens when cert-manager
+  renews the CA, and what you have to check.
+- [Checks on a cluster](#checks-on-a-cluster): the end-to-end tests
+  against a real cluster.
 
 ## Prerequisites
 
-- An OpenShift cluster with cert-manager (`cert-manager.io/v1`: `Issuer`,
-  `Certificate`, `CertificateRequest`), cert-manager's `openshift-routes`
-  controller, which gives the route its certificate, and a storage class that
-  gives a `ReadWriteOnce` volume.
-- `oc`, logged in to that cluster, and an existing namespace.
-- The fleet service's image, `ghcr.io/rhadp/fleetd`, which the cluster can
-  pull, or a copy of it in a registry the cluster can pull from.
+- An OpenShift cluster with:
+  - cert-manager (`cert-manager.io/v1`: `Issuer`, `Certificate`,
+    `CertificateRequest`);
+  - cert-manager's `openshift-routes` controller, which gives the fleet
+    service's route its certificate;
+  - a storage class that provides a `ReadWriteOnce` volume.
+- `oc`, logged in to that cluster, and an existing namespace to deploy into.
+- The fleet service's image, `ghcr.io/rhadp/fleetd`, or a copy of it in a
+  registry the cluster can pull from ([The image](#the-image)).
 
-## The image
+## Deploying step by step
 
-The fleet service's image is `ghcr.io/rhadp/fleetd`. GitHub Actions builds
-it from `containers/fleetd/Containerfile`; the Makefile does not build it.
-`.github/workflows/main.yaml` runs the reusable `.github/workflows/build.yaml`
-on a push to its branch or by hand. It builds from the repository's root
-with Red Hat's Go toolset on a UBI 10 runtime, natively on an amd64 and an
-arm64 runner, with the same link flags as `make build`, and pushes
-`$(REGISTRY_ORG)/fleetd:<version>-<arch>` and then a manifest
-`$(REGISTRY_ORG)/fleetd:<version>` over both, and `:latest` from `main`.
-`<version>` is `git describe --tags` without a leading `v`, or the short
-commit id; `REGISTRY_ORG` is the organization's Actions variable
-(`ghcr.io/rhadp`), which already holds the registry's host.
+1. **Copy the example overlay.** `deploy/openshift/base` holds the
+   manifests; `deploy/openshift/overlays/example` is the overlay you copy
+   and edit. Keep the copy's `resources` pointing at the base.
 
-To build it by hand, from the repository's root:
+2. **Set its five values:**
 
-```sh
-podman build -f containers/fleetd/Containerfile \
-  --build-arg VERSION=<version> --build-arg COMMIT=<commit> --build-arg BUILD_TIME=<time> \
-  -t <registry>/<namespace>/fleetd:<tag> .
-```
+   | Value | Where in the overlay | What to put there |
+   |---|---|---|
+   | Namespace | `namespace` | The namespace to run in. It must exist. |
+   | Images | `images` | The fleet service's image under both names: `fleetd` (the fleet service and the broker) and `fleetd-bootstrap` (the one-time Job). Set both to the same image at the first apply. |
+   | Admin email | `ADMIN_EMAIL` in the ConfigMap `fleetd-bootstrap` | The email of the first admin. |
+   | Fleet service host | The patch of the Route `fleetd` | The host `fleetctl` and the REST API are reached on. Its certificate is issued for this name. |
+   | Broker host | The patch of the Route `fleetd-broker` | Another name under the cluster's apps domain. Devices connect to it on port 443. |
 
-The image holds `fleetd` and `fleetctl` in `/usr/local/bin`, runs
-`fleetd serve` as any user id in group 0, and sets
-`FLEETD_ADDR=0.0.0.0:8080`, `FLEETD_DB=/var/lib/fleetd/fleetd.db` and
-`XDG_CONFIG_HOME=/var/lib/fleetd`. `/var/lib/fleetd`, the volume, is its one
-writable path.
+   Keep the overlay's `replacements` block: it copies the broker's host into
+   the broker's certificate and into the address the fleet service gives to
+   approved devices. It must live in the overlay, not in the base, because
+   kustomize runs the base's replacements before the overlay's patches. If
+   you copied the overlay before the broker existed, add the broker's patch
+   and this block.
 
-## The overlay
+3. **Apply it:**
 
-`deploy/openshift/base` holds the manifests; an operator copies
-`deploy/openshift/overlays/example` and edits its five values:
+   ```sh
+   oc apply -k <copy of the overlay>
+   ```
 
-- `namespace`: the namespace to run in, which must exist.
-- `images`: the fleet service's image, `ghcr.io/rhadp/fleetd`, under both
-  names, `fleetd` (the Deployment's) and `fleetd-bootstrap` (the one-time
-  Job's). An upgrade changes `fleetd` only, because a Job cannot change once
-  it exists ([ADR 07](adr/07-give-the-bootstrap-job-an-image-of-its-own.md)).
-- `ADMIN_EMAIL` in the ConfigMap `fleetd-bootstrap`: the admin's email for
-  the first start.
-- The route's host, in the patch of the Route `fleetd`; the route's
-  certificate is issued for it.
-- The host of the broker's route, in the patch of the Route `fleetd-broker`:
-  another name under the cluster's apps domain, which devices connect to on
-  port 443. The overlay's `replacements` block copies it into the broker's
-  certificate (`spec.dnsNames`) and into the address the fleet service tells
-  the devices. The block has to be in the overlay, since kustomize runs a
-  replacement of the base before the overlay's patches; an overlay copied
-  before the broker was added needs the patch and the block added.
+4. **Wait for the pods.** cert-manager creates the CA and the broker's
+   certificates, the Job `fleetd-bootstrap` creates the admin token, and the
+   fleet service's pod starts once all of their Secrets exist
+   ([The first start](#the-first-start-fleetd-bootstrap) shows the order).
 
-Then:
+   ```sh
+   oc get pods,jobs -n <namespace>
+   ```
 
-```sh
-oc apply -k <copy of the overlay>
-```
+   The fleet service is ready when `GET /readyz` answers 200, which is when
+   its database can be written.
 
-## What the manifests make
+5. **Fetch the admin token and the CA certificate, and talk to the fleet
+   service** as [Reaching the fleet service](#reaching-the-fleet-service)
+   shows.
+
+If cert-manager is missing, `oc apply -k` exits non-zero naming the unknown
+kinds `Issuer` and `Certificate`, and the fleet service's pod never starts,
+because it mounts Secrets that only cert-manager creates.
+
+## How it works
+
+### What the manifests create
 
 | Object | Name | Purpose |
 |---|---|---|
 | `Issuer` | `fleetd-selfsigned` | Self-signed issuer that signs the CA. |
-| `Certificate`, `Secret` | `fleetd-ca` | The CA: ECDSA P-256, valid for 10 years (`87600h`), renewed by cert-manager 60 days (`1440h`) before it expires. |
-| `Issuer` | `fleetd-ca` | CA issuer over `fleetd-ca`; signs the server certificate and the device certificates. |
-| `PersistentVolumeClaim` | `fleetd-data` | The database and the admin token's file of an unfinished first start, at `/var/lib/fleetd`. |
-| `Job` | `fleetd-bootstrap` | Runs `fleetd bootstrap` once (below). |
+| `Certificate`, `Secret` | `fleetd-ca` | The fleet's CA: ECDSA P-256, valid for 10 years (`87600h`), renewed 60 days (`1440h`) before it expires. |
+| `Issuer` | `fleetd-ca` | Signs under the CA: the route's certificate, the broker's certificates and the device certificates. |
+| `PersistentVolumeClaim` | `fleetd-data` | 1Gi `ReadWriteOnce` volume at `/var/lib/fleetd`: the database, and the admin token while the first start is unfinished. |
+| `Job` | `fleetd-bootstrap` | Runs `fleetd bootstrap` once. |
 | `Deployment` | `fleetd` | One pod running `fleetd serve` on plain HTTP, port 8080, strategy `Recreate`. |
 | `Service` | `fleetd` | `ClusterIP`, port 8080. |
-| `Route` | `fleetd` | Edge termination with no insecure policy; its `cert-manager.io/issuer-name: fleetd-ca` annotation asks for its certificate (below). |
-| `Certificate`, `Secret` | `fleetd-broker`, `fleetd-broker-tls` | The broker's server certificate under `fleetd-ca`, for the Service's name and the host of the broker's route. |
-| `Certificate`, `Secret` | `fleetd-broker-client` | The fleet service's client certificate under `fleetd-ca`, common name `fleet-service`. |
-| `Deployment` | `fleetd-broker` | One pod running `fleetd broker` from the fleet service's image, port 8883, strategy `Recreate`, without a service account token. |
+| `Route` | `fleetd` | Edge TLS, no insecure traffic. Its annotations ask cert-manager for its certificate. |
+| `Certificate`, `Secret` | `fleetd-broker`, `fleetd-broker-tls` | The broker's server certificate, for the Service's name and the broker's route host. |
+| `Certificate`, `Secret` | `fleetd-broker-client` | The fleet service's client certificate for the broker, common name `fleet-service`. |
+| `Deployment` | `fleetd-broker` | One pod running `fleetd broker` from the same image, port 8883, strategy `Recreate`, no service account token. |
 | `Service` | `fleetd-broker` | `ClusterIP`, port 8883: how the fleet service reaches the broker. |
-| `Route` | `fleetd-broker` | Passthrough termination: how devices reach the broker, on port 443 of its host. |
-| `ServiceAccount`, `Role`, `RoleBinding` | `fleetd`, `fleetd-bootstrap` | The rights below. |
+| `Route` | `fleetd-broker` | Passthrough TLS: how devices reach the broker, on port 443. |
+| `ServiceAccount`, `Role`, `RoleBinding` | `fleetd`, `fleetd-bootstrap` | See [Rights](#rights). |
 
-The fleet service's pod mounts the Secret `fleetd-admin-token` and the
-`ca.crt` key alone of `fleetd-ca` (as `FLEETD_CA_CERT_FILE`,
-`/etc/fleetd/ca/ca.crt`), so it starts only after the Job and cert-manager
-have done their part. It is ready when `GET /readyz` answers 200, that is
-when the database can be written. The Job's pod has a required pod affinity
-to the fleet service's pod's node, so that a `ReadWriteOnce` volume serves
-both.
+The fleet service and the broker each run as exactly one pod. The broker
+keeps the list of enrolled devices in memory, as the fleet service last
+published it, so a second broker would admit no device. The fleet service's
+volume is `ReadWriteOnce`, so the old pod must release it before the new one
+starts; that is why both use `Recreate`.
 
-The broker's pod reads its server certificate and the CA's `ca.crt` from
-Secret volumes (`FLEETD_BROKER_CERT_FILE`, `FLEETD_BROKER_KEY_FILE`,
-`FLEETD_CA_CERT_FILE`). TLS to the broker ends at the broker, not at the
-route: the router passes the connection through by its server name, so the
-broker sees a device's client certificate. The fleet service's pod has
-`FLEETD_BROKER_URL=tls://fleetd-broker:8883`, its client certificate under
-`/etc/fleetd/broker-client`, and
-`FLEETD_BROKER_PUBLIC_URL=tls://<host of the broker's route>:443`, which an
-approved device is told. The Job has none of these settings. The broker
-loads its server certificate at its start: after cert-manager renews it, the
-pod has to be started again to serve the new one.
+All three pods run under `restricted-v2`: any user id, `runAsNonRoot`, every
+capability dropped, no privilege escalation, `seccompProfile:
+RuntimeDefault`, a read-only root filesystem, and resource requests and
+limits. The fleet service's pod and the Job's pod write only to the volume
+(`TMPDIR` points at it); the broker writes nothing.
 
-The three pods run under `restricted-v2`: no user id set, `runAsNonRoot`, every
-capability dropped, no privilege escalation, `seccompProfile: RuntimeDefault`,
-a read-only root filesystem, and requests and limits. The fleet service's
-pod and the Job's have the volume as their only writable path (`TMPDIR`
-points at it); the broker's pod writes nothing.
+### Traffic and TLS
 
-The manifests hold no server certificate for the fleet service's route. Its annotations ask
-cert-manager's `openshift-routes` controller for one: it has the issuer
-`fleetd-ca` sign a certificate for the route's host (ECDSA P-256, valid for
-90 days), writes the certificate and its key into the route's
-`spec.tls.certificate` and `spec.tls.key`, and renews them. For that it keeps
-a `Certificate` `fleetd-cert`, owned by the route, and the Secret
-`fleetd-tls`. The apply sets neither field of the route, so applying again
-leaves the certificate as it is. On a cluster without the controller the
-route is created and presents the router's default certificate, which
-`fleetctl` refuses under the fleet's CA.
+There are two ways into the namespace, and they end TLS in different
+places:
 
-The route does not read the certificate from a Secret
-(`spec.tls.externalCertificate`): OpenShift refuses such a route while the
-Secret does not exist, and cert-manager creates it only after the apply has
-begun, so the first apply could fail on the route alone
-(`docs/adr/09-ask-cert-managers-route-controller-for-the-routes-certificate.md`).
+- **The fleet service's route** (`fleetctl`, the REST API, the MCP server,
+  enrollment) uses edge termination. TLS ends at the router with a
+  certificate for the route's host under the fleet's CA. From the router to
+  the pod the request is plain HTTP inside the cluster. The pod is reached
+  only through the Service and the route: no `NodePort`, `LoadBalancer` or
+  `hostPort`.
+- **The broker's route** (devices, MQTT) uses passthrough. The router picks
+  the broker by the server name the device asks for and passes the TLS
+  connection through, so the broker itself sees the device's client
+  certificate. The fleet service connects to the broker inside the cluster
+  at `tls://fleetd-broker:8883` with its own client certificate.
 
-TLS ends at the route. From the route to the pod, inside the cluster, the
-request is plain HTTP; the pod's port is reached only through the Service and
-the route (no `NodePort`, `LoadBalancer` or `hostPort`).
+The fleet service's pod mounts only the `ca.crt` key of the Secret
+`fleetd-ca`, never the CA's key. The approved device is told
+`FLEETD_BROKER_PUBLIC_URL`, which is `tls://<broker route host>:443`.
 
-## Rights
+**The route's certificate.** The manifests hold no certificate for the
+fleet service's route. The route's annotations ask cert-manager's
+`openshift-routes` controller for one: it has the issuer `fleetd-ca` sign a
+certificate for the route's host (ECDSA P-256, valid for 90 days), writes it
+and its key into the route, and renews them. For that it keeps a
+`Certificate` `fleetd-cert`, owned by the route, and the Secret `fleetd-tls`.
+Because the manifests set neither field, applying again leaves the
+certificate alone. On a cluster without that controller the route presents
+the router's default certificate, which `fleetctl` refuses as untrusted.
+The route does not read its certificate from a Secret
+(`spec.tls.externalCertificate`), because OpenShift refuses such a route
+while the Secret does not exist yet, and the first apply could fail
+([ADR 09](adr/09-ask-cert-managers-route-controller-for-the-routes-certificate.md)).
 
-| Service account | Rights, in its own namespace |
+**The broker's certificate** is read when the broker starts. After
+cert-manager renews it, restart the broker's pod so it serves the new one.
+
+### Rights
+
+Each service account has rights in its own namespace only.
+
+| Service account | Rights |
 |---|---|
-| `fleetd` (the fleet service) | `create`, `get` and `delete` on `certificaterequests.cert-manager.io`; `get` on the Certificates `fleetd-broker` and `fleetd-broker-client` and `update` on their `status`; nothing else, and not the CA's own Certificate. |
+| `fleetd` (the fleet service) | `create`, `get` and `delete` on `certificaterequests.cert-manager.io`; `get` on the Certificates `fleetd-broker` and `fleetd-broker-client`, and `update` on their `status`. Nothing else, and not the CA's own Certificate. |
 | `fleetd-bootstrap` (the Job) | `create` on `secrets`, and `get` on the Secret `fleetd-admin-token`. |
 
-The fleet service never holds the CA's private key.
+The broker's pod gets no service account token: it does not talk to the
+Kubernetes API.
 
 ## The first start: `fleetd bootstrap`
 
-The Job runs `fleetd bootstrap [--db path] [--admin-email email]` (defaults
-`FLEETD_DB` and `ADMIN_EMAIL`). It reaches the Kubernetes API with the pod's
-service account (token, CA and namespace from
-`/var/run/secrets/kubernetes.io/serviceaccount/`, the address from
-`KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`), each request bounded
-to 30 s. It never prints the admin token. Its outcomes, in the order it
-checks them:
+The fleet service needs an admin token the first time it starts, and you
+need a safe way to get that token. The one-time Job `fleetd-bootstrap` does
+this: it initializes the database on the volume, creates the admin token,
+and stores the token in the Secret `fleetd-admin-token`. The token is never
+printed and never left anywhere else.
 
-1. **The Secret `fleetd-admin-token` exists:** it writes nothing at the API,
-   leaves the database alone and exits 0. When the admin token's file of an
-   earlier run is still on the volume (its Secret was stored but the answer
-   was lost, or the file could not be removed), it removes the file if the
-   Secret holds the same token, so that `fleetd serve` can start; if they
-   differ, it leaves both and exits 1 with
-   `the admin token in <file> and the Secret fleetd-admin-token of namespace <ns> disagree: …`.
-2. **The admin token's file of an earlier, unfinished run is on the volume**
-   (`admin_token` in `$XDG_CONFIG_HOME`): it stores that token in the Secret,
-   removes the file and exits 0.
-3. **The database went through its first start and the Secret is missing:**
-   it makes no token, writes nothing and exits 1 with
-   `the database <path> went through its first start and the Secret fleetd-admin-token is missing in namespace <ns>: no second admin token is made; rotate the admin token deliberately and store it in the Secret`.
-4. **A first start:** without `ADMIN_EMAIL` it exits 1 with
-   `ADMIN_EMAIL is not set: the first start needs the admin's email` and
-   creates no database. Otherwise it does apikit's first start, keeps the
-   token in `admin_token` (mode 0600) on the volume, creates the Secret
-   `fleetd-admin-token` with the one key `admin-token`, and removes the file
-   only after the Secret exists. When the Kubernetes API refuses the Secret or
-   does not answer within 30 s, it exits 1 with
-   `storing the admin token in the Secret fleetd-admin-token: <why>; the token stays in <file> for the next run`,
-   and the Job's next attempt publishes that same token (outcome 2).
+The fleet service's pod mounts that Secret, so it cannot start before the
+Job has finished. The Job's pod has a required affinity to the fleet
+service's pod's node, so both can use the same `ReadWriteOnce` volume.
 
-While the token's file is on the volume, `fleetd serve` does not serve.
+```mermaid
+sequenceDiagram
+    actor Op as Operator
+    participant API as Kubernetes API
+    participant CM as cert-manager
+    participant Pod as fleetd pod
+    participant Job as Job fleetd-bootstrap
+    Op->>API: oc apply -k overlay
+    CM->>API: create Secrets fleetd-ca, fleetd-broker-tls, fleetd-broker-client
+    API->>Pod: schedule, wait for Secret fleetd-admin-token
+    API->>Job: schedule on the same node (shared volume)
+    Job->>API: GET Secret fleetd-admin-token
+    API-->>Job: 404 Not Found
+    Job->>Job: first start: create database and admin token on the volume
+    Job->>API: create Secret fleetd-admin-token
+    Job->>Job: remove the token file from the volume
+    API->>Pod: all Secrets present: start fleetd serve
+    Pod-->>API: /readyz answers 200
+    Op->>API: read Secrets fleetd-admin-token and fleetd-ca
+```
+
+The Job runs `fleetd bootstrap [--db path] [--admin-email email]`, which
+default to `FLEETD_DB` and `ADMIN_EMAIL`. It talks to the Kubernetes API
+with the pod's service account, and gives each request 30 seconds. It looks
+at what it finds and acts on the first case that matches:
+
+| What it finds | What it does | Exit |
+|---|---|---|
+| The Secret `fleetd-admin-token` exists | Nothing at the API or in the database. If an earlier run left the token file (`admin_token` in `$XDG_CONFIG_HOME`, on the volume) and it matches the Secret, it removes the file so `fleetd serve` can start. If the two differ, it leaves both and fails: `the admin token in <file> and the Secret fleetd-admin-token of namespace <ns> disagree: …` | 0, or 1 when they differ |
+| The token file of an earlier, unfinished run | Stores that token in the Secret and removes the file. | 0 |
+| A database that went through its first start, but no Secret | Creates no second token and fails: `the database <path> went through its first start and the Secret fleetd-admin-token is missing in namespace <ns>: no second admin token is made; rotate the admin token deliberately and store it in the Secret` | 1 |
+| Nothing: a real first start | Without `ADMIN_EMAIL` it fails with `ADMIN_EMAIL is not set: the first start needs the admin's email` and creates no database. Otherwise it creates the database and the token, writes the token to `admin_token` (mode 0600), creates the Secret with the one key `admin-token`, and only then removes the file. | 0 |
+
+If the API refuses the Secret or does not answer within 30 seconds, the Job
+fails with `storing the admin token in the Secret fleetd-admin-token: <why>;
+the token stays in <file> for the next run`. The Job's next attempt then
+publishes that same token (the second case). While the token file is on the
+volume, `fleetd serve` does not serve.
+
+The Job is kept after it completes, so later applies find it unchanged and
+it does not run again. Its image is set separately from the fleet service's
+(`fleetd-bootstrap`) because a Job's pod template cannot change once the
+Job exists ([ADR 07](adr/07-give-the-bootstrap-job-an-image-of-its-own.md)).
 
 ## Reaching the fleet service
+
+Get the admin token and the CA certificate out of the cluster, then point
+`fleetctl` at the route:
 
 ```sh
 oc get secret fleetd-admin-token -n <namespace> -o jsonpath='{.data.admin-token}' | base64 -d > secrets/admin-token
@@ -192,127 +243,204 @@ fleetctl version --endpoint-url https://<route host> --api-key "$(cat secrets/ad
 fleetctl ca show --endpoint-url https://<route host> --api-key "$(cat secrets/admin-token)" --ca-file secrets/ca.crt
 ```
 
-`<namespace>` is the namespace of the overlay. Without `-n`, `oc` reads
-the Secrets of its current project, which can hold another deployment of
-the fleet service: its CA and admin token are of their own, and `fleetctl`
-then refuses the route's certificate as `untrusted-certificate`.
+Always pass `-n <namespace>`. Without it, `oc` reads the Secrets of its
+current project, which may hold another deployment of the fleet service
+with its own CA and admin token; `fleetctl` then refuses the route's
+certificate as `untrusted-certificate`.
 
-`fleetctl ca show` prints the CA certificate of `FLEETD_CA_CERT_FILE`, the
-`ca.crt` cert-manager keeps in its Secret, and while the CA is being
-replaced the old one and the overlap.
+`fleetctl ca show` prints the CA certificate the fleet service uses, which
+is the `ca.crt` cert-manager keeps in the Secret `fleetd-ca`. While the CA
+is being replaced, it also shows the old CA and the overlap. See
+[cli.md](cli.md) for the rest of the commands.
+
+## The image
+
+The fleet service's image is `ghcr.io/rhadp/fleetd`. It holds `fleetd` and
+`fleetctl` in `/usr/local/bin`, runs `fleetd serve` as any user id in group
+0 (as OpenShift assigns one), and sets `FLEETD_ADDR=0.0.0.0:8080`,
+`FLEETD_DB=/var/lib/fleetd/fleetd.db` and `XDG_CONFIG_HOME=/var/lib/fleetd`.
+Its only writable path is `/var/lib/fleetd`, where the volume is mounted.
+
+GitHub Actions builds it from `containers/fleetd/Containerfile`; the
+Makefile does not ([ADR 31](adr/31-build-the-container-images-in-github-actions-from-containers.md)).
+The workflow `.github/workflows/main.yaml` runs on a push to `main` or by
+hand. It builds natively on an amd64 and an arm64 runner, with Red Hat's Go
+toolset on a UBI 10 runtime and the same link flags as `make build`, and
+pushes:
+
+- `ghcr.io/rhadp/fleetd:<version>-<arch>` for each architecture,
+- a manifest list `ghcr.io/rhadp/fleetd:<version>` over both,
+- and `:latest` from `main`.
+
+`<version>` is `git describe --tags` without a leading `v`, or the short
+commit id when there is no tag. The registry and organization come from the
+Actions variable `REGISTRY_ORG` (`ghcr.io/rhadp`).
+
+To build it yourself, from the repository's root:
+
+```sh
+podman build -f containers/fleetd/Containerfile \
+  --build-arg VERSION=<version> --build-arg COMMIT=<commit> --build-arg BUILD_TIME=<time> \
+  -t <registry>/<namespace>/fleetd:<tag> .
+```
 
 ## Applying again
 
-Applying the manifests again, unchanged or with another `fleetd` image,
-changes only what differs: the database on the volume, the CA, the Secret
-`fleetd-admin-token` (which the manifests do not hold) and the completed Job
-are left as they were, and no second admin token is made. Deleting the
-fleet service's pod brings a new one up on the same volume.
+To upgrade, change the `fleetd` image in your overlay and apply it again.
+Leave `fleetd-bootstrap` as it is. An apply, with or without changes,
+changes only what differs. It leaves alone:
 
-When the Secret `fleetd-admin-token` is lost, a new pod of the fleet service
-cannot start, and a new run of the Job fails (outcome 3): the operator rotates the
-admin token deliberately and stores it in the Secret. To run the Job again
-(another `fleetd-bootstrap` image or setting), delete it first; while the
-Secret exists the new Job does nothing.
+- the database on the volume,
+- the CA,
+- the Secret `fleetd-admin-token`, which the manifests do not contain,
+- the completed Job.
 
-Without cert-manager, `oc apply -k` exits non-zero naming the unknown kinds
-`Issuer` and `Certificate`, and the fleet service's pod never starts, since
-it mounts Secrets only cert-manager makes.
+No second admin token is created. Deleting the fleet service's pod brings
+up a new one on the same volume.
+
+**If the Secret `fleetd-admin-token` is lost,** a new fleet service pod
+cannot start, and a new run of the Job fails (the third case in
+[The first start](#the-first-start-fleetd-bootstrap)). Rotate the admin
+token deliberately and store it in the Secret yourself.
+
+**To run the Job again** (for example with another `fleetd-bootstrap` image
+or setting), delete it first and apply again. While the Secret exists, the
+new Job does nothing.
 
 ## Device certificates through cert-manager
 
-The Deployment sets `FLEETD_SIGNER=cert-manager` and
-`FLEETD_SIGNER_ISSUER=fleetd-ca`. On approval the fleet service creates a
-`CertificateRequest` in its own namespace (`generateName: fleetd-<did>-`)
-with the device's signing request, `duration: 8760h`, the usages
-`client auth` and `digital signature` and the issuer `fleetd-ca`; reads it
-once a second until it is issued, denied or failed, at most 30 s; and deletes
-it in every case. See [enrollment.md](enrollment.md#approval-and-the-signer).
+The fleet service runs with `FLEETD_SIGNER=cert-manager` and
+`FLEETD_SIGNER_ISSUER=fleetd-ca`, so it never signs a certificate itself.
+When you approve a device, the fleet service:
+
+1. creates a `CertificateRequest` in its namespace (`generateName:
+   fleetd-<did>-`) with the device's signing request, `duration: 8760h`
+   (one year), the usages `client auth` and `digital signature`, and the
+   issuer `fleetd-ca`;
+2. checks it once a second until cert-manager has issued, denied or failed
+   it, for at most 30 seconds;
+3. deletes it, whatever the outcome.
+
+See [enrollment.md](enrollment.md#approval-and-the-signer) for the approval
+flow itself.
 
 ## Replacing the CA
 
 cert-manager replaces the CA on its own schedule: the Certificate
-`fleetd-ca` runs 87600 h and is renewed 1440 h before its end, with a new
-key by default since cert-manager 1.18, into the same Secret. Nothing in the
-fleet service starts a replacement. The fleet service reads the `ca.crt` of
-the mounted Secret once a minute, and notices a new one within a minute of
-the file showing it. That minute counts the fleet service's own look alone:
-the kubelet brings a changed Secret into a pod's volume with a lag of its
-own, a minute or more, which comes before it. cert-manager signs with the
-new CA from when it has it; a device certificate it issues before the file
-shows that CA is under no CA the fleet service trusts and is given to
-nobody, and the device or the operator asks again
-([enrollment.md](enrollment.md#renewing-a-certificate)). Once the file shows
-the new CA the fleet service runs the overlap
-[enrollment.md](enrollment.md#replacing-the-ca) describes: 30 days in which
-device certificates are issued under the new CA, both CAs are admitted at
-the broker, and every device is told to renew. The fleet service's and the
-broker's own certificates stay under the old CA meanwhile; cert-manager does
-not issue a certificate anew because its CA's was.
+`fleetd-ca` is valid for 87600 h and is renewed 1440 h before it ends, into
+the same Secret, with a new key by default since cert-manager 1.18. You do
+not start a replacement in the fleet service; it follows cert-manager.
 
-At the overlap's end the fleet service asks cert-manager to issue the
-Certificates `fleetd-broker` and `fleetd-broker-client`
-(`FLEETD_SERVER_CERTIFICATES`) anew, as `cmctl renew` does: it reads each
-and updates its status with the condition `Issuing`, status `True`, reason
-`ManuallyTriggered`. It asks again every minute while one of them cannot be
-asked or was not issued since the new CA (its `status.notBefore` is before
-the new CA's own), logging `server-certificates-not-renewed` with
-`certificate`, `ca` and `reason` (`not-asked` or `not-issued`); each ask is
-logged `server-certificate-renewal-asked`, and the end
-`server-certificates-renewed`. What is left to ask is kept in the database,
-until each was issued or the CA is replaced again: while an overlap runs
-nothing is asked, and its end asks anew.
-The overlap ends at the broker whether or not cert-manager answers. The
-broker shows a certificate issued anew at its next connection, without a
-restart.
+```mermaid
+sequenceDiagram
+    participant CM as cert-manager
+    participant FS as fleetd
+    participant B as Broker
+    participant D as Devices
+    CM->>CM: renew Certificate fleetd-ca into Secret fleetd-ca
+    Note over FS: kubelet updates the mounted ca.crt (a minute or more)
+    FS->>FS: reads ca.crt once a minute, sees the new CA
+    FS->>B: admit both CAs
+    FS->>D: renew your certificate
+    D->>FS: renew (through the broker)
+    FS->>CM: CertificateRequest to issuer fleetd-ca
+    CM-->>FS: certificate under the new CA
+    FS-->>D: new certificate
+    Note over FS,D: overlap: 30 days by default (FLEETD_CA_OVERLAP)
+    FS->>B: admit the new CA only
+    FS->>CM: issue fleetd-broker and fleetd-broker-client anew
+    CM-->>B: new certificates in their Secrets
+```
 
-What an operator has to know
+**How the fleet service notices.** It reads the mounted `ca.crt` once a
+minute. The kubelet updates a changed Secret in a pod's volume with a delay
+of its own, a minute or more, before that. cert-manager signs with the new
+CA as soon as it has it, so a device certificate issued before the fleet
+service sees the new CA is under no CA the fleet service trusts. It is
+given to nobody, and the device or the operator asks again
+([enrollment.md](enrollment.md#renewing-a-certificate)).
+
+**The overlap.** Once the fleet service sees the new CA, it runs the
+overlap that [enrollment.md](enrollment.md#replacing-the-ca) describes: for
+30 days (or `FLEETD_CA_OVERLAP`, a duration such as `720h`), device
+certificates are issued under the new CA, the broker admits both CAs, and
+every device is told to renew. The fleet service's and the broker's own
+certificates stay under the old CA meanwhile, because cert-manager does not
+reissue a certificate just because its CA changed.
+
+**At the overlap's end** the broker admits the new CA only, whether or not
+cert-manager answers, and the fleet service asks cert-manager to issue the
+Certificates `fleetd-broker` and `fleetd-broker-client` anew (the names
+come from `FLEETD_SERVER_CERTIFICATES`). It does this as `cmctl renew` does,
+by setting the condition `Issuing` on each Certificate's status. It asks
+again every minute until each was issued after the new CA. What is left to
+ask is kept in the database until each was issued or the CA is replaced
+again. The broker picks up a reissued certificate at its next connection,
+without a restart.
+
+Log events to watch for:
+
+| Event | Fields | Meaning |
+|---|---|---|
+| `ca-overlap-started` | `old_ca`, `new_ca`, `ends_at` | The fleet service saw the new CA and started the overlap. |
+| `ca-overlap-ended` | `old_ca`, `new_ca` | The overlap is over; the old CA is no longer trusted. |
+| `server-certificate-renewal-asked` | `certificate`, `ca`, and `reason` `refused-by-broker` when asked during an overlap (below) | The fleet service asked cert-manager to reissue a Certificate under the CA `ca`. |
+| `server-certificates-not-renewed` | `certificate`, `ca`, `reason`, and `error` with `not-asked` | A Certificate is not yet under the new CA. `reason` is `not-asked` (cert-manager could not be asked) or `not-issued` (it was asked and has not issued yet). The fleet service asks again a minute later. |
+| `server-certificates-renewed` | `ca` | Every Certificate is under the new CA; nothing more is asked. |
+
+What you have to check yourself
 ([ADR 23](adr/23-renew-over-the-one-connection-and-refuse-certificates-at-the-connect.md)):
 
-- **The route's certificate is not issued anew by the fleet service.** It is
-  no Certificate of the manifests: cert-manager's openshift-routes
-  controller writes it from the Route's annotations. After the overlap,
-  check which CA the route shows and have that controller issue it again if
-  it is the old one.
-- **A broker that restarts during an overlap** reads the new CA alone from
-  its file and refuses the fleet service, whose client certificate is still
-  under the old one, so it gets no list and admits no device. The fleet
-  service, refused with Not authorized while an overlap runs, asks
-  cert-manager for the Certificate `fleetd-broker-client`
-  (`FLEETD_BROKER_CLIENT_CERTIFICATE`) anew, as at the overlap's end, logs
-  `server-certificate-renewal-asked` with the `reason` `refused-by-broker`,
-  and asks again at most once a minute while it is still refused and the
-  Certificate was not issued since the new CA. Once the Secret shows the new
-  certificate in its pod, its next attempt is admitted and the broker is
-  told both CAs again. Until then no device is admitted: a minute or two
+- **The route's certificate is not reissued by the fleet service.** It is
+  not a Certificate of the manifests; cert-manager's `openshift-routes`
+  controller writes it from the route's annotations. After the overlap,
+  check which CA the route presents, and have that controller issue it
+  again if it is still the old one.
+- **A broker that restarts during an overlap** reads only the new CA and
+  refuses the fleet service, whose client certificate is still under the
+  old one. Until that is fixed, no device is admitted. The fleet service
+  handles it: when the broker refuses it with Not authorized during an
+  overlap, it asks cert-manager to reissue `fleetd-broker-client` (the name
+  comes from `FLEETD_BROKER_CLIENT_CERTIFICATE`) and logs
+  `server-certificate-renewal-asked` with `reason` `refused-by-broker`. It
+  asks again at most once a minute while it is still refused. Once the
+  new certificate shows up in its pod, it connects and tells the broker
+  both CAs again. Expect a minute or two without devices
   ([ADR 24](adr/24-issue-the-fleet-services-client-certificate-anew-when-the-broker-refuses-it-in-an-overlap.md)).
-  The broker's own certificate is not issued anew before the overlap's end.
-- **A device that missed the overlap** is `offline` and still shown under
-  the old CA; delete it and start it again with a new token and the new CA
-  certificate ([enrollment.md](enrollment.md#replacing-the-ca)).
-- None of this has run on a cluster yet; the check below is written and
-  waits for one.
+  The broker's own certificate is still reissued only at the overlap's end.
+- **A device that missed the overlap** is `offline` and still listed under
+  the old CA. Delete it and start it again with a new enrollment token and
+  the new CA certificate ([enrollment.md](enrollment.md#replacing-the-ca)).
+
+This whole replacement has not run on a real cluster yet. The check in
+[Checks on a cluster](#checks-on-a-cluster) is written and waits for one.
 
 ## Checks on a cluster
+
+The end-to-end checks deploy the overlay `deploy/openshift/overlays/e2e`
+into an empty namespace of the cluster `oc` is logged in to, run, and
+delete what they applied:
 
 ```sh
 make e2e-openshift FLEETD_E2E_NAMESPACE=<empty namespace> FLEETD_E2E_IMAGE=<image>
 ```
 
-builds `bin/fleetctl` and runs `go test ./test/e2e/` against the cluster `oc`
-is logged in to: it applies `deploy/openshift/overlays/e2e` to the namespace,
-runs the checks and deletes what it applied. Without `FLEETD_E2E_NAMESPACE`
-it exits non-zero naming it and runs nothing. The overlay's other values come
-from `FLEETD_E2E_BOOTSTRAP_IMAGE` (default: the image),
-`FLEETD_E2E_ROUTE_HOST` (default `fleetd-<namespace>.<the cluster's apps
-domain>`), `FLEETD_E2E_BROKER_ROUTE_HOST` (default
-`fleetd-broker-<namespace>.<the cluster's apps domain>`) and
-`FLEETD_E2E_ADMIN_EMAIL` (default `fleetd-e2e@example.com`);
-`FLEETD_E2E_NO_CERT_MANAGER_KUBECONFIG` names a second cluster without
-cert-manager for the check of that case. `make check` skips the cluster
-checks; it renders the overlays offline and checks their structure wherever
-`oc` or `kubectl` is on `PATH`.
+It builds `bin/fleetctl` and runs `go test ./test/e2e/`. Without
+`FLEETD_E2E_NAMESPACE` it exits non-zero, naming it, and runs nothing.
 
-The check of a replaced CA sets `FLEETD_CA_OVERLAP=2m` on the fleet service,
-replaces the CA by deleting the Secret `fleetd-ca`, and after the overlap
-expects the broker to show and admit the new CA alone.
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLEETD_E2E_NAMESPACE` | none, required | The empty namespace to deploy into. |
+| `FLEETD_E2E_IMAGE` | | The fleet service's image to test. |
+| `FLEETD_E2E_BOOTSTRAP_IMAGE` | `FLEETD_E2E_IMAGE` | The Job's image. |
+| `FLEETD_E2E_ROUTE_HOST` | `fleetd-<namespace>.<apps domain>` | The fleet service's route host. |
+| `FLEETD_E2E_BROKER_ROUTE_HOST` | `fleetd-broker-<namespace>.<apps domain>` | The broker's route host. |
+| `FLEETD_E2E_ADMIN_EMAIL` | `fleetd-e2e@example.com` | The admin email of the first start. |
+| `FLEETD_E2E_NO_CERT_MANAGER_KUBECONFIG` | | A second cluster without cert-manager, for the check of that case. |
+
+The check of a CA replacement sets `FLEETD_CA_OVERLAP=2m` on the fleet
+service, replaces the CA by deleting the Secret `fleetd-ca`, and expects the
+broker, after the overlap, to present and admit only the new CA.
+
+`make check` skips the cluster checks. It does render the overlays offline
+and check their structure wherever `oc` or `kubectl` is on `PATH`.

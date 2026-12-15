@@ -1,235 +1,277 @@
-# The fleet service's MCP server
+# The MCP server: driving the fleet from an AI agent
 
-`fleetd serve` serves the Model Context Protocol at `/mcp`, on the port of
-the REST API, so that an AI agent can do everything `fleetctl` does with one
-typed tool per action. The server offers tools only: no resources, prompts,
-sampling or notifications. How it is built, and why, is
-[ADR 06](adr/06-serve-mcp-tools-through-the-rest-handlers.md).
+`fleetd serve` speaks the Model Context Protocol (MCP) at `/mcp`, on the
+same port as the REST API. Through it, an AI agent can do everything
+`fleetctl` does, one typed tool per command: create releases, approve
+enrollments, roll a release out to a fleet and wait for it to land. This
+document is for whoever connects an agent to a fleet service: how to give it
+a credential, which tools it gets, what their results look like and how the
+long-running tools wait. For the overall picture, see
+[architecture.md](architecture.md).
+
+## Contents
+
+- [Why an MCP server](#why-an-mcp-server): what it gives an agent that the CLI does not.
+- [Connecting](#connecting): URL, credential, TLS, and the refusals before any tool runs.
+- [Tools](#tools): how tools map to `fleetctl` commands, and the full list.
+- [Results](#results): what success and failure look like.
+- [Waiting in `fleet_set`](#waiting-in-fleet_set): following a rollout from one tool call.
+- [Waiting for metrics](#waiting-for-metrics): the same for metrics settings.
+- [Adding tools](#adding-tools): a note for developers.
+
+## Why an MCP server
+
+An agent could run `fleetctl` in a shell, and `fleetctl` is built for that
+(JSON on stdout, no prompts, see [cli.md](cli.md#output-and-exit-codes)).
+The MCP server removes the shell: the agent sees typed tools with a JSON
+schema for each, and calls them over HTTP.
+
+What does **not** change is the trust model. Each tool sends the same REST
+request the matching `fleetctl` command sends, to the fleet service's own
+handlers, in process, with the caller's credential. So an agent:
+
+- holds an ordinary credential, usually a personal access token with only
+  the permissions it needs;
+- gets exactly the REST API's permission checks, validation and refusals;
+- leaves the same audit entries as a person using the CLI.
+
+There is no separate MCP authorization layer to configure or to get wrong
+([ADR 06](adr/06-serve-mcp-tools-through-the-rest-handlers.md)).
+
+```mermaid
+sequenceDiagram
+    participant A as AI agent
+    participant M as fleetd /mcp
+    participant R as REST handlers (in process)
+    participant L as audit log
+    A->>M: POST /mcp, tools/call fleet_set (prod, r2), Bearer PAT
+    M->>M: check credential, check arguments
+    M->>R: PATCH /api/v1/fleets/prod with the caller's credential
+    R->>R: permission check (fleets:write), validation
+    R->>L: audit entry (a change)
+    R-->>M: 200 fleet
+    M-->>A: result: structuredContent = fleet
+```
+
+The server offers tools only: no resources, prompts, sampling or
+notifications.
 
 ## Connecting
 
-- **Transport:** streamable HTTP, stateless, with JSON responses: every
-  request is a `POST /mcp` with one JSON-RPC message and is answered on its
-  own. There is no session, and nothing to lose when the fleet service
-  restarts. A request with a valid credential and a method other than POST
-  is answered 405.
-- **Credential:** `Authorization: Bearer <credential>` on every request, the
-  same credentials as the REST API (the admin token, an API key from
-  `fleetctl login`, or a personal access token). An agent normally holds a PAT
-  that an admin made for a local user, with the permissions it needs
-  ([api.md](api.md#credentials)).
-- **TLS:** as for `fleetctl`, TLS ends in front of `fleetd`. Locally the
-  endpoint is `https://localhost:8443/mcp` and the client has to trust
-  `.fleetd/ca.crt` (`fleetctl ca show` prints the CA certificates). For
-  example, with the MCP Go SDK:
+| | |
+|---|---|
+| URL | `https://<fleet service>/mcp`; locally `https://localhost:8443/mcp` |
+| Transport | streamable HTTP, stateless, JSON responses: every request is one `POST /mcp` with one JSON-RPC message. There is no session, so a restart of the fleet service loses nothing. Another method is answered 405. |
+| Credential | `Authorization: Bearer <credential>` on every request: the admin token, an API key from `fleetctl login`, or a PAT |
+| TLS | ends in front of `fleetd`, as for `fleetctl`. Locally, trust `.fleetd/ca.crt` (`fleetctl ca show` prints the CAs) |
+
+`initialize` answers the server name `fleetd`, the fleet service's version
+and the tools capability.
+
+**Give the agent its own PAT.** An admin creates a local user for the agent
+and a token with the permissions it needs; the [Tools](#tools) table lists
+the permission of each tool, and [api.md](api.md#credentials) lists them
+all:
+
+```sh
+fleetctl admin users create --username fleet-agent --email agent@example.com
+fleetctl admin tokens create fleet-agent --name mcp \
+  --permissions fleets:read,fleets:write,devices:read,releases:read --expires 30
+```
+
+**Configure the client.** Any MCP client that speaks streamable HTTP and can
+send a header works. For example, a project `.mcp.json` for Claude Code:
+
+```json
+{
+  "mcpServers": {
+    "fleetd": {
+      "type": "http",
+      "url": "https://localhost:8443/mcp",
+      "headers": {"Authorization": "Bearer ${FLEETD_PAT}"}
+    }
+  }
+}
+```
+
+Against the local fleet service, the client must also trust `.fleetd/ca.crt`
+(for Node.js-based clients, `NODE_EXTRA_CA_CERTS=.fleetd/ca.crt`). With the
+MCP Go SDK:
 
 ```go
 pool := x509.NewCertPool()
 pool.AppendCertsFromPEM(caPEM) // .fleetd/ca.crt
 transport := &mcp.StreamableClientTransport{
 	Endpoint: "https://localhost:8443/mcp",
-	HTTPClient: &http.Client{Transport: bearer{
+	HTTPClient: &http.Client{Transport: bearer{ // sets "Authorization: Bearer <pat>"
 		token: pat,
 		next:  &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}},
-	}}, // bearer sets "Authorization: Bearer <pat>" on every request
+	}},
 }
 session, err := mcp.NewClient(&mcp.Implementation{Name: "agent"}, nil).Connect(ctx, transport, nil)
 ```
 
-`initialize` answers the server name `fleetd`, the fleet service's version and
-the tools capability.
-
 ### Refusals before any tool runs
 
-The credential is checked before the request is read as MCP, and a refusal is
-an HTTP answer with the error envelope, not a JSON-RPC error:
+The credential is checked before the request is read as MCP. A refusal is
+an HTTP answer with the REST API's error envelope, not a JSON-RPC error:
 
 | Request | Answer |
 |---|---|
 | no `Authorization` header | 401 `unauthenticated`, `missing authorization header` |
 | a header that is not `Bearer <token>` | 401 `unauthenticated` |
-| an unknown, revoked or expired credential | 401 `unauthenticated` (apikit's message, such as `invalid credentials`) |
+| an unknown, revoked or expired credential | 401 `unauthenticated` |
 | the credential of a blocked user | 403 `forbidden`, `user is blocked` |
 
 ## Tools
 
-`tools/list` returns every tool, whatever the caller's permissions; a tool the
-caller may not use is refused when it is called. Each tool is named as the
-`fleetctl` command is, its words joined with `_` (`device-type set` is
-`device_type_set`), unless the command names the tool it is offered as:
+Each tool is a `fleetctl` command, its words joined with `_`:
+`device-type set` is `device_type_set`, `enrollment token create` is
+`enrollment_token_create`. Two exceptions merge commands
+([ADR 26](adr/26-offer-several-fleetctl-commands-as-one-mcp-tool.md)):
 `fleet metrics enable|disable` and `device metrics enable|disable` are the
-one tool `metrics_set`, and `device metrics clear` is `metrics_clear`
-([ADR 26](adr/26-offer-several-fleetctl-commands-as-one-mcp-tool.md)). Its input schema is an object that names each argument
-with its type and description, lists the required ones, and allows no other
-argument. Each description ends by saying what the tool does: `It only
-reads.`, `It changes the fleet service's state.` or `It deletes what it
-names.`
+one tool `metrics_set`, and `device metrics clear` is `metrics_clear`.
 
-| Annotations | Tools |
-|---|---|
-| `readOnlyHint: true` | every tool whose action is a GET |
-| `readOnlyHint: false`, `destructiveHint: true` | every tool whose action is a DELETE: the four `*_delete` tools, `device_override_clear`, `metrics_clear` and `enrollment_token_revoke` |
-| `readOnlyHint: false`, `destructiveHint: false` | every other tool |
+What helps an agent choose:
 
-Every tool has `openWorldHint: false`: it acts on the fleet service alone.
+- **Descriptions** say what the tool does, what it needs and what it
+  returns, and end with `It only reads.`, `It changes the fleet service's
+  state.` or `It deletes what it names.`
+- **Annotations**: tools that send a GET have `readOnlyHint: true`; those
+  that send a DELETE have `destructiveHint: true` (the `*_delete` tools,
+  `device_override_clear`, `metrics_clear`, `enrollment_token_revoke` and
+  the take-backs `feature_remove` and `entitlement_revoke`); every tool has
+  `openWorldHint: false`, as it acts on the fleet service alone.
+- **Input schemas** name every argument with its type and description, list
+  the required ones, and allow no others.
+- `tools/list` returns every tool whatever the caller's permissions; a tool
+  the caller may not use is refused when called.
 
-| Tool | REST request | Arguments (required in **bold**) | Permission |
+Arguments are the command's arguments and flags, in snake case. The
+`create` tools take the fields of the JSON object that `fleetctl … create
+<file>` reads. Everything the REST API does with them is in
+[api.md](api.md).
+
+| Tool | `fleetctl` command | Arguments (required in **bold**) | Permission |
 |---|---|---|---|
-| `ca_show` | `GET /api/v1/ca` | none | any credential |
-| `status` | `GET /api/v1/status` | none | `devices:read` |
-| `audit_list` | `GET /api/v1/audit` | `since`, `user`, `resource`, `limit`, `cursor` | `audit:read` |
-| `device_type_create` | `POST /api/v1/device-types` | **`name`**, **`os_image_repository`**, **`architecture`** | `device_types:write` |
-| `device_type_list` | `GET /api/v1/device-types` | `limit`, `cursor` | `device_types:read` |
-| `device_type_show` | `GET /api/v1/device-types/<name>` | **`name`** | `device_types:read` |
-| `device_type_set` | `PATCH /api/v1/device-types/<name>` | **`name`**, **`default_release`** (string or null) | `device_types:write` |
-| `device_type_delete` | `DELETE /api/v1/device-types/<name>` | **`name`**, **`confirm`** | `device_types:write` |
-| `release_create` | `POST /api/v1/releases` | **`name`**, **`device_type`**, **`os_image_digest`**, **`apps`** (array of apps, `[]` for none) | `releases:write` |
-| `release_list` | `GET /api/v1/releases` | `type`, `limit`, `cursor` | `releases:read` |
-| `release_show` | `GET /api/v1/releases/<name>` | **`name`** | `releases:read` |
-| `release_delete` | `DELETE /api/v1/releases/<name>` | **`name`**, **`confirm`** | `releases:write` |
-| `fleet_create` | `POST /api/v1/fleets` | **`name`**, **`device_type`**, `selector`, `release` (string or null), `update_mode`, `config_values` | `fleets:write` |
-| `fleet_list` | `GET /api/v1/fleets` | `limit`, `cursor` | `fleets:read` |
-| `fleet_show` | `GET /api/v1/fleets/<name>` | **`name`** | `fleets:read` |
-| `fleet_set` | `PATCH /api/v1/fleets/<name>` | **`name`**, `release` (string or null), `selector`, `update_mode`, `config_values`, at least one of them; `wait_seconds` | `fleets:write` (and `fleets:read` and `devices:read` to wait) |
-| `fleet_update` | `POST /api/v1/fleets/<name>/update` | **`name`**, **`now`**, `force`, `ttl_seconds`, `wait_seconds` | `fleets:write` (and `approvals:force` with `force` true) |
-| `fleet_delete` | `DELETE /api/v1/fleets/<name>` | **`name`**, **`confirm`** | `fleets:write` |
-| `device_list` | `GET /api/v1/devices` | `fleet`, `type`, `label` (array of `k=v`), `state`, `limit`, `cursor` | `devices:read` |
-| `device_show` | `GET /api/v1/devices/<did>` | **`did`** | `devices:read` |
-| `device_label` | `PATCH /api/v1/devices/<did>/labels` | **`did`**, **`labels`** (key to a value, or null to remove) | `devices:write` |
-| `device_override_set` | `PUT /api/v1/devices/<did>/override` | **`did`**, `release`, `update_mode` (each string or null) | `devices:write` |
-| `device_override_clear` | `DELETE /api/v1/devices/<did>/override` | **`did`** | `devices:write` |
-| `device_update` | `POST /api/v1/devices/<did>/update` | **`did`**, **`now`**, `force`, `ttl_seconds`, `wait_seconds` | `devices:write` (and `approvals:force` with `force` true) |
-| `device_delete` | `DELETE /api/v1/devices/<did>` | **`did`**, **`confirm`** | `devices:write` |
-| `enrollment_token_create` | `POST /api/v1/enrollment-tokens` | `count`, `ttl` | `enrollments:write` |
-| `enrollment_token_list` | `GET /api/v1/enrollment-tokens` | `limit`, `cursor` | `enrollments:read` |
-| `enrollment_token_revoke` | `DELETE /api/v1/enrollment-tokens/<id>` | **`id`** | `enrollments:write` |
-| `enrollment_list` | `GET /api/v1/enrollments` | `state`, `limit`, `cursor` | `enrollments:read` |
-| `enrollment_approve` | `POST /api/v1/enrollments/<did>/approve` | **`did`**, `labels` | `enrollments:write` |
-| `enrollment_deny` | `POST /api/v1/enrollments/<did>/deny` | **`did`**, **`reason`** | `enrollments:write` |
-| `enrollment_reopen` | `POST /api/v1/enrollments/<did>/reopen` | **`did`** | `enrollments:write` |
-| `approval_list` | `GET /api/v1/approvals` | `did`, `limit`, `cursor` | `approvals:read` |
-| `approval_approve` | `POST /api/v1/approvals/<did>/<change>/approve` | **`did`**, **`change`** | `approvals:write` |
-| `approval_deny` | `POST /api/v1/approvals/<did>/<change>/deny` | **`did`**, **`change`** | `approvals:write` |
-| `feature_add` | `PUT /api/v1/fleets/<fleet>/features/<feature>` or `PUT /api/v1/devices/<device>/features/<feature>` | **`feature`**, exactly one of `fleet` and `device`, `prestage` | `fleets:write` or `devices:write` |
-| `feature_remove` | `DELETE /api/v1/fleets/<fleet>/features/<feature>` or `DELETE /api/v1/devices/<device>/features/<feature>` | **`feature`**, exactly one of `fleet` and `device` | `fleets:write` or `devices:write` |
-| `entitlement_grant` | `PUT /api/v1/devices/<did>/entitlements/<feature>` | **`did`**, **`feature`**, `until` (string or null) | `entitlements:write` |
-| `entitlement_revoke` | `DELETE /api/v1/devices/<did>/entitlements/<feature>` | **`did`**, **`feature`** | `entitlements:write` |
-| `entitlement_list` | `GET /api/v1/entitlements` | `did`, `limit`, `cursor` | `entitlements:read` |
-| `metrics_set` | `PUT /api/v1/fleets/<fleet>/metrics` or `PUT /api/v1/devices/<device>/metrics` | exactly one of `fleet` and `device`, **`enabled`** (boolean), `interval_seconds` (integer, 1 to 10); `wait_seconds` | `fleets:write` or `devices:write` (and `devices:read`, and `fleets:read` for a fleet, to wait) |
-| `metrics_clear` | `DELETE /api/v1/devices/<did>/metrics` | **`did`**; `wait_seconds` | `devices:write` (and `devices:read` to wait) |
+| `ca_show` | `ca show` | none | any credential |
+| `status` | `status` | none | `devices:read` |
+| `audit_list` | `audit list` | `since`, `user`, `resource`, `limit`, `cursor` | `audit:read` |
+| `device_type_create` | `device-type create` | **`name`**, **`os_image_repository`**, **`architecture`** | `device_types:write` |
+| `device_type_list` | `device-type list` | `limit`, `cursor` | `device_types:read` |
+| `device_type_show` | `device-type show` | **`name`** | `device_types:read` |
+| `device_type_set` | `device-type set` | **`name`**, **`default_release`** (string or null) | `device_types:write` |
+| `device_type_delete` | `device-type delete` | **`name`**, **`confirm`** | `device_types:write` |
+| `release_create` | `release create` | **`name`**, **`device_type`**, **`os_image_digest`**, **`apps`** (array, `[]` for none) | `releases:write` |
+| `release_list` | `release list` | `type`, `limit`, `cursor` | `releases:read` |
+| `release_show` | `release show` | **`name`** | `releases:read` |
+| `release_delete` | `release delete` | **`name`**, **`confirm`** | `releases:write` |
+| `fleet_create` | `fleet create` | **`name`**, **`device_type`**, `selector`, `release` (string or null), `update_mode`, `config_values` | `fleets:write` |
+| `fleet_list` | `fleet list` | `limit`, `cursor` | `fleets:read` |
+| `fleet_show` | `fleet show` | **`name`** | `fleets:read` |
+| `fleet_set` | `fleet set` | **`name`**; at least one of `release` (string or null), `selector`, `update_mode`, `config_values`; `wait_seconds` | `fleets:write` (and `fleets:read`, `devices:read` to wait) |
+| `fleet_update` | `fleet update --now` | **`name`**, **`now`**, `force`, `ttl_seconds`, `wait_seconds` | `fleets:write` (and `approvals:force` with `force`) |
+| `fleet_delete` | `fleet delete` | **`name`**, **`confirm`** | `fleets:write` |
+| `device_list` | `device list` | `fleet`, `type`, `label` (array of `k=v`), `state`, `limit`, `cursor` | `devices:read` |
+| `device_show` | `device show` | **`did`** | `devices:read` |
+| `device_label` | `device label` | **`did`**, **`labels`** (key to value, or null to remove) | `devices:write` |
+| `device_override_set` | `device override set` | **`did`**, `release`, `update_mode` (each string or null) | `devices:write` |
+| `device_override_clear` | `device override clear` | **`did`** | `devices:write` |
+| `device_update` | `device update --now` | **`did`**, **`now`**, `force`, `ttl_seconds`, `wait_seconds` | `devices:write` (and `approvals:force` with `force`) |
+| `device_delete` | `device delete` | **`did`**, **`confirm`** | `devices:write` |
+| `enrollment_token_create` | `enrollment token create` | `count`, `ttl` | `enrollments:write` |
+| `enrollment_token_list` | `enrollment token list` | `limit`, `cursor` | `enrollments:read` |
+| `enrollment_token_revoke` | `enrollment token revoke` | **`id`** | `enrollments:write` |
+| `enrollment_list` | `enrollment list` | `state`, `limit`, `cursor` | `enrollments:read` |
+| `enrollment_approve` | `enrollment approve` | **`did`**, `labels` | `enrollments:write` |
+| `enrollment_deny` | `enrollment deny` | **`did`**, **`reason`** | `enrollments:write` |
+| `enrollment_reopen` | `enrollment reopen` | **`did`** | `enrollments:write` |
+| `approval_list` | `approval list` | `did`, `limit`, `cursor` | `approvals:read` |
+| `approval_approve` | `approval approve` | **`did`**, **`change`** (an `id` from `approval_list`) | `approvals:write` |
+| `approval_deny` | `approval deny` | **`did`**, **`change`** | `approvals:write` |
+| `feature_add` | `feature add` | **`feature`**, exactly one of `fleet` and `device`, `prestage` | `fleets:write` or `devices:write` |
+| `feature_remove` | `feature remove` | **`feature`**, exactly one of `fleet` and `device` | `fleets:write` or `devices:write` |
+| `entitlement_grant` | `entitlement grant` | **`did`**, **`feature`**, `until` (string or null) | `entitlements:write` |
+| `entitlement_revoke` | `entitlement revoke` | **`did`**, **`feature`** | `entitlements:write` |
+| `entitlement_list` | `entitlement list` | `did`, `limit`, `cursor` | `entitlements:read` |
+| `metrics_set` | `fleet\|device metrics enable\|disable` | exactly one of `fleet` and `device`, **`enabled`** (boolean), `interval_seconds` (1 to 10), `wait_seconds` | `fleets:write` or `devices:write` (and `devices:read`, plus `fleets:read` for a fleet, to wait) |
+| `metrics_clear` | `device metrics clear` | **`did`**, `wait_seconds` | `devices:write` (and `devices:read` to wait) |
 
-`feature_add` and `feature_remove` are one tool each over two endpoints:
-`fleet` sends the call to the fleet's endpoint and `device` to the device's.
-A call with neither, or with both, is refused with 400 `invalid-request`
-naming the two arguments, and nothing is sent. `metrics_set` is one tool over
-two endpoints the same way. Neither they nor `entitlement_revoke` nor
-`metrics_clear` take `confirm`: they take back a setting, as
-`device_override_clear` does.
+A few rules that differ from a plain mapping:
 
-A path argument goes into the path, the others into the query of a GET and
-into the JSON body of any other method (`device_label`'s `labels` is the whole
-body), as [api.md](api.md) describes each endpoint. The create tools take the
-object itself as arguments, the JSON a `create <file>` command reads. The
-argument types:
-
-| Type | Arguments |
-|---|---|
-| integer | `limit`, `count`, `wait_seconds`, `ttl_seconds`, `interval_seconds`: a JSON number without a fraction; `1e2` and `5.0` are taken as `100` and `5`, and a string such as `"5"` is refused. The tool sends the whole number, so `metrics_set` takes `interval_seconds` `5.0` as `5`, which the REST API itself, given `5.0`, refuses |
-| boolean | `confirm`, `now`, `force`, `metrics_set`'s `enabled` |
-| string or null | `release` (of `fleet_create`, `fleet_set` and `device_override_set`), `default_release`, `device_override_set`'s `update_mode` |
-| array of strings | `device_list`'s `label`, each `k=v` |
-| array of objects | `release_create`'s `apps`, each an app as the REST API takes it |
-| object of strings | `selector`, `config_values`, `enrollment_approve`'s `labels` |
-| object of strings or null | `device_label`'s `labels` (null removes the label) |
-| string | every other argument |
-
-A null inside an object of strings or an array of strings is refused.
-
-`device_show` returns the device with `actual`, its last inventory, and
-`last_seen` beside `desired`; `device_list`'s `state` is `enrolled`, `online`
-or `offline` ([api.md](api.md#devices)).
-
-`device_update` and `fleet_update` are the commands `device update --now` and
-`fleet update --now`: `now` must be true, as the flag must be given, and is
-not sent to the endpoint. A call without it, or with `now` false, is refused
-with 400 `invalid-request` and nothing is sent. `ttl_seconds` (1 to 86400)
-and `wait_seconds` (1 to 300) are checked before any request. The result is
-the endpoint's `{"nudges": [...]}` ([api.md](api.md#updating-on-demand)), and
-the tool call returns when the endpoint answers, after `wait_seconds` at the
-latest. `force` is the flag `--force`: it is sent in the body as given, and
-with `true` each device activates the changes it holds back in safe mode
-without either approval ([api.md](api.md#forcing)). A `force` that is no
-boolean is refused with 400 `invalid-request` naming it before any request,
-and `force` true from a credential without `approvals:force` is the
-endpoint's 403 `forbidden`: nothing is sent to a device.
-
-`approval_list`, `approval_approve` and `approval_deny` are the commands of
-`fleetctl approval` ([api.md](api.md#approvals)): the list returns the
-changes devices in safe mode hold back, and a decision is stored and
-recorded with the caller's credential, as the REST request's is. `change`
-is the `id` `approval_list` gives.
+- **Deletes need `confirm: true`.** The four `*_delete` tools refuse a call
+  whose `confirm` is missing or false, and nothing is deleted. Tools that
+  take a setting back (`device_override_clear`, `enrollment_token_revoke`,
+  `feature_remove`, `entitlement_revoke`, `metrics_clear`) take no
+  `confirm`.
+- **`now` must be true** in `device_update` and `fleet_update`, as
+  `--now` must be given to the command. Their `ttl_seconds` is 1 to 86400
+  and `wait_seconds` 1 to 300; they return `{"nudges": [...]}`
+  ([api.md](api.md#updating-on-demand)). `force: true` also activates
+  changes held back in safe mode without either approval, and needs
+  `approvals:force` ([api.md](api.md#forcing)).
+- **Exactly one of `fleet` and `device`** in `feature_add`,
+  `feature_remove` and `metrics_set`: it chooses whether the fleet's or the
+  device's endpoint is called.
+- **Integers must be JSON numbers**: `"5"` is refused.
 
 ## Results
 
-A tool does its action by sending the REST request to the fleet service's own
-handlers, in process, with the caller's credential. So it gets the data, the
-permission checks and the refusals of the REST API, and a changing tool leaves
-the same audit entry, with its own request id.
+| Outcome | `isError` | Content |
+|---|---|---|
+| success | false | the endpoint's JSON, as `structuredContent` and as the one text content; `{}` for an answer without a body |
+| refused by the REST API | true | the REST API's error envelope, with its `code`, `message` and `error_type` |
+| arguments that do not match the schema | true | code 400, `invalid-request`, a message naming the argument; nothing is sent |
+| a delete without `confirm: true` | true | code 400, `confirm-required` (`deleting fleet "prod" needs the argument confirm set to true; nothing was deleted`) |
+| a wait that runs out | true | code 504, `timeout`, with the devices as last read ([below](#waiting-in-fleet_set)) |
 
-- **Success:** `isError` false; the endpoint's JSON as `structuredContent` and
-  as the one text content. An answer without a body, a delete's, is `{}`.
-- **Refusal by the REST API:** `isError` true; the text content and
-  `structuredContent` are the REST API's error envelope with its `code`,
-  `message` and `error_type`, for example a token without the permission:
+For example, a token without the permission:
 
-  ```json
-  {"error": {"code": 403, "message": "insufficient permissions", "error_type": "forbidden"}}
-  ```
+```json
+{"error": {"code": 403, "message": "insufficient permissions", "error_type": "forbidden"}}
+```
 
-- **Arguments that do not match the schema** (a required one missing, one of
-  the wrong type, or one the schema does not name): a tool error with code 400,
-  `error_type` `invalid-request` and a message that names the argument. No REST
-  request is sent.
-- **A delete without `confirm: true`:** the four `*_delete` tools refuse a call
-  whose `confirm` is missing or false with a tool error, code 400, `error_type`
-  `confirm-required` (`deleting fleet "prod" needs the argument confirm set to
-  true; nothing was deleted`). Nothing is deleted. `device_override_clear` and
-  `enrollment_token_revoke` take no `confirm`.
-
-Reads, refused calls, `tools/list` and `initialize` are not in the audit log
-([api.md](api.md#the-audit-log)).
+A tool that changes something leaves the same audit entry as its REST
+request, with its own request id. Reads, refused calls, `tools/list` and
+`initialize` are not audited ([api.md](api.md#the-audit-log)).
 
 ## Waiting in `fleet_set`
 
-`fleet_set` takes an optional integer `wait_seconds`, 1 to 300 (another value
-is a tool error `invalid-request` naming `wait_seconds`, and nothing changes).
-It is never sent to the REST API. When the call carries `wait_seconds` and a
-`release` other than the fleet's current one, the tool first reads the fleet
-(`GET /api/v1/fleets/<name>`) and its members (`GET /api/v1/devices?fleet=<name>`)
-with the caller's credential, so waiting needs `fleets:read` and
-`devices:read` besides `fleets:write`. A refusal of either is the tool's
-result, as the REST API gives it, and nothing changes. Then it sends the
-change, and waits once it is accepted. It lists the
-fleet's members (`GET /api/v1/devices?fleet=<name>`, every page) at most once a
-second, until each one's desired state shows the change's number or a later
-one and the member rests, by the rule of `fleetctl fleet set --wait`
-([cli.md](cli.md#fleets-and-devices)): it is `enrolled`, or `offline` with a
-last report whose `os_update` is not `activating`, or its
-last report names the change of its desired state, every app's `update`
-in it is null, `updated`, `rolled-back`, `failed`, `blocked`,
-`awaiting-approval` or `denied`, and its `os_update` is null, `updated`,
-`rolled-back`, `failed`, `awaiting-approval` or `denied`. The OS update is the first of a member's
-`updates`, with the `target` `os`. It then returns:
+An agent that rolls out a release usually wants to know when the rollout has
+landed. Pass `wait_seconds` (1 to 300) with a `release` other than the
+fleet's current one, and `fleet_set` changes the fleet and then follows the
+rollout in the same call, as `fleetctl fleet set --wait` does
+([cli.md](cli.md#rolling-out-a-release-and-waiting)). `wait_seconds` is
+never sent to the REST API.
+
+1. Before changing anything, it reads the fleet and its members with the
+   caller's credential, so waiting needs `fleets:read` and `devices:read`
+   besides `fleets:write`. A refusal is the result, and nothing changes.
+2. It sends the change and reads the change number from the answer.
+3. At most once a second it lists the fleet's members, until each one has a
+   desired state with that change number (or a later one) and **rests**: it
+   never reported (`enrolled`); or it is `offline` and was not activating an
+   OS update when it last reported; or its last report names that change,
+   every app update is `updated`, `rolled-back`, `failed`, `blocked`,
+   `awaiting-approval` or `denied`, and the OS update is `updated`,
+   `rolled-back`, `failed`, `awaiting-approval` or `denied`.
+
+It then returns the fleet and its members:
 
 ```json
 {"fleet": {…the fleet, as PATCH answers it…},
  "devices": [{"did": "…", "state": "online", "desired_release": "r2", "done": true,
-   "updates": [{"target": "ticker-extra", "state": "updated", "reason": null}]}]}
+   "updates": [{"target": "os", "state": "updated", "reason": null},
+               {"target": "ticker-extra", "state": "updated", "reason": null}]}]}
 ```
 
-When the seconds run out first, or the caller goes away, the tool returns a
-tool error with the members as last listed beside the error. The change stays
-accepted:
+`updates` holds the OS update first (target `os`), then each app with an
+update. A finished wait means nothing more will happen on its own, not that
+every update succeeded: read the states.
+
+When the seconds run out first, or the client goes away, the result is a
+`timeout` tool error with the members as last listed. **The change stays
+accepted**; the agent can follow up with `device_list` or `device_show`.
 
 ```json
 {"error": {"code": 504, "message": "1 of 2 members of fleet \"prod\", as last listed, had taken change 7 in and come to rest when 30 s ran out; the change stays accepted", "error_type": "timeout"},
@@ -237,31 +279,24 @@ accepted:
    "updates": [{"target": "ticker-extra", "state": "activating", "reason": null}]}]}
 ```
 
-When the listing is refused during the wait (the token was revoked, say), the
-tool error is the REST API's refusal with `"fleet"` beside it, and its message
-says that the change was accepted and stays.
-
-Without `wait_seconds`, without `release`, or with the release the fleet has
-already, the result is the fleet and the call does not wait. `fleetctl fleet set --wait` does the same, for up to 3600
-seconds ([cli.md](cli.md#fleets-and-devices)).
+If the listing is refused during the wait (the token was revoked, say), the
+result is that refusal with `"fleet"` beside it, and its message says that
+the change was accepted and stays. Without `wait_seconds`, without
+`release`, or with the release the fleet already has, the tool returns the
+fleet and does not wait. The MCP wait is capped at 300 seconds so that a
+call does not outlive a client's timeout; `fleetctl` allows up to 3600.
 
 ## Waiting for metrics
 
-`metrics_set` and `metrics_clear` take an optional integer `wait_seconds`, 1
-to 300 (another value, `0`, `301` or `1.5`, is a tool error `invalid-request`
-naming `wait_seconds`, and nothing changes). It is never sent to the REST
-API. With it, the tool first checks with the caller's credential that it may
-read what it would wait for: the devices (`devices:read`), and for a fleet
-the fleets (`fleets:read`). A refusal is the tool's result, as the REST API
-gives it, and nothing changes. Then it sends the change and, once it is
-accepted, reads the devices it concerns at most once a second: the fleet's
-members (`GET /api/v1/devices?fleet=<fleet>`, every page) or the one device
-(`GET /api/v1/devices/<did>`). It waits until each is done by the rule of
-`fleetctl`'s metrics commands ([cli.md](cli.md#fleets-and-devices)): its
-desired state shows the change's number or a later one, and it is
-`enrolled` or `offline`, or its last report names the change of its desired
-state and carries `metrics.qm` with the `state` `active`, `inactive` or
-`failed`. It then returns:
+`metrics_set` and `metrics_clear` take the same optional `wait_seconds` (1
+to 300). With it, the tool first checks that the caller may read what it
+would wait for (`devices:read`, and `fleets:read` for a fleet), sends the
+change, and then reads the fleet's members, or the one device, at most once
+a second. A device is done when its desired state shows the change number
+(or a later one) and it is `enrolled` or `offline`, or its last report names
+that change and its QM metrics recording is `active`, `inactive` or
+`failed`. This is the rule of `fleetctl`'s metrics commands
+([cli.md](cli.md#metrics)). The tool returns:
 
 ```json
 {"fleet": {…the fleet, as PUT answers it…},
@@ -270,29 +305,15 @@ state and carries `metrics.qm` with the `state` `active`, `inactive` or
 ```
 
 with `"device"` in place of `"fleet"` for a device. When the seconds run out
-first, the result is a tool error with the error type `timeout` and the code
-504, with the devices as last read beside it; the change stays accepted.
+first, the result is a `timeout` tool error (code 504) with the devices as
+last read; the change stays accepted.
 
-## Tools of other parts of the fleet service
+## Adding tools
 
-Another part of the fleet service adds its tools by describing each action
-once, as an `mcpserver.Action` (`internal/mcpserver/registry.go`). The action
-gives its tool's name and description, the REST method and the path below
-`/api/v1` with `:name` segments for path arguments, and its arguments as
-`mcpserver.Arg`s with a `Kind` (`KindString`, `KindInteger`, `KindBoolean`,
-`KindNullableString`, `KindStringList`, `KindStringMap`,
-`KindNullableStringMap`, `KindObjectList`), whether each is required, and
-`Body` for an argument that is the whole body. It sets `Confirms` to the noun
-of the object an action deletes, which gives the tool a required `confirm`.
-
-The actions go to the fleet service in `fleetd.Options.Extensions`, each
-`fleetd.Extension` with its permissions, its routes under `/api/v1` and its
-actions. Their tools get the credential check, the argument check, the
-`confirm` rule, the refusals and the audit entries of the tools above. The
-fleet service does not start, and `fleetd serve` exits 1 with an error naming
-the tool, when a name is registered twice, when no `fleetctl` command has it,
-or when the action cannot be sent as described: a method other than GET,
-POST, PUT, PATCH or DELETE, a `:name` path segment that no argument names, a
-path argument that is not a required string, a GET argument that is not a
-string, an integer or an array of strings, a DELETE argument outside the
-path, or a whole-body argument beside other body arguments.
+Each tool is declared once as an action: its name, the REST method and path
+it sends, and its typed arguments. Other parts of the fleet service can
+register actions of their own, and their tools get the same credential
+check, argument check, `confirm` rule, refusals and audit entries. The fleet
+service refuses to start when a tool name is registered twice or has no
+`fleetctl` command of the same name, which keeps the CLI and the MCP server
+in step. The details are in the code under `internal/mcpserver/`.

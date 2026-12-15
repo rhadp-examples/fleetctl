@@ -2,41 +2,70 @@
 
 Fleet Control - Experiments with managing fleets of AutoSD devices
 
-The repository builds the cloud side in Go (module
-`github.com/rhadp/fleetctl`) and the programs that run on a device in Rust 
-(one Cargo workspace, its crates under `crates/`).
+fleetctl manages fleets of AutoSD devices from the cloud. You describe
+what a group of devices should run: an OS image and a set of containerized
+apps, pinned by digest. fleetctl works out what each device needs, delivers
+it, and shows you what every device actually runs. The devices apply
+changes themselves: they reboot into a new OS image or restart an app only
+when the rules allow it, and they roll back on their own when a new
+version fails its checks.
 
-The cloud side is two programs:
+With fleetctl you can:
 
-- `fleetd`, the fleet service: apikit's REST API under `/api/v1` with the
-  fleet's permissions, the CA endpoint, the audit log, device types and
-  releases, fleets and devices with each device's desired state, and the
-  enrollment of devices with one-time tokens and operator approval, the
-  MCP server at `/mcp` with one tool for every action, plus the commands
-  that run it locally behind a TLS proxy and do its first start on
-  OpenShift.
-- `fleetctl`, the CLI people and AI agents drive the fleet service with. It
-  prints JSON only on stdout and never prompts.
+- **enroll devices** with one-time tokens and an operator's approval, and
+  give each device its own certificate;
+- **group devices into fleets** by labels, and roll a release out to a
+  fleet with one command, waiting until every device has taken it in;
+- **update the OS image** of a device (a bootc image) and the **apps** in
+  its QM partition, with automatic rollback when a check fails;
+- **hold disruptive changes** (a reboot, an app restart) until both the
+  operator and the device agree that now is a good time;
+- **switch features on demand** for single devices or whole fleets, and
+  collect **metrics** from devices;
+- **drive all of it from scripts or AI agents**: `fleetctl` prints JSON and
+  never prompts, and the fleet service offers an MCP server.
 
-The device side is three programs, described in
-[docs/device.md](docs/device.md):
+## Contents
 
-- `device-state`, the service on the host that holds the device's signals
-  as `name=value` pairs, and the commands that set and read them.
-- `host-agent`, the OTA agent on the host: it answers a fixed list of
-  operations over a socket shared with QM and refuses everything else.
-- `qm-agent`, the OTA agent in QM: it reads the host agent's status and
-  signals over that socket, enrolls the device with the seed it was given,
-  and holds the device's connection to the MQTT broker.
+- [How it works](#how-it-works): the programs, in one paragraph each.
+- [Building and checking](#building-and-checking): toolchains and `make`
+  targets.
+- [Running the fleet service on OpenShift](#running-the-fleet-service-on-openshift)
+- [Running the fleet service locally](#running-the-fleet-service-locally)
+- [End to end: a local fleet](#end-to-end-a-local-fleet): enroll two QEMU
+  devices and roll out a release, step by step.
+- [Documentation](#documentation): where to read on.
 
-The device image is an AutoSD bootc system with a QM partition that holds
-the three and no workload of its own. `make image` builds it locally with
-the image builder, `make device-image` on OpenShift with caib, and `make
-vm-run` boots a device from it in QEMU against the local fleet service.
-GitHub Actions builds the container images, the fleet service's and the
-device programs', from `containers/`; the Makefile builds none. The demo
-workload `ticker` is still in `crates/ticker`, but nothing builds or ships
-it: it moves to a repository of examples
+## How it works
+
+The cloud side is written in Go (module `github.com/rhadp/fleetctl`), the
+programs on a device in Rust (one Cargo workspace, its crates under
+`crates/`). [docs/architecture.md](docs/architecture.md) shows how they
+work together.
+
+- **`fleetd`**, the fleet service, stores device types, releases, fleets
+  and devices, works out what each device should run, and offers it all
+  through a REST API under `/api/v1` and an MCP server at `/mcp`. Every
+  action needs a credential with the right permission and lands in an audit
+  log. `fleetd broker` runs the MQTT broker that enrolled devices connect
+  to.
+- **`fleetctl`** is the CLI that people, scripts and AI agents use to drive
+  the fleet service.
+- **`qm-agent`** runs in the device's QM partition. It enrolls the device,
+  holds its one connection to the broker, reports the device's state, and
+  brings the apps to what the desired state names.
+- **`host-agent`** runs on the device's host. It answers a small, fixed set
+  of requests from the QM agent, and updates the OS image with bootc,
+  checking each new image after the reboot.
+- **`device-state`** holds the device's signals, such as
+  `safe-to-update=true`, that the vehicle's own software sets.
+
+A device image is an AutoSD bootc system whose QM partition holds the QM
+agent and no workload of its own. `make image` builds a disk image to boot
+in QEMU, and `make device-image` builds the OS image a release rolls out, on
+OpenShift with caib. GitHub Actions builds the container images (the fleet
+service's and the device programs') from `containers/`. The demo workload
+`ticker` in `crates/ticker` is no longer built or shipped
 ([ADR 32](docs/adr/32-build-the-device-image-with-aib-and-caib-from-the-makefile.md)).
 
 ## Building and checking
@@ -76,30 +105,27 @@ with cert-manager and its `openshift-routes` controller. The admin token ends up
 ADMIN_EMAIL=you@example.com make cloud-up
 ```
 
-The first run does apikit's first start with `ADMIN_EMAIL`, keeps the admin
-token in `.fleetd/admin-token` (mode 0600), creates a certificate authority
-(valid for 10 years) and a server certificate for `localhost`, the
-machine's addresses and 10.0.2.2 (the machine as a QEMU device sees it), starts the MQTT broker
-(`fleetd broker`) on port 8883, `fleetd serve` on `127.0.0.1:8080` and the TLS
-proxy on port 8443, and prints one JSON object once the broker accepts a TLS
-connection and the fleet service answers through the proxy:
+This starts everything a fleet needs on your machine: the fleet service on
+`127.0.0.1:8080` behind a TLS proxy on port 8443, and the MQTT broker on
+port 8883. The first run needs `ADMIN_EMAIL`: it creates the admin token
+(kept in `.fleetd/admin-token`), a certificate authority, and server
+certificates that are also valid for `10.0.2.2`, the address under which a
+QEMU device sees your machine. Once everything answers, it prints where to
+find it:
 
 ```json
 {"endpoint_url":"https://localhost:8443","admin_token_file":"/abs/path/.fleetd/admin-token","ca_file":"/abs/path/.fleetd/ca.crt","broker_url":"tls://localhost:8883"}
 ```
 
-The broker is where enrolled devices connect, with the certificate the fleet
-service issued them; it has a server certificate under the same CA, and the
-fleet service connects to it with a client certificate of its own
-([docs/broker.md](docs/broker.md)). A device is told the broker's address
-when its enrollment is approved: `tls://10.0.2.2:8883`, unless
-`fleetd local up --device-address` names another host.
+Devices learn the broker's address when their enrollment is approved:
+`tls://10.0.2.2:8883`, unless `fleetd local up --device-address` names
+another host ([docs/broker.md](docs/broker.md)).
 
 Later runs reuse the CA, the certificates, the admin token and the
-database, need no `ADMIN_EMAIL`, and print the same. `make cloud-down` stops
-the three processes and keeps `.fleetd/`. `STATE_DIR=<dir>` selects another state
-directory. A first run without `ADMIN_EMAIL`, or with port 8080, 8443 or 8883 in
-use, starts nothing and exits non-zero naming the variable or the port.
+database, and need no `ADMIN_EMAIL`. `make cloud-down` stops the fleet
+service and keeps `.fleetd/`; `STATE_DIR=<dir>` selects another state
+directory. If a port is already in use, nothing starts and the error names
+the port.
 
 Pass the three printed values to `fleetctl`:
 
@@ -271,4 +297,9 @@ and the devices in QEMU.
 
 ## Documentation
 
-TBD: short paragraph, details in docs/README.md
+Start with [docs/architecture.md](docs/architecture.md) for the big
+picture: the programs, how a device enrolls, how a change reaches a device,
+and how a device updates itself. [docs/README.md](docs/README.md) is the
+map of all documents, by what you want to do: run the fleet service, manage
+a fleet with the CLI, the API or an AI agent, or build and run devices. The
+decisions behind the design are recorded in [docs/adr/](docs/adr/).
