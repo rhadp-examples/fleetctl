@@ -1,0 +1,18 @@
+# The device's own RPMs, as an RPM repository in an image: the package
+# fleet-selinux, built from device/selinux, and its repodata at the image's
+# root. The image builders take it as an extra repository (ADR 38): caib on
+# the cluster as `--extra-repo oci:<this image>`, and `make image` copies it
+# out to device/build/rpms and gives it to aib as a file:// repository. The
+# packages are noarch: the image is the same for every platform.
+
+FROM quay.io/centos/centos:stream10 AS build
+RUN dnf install -y rpm-build createrepo_c && dnf clean all
+COPY device/selinux /src/selinux
+RUN rpmbuild --define "_topdir /rpmbuild" --define "_sourcedir /src/selinux" \
+        -bb /src/selinux/fleet-selinux.spec && \
+    mkdir /repo && \
+    cp /rpmbuild/RPMS/noarch/*.rpm /repo/ && \
+    createrepo_c /repo
+
+FROM scratch
+COPY --from=build /repo/ /

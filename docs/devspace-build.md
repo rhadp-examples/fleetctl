@@ -153,6 +153,8 @@ the disk stays built from the image without them.
 | `TAG` | the short commit id | The tag of the OS image and its disk, and the OS image's version: its labels `org.opencontainers.image.version` and `version`. |
 | `HOST_METRICS` | `off` | `on` builds the host with Performance Co-Pilot, from `device/manifests/device-host-metrics.aib.yml`, as `make image HOST_METRICS=on` does. |
 | `HOST_PROGRAMS_IMAGE` | `ghcr.io/rhadp/host-programs:latest` | The image the host's programs are copied out of. |
+| `SELINUX` | `enforcing` | SELinux's mode on the device, as for `make image`: `enforcing` or `permissive`. |
+| `FLEET_RPMS_IMAGE` | `ghcr.io/rhadp/fleet-rpms:latest` | The RPM repository in an image that the device's own RPMs, `fleet-selinux`, come from. caib is given it pinned by the digest Podman pulled, as `--extra-repo oci:<image>@<digest>`; the cluster pulls it, so it has to be public. `FLEET_RPMS=build`, which `make image` takes, is refused. |
 | `PULL` | `newer` | `newer` pulls `HOST_PROGRAMS_IMAGE` when the registry has a newer one; `never` uses the one in Podman's storage. |
 | `AUTH_FILE` | see below | The file holding the registry login. |
 | `AIB_IMAGE` | `quay.io/centos-sig-automotive/automotive-image-builder:1.3.8` | The image builder; shared with `make image`. |
@@ -179,7 +181,8 @@ Before anything is built, it refuses, in this order:
 | A `TAG` a registry does not take: 1 to 128 of `A-Z`, `a-z`, `0-9`, `_`, `.` and `-`, not starting with `.` or `-` | `TAG "<tag>" is no tag a registry takes: ...` |
 | No `caib` on `PATH` | `caib is not on PATH: ...` |
 | No Podman login to `REGISTRY` in the login file | `Podman holds no login to <registry> in <auth file>: ...` |
-| A missing or unusable `DEVICE_TYPE`, a `HOST_METRICS` other than `on` or `off`, or no `podman` on `PATH` | the same messages as `make image` ([device.md](device.md#the-device-image)) |
+| `FLEET_RPMS=build` | `FLEET_RPMS=build makes an image the cluster cannot pull: ...` |
+| A missing or unusable `DEVICE_TYPE`, a `HOST_METRICS` other than `on` or `off`, a `SELINUX` other than `enforcing` or `permissive`, no `podman` on `PATH`, or a `FLEET_RPMS_IMAGE` that cannot be pulled or holds no RPM repository | the same messages as `make image` ([device.md](device.md#the-device-image)) |
 
 The login check asks `podman login --get-login`, which only says that a
 login exists, not that it may push. A token without push rights still fails
@@ -224,6 +227,8 @@ done
 podman rm $id
 echo $DEVICE_TYPE > device/build/device-type
 echo off > device/build/host-metrics
+podman pull ghcr.io/rhadp/fleet-rpms:latest
+RPMS=ghcr.io/rhadp/fleet-rpms:latest@$(podman image inspect --format '{{.Digest}}' ghcr.io/rhadp/fleet-rpms:latest)
 ```
 
 `off` matches `HOST_METRICS=off` and the manifest
@@ -236,6 +241,7 @@ echo off > device/build/host-metrics
 caib image build device/manifests/device.aib.yml \
   --name fleet-$DEVICE_TYPE-$TAG-$(date -u +%Y%m%d%H%M%S) \
   --target qemu --arch $ARCH --distro autosd --aib-image $AIB_IMAGE \
+  --extra-repo oci:$RPMS --define selinux_mode=enforcing \
   --push $REG/$DEVICE_TYPE-os:$TAG \
   --disk --format qcow2 --push-disk $REG/$DEVICE_TYPE-os-disk:$TAG \
   --registry-auth-file $AUTH \
@@ -244,7 +250,11 @@ caib image build device/manifests/device.aib.yml \
 
 `caib` uploads every file that a `source_path` of the manifest names, the
 host's programs under `device/build/` and the units under `device/units/`
-included. `--target qemu` is the target `make image` builds too. The build's
+included. `--extra-repo` gives the build the repository that `fleet-selinux`,
+which the manifest lists, is installed from, and `--define` sets SELinux's
+mode, which the manifest does not ([ADR
+38](adr/38-make-qm-images-enforcing-with-a-policy-module-of-the-fleet.md)).
+`--target qemu` is the target `make image` builds too. The build's
 name must be unique, which the timestamp ensures. Adding
 `-o images/$DEVICE_TYPE-aarch64.qcow2` also downloads the disk, to the path
 `make image` writes.

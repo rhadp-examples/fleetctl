@@ -97,7 +97,9 @@ on Apple silicon), and what the image does about it:
   agent, its socket or the seed. The image is built with
   `image.selinux_mode: permissive`: the policy logs what it would deny and
   denies nothing. An enforcing image needs a policy module for the host
-  agent and the seed.
+  agent and the seed. (Superseded: the image is enforcing with the fleet's
+  policy module since
+  [ADR 38](38-make-qm-images-enforcing-with-a-policy-module-of-the-fleet.md).)
 - The kernel's last console, which `/dev/console` is, is the display
   (`console=ttyAMA0 console=tty0`). The unit that writes `fleet-device
   did=<machine id>` writes it to every console the kernel lists in

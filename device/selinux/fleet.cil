@@ -1,0 +1,36 @@
+; The fleet's SELinux policy module for the device's policy, automotive:
+; what QM's domain, qm_t, is let reach of the host. On an enforcing image
+; QM's policy lets a container of QM use a socket or read a file of the host
+; only when it carries QM's own types, which the host agent's socket and the
+; device's seed do not. The fleet-selinux package installs this module; see
+; ADR 38.
+
+; The directory of the host agent's socket, /run/hostlink, and what is in it.
+; systemd labels the directory when it makes it (RuntimeDirectory=), and
+; the socket the host agent makes in it takes the directory's type.
+(type fleet_hostlink_t)
+(roletype object_r fleet_hostlink_t)
+(typeattributeset file_type (fleet_hostlink_t))
+(typeattributeset non_security_file_type (fleet_hostlink_t))
+(typeattributeset non_auth_file_type (fleet_hostlink_t))
+(filecon "/run/hostlink(/.*)?" any (system_u object_r fleet_hostlink_t ((s0) (s0))))
+
+; The device's seed, /var/lib/fleet/seed, which copy-seed relabels when it
+; has made and filled it.
+(type fleet_seed_t)
+(roletype object_r fleet_seed_t)
+(typeattributeset file_type (fleet_seed_t))
+(typeattributeset non_security_file_type (fleet_seed_t))
+(typeattributeset non_auth_file_type (fleet_seed_t))
+(filecon "/var/lib/fleet/seed(/.*)?" any (system_u object_r fleet_seed_t ((s0) (s0))))
+
+; The app agent in QM connects to the host agent's socket. The host agent
+; runs unconfined: the connection is narrowed to it by the socket file's
+; type alone. A domain of the host agent's own is later work.
+(allow qm_t fleet_hostlink_t (dir (search getattr open read)))
+(allow qm_t fleet_hostlink_t (sock_file (write getattr)))
+(allow qm_t unconfined_service_t (unix_stream_socket (connectto)))
+
+; The app agent in QM reads the seed, which QM is shown read-only.
+(allow qm_t fleet_seed_t (dir (search getattr open read)))
+(allow qm_t fleet_seed_t (file (open read getattr)))

@@ -31,6 +31,11 @@ content:
     # The host agent reads an OS image's device type from the registry
     # before it stages the image.
     - skopeo
+    # The fleet's SELinux policy module: QM's policy keeps the app agent
+    # from the host agent's socket and the seed unless it is there. It comes
+    # from the repository the Makefile gives the image builder, which also
+    # sets SELinux's mode, enforcing unless SELINUX says permissive (ADR 38).
+    - fleet-selinux
   make_dirs:
     - path: /usr/lib/fleet
       parents: true
@@ -155,13 +160,6 @@ qm:
         - pmproxy_daily.timer
         - pmsearch_daily.timer
         - pmfind.timer
-
-image:
-  # QM's SELinux policy lets a container of QM reach the host through
-  # programs and sockets of its own types only, which a manifest cannot give
-  # the host agent and the seed. Until the image carries a policy for them it
-  # logs what the policy would deny and denies nothing.
-  selinux_mode: permissive
 
 auth:
   # A development image: root logs in on the serial console and over SSH

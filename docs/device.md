@@ -892,10 +892,15 @@ not run inside a container; in a DevSpace, use `make device-image`
 | `HOST_METRICS` | `off` | `on` builds `device/manifests/device-host-metrics.aib.yml` instead of `device/manifests/device.aib.yml` |
 | `HOST_PROGRAMS_IMAGE` | `ghcr.io/rhadp/host-programs:latest` | where the host's programs are copied from |
 | `PULL` | `newer` | `never` uses the `HOST_PROGRAMS_IMAGE` in Podman's storage, such as one built from `containers/host-programs/Containerfile` |
+| `SELINUX` | `enforcing` | SELinux's mode on the device; `permissive` logs what the policy would deny and denies nothing |
+| `FLEET_RPMS` | `pull` | `build` builds the repository of the device's own RPMs from this working tree (`containers/fleet-rpms`) instead of taking `FLEET_RPMS_IMAGE` |
+| `FLEET_RPMS_IMAGE` | `ghcr.io/rhadp/fleet-rpms:latest` | the RPM repository in an image that `fleet-selinux` is installed from |
 | `AIB_IMAGE`, `DISTRO` | `quay.io/centos-sig-automotive/automotive-image-builder:1.3.8`, `autosd` | the image builder and distro |
 
-The app agent comes from `ghcr.io/rhadp/app-agent:latest`. GitHub Actions
-builds both container images from `containers/` on `main`
+The app agent comes from `ghcr.io/rhadp/app-agent:latest`, and the package
+`fleet-selinux` from the RPM repository in `ghcr.io/rhadp/fleet-rpms:latest`,
+which the Makefile copies out to `device/build/rpms` and gives the image
+builder. GitHub Actions builds these images from `containers/` on `main`
 ([ADR 31](adr/31-build-the-container-images-in-github-actions-from-containers.md)).
 `make image` and `make device-image` share one pinned builder, because
 bootc cannot switch a device between images with different boot layouts
@@ -910,6 +915,7 @@ change one, change both.
 | host | `device-state.service` and `host-agent.service`; `/usr/lib/fleet/device-type` and `/usr/lib/fleet/host-metrics` |
 | host | `fleet-device-id.service`, which prints `fleet-device did=<machine id>` to the console at every boot |
 | host | `fleet-seed.service`, which copies the seed to `/var/lib/fleet/seed` once ([Devices in QEMU](#devices-in-qemu)) |
+| host | `fleet-selinux`, the fleet's SELinux policy module (`device/selinux/fleet.cil`) |
 | host | `sshd` with root login, and `chronyd` (without the time, the device trusts no certificate) |
 | host, with `HOST_METRICS=on` | PCP, `metrics-keeper.service` and `fleet-pcp2opentelemetry` |
 | QM | the app agent's container `localhost/fleet-app-agent`, run by the quadlet `app-agent.container` |
@@ -920,15 +926,24 @@ The image carries no workload: QM runs only the app agent until a release
 gives the device apps. It ships no `/etc/machine-id`, so each copy of the
 disk gets its own at first boot, and that is the device's DID. The bootc
 image stays in Podman's storage as `localhost/fleet-device-<type>:latest`,
-labelled `device.type=<type>`. SELinux is permissive, because QM's policy
-would deny the app agent the host agent's socket and QM the seed
-([ADR 10](adr/10-build-the-device-image-as-aib-builds-a-bootc-image.md)).
+labelled `device.type=<type>`. SELinux is enforcing unless
+`SELINUX=permissive`. QM's policy would deny the app agent the host agent's
+socket and QM the seed; the fleet's policy module gives them types of
+their own, `fleet_hostlink_t` for `/run/hostlink` and `fleet_seed_t` for
+`/var/lib/fleet/seed`, and lets QM's domain `qm_t` reach them and connect
+to the host agent. The policy cannot be changed on a running device
+(`secure_mode_policyload` is on): the module is built into the image's
+policy by the package's install
+([ADR 38](adr/38-make-qm-images-enforcing-with-a-policy-module-of-the-fleet.md)).
 
 | Refusal | stderr |
 |---|---|
 | `DEVICE_TYPE` not given | `DEVICE_TYPE is not set: ...` |
 | `DEVICE_TYPE` cannot be part of an image name (over 63 characters, or not `a-z0-9` parts joined by `.`, `_`, `__` or `-`) | `DEVICE_TYPE "<type>" cannot be part of the name of a container image: ...` |
 | `HOST_METRICS` is not `on` or `off` | `HOST_METRICS is "<value>": it is on or off` |
+| `SELINUX` is not `enforcing` or `permissive` | `SELINUX is "<value>": it is enforcing or permissive` |
+| `FLEET_RPMS` is not `pull` or `build` | `FLEET_RPMS is "<value>": it is pull or build` |
+| the image of `FLEET_RPMS_IMAGE` (or the one built) holds no `repodata/repomd.xml` | `<image> holds no RPM repository` |
 | `podman` is not on `PATH` | `podman is not on PATH: ...` |
 | `HOST_PROGRAMS_IMAGE` cannot be pulled, or is missing with `PULL=never` | what Podman printed |
 | Podman is rootless, or its machine is not running | `Podman is rootless: the image builder needs rootful Podman (podman machine set --rootful)` |
