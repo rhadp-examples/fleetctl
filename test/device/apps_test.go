@@ -226,7 +226,7 @@ func checkUpdatedEntry(t *testing.T, app string, stored shownDevice, entry shown
 	}
 	// The app of the OS image is listed beside it, at the revision of its
 	// config.
-	if ticker, listed := stored.App(t, "ticker"); !listed || ticker.Class != "platform-bound" || ticker.state() != "Updated" ||
+	if ticker, listed := stored.App(t, "ticker"); !listed || ticker.Class != "platform-bound" || ticker.state() != "updated" ||
 		!reflect.DeepEqual(ticker.Keys, appKeys) || text(ticker.Revision) != text(ticker.Update.Revision) {
 		t.Errorf("the fleet service shows ticker as %+v (listed: %v), want platform-bound and Updated at its desired revision, with the keys %v",
 			ticker, listed, appKeys)
@@ -247,7 +247,7 @@ func (w appWatch) statesUntilRolledBack(t *testing.T) []string {
 		if state := now.state(); len(states) == 0 || states[len(states)-1] != state {
 			states = append(states, state)
 		}
-		if now.state() != "RolledBack" {
+		if now.state() != "rolled-back" {
 			return fmt.Sprintf("the fleet service showed %s in the states %v, want RolledBack at the end", w.app, states)
 		}
 		return ""
@@ -266,21 +266,21 @@ func TestTheFleetServiceShowsAnAppsUpdateStateWithin5sOfEachChangeOnTheDevice(t 
 	c.CreateFleet(t, "r1")
 	d, qm, _ := connectedDevice(t, c, "--health-timeout-seconds", "3")
 	w := appWatch{c: c, d: d, qm: qm, app: app}
-	first := w.ended(t, 1, "Updated")
+	first := w.ended(t, 1, "updated")
 	revisionOne, _ := first.Fields["revision"].(string)
-	w.shown(t, first, "Updated", revisionOne)
+	w.shown(t, first, "updated", revisionOne)
 
 	// A change of the image: the app ends on the new revision, and the fleet
 	// service shows that with what the device read of the image and the unit.
 	digestTwo := "sha256:" + strings.Repeat("2", 64)
 	d.AnswerStandIn(t, inspectCall(two), 0, digestTwo+" 4f2a9c1")
 	c.Fleetctl(t, "fleet", "set", fleetName, "--release", "r2")
-	second := w.ended(t, 2, "Updated")
+	second := w.ended(t, 2, "updated")
 	revisionTwo, _ := second.Fields["revision"].(string)
 	if revisionTwo == "" || revisionTwo == revisionOne {
 		t.Fatalf("the second update is for the revision %q, want another than the first, %q", revisionTwo, revisionOne)
 	}
-	stored, entry := w.shown(t, second, "Updated", revisionTwo)
+	stored, entry := w.shown(t, second, "updated", revisionTwo)
 	checkUpdatedEntry(t, app, stored, entry, revisionTwo, digestTwo)
 
 	// An image that is not healthy: the fleet service shows the app on its
@@ -288,10 +288,10 @@ func TestTheFleetServiceShowsAnAppsUpdateStateWithin5sOfEachChangeOnTheDevice(t 
 	d.FailHealthOf(t, bad)
 	c.Fleetctl(t, "fleet", "set", fleetName, "--release", "r3")
 	states := w.statesUntilRolledBack(t)
-	third := w.ended(t, 3, "RolledBack")
+	third := w.ended(t, 3, "rolled-back")
 	revisionThree, _ := third.Fields["revision"].(string)
-	_, entry = w.shown(t, third, "RolledBack", revisionThree)
-	if len(states) < 2 || states[len(states)-2] != "Activating" {
+	_, entry = w.shown(t, third, "rolled-back", revisionThree)
+	if len(states) < 2 || states[len(states)-2] != "activating" {
 		t.Errorf("the fleet service showed %s in the states %v, want Activating before RolledBack", app, states)
 	}
 	if text(entry.Revision) != revisionTwo || text(entry.Update.Reason) != "health-check-failed" || text(entry.Update.FailedRevision) != revisionThree {
@@ -388,10 +388,10 @@ func TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigAndSeesItUpdatedThenA
 	c.CreateReleaseOf(t, "r0", bakedApp("ticker", "reload", "message = \"zero\"\n"))
 	c.CreateFleet(t, "r0")
 	d, qm, _ := connectedDevice(t, c, "--health-timeout-seconds", "3")
-	qm.Wait(t, 20*time.Second, "app-update", map[string]any{"app": "ticker", "state": "Updated"})
+	qm.Wait(t, 20*time.Second, "app-update", map[string]any{"app": "ticker", "state": "updated"})
 	eventually(t, 10*time.Second, func() string {
 		stored := c.Stored(t, d.DID)
-		if ticker, _ := stored.App(t, "ticker"); ticker.state() != "Updated" || stored.Actual["desired_change"] != float64(stored.Desired.Change) {
+		if ticker, _ := stored.App(t, "ticker"); ticker.state() != "updated" || stored.Actual["desired_change"] != float64(stored.Desired.Change) {
 			return fmt.Sprintf("the fleet service shows the apps %v at the change %v, want ticker Updated at %d", stored.Actual["apps"], stored.Actual["desired_change"], stored.Desired.Change)
 		}
 		return ""
@@ -404,7 +404,7 @@ func TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigAndSeesItUpdatedThenA
 	// ticker, sets it and waits: both apps end Updated.
 	c.CreateReleaseOf(t, "r1", independentApp(app, good, "message = \"one\"\n"), bakedApp("ticker", "reload", "message = \"one\"\n"))
 	updates := c.SetAndWait(t, "r1", d.DID)
-	if want := map[string]string{"ticker": "Updated", app: "Updated"}; !reflect.DeepEqual(updates, want) {
+	if want := map[string]string{"ticker": "updated", app: "updated"}; !reflect.DeepEqual(updates, want) {
 		t.Fatalf("fleet set --release r1 --wait printed the updates %v, want %v; the agent's log:\n%s", updates, want, qm.Log())
 	}
 	shown := c.Fleetctl(t, "device", "show", d.DID)
@@ -436,7 +436,7 @@ func TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigAndSeesItUpdatedThenA
 	// rolled back, and the first revision runs again.
 	c.CreateReleaseOf(t, "r2", independentApp(app, bad, "message = \"two\"\n"), bakedApp("ticker", "reload", "message = \"one\"\n"))
 	updates = c.SetAndWait(t, "r2", d.DID)
-	if want := map[string]string{"ticker": "Updated", app: "RolledBack"}; !reflect.DeepEqual(updates, want) {
+	if want := map[string]string{"ticker": "updated", app: "rolled-back"}; !reflect.DeepEqual(updates, want) {
 		t.Fatalf("fleet set --release r2 --wait printed the updates %v, want %v; the agent's log:\n%s", updates, want, qm.Log())
 	}
 	shown = c.Fleetctl(t, "device", "show", d.DID)
@@ -444,7 +444,7 @@ func TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigAndSeesItUpdatedThenA
 	var second shownDevice
 	testutil.DecodeOneJSON(t, shown, &second)
 	extra, _ = second.App(t, app)
-	if extra.Update == nil || extra.Update.State != "RolledBack" || text(extra.Update.Reason) != "health-check-failed" ||
+	if extra.Update == nil || extra.Update.State != "rolled-back" || text(extra.Update.Reason) != "health-check-failed" ||
 		text(extra.Update.FailedRevision) != revisions[app] || revisions[app] == revisionOne || text(extra.Revision) != revisionOne {
 		t.Errorf("fleetctl device show prints %s as %+v, want RolledBack for health-check-failed of the failed revision %s, at the revision %s",
 			app, extra, revisions[app], revisionOne)

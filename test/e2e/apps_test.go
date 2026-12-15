@@ -347,10 +347,10 @@ func TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigToBootedDevicesAndSee
 		for {
 			shown := op.Show(t, *d.DID)
 			if shown.State == "online" && shown.Desired != nil && shown.Actual != nil &&
-				shown.Actual.DesiredChange == shown.Desired.Change && shown.App("ticker").state() == "Updated" {
+				shown.Actual.DesiredChange == shown.Desired.Change && shown.App("ticker").state() == "updated" {
 				break
 			}
-			if failed := shown.App("ticker").state() == "Failed"; failed || time.Since(approved) > firstReportTimeout {
+			if failed := shown.App("ticker").state() == "failed"; failed || time.Since(approved) > firstReportTimeout {
 				logAgentJournals(t, devices, 40)
 				t.Fatalf("device %d: %s after it was approved, the fleet service shows it as %s with the apps %+v, want Online with ticker Updated",
 					d.Index, time.Since(approved).Round(time.Second), shown.State, shown.Actual)
@@ -369,7 +369,7 @@ func TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigToBootedDevicesAndSee
 	updates := op.SetAndWait(t, "r1", updateWait, devices)
 	revisionOne := map[int]string{}
 	for _, d := range devices {
-		if got := updates[*d.DID]; got["ticker"] != "Updated" || got[extraApp] != "Updated" || len(got) != 2 {
+		if got := updates[*d.DID]; got["ticker"] != "updated" || got[extraApp] != "updated" || len(got) != 2 {
 			logAgentJournals(t, devices, 40)
 			t.Fatalf("device %d: fleet set --release r1 --wait printed the updates %v, want ticker and %s Updated", d.Index, got, extraApp)
 		}
@@ -412,12 +412,12 @@ func TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigToBootedDevicesAndSee
 	// first revision runs again.
 	updates = op.SetAndWait(t, "r2", rollbackWait, devices)
 	for _, d := range devices {
-		if got := updates[*d.DID]; got["ticker"] != "Updated" || got[extraApp] != "RolledBack" || len(got) != 2 {
+		if got := updates[*d.DID]; got["ticker"] != "updated" || got[extraApp] != "rolled-back" || len(got) != 2 {
 			logAgentJournals(t, devices, 40)
 			t.Fatalf("device %d: fleet set --release r2 --wait printed the updates %v, want ticker Updated and %s RolledBack", d.Index, got, extraApp)
 		}
 		extra := op.Show(t, *d.DID).App(extraApp)
-		if extra.state() != "RolledBack" || text(extra.Update.Reason) != "health-check-failed" ||
+		if extra.state() != "rolled-back" || text(extra.Update.Reason) != "health-check-failed" ||
 			text(extra.Revision) != revisionOne[d.Index] || text(extra.Update.FailedRevision) == revisionOne[d.Index] ||
 			extra.Update.FailedRevision == nil || text(extra.ImageDigest) != goodDigest {
 			t.Errorf("device %d: fleetctl device show prints %s as %+v with the update %+v, want RolledBack for health-check-failed, at the revision %s with the image digest %s",

@@ -522,7 +522,7 @@ async fn has_the_logger_begin_a_new_archive_once_the_one_it_writes_reaches_5_mb_
         config.archive_look = Duration::from_secs(1);
     });
     collection.collects_at(5).await;
-    let active = entry("Active", Some(5), None);
+    let active = entry("active", Some(5), None);
     collection
         .inventory_until(1, SOON, "the collection is active", |inventory| {
             inventory["metrics"]["qm"] == active
@@ -806,7 +806,7 @@ async fn goes_on_looking_while_collection_is_off_and_deletes_an_archive_once_it_
     collection.take_in(on(1, 5));
     collection
         .inventory_until(1, SOON, "the collection is active", |inventory| {
-            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+            inventory["metrics"]["qm"] == entry("active", Some(5), None)
         })
         .await;
     let archives = collection.archives();
@@ -817,7 +817,7 @@ async fn goes_on_looking_while_collection_is_off_and_deletes_an_archive_once_it_
     collection.stand_ins.forget_calls();
 
     collection.take_in(off(2));
-    let inactive = entry("Inactive", None, None);
+    let inactive = entry("inactive", None, None);
     collection
         .inventory_until(2, SOON, "the collection is inactive", |inventory| {
             inventory["metrics"]["qm"] == inactive
@@ -973,7 +973,7 @@ async fn logs_a_file_it_cannot_delete_leaves_the_collection_as_it_is_and_deletes
         config.max_age = Duration::from_secs(10);
     });
     collection.collects_at(5).await;
-    let active = entry("Active", Some(5), None);
+    let active = entry("active", Some(5), None);
     collection
         .inventory_until(1, SOON, "the collection is active", |inventory| {
             inventory["metrics"]["qm"] == active
@@ -1150,7 +1150,7 @@ async fn counts_a_restarted_logger_only_once_systemd_runs_it_anew() {
     collection.collects_at(5).await;
     collection
         .inventory_until(1, SOON, "the collection is active", |inventory| {
-            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+            inventory["metrics"]["qm"] == entry("active", Some(5), None)
         })
         .await;
     let invocation = format!("systemctl show --property=InvocationID --value {PMLOGGER}");
@@ -1173,7 +1173,7 @@ async fn counts_a_restarted_logger_only_once_systemd_runs_it_anew() {
         assert_eq!(inventory["desired_change"], 1, "{inventory:#}");
         assert_eq!(
             inventory["metrics"]["qm"],
-            entry("Active", Some(5), None),
+            entry("active", Some(5), None),
             "{inventory:#}"
         );
         tokio::time::sleep(POLL).await;
@@ -1189,7 +1189,7 @@ async fn counts_a_restarted_logger_only_once_systemd_runs_it_anew() {
         .await;
     assert_eq!(
         inventory["metrics"]["qm"],
-        entry("Active", Some(2), None),
+        entry("active", Some(2), None),
         "{inventory:#}"
     );
 }
@@ -1203,7 +1203,7 @@ async fn counts_no_logger_active_at_an_interval_whose_restart_failed_and_asks_fo
     collection.collects_at(5).await;
     collection
         .inventory_until(1, SOON, "the collection is active", |inventory| {
-            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+            inventory["metrics"]["qm"] == entry("active", Some(5), None)
         })
         .await;
     let restart = format!("systemctl restart --no-block {PMLOGGER}");
@@ -1213,7 +1213,7 @@ async fn counts_no_logger_active_at_an_interval_whose_restart_failed_and_asks_fo
         "Job for pmlogger.service failed because the control process exited with error code.",
     );
     let restarts = || asked(&collection.stand_ins.calls(), "restart", PMLOGGER).len();
-    let failed = entry("Failed", None, Some(START_FAILED));
+    let failed = entry("failed", None, Some(START_FAILED));
 
     // The restart for another interval fails, and so does the one the next
     // desired state with the same setting asks for: the logger that runs
@@ -1260,7 +1260,7 @@ async fn counts_no_logger_active_at_an_interval_whose_restart_failed_and_asks_fo
         .await;
     assert_eq!(
         inventory["metrics"]["qm"],
-        entry("Active", Some(2), None),
+        entry("active", Some(2), None),
         "{inventory:#}"
     );
 }
@@ -1444,7 +1444,7 @@ async fn switches_collection_in_the_update_mode_safe_without_touching_an_app_or_
     agent.take_in(desired(1, "automatic", &[extra()], None));
     agent
         .until("the app runs", |inventory| {
-            update(inventory)["state"] == "Updated" && inventory["desired_change"] == 1
+            update(inventory)["state"] == "updated" && inventory["desired_change"] == 1
         })
         .await;
     // The device's word has reached the agent before anything is switched.
@@ -1493,7 +1493,7 @@ async fn switches_collection_in_the_update_mode_safe_without_touching_an_app_or_
         })
         .await;
 
-    assert_eq!(update(&inventory)["state"], "Updated");
+    assert_eq!(update(&inventory)["state"], "updated");
     let calls = agent.stand_ins.calls();
     let of_the_app: Vec<&String> = calls.iter().filter(|call| call.contains(EXTRA)).collect();
     assert!(of_the_app.is_empty(), "{calls:?}");
@@ -1561,7 +1561,7 @@ async fn the_inventory_names_the_collection_inactive_while_off_and_active_at_its
 ) {
     let collection = Collection::start();
     // No host agent answers these inventories: the host's entry is unknown.
-    let inactive = json!({"qm": entry("Inactive", None, None), "host": host_entry("Unknown")});
+    let inactive = json!({"qm": entry("inactive", None, None), "host": host_entry("unknown")});
     // Before any desired state nothing records.
     assert_eq!(collection.inventory(0)["metrics"], inactive);
 
@@ -1588,7 +1588,7 @@ async fn the_inventory_names_the_collection_inactive_while_off_and_active_at_its
     // The collection's entry and nothing else: no metric's value.
     assert_eq!(
         on["metrics"],
-        json!({"qm": entry("Active", Some(5), None), "host": host_entry("Unknown")}),
+        json!({"qm": entry("active", Some(5), None), "host": host_entry("unknown")}),
         "{on:#}"
     );
 }
@@ -1629,7 +1629,7 @@ async fn names_a_change_only_once_the_collection_tells_of_its_setting_while_a_st
     // The start's outcome is open: the inventory names the change before.
     let open = collection.inventory(2);
     assert_eq!(open["desired_change"], 1, "{open:#}");
-    assert_eq!(open["metrics"]["qm"], entry("Inactive", None, None));
+    assert_eq!(open["metrics"]["qm"], entry("inactive", None, None));
     let active = collection
         .inventory_until(
             2,
@@ -1638,7 +1638,7 @@ async fn names_a_change_only_once_the_collection_tells_of_its_setting_while_a_st
             |inventory| inventory["desired_change"] == 2,
         )
         .await;
-    assert_eq!(active["metrics"]["qm"], entry("Active", Some(5), None));
+    assert_eq!(active["metrics"]["qm"], entry("active", Some(5), None));
     assert!(asked_on.elapsed() < Duration::from_secs(15));
 
     taken.store(3, std::sync::atomic::Ordering::SeqCst);
@@ -1648,7 +1648,7 @@ async fn names_a_change_only_once_the_collection_tells_of_its_setting_while_a_st
             inventory["desired_change"] == 3
         })
         .await;
-    assert_eq!(off["metrics"]["qm"], entry("Inactive", None, None));
+    assert_eq!(off["metrics"]["qm"], entry("inactive", None, None));
     recording.abort();
 
     let seen = seen.lock().expect("the reports").clone();
@@ -1659,8 +1659,8 @@ async fn names_a_change_only_once_the_collection_tells_of_its_setting_while_a_st
         let state = inventory["metrics"]["qm"]["state"].clone();
         // The change 2 has metrics on, the changes 1 and 3 off.
         let told = match named {
-            2 => ["Active", "Failed"],
-            1 | 3 => ["Inactive", "Failed"],
+            2 => ["active", "failed"],
+            1 | 3 => ["inactive", "failed"],
             _ => panic!("an inventory names the change {named}: {inventory:#}"),
         };
         assert!(told.iter().any(|told| state == *told), "{inventory:#}");
@@ -1708,7 +1708,7 @@ async fn looks_at_the_logger_every_5_s_after_a_start_until_it_runs() {
     }
     assert_eq!(
         collection.inventory(1)["metrics"]["qm"],
-        entry("Active", Some(5), None)
+        entry("active", Some(5), None)
     );
     let calls = collection.stand_ins.calls();
     assert_eq!(looks(&calls), 3, "{calls:?}");
@@ -1822,7 +1822,7 @@ async fn reports_a_start_that_never_runs_failed_at_its_limit_however_often_the_s
         .await;
     assert_eq!(
         inventory["metrics"]["qm"],
-        entry("Failed", None, Some(START_FAILED)),
+        entry("failed", None, Some(START_FAILED)),
         "{inventory:#}"
     );
 }
@@ -1936,7 +1936,7 @@ async fn start_fails(way: &str) {
     }
     // Each start asks for the collector's first.
     let starts = || asked(&stand_ins.calls(), "start", PMCD).len();
-    let failed = entry("Failed", None, Some(START_FAILED));
+    let failed = entry("failed", None, Some(START_FAILED));
 
     for change in [1, 2] {
         collection.take_in(on(change, 5));
@@ -1982,7 +1982,7 @@ async fn start_fails(way: &str) {
         .await;
     assert_eq!(
         inventory["metrics"]["qm"],
-        entry("Active", Some(5), None),
+        entry("active", Some(5), None),
         "{way}: {inventory:#}"
     );
 }
@@ -2044,7 +2044,7 @@ async fn reports_an_image_without_the_collector_unavailable_and_asks_nothing_of_
     agent.booted(BOOTED_DIGEST).await;
 
     let inventory = agent.reconcile(on(1, 5)).await;
-    let unavailable = entry("Failed", None, Some(UNAVAILABLE));
+    let unavailable = entry("failed", None, Some(UNAVAILABLE));
     assert_eq!(inventory["metrics"]["qm"], unavailable, "{inventory:#}");
     let calls = agent.stand_ins.calls();
     assert!(calls.contains(&load_state(PMLOGGER)), "{calls:?}");
@@ -2061,7 +2061,7 @@ async fn reports_an_image_without_the_collector_unavailable_and_asks_nothing_of_
     let inventory = agent.reconcile(off(5)).await;
     assert_eq!(
         inventory["metrics"]["qm"],
-        entry("Inactive", None, None),
+        entry("inactive", None, None),
         "{inventory:#}"
     );
     let inventory = agent.reconcile(on(6, 5)).await;
@@ -2084,7 +2084,7 @@ async fn reports_an_image_without_the_collector_unavailable_and_asks_nothing_of_
     set_active(&agent.stand_ins, true);
     agent
         .until("the collection is active", |inventory| {
-            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+            inventory["metrics"]["qm"] == entry("active", Some(5), None)
         })
         .await;
 }
@@ -2094,9 +2094,9 @@ async fn reports_an_image_without_the_collector_unavailable_and_asks_nothing_of_
 fn booting(digest: &str) -> Reading {
     Reading {
         os: json!({"booted": {"digest": digest}}),
-        qm: "Running",
-        signals: json!({"state": "Known", "values": {}}),
-        metrics: json!({"state": "Inactive"}),
+        qm: "running",
+        signals: json!({"state": "known", "values": {}}),
+        metrics: json!({"state": "inactive"}),
     }
 }
 
@@ -2197,13 +2197,13 @@ async fn reports_storage_full_for_a_restart_whose_logger_fails_while_too_little_
 
     let inventory = collection
         .inventory_until(1, SOON, "the collection failed", |inventory| {
-            inventory["metrics"]["qm"]["state"] == "Failed"
+            inventory["metrics"]["qm"]["state"] == "failed"
         })
         .await;
 
     assert_eq!(
         inventory["metrics"]["qm"],
-        entry("Failed", None, Some("storage-full")),
+        entry("failed", None, Some("storage-full")),
         "{inventory:#}"
     );
 }
@@ -2233,7 +2233,7 @@ async fn reports_a_stop_that_fails_and_asks_for_it_again_at_the_next_reconcile()
     collection.take_in(on(1, 5));
     collection
         .inventory_until(1, SOON, "the collection is active", |inventory| {
-            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+            inventory["metrics"]["qm"] == entry("active", Some(5), None)
         })
         .await;
     let stop_fails = collection.dir.path().join("bin/.stop-fails");
@@ -2244,7 +2244,7 @@ async fn reports_a_stop_that_fails_and_asks_for_it_again_at_the_next_reconcile()
         "Failed to stop pmlogger.service: Access denied",
     );
     let stops = || asked(&collection.stand_ins.calls(), "stop", PMLOGGER).len();
-    let failed = entry("Failed", None, Some(STOP_FAILED));
+    let failed = entry("failed", None, Some(STOP_FAILED));
 
     collection.take_in(off(2));
     let inventory = collection
@@ -2279,7 +2279,7 @@ async fn reports_a_stop_that_fails_and_asks_for_it_again_at_the_next_reconcile()
         .await;
     assert_eq!(
         inventory["metrics"]["qm"],
-        entry("Inactive", None, None),
+        entry("inactive", None, None),
         "{inventory:#}"
     );
     assert_eq!(stops(), 3);
@@ -2322,7 +2322,7 @@ async fn stopped_on_a_full_storage() -> (
     collection.take_in(on(1, 5));
     collection
         .inventory_until(1, SOON, "the collection is active", |inventory| {
-            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+            inventory["metrics"]["qm"] == entry("active", Some(5), None)
         })
         .await;
     let archives = collection.archives();
@@ -2351,7 +2351,7 @@ async fn stopped_on_a_full_storage() -> (
             1,
             SOON,
             "the collection failed for want of space",
-            |inventory| inventory["metrics"]["qm"] == entry("Failed", None, Some(STORAGE_FULL)),
+            |inventory| inventory["metrics"]["qm"] == entry("failed", None, Some(STORAGE_FULL)),
         )
         .await;
     (collection, base, files)
@@ -2394,7 +2394,7 @@ async fn stops_the_logger_alone_and_reports_storage_full_when_a_look_finds_too_l
     assert!(of_pmcd.is_empty(), "{calls:?}");
     assert_eq!(
         collection.inventory(1)["metrics"]["qm"],
-        entry("Failed", None, Some(STORAGE_FULL))
+        entry("failed", None, Some(STORAGE_FULL))
     );
     assert_eq!(files_of(&collection.archives(), base), files, "the archive");
 }
@@ -2403,7 +2403,7 @@ async fn stops_the_logger_alone_and_reports_storage_full_when_a_look_finds_too_l
 async fn asks_for_no_start_while_too_little_is_free_and_starts_the_collection_at_the_first_reconcile_that_finds_enough(
 ) {
     let (mut collection, _, _) = stopped_on_a_full_storage().await;
-    let storage_full = entry("Failed", None, Some(STORAGE_FULL));
+    let storage_full = entry("failed", None, Some(STORAGE_FULL));
 
     // Three reconciles, and still too little free.
     for _ in 0..3 {
@@ -2437,7 +2437,7 @@ async fn asks_for_no_start_while_too_little_is_free_and_starts_the_collection_at
     assert_eq!(asked(&calls, "start", PMLOGGER).len(), 1, "{calls:?}");
     collection
         .inventory_until(1, SOON, "the collection is active", |inventory| {
-            inventory["metrics"]["qm"] == entry("Active", Some(5), None)
+            inventory["metrics"]["qm"] == entry("active", Some(5), None)
         })
         .await;
 }
@@ -2464,7 +2464,7 @@ async fn reports_storage_full_and_asks_for_no_start_when_the_logger_is_not_activ
                 |inventory| inventory["desired_change"] == 1,
             )
             .await;
-        let storage_full = entry("Failed", None, Some(STORAGE_FULL));
+        let storage_full = entry("failed", None, Some(STORAGE_FULL));
         assert_eq!(
             inventory["metrics"]["qm"], storage_full,
             "{printed}: {inventory:#}"
@@ -2524,14 +2524,14 @@ async fn ends_a_call_that_hangs_after_its_limit_reports_the_start_failed_and_bri
     agent.take_in(desired(1, "automatic", &[extra()], Some((true, 5))));
     let inventory = agent
         .until("the app runs and the collection failed", |inventory| {
-            update(inventory)["state"] == "Updated"
+            update(inventory)["state"] == "updated"
                 && inventory["desired_change"] == 1
-                && inventory["metrics"]["qm"]["state"] == "Failed"
+                && inventory["metrics"]["qm"]["state"] == "failed"
         })
         .await;
     assert_eq!(
         inventory["metrics"]["qm"],
-        entry("Failed", None, Some(START_FAILED)),
+        entry("failed", None, Some(START_FAILED)),
         "{inventory:#}"
     );
     assert!(asked_on.elapsed() >= limit);
@@ -2596,7 +2596,7 @@ async fn brings_the_app_and_the_os_image_to_the_desired_state_while_every_call_f
     agent.take_in(with(1, extra(), None));
     agent
         .until("the app runs", |inventory| {
-            update(inventory)["state"] == "Updated" && inventory["desired_change"] == 1
+            update(inventory)["state"] == "updated" && inventory["desired_change"] == 1
         })
         .await;
 
@@ -2604,7 +2604,7 @@ async fn brings_the_app_and_the_os_image_to_the_desired_state_while_every_call_f
     agent.take_in(with(2, extra_at('2', 'b'), Some(pinned('b'))));
     agent
         .until("the app's new revision runs", |inventory| {
-            update(inventory)["state"] == "Updated" && update(inventory)["revision"] == digest('2')
+            update(inventory)["state"] == "updated" && update(inventory)["revision"] == digest('2')
         })
         .await;
     let began = Instant::now();
@@ -2623,8 +2623,8 @@ async fn brings_the_app_and_the_os_image_to_the_desired_state_while_every_call_f
     let inventory = agent
         .until("the collection failed for change 2", |inventory| {
             agent.collection.borrow().change == 2
-                && inventory["metrics"]["qm"]["state"] == "Failed"
-                && update(inventory)["state"] == "Updated"
+                && inventory["metrics"]["qm"]["state"] == "failed"
+                && update(inventory)["state"] == "updated"
                 && update(inventory)["revision"] == digest('2')
         })
         .await;
@@ -2636,8 +2636,8 @@ async fn brings_the_app_and_the_os_image_to_the_desired_state_while_every_call_f
 
 /// What the inventory says of the host's metrics in each of its states.
 fn host_entry(state: &str) -> Value {
-    if state == "Unknown" {
-        json!({"state": "Unknown", "reason": "host-agent-unreachable"})
+    if state == "unknown" {
+        json!({"state": "unknown", "reason": "host-agent-unreachable"})
     } else {
         json!({"state": state})
     }
@@ -2654,16 +2654,16 @@ async fn the_inventory_names_the_hosts_metrics_as_the_host_agent_answers_beside_
         .answer("systemctl is-active pmlogger.service", 0, "active");
     let mut host = device.host_agent();
     let agent = Agent::start(&device);
-    let qm = entry("Inactive", None, None);
+    let qm = entry("inactive", None, None);
 
     let active = agent
         .until("the host's metrics are active", |inventory| {
-            inventory["metrics"]["host"] == host_entry("Active")
+            inventory["metrics"]["host"] == host_entry("active")
         })
         .await;
     assert_eq!(
         active["metrics"],
-        json!({"qm": qm, "host": host_entry("Active")}),
+        json!({"qm": qm, "host": host_entry("active")}),
         "{active:#}"
     );
 
@@ -2674,7 +2674,7 @@ async fn the_inventory_names_the_hosts_metrics_as_the_host_agent_answers_beside_
     let changed = Instant::now();
     let inactive = agent
         .until("the host's metrics are inactive", |inventory| {
-            inventory["metrics"]["host"] == host_entry("Inactive")
+            inventory["metrics"]["host"] == host_entry("inactive")
         })
         .await;
     assert!(
@@ -2684,7 +2684,7 @@ async fn the_inventory_names_the_hosts_metrics_as_the_host_agent_answers_beside_
     );
     assert_eq!(
         inactive["metrics"],
-        json!({"qm": qm, "host": host_entry("Inactive")}),
+        json!({"qm": qm, "host": host_entry("inactive")}),
         "{inactive:#}"
     );
 
@@ -2693,19 +2693,19 @@ async fn the_inventory_names_the_hosts_metrics_as_the_host_agent_answers_beside_
     assert_eq!(host.exit_code(Duration::from_secs(5)), Some(0));
     let silent = agent
         .until("the host's metrics are unknown", |inventory| {
-            inventory["metrics"]["host"] == host_entry("Unknown")
+            inventory["metrics"]["host"] == host_entry("unknown")
         })
         .await;
     assert_eq!(
         silent["metrics"],
-        json!({"qm": qm, "host": host_entry("Unknown")}),
+        json!({"qm": qm, "host": host_entry("unknown")}),
         "{silent:#}"
     );
 
     // A host agent from before answers without the key: the host does not
     // record.
     let old: hostlink::Status =
-        serde_json::from_value(json!({"did": DID, "architecture": "aarch64", "qm": "Running"}))
+        serde_json::from_value(json!({"did": DID, "architecture": "aarch64", "qm": "running"}))
             .expect("a status");
     let inventory = inventory::content(
         DID,
@@ -2719,7 +2719,7 @@ async fn the_inventory_names_the_hosts_metrics_as_the_host_agent_answers_beside_
     );
     assert_eq!(
         inventory["metrics"],
-        json!({"qm": qm, "host": host_entry("Inactive")}),
+        json!({"qm": qm, "host": host_entry("inactive")}),
         "{inventory:#}"
     );
 }

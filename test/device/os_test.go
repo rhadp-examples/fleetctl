@@ -177,12 +177,12 @@ func TestAnOperatorAssignsAReleaseWithANewOSImageAndTheDeviceRebootsIntoItAndRef
 	for _, update := range printed.Devices[0].Updates {
 		updates[update.Target] = update.State
 	}
-	if want := map[string]string{"os": "Updated"}; !reflect.DeepEqual(updates, want) {
+	if want := map[string]string{"os": "updated"}; !reflect.DeepEqual(updates, want) {
 		t.Fatalf("fleet set --release r2 --wait printed the updates %v, want %v", updates, want)
 	}
 	shown := c.ShowOS(t, d.DID)
 	if a := shown.Actual; a.OS.Booted == nil || a.OS.Booted.Digest != newDigest || a.OS.Rollback == nil || a.OS.Rollback.Digest != bootedDigest ||
-		a.OSUpdate == nil || a.OSUpdate.State != "Updated" || text(a.OSUpdate.Digest) != newDigest {
+		a.OSUpdate == nil || a.OSUpdate.State != "updated" || text(a.OSUpdate.Digest) != newDigest {
 		t.Errorf("fleetctl device show prints the OS %+v with the update %+v, want %s booted, %s as the rollback and Updated", a.OS, a.OSUpdate, newDigest, bootedDigest)
 	}
 	if got, want := d.hostChanges(t), []string{"skopeo inspect docker://" + newImage, "bootc switch " + newImage, "systemctl reboot"}; !reflect.DeepEqual(got, want) {
@@ -192,11 +192,11 @@ func TestAnOperatorAssignsAReleaseWithANewOSImageAndTheDeviceRebootsIntoItAndRef
 	// A release whose OS image is built for another device type: the host
 	// agent stages nothing, and the device runs on what it has booted.
 	osRelease("r3", foreignDigest)
-	if updates := c.SetAndWait(t, "r3", d.DID); !reflect.DeepEqual(updates, map[string]string{"os": "Failed"}) {
+	if updates := c.SetAndWait(t, "r3", d.DID); !reflect.DeepEqual(updates, map[string]string{"os": "failed"}) {
 		t.Fatalf("fleet set --release r3 --wait printed the updates %v, want the OS Failed; the host agent's log:\n%s", updates, host.Log())
 	}
 	shown = c.ShowOS(t, d.DID)
-	if a := shown.Actual; a.OSUpdate == nil || a.OSUpdate.State != "Failed" || text(a.OSUpdate.Reason) != "type-mismatch" || text(a.OSUpdate.Digest) != foreignDigest ||
+	if a := shown.Actual; a.OSUpdate == nil || a.OSUpdate.State != "failed" || text(a.OSUpdate.Reason) != "type-mismatch" || text(a.OSUpdate.Digest) != foreignDigest ||
 		a.OS.Booted == nil || a.OS.Booted.Digest != newDigest {
 		t.Errorf("fleetctl device show prints the OS %+v with the update %+v, want Failed for type-mismatch of %s and %s still booted", a.OS, a.OSUpdate, foreignDigest, newDigest)
 	}

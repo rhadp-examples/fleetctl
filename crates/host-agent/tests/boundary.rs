@@ -130,7 +130,7 @@ async fn answers_read_status_with_the_os_images_bootc_names_and_whether_qm_is_ac
             "rollback": null,
         })
     );
-    assert_eq!(read["qm"], "Running");
+    assert_eq!(read["qm"], "running");
 }
 
 /// Whether a call of the host's stand-ins names the host's logger.
@@ -215,7 +215,7 @@ async fn answers_read_status_with_whether_the_hosts_logger_records_as_its_image_
         .expect("an answer")
         .expect("a payload");
     let read: serde_json::Value = serde_json::from_slice(&answer.payload()).expect("JSON");
-    assert_eq!(read["metrics"], json!({"state": "Active"}));
+    assert_eq!(read["metrics"], json!({"state": "active"}));
     host.host_stand_ins()
         .answer("systemctl is-active pmlogger.service", 3, "inactive");
     let answer = link
@@ -224,7 +224,7 @@ async fn answers_read_status_with_whether_the_hosts_logger_records_as_its_image_
         .expect("an answer")
         .expect("a payload");
     let read: serde_json::Value = serde_json::from_slice(&answer.payload()).expect("JSON");
-    assert_eq!(read["metrics"], json!({"state": "Inactive"}));
+    assert_eq!(read["metrics"], json!({"state": "inactive"}));
 }
 
 /// What `bootc status --json` printed on a device booted from the image of

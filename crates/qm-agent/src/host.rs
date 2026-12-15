@@ -35,7 +35,7 @@ use crate::os::Driver;
 use crate::Options;
 
 /// The `state` of a part of the inventory that the host agent told.
-const KNOWN: &str = "Known";
+const KNOWN: &str = "known";
 
 /// Why a part of the inventory is unknown while the host agent is silent.
 const HOST_AGENT_UNREACHABLE: &str = "host-agent-unreachable";
@@ -48,7 +48,7 @@ pub struct Reading {
     pub os: Value,
     /// QM's state: `Running`, `Stopped` or `Unknown`.
     pub qm: &'static str,
-    /// The signals: `state` `Known` with `values`, or `state` and `reason`
+    /// The signals: `state` `known` with `values`, or `state` and `reason`
     /// when they are unknown.
     pub signals: Value,
     /// Whether the host records metrics: `state` `Active` or `Inactive`, or

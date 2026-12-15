@@ -214,17 +214,17 @@ fleet's members (`GET /api/v1/devices?fleet=<name>`, every page) at most once a
 second, until each one's desired state shows the change's number or a later
 one and the member rests, by the rule of `fleetctl fleet set --wait`
 ([cli.md](cli.md#fleets-and-devices)): it is `enrolled`, or `offline` with a
-last report whose `os_update` is not `Activating`, or its
+last report whose `os_update` is not `activating`, or its
 last report names the change of its desired state, every app's `update`
-in it is null, `Updated`, `RolledBack`, `Failed`, `Blocked`,
-`AwaitingApproval` or `Denied`, and its `os_update` is null, `Updated`,
-`RolledBack`, `Failed`, `AwaitingApproval` or `Denied`. The OS update is the first of a member's
+in it is null, `updated`, `rolled-back`, `failed`, `blocked`,
+`awaiting-approval` or `denied`, and its `os_update` is null, `updated`,
+`rolled-back`, `failed`, `awaiting-approval` or `denied`. The OS update is the first of a member's
 `updates`, with the `target` `os`. It then returns:
 
 ```json
 {"fleet": {…the fleet, as PATCH answers it…},
  "devices": [{"did": "…", "state": "online", "desired_release": "r2", "done": true,
-   "updates": [{"target": "ticker-extra", "state": "Updated", "reason": null}]}]}
+   "updates": [{"target": "ticker-extra", "state": "updated", "reason": null}]}]}
 ```
 
 When the seconds run out first, or the caller goes away, the tool returns a
@@ -234,7 +234,7 @@ accepted:
 ```json
 {"error": {"code": 504, "message": "1 of 2 members of fleet \"prod\", as last listed, had taken change 7 in and come to rest when 30 s ran out; the change stays accepted", "error_type": "timeout"},
  "devices": [{"did": "…", "state": "online", "desired_release": "r2", "done": false,
-   "updates": [{"target": "ticker-extra", "state": "Activating", "reason": null}]}]}
+   "updates": [{"target": "ticker-extra", "state": "activating", "reason": null}]}]}
 ```
 
 When the listing is refused during the wait (the token was revoked, say), the
@@ -260,13 +260,13 @@ members (`GET /api/v1/devices?fleet=<fleet>`, every page) or the one device
 `fleetctl`'s metrics commands ([cli.md](cli.md#fleets-and-devices)): its
 desired state shows the change's number or a later one, and it is
 `enrolled` or `offline`, or its last report names the change of its desired
-state and carries `metrics.qm` with the `state` `Active`, `Inactive` or
-`Failed`. It then returns:
+state and carries `metrics.qm` with the `state` `active`, `inactive` or
+`failed`. It then returns:
 
 ```json
 {"fleet": {…the fleet, as PUT answers it…},
  "devices": [{"did": "…", "state": "online", "done": true,
-   "metrics": {"state": "Active", "interval_seconds": 5, "reason": null}}]}
+   "metrics": {"state": "active", "interval_seconds": 5, "reason": null}}]}
 ```
 
 with `"device"` in place of `"fleet"` for a device. When the seconds run out

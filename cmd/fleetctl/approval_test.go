@@ -39,7 +39,7 @@ func holdingReport(did string, ids ...string) string {
 		}
 		raw, err := json.Marshal(map[string]string{
 			"id": id, "kind": kind, "target": target, "summary": summary,
-			"state": "AwaitingApproval", "reason": "operator-approval-missing", "operator": "none", "device": "approved",
+			"state": "awaiting-approval", "reason": "operator-approval-missing", "operator": "none", "device": "approved",
 		})
 		if err != nil {
 			panic(err)
@@ -226,9 +226,9 @@ func TestUpdateNowWithForceForcesTheDevicesHeldChangesAndIsRefusedWithoutThePerm
 
 func TestApprovalCommandsSendOneRequestAndPrintTheAnswer(t *testing.T) {
 	t.Parallel()
-	list := `{"approvals":[{"did":"` + did1 + `","id":"` + heldWebChange + `","state":"AwaitingApproval","decision":null}],"next_cursor":"next"}`
-	approved := `{"did":"` + did1 + `","id":"` + heldWebChange + `","state":"AwaitingApproval","decision":"approved"}`
-	denied := `{"did":"` + did1 + `","id":"` + heldOSChange + `","state":"AwaitingApproval","decision":"denied"}`
+	list := `{"approvals":[{"did":"` + did1 + `","id":"` + heldWebChange + `","state":"awaiting-approval","decision":null}],"next_cursor":"next"}`
+	approved := `{"did":"` + did1 + `","id":"` + heldWebChange + `","state":"awaiting-approval","decision":"approved"}`
+	denied := `{"did":"` + did1 + `","id":"` + heldOSChange + `","state":"awaiting-approval","decision":"denied"}`
 	nudges := `{"nudges":[{"did":"` + did1 + `","state":"acknowledged"}]}`
 	decide := "/api/v1/approvals/" + did1 + "/"
 	tests := []oneRequestCase{

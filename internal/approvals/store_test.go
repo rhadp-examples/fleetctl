@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -43,7 +44,7 @@ func newTestStore(t *testing.T) *Store {
 func listing(ids ...string) []byte {
 	entries := []string{}
 	for _, id := range ids {
-		entries = append(entries, fmt.Sprintf(`{"id":%q,"kind":"app","target":"web","summary":"restart web","state":"AwaitingApproval","reason":"operator-approval-missing"}`, id))
+		entries = append(entries, fmt.Sprintf(`{"id":%q,"kind":"app","target":"web","summary":"restart web","state":"awaiting-approval","reason":"operator-approval-missing"}`, id))
 	}
 	return []byte(`{"changes":[` + strings.Join(entries, ",") + `]}`)
 }
@@ -77,7 +78,7 @@ func TestAnIDIsOfTheCharactersAChangeIDIsMadeOfAndNoLongerThanItsLimit(t *testin
 }
 
 func TestATextOfAReportIsCutByCharactersNotBytes(t *testing.T) {
-	report := []byte(`{"changes":[{"id":"app-a","state":"Denied","summary":"` + strings.Repeat("é", 300) + `","reason":7}]}`)
+	report := []byte(`{"changes":[{"id":"app-a","state":"denied","summary":"` + strings.Repeat("é", 300) + `","reason":7}]}`)
 	found := heldChanges(report)
 	if len(found) != 1 {
 		t.Fatalf("the report lists %d held changes, want 1", len(found))
@@ -88,7 +89,7 @@ func TestATextOfAReportIsCutByCharactersNotBytes(t *testing.T) {
 	if found[0].reason != nil {
 		t.Errorf("a reason that is no string is taken as %q, want none", *found[0].reason)
 	}
-	for _, none := range []string{``, `null`, `[]`, `{"changes":null}`, `{"changes":"app-a"}`, `{"changes":[[{"id":"app-a","state":"Denied"}]]}`} {
+	for _, none := range []string{``, `null`, `[]`, `{"changes":null}`, `{"changes":"app-a"}`, `{"changes":[[{"id":"app-a","state":"denied"}]]}`} {
 		if found := heldChanges([]byte(none)); len(found) != 0 {
 			t.Errorf("the report %s lists %d held changes, want none", none, len(found))
 		}
@@ -174,9 +175,9 @@ func TestForgetsTheChangesThatAreOverOnceADeviceHasMoreIDsThanAreKept(t *testing
 func TestAReportShowsAsForcedTheUpdatesThatSayTrueAndNameAChangeAndNoMoreThanItsLimit(t *testing.T) {
 	revision := "sha256:0123456789ab" + strings.Repeat("c", 52)
 	report := []byte(`{"apps":[
-		{"name":"web","update":{"state":"Updated","revision":"` + revision + `","forced":true}},
-		{"name":"web","update":{"state":"Updated","revision":"` + revision + `","forced":true}},
-		{"name":"old","update":{"state":"Activating","reason":"removal","revision":null,"forced":true}},
+		{"name":"web","update":{"state":"updated","revision":"` + revision + `","forced":true}},
+		{"name":"web","update":{"state":"updated","revision":"` + revision + `","forced":true}},
+		{"name":"old","update":{"state":"activating","reason":"removal","revision":null,"forced":true}},
 		{"name":"short","update":{"revision":"abc","forced":true}},
 		{"name":"quiet","update":{"revision":"` + revision + `","forced":false}},
 		{"name":"said","update":{"revision":"` + revision + `","forced":"true"}},
@@ -188,7 +189,7 @@ func TestAReportShowsAsForcedTheUpdatesThatSayTrueAndNameAChangeAndNoMoreThanIts
 		{"name":"path","update":{"revision":"sha256:../../etc","forced":true}},
 		{"name":7,"update":{"revision":"` + revision + `","forced":true}},
 		{"name":"bare"}, 7, null, "web"
-	],"os_update":{"state":"Activating","digest":"` + revision + `","forced":true}}`)
+	],"os_update":{"state":"activating","digest":"` + revision + `","forced":true}}`)
 	want := []string{"app-web-0123456789ab", "app-old-removal", "app-short-abc", "os-0123456789ab"}
 	if got := forcedChanges(report); !slices.Equal(got, want) {
 		t.Errorf("the report shows as forced %v, want %v", got, want)
@@ -216,7 +217,7 @@ func TestAForceIsForOneChangeNumberNamesWhatWaitsAndNotesItSoThatAReportAddsOnly
 	ctx := context.Background()
 	const nobody = "ffffffffffffffffffffffffffffffff"
 	waiting := []byte(`{"changes":[
-		{"id":"app-b","state":"AwaitingApproval"},{"id":"app-a","state":"AwaitingApproval"},{"id":"app-denied","state":"Denied"}]}`)
+		{"id":"app-b","state":"awaiting-approval"},{"id":"app-a","state":"awaiting-approval"},{"id":"app-denied","state":"denied"}]}`)
 	if _, err := store.Observe(ctx, device, waiting); err != nil {
 		t.Fatalf("Observe: %v", err)
 	}
@@ -280,7 +281,7 @@ func TestListsAndDecidesTheHeldStopOfAFeatureAsAnyOtherChange(t *testing.T) {
 	store := newTestStore(t)
 	ctx := context.Background()
 	const id = "feature-heated-seats-stop"
-	report := []byte(`{"changes":[{"id":"` + id + `","kind":"feature","target":"heated-seats","summary":"stop heated-seats","state":"AwaitingApproval","reason":"device-not-safe"}]}`)
+	report := []byte(`{"changes":[{"id":"` + id + `","kind":"feature","target":"heated-seats","summary":"stop heated-seats","state":"awaiting-approval","reason":"device-not-safe"}]}`)
 	if _, err := store.Observe(ctx, device, report); err != nil {
 		t.Fatalf("Observe: %v", err)
 	}
@@ -289,7 +290,7 @@ func TestListsAndDecidesTheHeldStopOfAFeatureAsAnyOtherChange(t *testing.T) {
 		t.Fatalf("the list holds %v (%v), want the stop of the feature alone", entries, err)
 	}
 	if got := entries[0]; got.ID != id || got.Kind != "feature" || got.Target != "heated-seats" || got.Summary != "stop heated-seats" ||
-		got.State != "AwaitingApproval" || got.Decision != nil {
+		got.State != "awaiting-approval" || got.Decision != nil {
 		t.Errorf("the list holds %+v, want the change %s of kind feature as the device reported it, undecided", got, id)
 	}
 	entry, err := store.Decide(ctx, device, id, Approved, "someone")
@@ -301,5 +302,47 @@ func TestListsAndDecidesTheHeldStopOfAFeatureAsAnyOtherChange(t *testing.T) {
 	}
 	if decisions, err := store.Decisions(ctx, device); err != nil || len(decisions) != 1 || decisions[0].ID != id || decisions[0].Decision != Approved {
 		t.Errorf("the device is given the decisions %v (%v), want the approval of %s", decisions, err, id)
+	}
+}
+
+func TestReadsTheCapitalizedStatesOfAnEarlierAgentAndOfAnEarlierDatabaseLowercase(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	report := []byte(`{"changes":[{"id":"app-a","kind":"app","target":"a","summary":"restart a","state":"AwaitingApproval"},` +
+		`{"id":"app-b","kind":"app","target":"b","summary":"restart b","state":"Denied"}]}`)
+	if _, err := store.Observe(ctx, device, report); err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	states := func() map[string]string {
+		t.Helper()
+		entries, err := store.List(ctx, "", "", "", 10)
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		got := map[string]string{}
+		for _, e := range entries {
+			got[e.ID] = e.State
+		}
+		return got
+	}
+	want := map[string]string{"app-a": StateAwaitingApproval, "app-b": StateDenied}
+	if got := states(); !maps.Equal(got, want) {
+		t.Errorf("an earlier agent's report is listed as %v, want %v", got, want)
+	}
+
+	// A database of the time the states were capitalized, opened again.
+	if _, err := store.db.SqlDB.Exec(`UPDATE approvals SET state = CASE state WHEN ? THEN 'AwaitingApproval' ELSE 'Denied' END`, StateAwaitingApproval); err != nil {
+		t.Fatalf("capitalize the stored states: %v", err)
+	}
+	reopened, err := NewStore(store.db, store.now)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	store = reopened
+	if got := states(); !maps.Equal(got, want) {
+		t.Errorf("the stored states are listed as %v after the store is opened again, want %v", got, want)
+	}
+	if ids, err := awaiting(ctx, store.db.SqlDB, device); err != nil || !slices.Equal(ids, []string{"app-a"}) {
+		t.Errorf("the changes waiting for an approval are %v (%v), want [app-a]", ids, err)
 	}
 }

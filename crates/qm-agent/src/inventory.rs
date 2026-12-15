@@ -155,7 +155,7 @@ pub fn content(
 /// each change it holds back, as `pending` lists them.
 fn changes(desired: &Desired, pending: &[Change]) -> Value {
     let invalid = desired.invalid.then(
-        || json!({"kind": "desired-state", "state": "Failed", "reason": "invalid-desired-state"}),
+        || json!({"kind": "desired-state", "state": "failed", "reason": "invalid-desired-state"}),
     );
     invalid
         .into_iter()
@@ -541,7 +541,7 @@ mod tests {
         );
         assert_eq!(
             inventory["signals"],
-            json!({"state": "Known", "values": {"a": "1", "safe-to-update": "true", "x-y": "z"}})
+            json!({"state": "known", "values": {"a": "1", "safe-to-update": "true", "x-y": "z"}})
         );
         assert_eq!(
             inventory["signals"]["values"],
@@ -551,7 +551,7 @@ mod tests {
         assert_eq!(inventory["sent_at"], "2026-12-12T10:00:00.5Z");
         assert_eq!(inventory["desired_change"], 0);
         assert_eq!(inventory["update_mode"], "automatic");
-        assert_eq!(inventory["qm"], "Running");
+        assert_eq!(inventory["qm"], "running");
         assert_eq!(
             inventory["os"],
             json!({
@@ -573,8 +573,8 @@ mod tests {
         assert_eq!(
             inventory["metrics"],
             json!({
-                "qm": {"state": "Inactive", "interval_seconds": null, "reason": null},
-                "host": {"state": "Inactive"},
+                "qm": {"state": "inactive", "interval_seconds": null, "reason": null},
+                "host": {"state": "inactive"},
             })
         );
 
@@ -693,10 +693,10 @@ mod tests {
             &[],
             &off(),
         );
-        let unknown = json!({"state": "Unknown", "reason": "host-agent-unreachable"});
+        let unknown = json!({"state": "unknown", "reason": "host-agent-unreachable"});
         assert_eq!(silent["os"], unknown);
         assert_eq!(silent["signals"], unknown);
-        assert_eq!(silent["qm"], "Unknown");
+        assert_eq!(silent["qm"], "unknown");
         assert_eq!(silent["did"], DID);
 
         let without_signals = content(
@@ -711,9 +711,9 @@ mod tests {
         );
         assert_eq!(
             without_signals["signals"],
-            json!({"state": "Unknown", "reason": "device-state-unavailable"})
+            json!({"state": "unknown", "reason": "device-state-unavailable"})
         );
-        assert_eq!(without_signals["qm"], "Running");
+        assert_eq!(without_signals["qm"], "running");
         assert_eq!(without_signals["os"]["booted"]["image"], "ghcr.io/ns/os:2");
     }
 
@@ -728,7 +728,7 @@ mod tests {
         let failed = content(DID, &held, &host, None, &[], &[], &[], &off());
         assert_eq!(
             failed["changes"],
-            json!([{"kind": "desired-state", "state": "Failed", "reason": "invalid-desired-state"}])
+            json!([{"kind": "desired-state", "state": "failed", "reason": "invalid-desired-state"}])
         );
         // What the device held before is what it still holds.
         assert_eq!(failed["desired_change"], 7);
@@ -776,7 +776,7 @@ mod tests {
                 "kind": kind,
                 "target": target,
                 "summary": summary,
-                "state": "AwaitingApproval",
+                "state": "awaiting-approval",
                 "reason": "device-not-safe",
                 "operator": "none",
                 "device": "not-safe",
@@ -807,7 +807,7 @@ mod tests {
             ..taken
         };
         let mut both = vec![
-            json!({"kind": "desired-state", "state": "Failed", "reason": "invalid-desired-state"}),
+            json!({"kind": "desired-state", "state": "failed", "reason": "invalid-desired-state"}),
         ];
         both.extend(listed.as_array().expect("a list").iter().cloned());
         assert_eq!(
@@ -844,7 +844,7 @@ mod tests {
         assert_eq!(
             inventory["os_update"],
             json!({
-                "state": "RolledBack",
+                "state": "rolled-back",
                 "digest": format!("sha256:{}", "b".repeat(64)),
                 "reason": "health-check-failed",
                 "failed_checks": ["qm-not-running"],
@@ -867,7 +867,7 @@ mod tests {
             &[],
             &off(),
         );
-        assert_eq!(inventory["os_update"]["state"], "AwaitingApproval");
+        assert_eq!(inventory["os_update"]["state"], "awaiting-approval");
         assert_eq!(inventory["os_update"]["reason"], Value::Null);
         assert_eq!(inventory["os_update"]["failed_checks"], json!([]));
         // An update that was forced says so, with a key no other update has.
@@ -929,7 +929,7 @@ mod tests {
                 "unit_state": "unknown",
                 "health": "none",
                 "update": {
-                    "state": "Updated",
+                    "state": "updated",
                     "reason": null,
                     "revision": "sha256:1",
                     "failed_revision": null,
@@ -1131,14 +1131,14 @@ mod tests {
                 assert_eq!(first["desired_change"], 6, "{first:#}");
                 assert_eq!(
                     qm(&first),
-                    json!({"state": "Inactive", "interval_seconds": null, "reason": null})
+                    json!({"state": "inactive", "interval_seconds": null, "reason": null})
                 );
                 assert_eq!(
                     first["metrics"].as_object().map(|keys| keys.len()),
                     Some(2),
                     "{first:#}"
                 );
-                assert_eq!(first["metrics"]["host"], json!({"state": "Inactive"}));
+                assert_eq!(first["metrics"]["host"], json!({"state": "inactive"}));
 
                 let changed = Instant::now();
                 collection.send_replace(metrics::Report {
@@ -1153,7 +1153,7 @@ mod tests {
                 assert!(at - changed < Duration::from_secs(5), "{:?}", at - changed);
                 assert_eq!(
                     qm(&active),
-                    json!({"state": "Active", "interval_seconds": 5, "reason": null})
+                    json!({"state": "active", "interval_seconds": 5, "reason": null})
                 );
 
                 // A desired state whose apps and OS image are worked out at
@@ -1175,16 +1175,16 @@ mod tests {
                 assert!(at - changed < Duration::from_secs(5), "{:?}", at - changed);
                 assert_eq!(
                     qm(&failed),
-                    json!({"state": "Failed", "interval_seconds": null, "reason": "some-reason"})
+                    json!({"state": "failed", "interval_seconds": null, "reason": "some-reason"})
                 );
                 let sent = way.sent.lock().expect("the sends").clone();
                 for (_, inventory) in &sent {
                     let change = inventory["desired_change"].as_u64().expect("a change");
                     let state = &inventory["metrics"]["qm"]["state"];
                     match change {
-                        6 => assert_eq!(state, "Inactive", "{inventory:#}"),
-                        7 => assert_eq!(state, "Active", "{inventory:#}"),
-                        8 => assert_eq!(state, "Failed", "{inventory:#}"),
+                        6 => assert_eq!(state, "inactive", "{inventory:#}"),
+                        7 => assert_eq!(state, "active", "{inventory:#}"),
+                        8 => assert_eq!(state, "failed", "{inventory:#}"),
                         _ => panic!("an inventory names the change {change}: {inventory:#}"),
                     }
                 }
@@ -1224,7 +1224,7 @@ mod tests {
         };
         let nowhere = std::path::Path::new("/nonexistent");
         let observer = Observer::new(crate::apps::Config::new(nowhere, nowhere));
-        let qm = json!({"state": "Inactive", "interval_seconds": null, "reason": null});
+        let qm = json!({"state": "inactive", "interval_seconds": null, "reason": null});
 
         tokio::select! {
             () = over(DID, Duration::from_secs(60), &way, sources, observer) => {}
@@ -1234,17 +1234,17 @@ mod tests {
                 let (_, first) = way.until("the first inventory", |_| true).await;
                 assert_eq!(
                     first["metrics"],
-                    json!({"qm": qm, "host": {"state": "Active"}}),
+                    json!({"qm": qm, "host": {"state": "active"}}),
                     "{first:#}"
                 );
 
                 for (now, want) in [
-                    (told(hostlink::Metrics::INACTIVE), json!({"state": "Inactive"})),
+                    (told(hostlink::Metrics::INACTIVE), json!({"state": "inactive"})),
                     (
                         Reading::unreachable(),
-                        json!({"state": "Unknown", "reason": "host-agent-unreachable"}),
+                        json!({"state": "unknown", "reason": "host-agent-unreachable"}),
                     ),
-                    (told(hostlink::Metrics::ACTIVE), json!({"state": "Active"})),
+                    (told(hostlink::Metrics::ACTIVE), json!({"state": "active"})),
                 ] {
                     let before = way.sent.lock().expect("the sends").len();
                     let changed = Instant::now();

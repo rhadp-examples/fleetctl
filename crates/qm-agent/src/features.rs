@@ -137,7 +137,7 @@ pub const OFFLINE: &str = "offline";
 pub const ASK_AGAIN: Duration = Duration::from_secs(5);
 
 /// The `state` of signals the host agent told.
-const KNOWN: &str = "Known";
+const KNOWN: &str = "known";
 
 /// The signals of the device as a feature is decided by them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -534,6 +534,7 @@ pub struct InPlace<'a> {
 
 /// Where a feature stands on the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum State {
     /// Installed and started.
     Active,
@@ -870,7 +871,7 @@ mod tests {
             assert_eq!(switch(Some("a=1"), &signals), Some(switched), "{pairs:?}");
             // What the host agent answers says the same.
             let values: BTreeMap<&str, &str> = pairs.iter().copied().collect();
-            let answered = json!({"state": "Known", "values": values});
+            let answered = json!({"state": "known", "values": values});
             assert_eq!(Signals::read(&answered), signals, "{pairs:?}");
             // A feature without a signal is switched by none of them.
             assert_eq!(switch(None, &signals), None, "{pairs:?}");
@@ -884,8 +885,8 @@ mod tests {
         assert_eq!(known(&[("", "1")]).holds("=1"), Some(false));
         // Signals nobody told switch nothing, whatever they held before.
         for unknown in [
-            json!({"state": "Unknown", "reason": "device-state-unavailable"}),
-            json!({"state": "Unknown", "reason": "host-agent-unreachable", "values": {"a": "1"}}),
+            json!({"state": "unknown", "reason": "device-state-unavailable"}),
+            json!({"state": "unknown", "reason": "host-agent-unreachable", "values": {"a": "1"}}),
             json!(null),
         ] {
             let signals = Signals::read(&unknown);
@@ -1010,12 +1011,12 @@ mod tests {
             serde_json::to_value(Listed::unobserved(installed)).expect("JSON"),
             json!({
                 "name": "f",
-                "state": "Active",
+                "state": "active",
                 "reason": null,
                 "signal": null,
                 "revision": "sha256:2",
                 "update": {
-                    "state": "Updated",
+                    "state": "updated",
                     "reason": null,
                     "revision": "sha256:2",
                     "failed_revision": null,
@@ -1036,7 +1037,7 @@ mod tests {
             serde_json::to_value(listed).expect("JSON"),
             json!({
                 "name": "f",
-                "state": "Failed",
+                "state": "failed",
                 "reason": "pull-failed",
                 "signal": null,
                 "revision": "sha256:2",

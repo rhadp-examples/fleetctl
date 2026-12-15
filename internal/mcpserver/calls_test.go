@@ -548,7 +548,7 @@ func TestDeviceShowReturnsTheDevicesLastReportAndWhenItArrivedBesideItsDesiredSt
 			shown["actual"], shown["last_seen"])
 	}
 
-	report := `{"did":"` + did(1) + `","qm":"Running","x":[1,2]}`
+	report := `{"did":"` + did(1) + `","qm":"running","x":[1,2]}`
 	b.Connect(t, did(1)).Publish(t, fleetdtest.InventoryPublication(did(1), []byte(report)))
 	deadline := time.Now().Add(5 * time.Second)
 	shown := show()
@@ -750,7 +750,7 @@ func holdingReport(did string, ids ...string) string {
 		}
 		changes = append(changes, map[string]string{
 			"id": id, "kind": kind, "target": target, "summary": summary,
-			"state": "AwaitingApproval", "reason": "operator-approval-missing", "operator": "none", "device": "approved",
+			"state": "awaiting-approval", "reason": "operator-approval-missing", "operator": "none", "device": "approved",
 		})
 	}
 	raw, err := json.Marshal(map[string]any{"did": did, "changes": changes})

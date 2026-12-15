@@ -435,7 +435,7 @@ func TestADeviceKeepsItsDesiredStateAndSaysSoWhenTheAnswerIsNoneItCanTakeIn(t *t
 	// From here on the test answers the device in the fleet service's place.
 	fleet := playFleetService(t, c, d.DID)
 	c.Service.Stop(t)
-	failedEntry := []any{map[string]any{"kind": "desired-state", "state": "Failed", "reason": "invalid-desired-state"}}
+	failedEntry := []any{map[string]any{"kind": "desired-state", "state": "failed", "reason": "invalid-desired-state"}}
 
 	fleet.send(t, fleet.Nudge(t).Respond([]byte(`{"change": "x"}`)))
 	failed := fleet.Inventory(t, reconcileLimit, "that says the desired state failed", func(inventory map[string]any) bool {
@@ -483,7 +483,7 @@ func TestADeviceKeepsItsDesiredStateAndSaysSoWhenTheAnswerIsNoneItCanTakeIn(t *t
 	}
 	for _, entry := range changes {
 		change, _ := entry.(map[string]any)
-		if change["kind"] == "desired-state" || change["state"] != "AwaitingApproval" {
+		if change["kind"] == "desired-state" || change["state"] != "awaiting-approval" {
 			t.Errorf("the inventory after a good answer has the change %v, want none but what waits for approval", entry)
 		}
 	}
@@ -596,7 +596,7 @@ func TestAnOperatorChangesAFleetsReleaseAndSeesTheDeviceTakeTheChangeIn(t *testi
 	first := shownTakenIn(t, c, d.DID, reconcileLimit)
 	osPart, _ := first.Actual["os"].(map[string]any)
 	booted, _ := osPart["booted"].(map[string]any)
-	if first.State != "online" || booted["digest"] != bootedDigest || first.Actual["qm"] != "Running" {
+	if first.State != "online" || booted["digest"] != bootedDigest || first.Actual["qm"] != "running" {
 		t.Errorf("fleetctl device show prints the state %s, the booted digest %v and qm %v, want Online, %s and Running",
 			first.State, booted["digest"], first.Actual["qm"], bootedDigest)
 	}

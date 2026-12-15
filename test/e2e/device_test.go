@@ -664,7 +664,7 @@ func bootedWithSeed(devices []listedDevice) string {
 		return fmt.Sprintf("make vm-list shows %d devices, want 2", len(devices))
 	}
 	for _, d := range devices {
-		if d.State != "Running" {
+		if d.State != "running" {
 			return fmt.Sprintf("device %d is %s", d.Index, d.State)
 		}
 		if d.DID == nil || !didPattern.MatchString(*d.DID) {

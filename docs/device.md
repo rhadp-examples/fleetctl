@@ -121,10 +121,10 @@ and nothing else. Answers carry JSON.
 
 | Resource | Operation | Answer |
 |---|---|---|
-| 1 | read status | `{"did":"<machine id>","architecture":"aarch64","device_type":"demo-a","os":{...},"qm":"Running","os_update":null,"rolled_back_digest":null,"metrics":{"state":"Inactive"}}` (or `x86_64`; `device_type` is `null` without a device-type file; `os`, `qm` and `metrics` are described below, `os_update` and `rolled_back_digest` under [The OS update](#the-os-update)) |
-| 2 | stage, with `{"image":"<repository>@sha256:<64 hex>"}` | the update, `{"state":"Staging","digest":"sha256:…"}` |
-| 3 | activate, with `{"digest":"sha256:…"}` | the update, `{"state":"Activating","digest":"sha256:…"}` |
-| 4 | roll back | the update to the rollback image, `{"state":"ReadyToActivate","digest":"sha256:…"}` |
+| 1 | read status | `{"did":"<machine id>","architecture":"aarch64","device_type":"demo-a","os":{...},"qm":"running","os_update":null,"rolled_back_digest":null,"metrics":{"state":"inactive"}}` (or `x86_64`; `device_type` is `null` without a device-type file; `os`, `qm` and `metrics` are described below, `os_update` and `rolled_back_digest` under [The OS update](#the-os-update)) |
+| 2 | stage, with `{"image":"<repository>@sha256:<64 hex>"}` | the update, `{"state":"staging","digest":"sha256:…"}` |
+| 3 | activate, with `{"digest":"sha256:…"}` | the update, `{"state":"activating","digest":"sha256:…"}` |
+| 4 | roll back | the update to the rollback image, `{"state":"ready-to-activate","digest":"sha256:…"}` |
 | 5 | read signals | `{"signals":{...}}`, what the device-state service holds |
 | 6 | drop | `{"digest":"sha256:…"}`, the image that was queued for the next boot and no longer is, or `{"digest":null}` when none was |
 | any other | | status `PERMISSION_DENIED`, message `operation-not-allowed`, and a log line with the event `refused` and the `resource_id` |
@@ -182,21 +182,21 @@ that is null or left out is null:
 
 When `bootc` cannot be started, exits non-zero, does not end within 3 s (it
 is killed) or prints anything that is not its status, `os` is
-`{"state":"Unknown","reason":"bootc-unavailable"}` and everything else of
+`{"state":"unknown","reason":"bootc-unavailable"}` and everything else of
 the status is answered as usual. The host agent logs the event
 `bootc-unavailable` (level `warn`, with `bootc` and a `reason`:
 `not-started`, `failed`, `no-answer`, `not-read` or `no-status`) when that
 begins and `bootc-available` when it ends, not with every status.
 
-`qm` is `Running` when `systemctl` prints `active`, and `Stopped` for
+`qm` is `running` when `systemctl` prints `active`, and `stopped` for
 anything else, a `systemctl` that cannot be run included.
 
-`metrics` is `{"state":"Active"}` when the image was built with host
+`metrics` is `{"state":"active"}` when the image was built with host
 metrics and `systemctl` prints `active` for `pmlogger.service`, and
-`{"state":"Inactive"}` otherwise: on an image built without them (no call
+`{"state":"inactive"}` otherwise: on an image built without them (no call
 names the logger), and for anything else `systemctl` prints, a non-zero exit
 or a call that did not end in 3 s. An answer without the key, as from a host
-agent of before, reads as `Inactive`. The host agent never starts, stops,
+agent of before, reads as `inactive`. The host agent never starts, stops,
 restarts, enables or configures Performance Co-Pilot, and no check after an
 OS update's boot looks at it: a logger that did not start costs the update
 nothing ([The host's metrics](#the-hosts-metrics)).
@@ -219,53 +219,53 @@ Where the update stands is `os_update` of every status, null while there is
 none:
 
 ```json
-{"state": "RolledBack", "digest": "sha256:33…", "reason": "health-check-failed", "failed_checks": ["app-unhealthy:clock"]}
+{"state": "rolled-back", "digest": "sha256:33…", "reason": "health-check-failed", "failed_checks": ["app-unhealthy:clock"]}
 ```
 
 `reason` and `failed_checks` are left out when there is none.
 
 | State | Meaning | Reasons |
 |---|---|---|
-| `Staging` | the label is being read or the image pulled | |
-| `ReadyToActivate` | `bootc switch` or `bootc rollback` has queued the image for the next boot | |
-| `Activating` | the reboot was asked for, or the image is booted and the check after the reboot runs | |
-| `Updated` | the image is booted and passed the check | |
-| `Failed` | nothing was staged | `type-mismatch`, `pull-failed`, `rollback-failed` |
-| `RolledBack` | the host left the image again | `health-check-failed` with `failed_checks`, `boot-failed` |
+| `staging` | the label is being read or the image pulled | |
+| `ready-to-activate` | `bootc switch` or `bootc rollback` has queued the image for the next boot | |
+| `activating` | the reboot was asked for, or the image is booted and the check after the reboot runs | |
+| `updated` | the image is booted and passed the check | |
+| `failed` | nothing was staged | `type-mismatch`, `pull-failed`, `rollback-failed` |
+| `rolled-back` | the host left the image again | `health-check-failed` with `failed_checks`, `boot-failed` |
 
 **Stage.** The image has to be `<repository>@sha256:<64 lowercase
 hexadecimal characters>`, the repository beginning with a letter or a digit
 and holding only letters, digits and `.`, `_`, `-`, `/`, `:`. Anything else,
 a payload without an `image` included, is refused with `INVALID_ARGUMENT`,
 message `not-pinned`, and neither program is run. A pinned image is answered
-`Staging` at once; the rest follows in the background. The host agent reads
+`staging` at once; the rest follows in the background. The host agent reads
 the image's label `device.type` and stages only an image whose label is the
 device type of its device-type file: a label that is missing or another, or
-a host without a device type, ends as `Failed`, reason `type-mismatch`, and
+a host without a device type, ends as `failed`, reason `type-mismatch`, and
 `bootc` is not run. A label that cannot be read, or a `bootc switch` that
 fails, is tried 3 times in all, after `--pull-retry-seconds` (default 5) and
-then twice that, and ends as `Failed`, reason `pull-failed`. The booted
+then twice that, and ends as `failed`, reason `pull-failed`. The booted
 image is untouched by all of it.
 
 A stage request for the digest of the update that is there is answered with
 that update, and starts anew only after `pull-failed` or `rollback-failed`.
-One for another digest replaces the update, unless the first is `Staging` or
-`Activating`: then it is refused with `ABORTED`, message `busy`.
+One for another digest replaces the update, unless the first is `staging` or
+`activating`: then it is refused with `ABORTED`, message `busy`.
 
-**Activate.** For the digest that is `ReadyToActivate`, the host agent
+**Activate.** For the digest that is `ready-to-activate`, the host agent
 writes the digest, the booted digest and the host's boot id to
-`os-update.json`, answers `Activating`, and then runs `systemctl reboot`.
+`os-update.json`, answers `activating`, and then runs `systemctl reboot`.
 The boot id is the one line of `--boot-id-file` (default
 `/proc/sys/kernel/random/boot_id`, which the kernel fills anew with every
 boot); a file that cannot be read, or is empty, is a boot id that is not
 known. Any other request is refused with `FAILED_PRECONDITION`, message
 `not-staged`: no digest, another digest, nothing staged, an image still
-`Staging`. When the file cannot be written, the request is refused with
-`INTERNAL`, message `state-not-written`, and no reboot is asked for. A repeated request for the digest that is `Activating` is
+`staging`. When the file cannot be written, the request is refused with
+`INTERNAL`, message `state-not-written`, and no reboot is asked for. A repeated request for the digest that is `activating` is
 answered again and reboots no second time.
 
 When `systemctl reboot` fails or does not end within its limit, the update
-is `ReadyToActivate` again, so that the next activate request runs it again,
+is `ready-to-activate` again, so that the next activate request runs it again,
 and `os-update.json` keeps the digest as pending: if the host reboots all
 the same, the image is checked as after any activation.
 
@@ -285,8 +285,8 @@ that, and `bootc switch` to the booted image is refused and drops nothing;
 
 A `bootc rollback` that fails is answered with `INTERNAL`, message
 `drop-failed`; after the first of two, the rollback image is then the one
-queued, and the next drop request takes it back. While an image is `Staging`
-or `Activating`, or another drop is being answered, the request is refused
+queued, and the next drop request takes it back. While an image is `staging`
+or `activating`, or another drop is being answered, the request is refused
 with `ABORTED`, message `busy`. Once an image is dropped, the update of it
 is no longer told, an activate request for it is refused with `not-staged`,
 and it can be staged again.
@@ -301,7 +301,7 @@ with such a record looks at what is booted:
   with the same time, the same three checks, and the same way back when
   they fail. The record becomes `pending` for as long as the check runs.
 - Another image is booted and the image is still what bootc boots next: the
-  update is `ReadyToActivate`, and the record names the boot the host is in
+  update is `ready-to-activate`, and the record names the boot the host is in
   now. That holds after a reboot too: bootc lists a staged image as staged
   after a power cut, when the host never tried it, as it does for one the
   bootloader gave up on, so a host agent that did not ask for the reboot
@@ -313,12 +313,12 @@ boot looks at what is booted:
 
 - Another image is booted, and the host's boot id is the one the file
   names: the host never rebooted. Nothing is pending any more. The update is
-  `ReadyToActivate` when the digest is still what bootc boots next, its
+  `ready-to-activate` when the digest is still what bootc boots next, its
   staged image, or its rollback image while `status.rollbackQueued` is
   true; else there is none. No program is run.
 - Another image is booted, and the boot id is another one or not known, in
   the file or now: the bootloader did not get the new image up and returned
-  to the one before. The update is `RolledBack`, reason `boot-failed`, and
+  to the one before. The update is `rolled-back`, reason `boot-failed`, and
   no program is run. bootc still lists such an image as staged, which is
   why the boot id decides.
 - A third image is booted, neither the pending one nor the one booted when
@@ -332,11 +332,11 @@ boot looks at what is booted:
   `systemctl is-active qm.service` prints `active`, that the QM agent has
   sent it a request since the start, and that the QM agent's last read
   status named no platform-bound app that is not healthy. When all three
-  hold, the update is `Updated`. When the time ends first, it runs `bootc
+  hold, the update is `updated`. When the time ends first, it runs `bootc
   rollback`, writes the digest as rolled back with the reason
   `health-check-failed` and the checks that failed (`qm-not-running`,
   `qm-agent-not-connected`, `app-unhealthy:<name>`), and runs `systemctl
-  reboot`; after that reboot the update is `RolledBack` with them. Nothing
+  reboot`; after that reboot the update is `rolled-back` with them. Nothing
   of this asks QM, the fleet service or a person.
 
 The device image's bootloader gives a new image 7 tries to boot before it
@@ -352,18 +352,18 @@ status is answered the same either way.
 every status names it as `rolled_back_digest`, and a stage request for it,
 and a roll back request that would boot it, is refused with
 `FAILED_PRECONDITION`, message `rolled-back`. The record goes when another
-digest is `Updated`.
+digest is `updated`.
 
-**Roll back.** With a rollback image and nothing `Staging` or `Activating`,
-the host agent runs `bootc rollback` and answers `ReadyToActivate` with the
+**Roll back.** With a rollback image and nothing `staging` or `activating`,
+the host agent runs `bootc rollback` and answers `ready-to-activate` with the
 rollback image's digest; an activate request for that digest boots it.
 `bootc rollback` run a second time would queue the booted image again, so a
 request that finds the rollback image already queued runs nothing and
-answers the same: when the update is `ReadyToActivate` for that digest, and
+answers the same: when the update is `ready-to-activate` for that digest, and
 when bootc's `status.rollbackQueued` is true, which a host agent that was
 started again reads instead of the update it has forgotten (a status
 without the key reads as false). Without a rollback image the request is refused with `FAILED_PRECONDITION`,
-message `no-rollback-image`; while an update is `Staging` or `Activating`,
+message `no-rollback-image`; while an update is `staging` or `activating`,
 with `ABORTED`, `busy`.
 
 While `bootc` does not tell its status, activate and roll back are refused
@@ -386,7 +386,7 @@ is settled, and not before: a `systemctl reboot` that failed leaves it.
 `rolled_back` is the image it left, or null. `staged` is the image the host
 agent queued for the next boot and was not asked to boot, in the form of
 `pending`; the key is left out when there is none, and it goes when the
-image is activated, dropped, or no longer what bootc boots next. `Updated` is not kept: a host agent that starts on an image
+image is activated, dropped, or no longer what bootc boots next. `updated` is not kept: a host agent that starts on an image
 that passed its check tells no update.
 
 | Event | Level | When |
@@ -435,7 +435,7 @@ as it runs, keeps the last answers for the inventory, and logs an answer
 when it differs from the one it logged last:
 
 ```json
-{"architecture":"aarch64","device_type":"demo-a","did":"0123456789abcdef0123456789abcdef","event":"host-status","level":"info","os":{"booted":{...},"staged":null,"rollback":null},"qm":"Running","os_update":null,"rolled_back_digest":null,"metrics":{"state":"Inactive"}}
+{"architecture":"aarch64","device_type":"demo-a","did":"0123456789abcdef0123456789abcdef","event":"host-status","level":"info","os":{"booted":{...},"staged":null,"rollback":null},"qm":"running","os_update":null,"rolled_back_digest":null,"metrics":{"state":"inactive"}}
 {"event":"signals","level":"info","signals":{"accessory":"connected","safe-to-update":"true"}}
 ```
 
@@ -465,30 +465,30 @@ agent's status, and sends one request at most:
   left again (`rolled_back_digest`).
 - Drop, when the desired state names no OS image, or the digest is the
   booted one, and the host still has an image queued for the next boot: a
-  staged one, or one it tells as `ReadyToActivate`. Without anything queued,
+  staged one, or one it tells as `ready-to-activate`. Without anything queued,
   nothing. Nothing is dropped while there is no desired state at all, and
   nothing while the host agent stages or activates an image.
 - Nothing, for a reference that is not pinned by digest: it is reported as
-  `Failed`, reason `not-pinned`, and never reaches the host agent.
+  `failed`, reason `not-pinned`, and never reaches the host agent.
 - Roll back, when the digest is the rollback image's.
 - Stage, for any other digest, unless the host agent is staging or
   activating another image, or cannot read its OS images: then nothing is
-  asked in that round, and the second shows as `Failed` with the host's
+  asked in that round, and the second shows as `failed` with the host's
   reason while it lasts.
-- Activate, once the host agent tells the digest as `ReadyToActivate` and
+- Activate, once the host agent tells the digest as `ready-to-activate` and
   the device's update mode is `automatic`. In update mode `safe` the image
-  stays staged and is reported as `AwaitingApproval`, or `Denied`, until
+  stays staged and is reported as `awaiting-approval`, or `denied`, until
   the operator and the device have approved the reboot or the desired state
   carries `force` ([Approvals](#approvals)); each round decides anew. An
   activation that was forced is told as `"forced": true` in `os_update`,
   and the digest is kept in the file `os-forced` of the state directory, so
   that the agent that starts after the reboot still says it.
 
-A request the host agent refuses is reported as `Failed` with the refusal's
+A request the host agent refuses is reported as `failed` with the refusal's
 message as the reason (`busy`, `rolled-back`, `not-staged`,
 `no-rollback-image`, `bootc-unavailable`, `state-not-written`). A refused
 activate is reported so for that round only: while the host agent still
-tells the digest as `ReadyToActivate` and the mode is `automatic`, a later
+tells the digest as `ready-to-activate` and the mode is `automatic`, a later
 round sends it again. After a refused stage or roll back, and for an image
 that failed, the agent does not ask again until it takes a desired state in
 again. For the image the host left it does not ask at all while the host
@@ -678,23 +678,23 @@ keeps the last one whole and shows it as the device's `actual`
  "desired_change": 7,
  "update_mode": "automatic",
  "os": {"booted": {"image": "ghcr.io/ns/demo-a-os:2", "digest": "sha256:22…", "version": "2.0"}, "staged": null, "rollback": null},
- "os_update": {"state": "Updated", "digest": "sha256:22…", "reason": null, "failed_checks": []},
- "qm": "Running",
- "signals": {"state": "Known", "values": {"safe-to-update": "true"}},
+ "os_update": {"state": "updated", "digest": "sha256:22…", "reason": null, "failed_checks": []},
+ "qm": "running",
+ "signals": {"state": "known", "values": {"safe-to-update": "true"}},
  "apps": [{"name": "clock", "class": "independent", "revision": "sha256:5c…",
            "image_digest": "sha256:aa…", "image_revision": "1f0e9d2", "config_digest": "sha256:9d…",
            "unit_state": "active", "health": "healthy",
-           "update": {"state": "Updated", "reason": null, "revision": "sha256:5c…", "failed_revision": null}}],
+           "update": {"state": "updated", "reason": null, "revision": "sha256:5c…", "failed_revision": null}}],
  "changes": [{"id": "app-clock-7a1b2c3d4e5f", "kind": "app", "target": "clock",
               "summary": "restart clock for revision 7a1b2c3d4e5f",
-              "state": "AwaitingApproval", "reason": "device-not-safe",
+              "state": "awaiting-approval", "reason": "device-not-safe",
               "operator": "approved", "device": "not-safe"}],
- "features": [{"name": "clock-ondemand", "state": "Staged", "reason": null,
+ "features": [{"name": "clock-ondemand", "state": "staged", "reason": null,
                "signal": "accessory=connected", "revision": "sha256:3e…",
-               "update": {"state": "Updated", "reason": null, "revision": "sha256:3e…", "failed_revision": null},
+               "update": {"state": "updated", "reason": null, "revision": "sha256:3e…", "failed_revision": null},
                "unit_state": "inactive", "health": "none"}],
- "metrics": {"qm": {"state": "Active", "interval_seconds": 5, "reason": null},
-             "host": {"state": "Active"}}}
+ "metrics": {"qm": {"state": "active", "interval_seconds": 5, "reason": null},
+             "host": {"state": "active"}}}
 ```
 
 | Key | Content |
@@ -703,17 +703,17 @@ keeps the last one whole and shows it as the device's `actual`
 | `sent_at` | when it was sent, RFC 3339 in UTC |
 | `desired_change`, `update_mode` | the change number and the update mode of the desired state the device last took in; `0` and `automatic` before the first. `desired_change` is never later than the change `apps` and `os_update` were worked out for: a desired state the device took in is named once its reconcile has reported, a round with the host agent has looked at its OS image and `metrics.qm` tells of its metrics setting, so an inventory that names change N lists the apps, the OS update and the collection of N |
 | `os` | the host agent's `os`, as it answered it |
-| `os_update` | null, or where the update to the desired state's OS image stands: `state` (`Staging`, `ReadyToActivate`, `Activating`, `Updated`, `Failed`, `RolledBack` as the host agent tells them, `Failed` as the QM agent found it for a reference that is not pinned, a refused request or a host whose OS images cannot be read, or `AwaitingApproval` or `Denied` for a staged image the device holds in update mode `safe`), `digest` (null for a reference that names none), `reason` and `failed_checks`, and `"forced": true` for an activation that was forced: see [The OS image](#the-os-image) |
-| `qm` | `Running`, `Stopped`, or `Unknown` |
-| `signals` | `{"state":"Known","values":{...}}` with every signal the device-state service holds, by name, or `{"state":"Unknown","reason":"device-state-unavailable"}` |
-| `changes` | the entry `{"kind":"desired-state","state":"Failed","reason":"invalid-desired-state"}` while the fleet service's last answer was no desired state the device could take in, then one entry for each change the device holds back in update mode `safe`, the apps' before the OS image's: see [Approvals](#approvals) |
+| `os_update` | null, or where the update to the desired state's OS image stands: `state` (`staging`, `ready-to-activate`, `activating`, `updated`, `failed`, `rolled-back` as the host agent tells them, `failed` as the QM agent found it for a reference that is not pinned, a refused request or a host whose OS images cannot be read, or `awaiting-approval` or `denied` for a staged image the device holds in update mode `safe`), `digest` (null for a reference that names none), `reason` and `failed_checks`, and `"forced": true` for an activation that was forced: see [The OS image](#the-os-image) |
+| `qm` | `running`, `stopped`, or `unknown` |
+| `signals` | `{"state":"known","values":{...}}` with every signal the device-state service holds, by name, or `{"state":"unknown","reason":"device-state-unavailable"}` |
+| `changes` | the entry `{"kind":"desired-state","state":"failed","reason":"invalid-desired-state"}` while the fleet service's last answer was no desired state the device could take in, then one entry for each change the device holds back in update mode `safe`, the apps' before the OS image's: see [Approvals](#approvals) |
 | `apps` | one entry for each app of class platform-bound or independent that the desired state names, whose removal waits in update mode `safe`, or that QM runs from a unit of the OS image: see [The apps](#the-apps) |
 | `features` | one entry for each feature of the desired state that is installed, asked for or refused, and for one whose stop waits in update mode `safe`: see [Features](#features) |
-| `metrics` | where the recording of resource metrics stands, read by the waits of the metrics commands and tools ([cli.md](cli.md#fleets-and-devices), [mcp.md](mcp.md#waiting-for-metrics)): `metrics.qm` is `{"state": "Active", "Inactive" or "Failed", "interval_seconds": <n or null>, "reason": <a string or null>}` (see [Metrics](#metrics)), and `metrics.host` the host agent's `metrics`, `{"state": "Active"}` or `{"state": "Inactive"}`, or `{"state": "Unknown", "reason": "host-agent-unreachable"}` while the host agent is silent (see [The host's metrics](#the-hosts-metrics)); never a metric's value |
+| `metrics` | where the recording of resource metrics stands, read by the waits of the metrics commands and tools ([cli.md](cli.md#fleets-and-devices), [mcp.md](mcp.md#waiting-for-metrics)): `metrics.qm` is `{"state": "active", "inactive" or "failed", "interval_seconds": <n or null>, "reason": <a string or null>}` (see [Metrics](#metrics)), and `metrics.host` the host agent's `metrics`, `{"state": "active"}` or `{"state": "inactive"}`, or `{"state": "unknown", "reason": "host-agent-unreachable"}` while the host agent is silent (see [The host's metrics](#the-hosts-metrics)); never a metric's value |
 
 While the host agent is silent, `os`, `signals` and `metrics.host` are
-`{"state":"Unknown","reason":"host-agent-unreachable"}` and `qm` is
-`Unknown`: nothing of the host is told as known from an earlier answer. The
+`{"state":"unknown","reason":"host-agent-unreachable"}` and `qm` is
+`unknown`: nothing of the host is told as known from an earlier answer. The
 agent names signals as it holds them and knows none from another.
 
 It is sent when a connection to the broker begins, within 5 s of a change of
@@ -833,14 +833,14 @@ What the agent keeps and writes:
 The agent writes, stops and deletes only units of its own, which begin with
 its header. An independent app whose name is that of a unit the agent did
 not write, and a platform-bound app whose `10-fleet.conf` is not the
-agent's, is `Failed`, reason `unit-not-ours`: nothing is pulled or written,
+agent's, is `failed`, reason `unit-not-ours`: nothing is pulled or written,
 and it is looked at again at each reconcile. What the desired state gives is
 checked before it reaches a unit or a command line: an app's name is
 letters, digits, `.`, `_` and `-` and begins with a letter or digit or `_`;
 a config file's path is absolute, without `.` or `..`, and holds no control
 character, white space or `:`; an image is not empty, does not begin with
 `-` and holds no white space or control character. An app that fails this
-is `Failed`, reason `stage-failed`, with nothing written.
+is `failed`, reason `stage-failed`, with nothing written.
 
 Every call of `podman` and `systemctl` has a limit, after which the program
 is killed with what it started and the call counts as failed: 10 s for a
@@ -852,9 +852,9 @@ A reconcile first removes what left the desired state, then brings each app
 that stays:
 
 1. **Hold.** An app with a `min_os_version` higher than the booted OS
-   image's `version` is `Blocked`, reason `os-too-old`; when either is not
+   image's `version` is `blocked`, reason `os-too-old`; when either is not
    dot-separated whole numbers (digits only), or the booted version is not
-   known, `Blocked`, reason `os-version-unknown`. Fields are compared as
+   known, `blocked`, reason `os-version-unknown`. Fields are compared as
    numbers and missing ones count as 0, so `1.10` is above `1.9.9` and
    `1.0.0` equals `1.0`. Nothing is staged, and the app is applied at the
    first reconcile after the booted version is high enough; a change of the
@@ -862,7 +862,7 @@ that stays:
 2. **Stage.** An independent app's image is pulled when `podman image exists
    <image>` says QM's storage lacks it: `podman pull <image>`, 3 attempts
    with waits of `--pull-retry-seconds` and twice that. After the third the
-   app is `Failed`, reason `pull-failed`; nothing running was touched, and
+   app is `failed`, reason `pull-failed`; nothing running was touched, and
    the revision is not tried again until the desired state names another
    revision for the app, whatever becomes of that one. A
    platform-bound app is never pulled and an image in its desired state is
@@ -879,11 +879,11 @@ that stays:
    restarts, `reload` runs `podman kill --signal=SIGHUP <name>`, which
    signals the container's first process and not conmon beside it,
    `none` does nothing more. In update mode `safe`, whatever would restart
-   the app is staged and held in `AwaitingApproval`, or `Denied`, until the
+   the app is staged and held in `awaiting-approval`, or `denied`, until the
    operator and the device have approved it, the desired state carries
    `force`, or the mode is `automatic` ([Approvals](#approvals)). A held
    revision that the desired state names no more is dropped. A revision that
-   changes neither the unit nor a file in place is `Updated` at once, with
+   changes neither the unit nor a file in place is `updated` at once, with
    nothing told to systemd. An activation that fails half way puts the
    running revision's files and unit back. One that was interrupted, as by
    the agent's end, is finished by the next reconcile with `daemon-reload`
@@ -893,16 +893,16 @@ that stays:
    `podman healthcheck run <name>` exits 0 or says the container has no
    health check (exit code 125, or a message that holds `no healthcheck`,
    `no defined healthcheck` or `no health check`). The agent asks at once
-   and then every 2 s; the app is `Activating` meanwhile, and `Updated` with
+   and then every 2 s; the app is `activating` meanwhile, and `updated` with
    the new revision when both pass.
 5. **Return.** An app that is not healthy in time gets its previous
    revision's unit and config back and is restarted, in either update mode
    and whatever activated the revision. Healthy within the time, it is
-   `RolledBack`, reason `health-check-failed`, with `failed_revision`, and
+   `rolled-back`, reason `health-check-failed`, with `failed_revision`, and
    its `revision` is the previous one. Not healthy either, or without a
    previous revision: a platform-bound app loses its drop-in and its config
    and is restarted with what the OS image holds; an independent app is
-   stopped and its unit removed; the state is `Failed`, reason
+   stopped and its unit removed; the state is `failed`, reason
    `health-check-failed`, and the agent keeps no revision of the app. A
    revision that failed is not tried again while the desired state names
    it, also after the agent restarted; it is tried again once the desired
@@ -930,8 +930,8 @@ held: that of an app with a running revision and a unit of the agent's (an
 independent app) or a drop-in of the agent's (a platform-bound app). Nothing
 of the app is stopped, restarted or deleted, and it stays in the inventory,
 after the apps of the desired state, with the revision that runs and the
-update `{"state": "AwaitingApproval", "reason": "removal", "revision":
-null}`, or `Denied` in place of `AwaitingApproval`. The removal is done once
+update `{"state": "awaiting-approval", "reason": "removal", "revision":
+null}`, or `denied` in place of `awaiting-approval`. The removal is done once
 the operator and the device have approved it, the desired state carries
 `force`, or the mode is `automatic` ([Approvals](#approvals)), and dropped
 when the desired state names the app again.
@@ -948,7 +948,7 @@ An entry of the inventory's `apps`:
 | `config_digest` | the `config_digest` of the revision that runs, or null |
 | `unit_state` | what `systemctl is-active <name>.service` prints; `unknown` when it prints nothing or cannot be run |
 | `health` | `healthy`, `unhealthy`, or `none` for a container without a health check and for a unit that is not `active` |
-| `update` | null, or `{"state", "reason", "revision", "failed_revision"}`: `state` is `Staging`, `Activating`, `Updated`, `RolledBack`, `Failed`, `Blocked`, `AwaitingApproval` or `Denied`; `revision` is the one the update is for; `"forced": true` is there beside them for a revision that was activated by force |
+| `update` | null, or `{"state", "reason", "revision", "failed_revision"}`: `state` is `staging`, `activating`, `updated`, `rolled-back`, `failed`, `blocked`, `awaiting-approval` or `denied`; `revision` is the one the update is for; `"forced": true` is there beside them for a revision that was activated by force |
 
 Every unit of the units directory that the agent did not write and that no
 desired state names is listed as a platform-bound app at revision `baked`
@@ -968,7 +968,7 @@ entries go out with `image_digest` and `image_revision` null, `unit_state`
 | `app-not-healthy` | warn | an app was not running and healthy within the time | `app`, `seconds` |
 | `app-call-failed` | warn | a call that changes something (`pull`, `rmi`, `daemon-reload`, `restart`, `stop`, `kill`) exited non-zero or could not be run; questions and `volume rm` are not logged | `program`, `args`, `code`, `reason` |
 | `app-call-timed-out` | warn | a call was killed at its limit | `program`, `args`, `seconds` |
-| `app-not-staged`, `app-not-activated` | warn | a revision could not be staged or activated: its name, a path or its image does not fit a unit, its unit is not the agent's, or its files or unit could not be written; the app is `Failed`, reason `stage-failed`, `unit-not-ours` or `activation-failed`, and the revision is tried again at the next reconcile | `app`, `revision`, `reason` |
+| `app-not-staged`, `app-not-activated` | warn | a revision could not be staged or activated: its name, a path or its image does not fit a unit, its unit is not the agent's, or its files or unit could not be written; the app is `failed`, reason `stage-failed`, `unit-not-ours` or `activation-failed`, and the revision is tried again at the next reconcile | `app`, `revision`, `reason` |
 | `app-not-restored` | warn | the previous revision's files or unit could not be put back | `app`, `revision`, `reason` |
 | `app-state-unreadable`, `app-state-not-kept` | warn | `state.json` could not be read or written | `app`, `reason` |
 | `apps-not-reconciled` | error | a reconcile ended abnormally; the next desired state, or the next one taken in again, is reconciled anew | `reason` |
@@ -990,8 +990,8 @@ and the unit `<units-dir>/<name>.container`, and keeps what it knows in
 
 | The feature | The agent | State |
 |---|---|---|
-| names no signal | installs it and starts it (`systemctl restart`), and checks its health as an app's | `Active` |
-| names a signal, and is pre-staged (`prestage`), entitled (`entitled`) or installed already | installs it without starting it | `Staged` |
+| names no signal | installs it and starts it (`systemctl restart`), and checks its health as an app's | `active` |
+| names a signal, and is pre-staged (`prestage`), entitled (`entitled`) or installed already | installs it without starting it | `staged` |
 | names a signal, and is neither | does nothing until its signal turns on | not listed |
 
 The first revision of a feature, and every revision put in place without a
@@ -1001,20 +1001,20 @@ restart is (`app-<name>-<revision>`, kind `app`). The unit of a feature with
 a signal has no `[Install]` section: systemd does not start it at boot, only
 `systemctl start` does. A feature without a signal whose revision is not
 healthy within `--health-timeout-seconds`, with no healthy revision to
-return to, is stopped and is `Failed`, reason `health-check-failed`; the
+return to, is stopped and is `failed`, reason `health-check-failed`; the
 revision is not tried again until the desired state names another.
 
 **Signals.** A feature's signal is on while the device-state service holds
 the name with exactly that value. The agent compares when the signals it
 reads from the host agent (every `--poll-interval-seconds`, 2 s) change:
 
-- the signal of a `Staged` feature turns on: `systemctl start
-  <name>.service`, and the feature is `Active`. No connection to the broker
+- the signal of a `staged` feature turns on: `systemctl start
+  <name>.service`, and the feature is `active`. No connection to the broker
   is needed; the next inventory tells the fleet service. The start is not
   health-checked.
-- the signal of an `Active` feature that names one turns off, by another
+- the signal of an `active` feature that names one turns off, by another
   value or by the name being gone: `systemctl stop <name>.service`. The
-  feature stays installed, `Staged`. No approval is needed, in either update
+  feature stays installed, `staged`. No approval is needed, in either update
   mode: the device's own signal asked for it.
 - the signals are unknown, because the host agent or the device-state
   service does not answer: nothing is switched.
@@ -1022,7 +1022,7 @@ reads from the host agent (every `--poll-interval-seconds`, 2 s) change:
 A `systemctl start` or `stop` by signal that fails leaves the feature as it
 was and is tried again every 5 s, until it is done or the signal asks for it
 no more. A feature put in place without a start whose unit systemd could
-not read (`daemon-reload` failed) is `Failed`, reason `activation-failed`,
+not read (`daemon-reload` failed) is `failed`, reason `activation-failed`,
 and is tried again at the next reconcile.
 
 An agent that starts issues the start again for every installed feature
@@ -1038,12 +1038,12 @@ PERMISSION_DENIED and the payload `{"message": "not-entitled"}`.
 
 - granted: the agent fetches its desired state, installs the feature and
   starts it.
-- refused: nothing is pulled. The feature is listed as `NotEntitled` while
+- refused: nothing is pulled. The feature is listed as `not-entitled` while
   its signal is on and leaves the list when the signal turns off. The agent
   asks again only when the signal turns on anew or the desired state
   changes.
 - no connection, or no answer within 5 s: the feature is listed as
-  `Pending`, reason `offline`, and asked for again 5 s after a failed
+  `pending`, reason `offline`, and asked for again 5 s after a failed
   request, or when the connection is up again, while the signal is still on.
 
 The agent keeps a grant and a refusal in memory only: after a start it asks
@@ -1056,26 +1056,26 @@ its `features` no more; the feature is then asked for again.
 independent app that left is: `systemctl stop <name>.service`, the unit, the
 config files, `podman rmi` of its images, `podman volume rm <name>-data` and
 the state directory. In update mode `safe` the stop of a feature that runs
-(`Active`) is a disruptive change: the feature is not touched and keeps its
+(`active`) is a disruptive change: the feature is not touched and keeps its
 entry until the change `feature-<name>-stop` has both approvals or the
 desired state is forced ([Approvals](#approvals)). A feature that is only
-`Staged` is removed at once in either mode. A feature that was removed while
+`staged` is removed at once in either mode. A feature that was removed while
 its signal is still on is one the device does not have: the agent asks for
-it, is refused, and lists it `NotEntitled` until the signal turns off.
+it, is refused, and lists it `not-entitled` until the signal turns off.
 
 **In the inventory.** An entry of `features`:
 
 | Key | Content |
 |---|---|
 | `name` | the feature's name |
-| `state` | `Active` (running), `Staged` (installed, not started), `Pending`, `NotEntitled` or `Failed` |
-| `reason` | null, or for `Pending` `installing`, `offline`, `os-too-old` or `os-version-unknown`, and for `Failed` the reason an app's update has |
+| `state` | `active` (running), `staged` (installed, not started), `pending`, `not-entitled` or `failed` |
+| `reason` | null, or for `pending` `installing`, `offline`, `os-too-old` or `os-version-unknown`, and for `failed` the reason an app's update has |
 | `signal` | the feature's signal, null for none |
 | `revision` | the revision in place; for a feature that is not installed the one the desired state names, null for a feature the desired state names only as available |
 | `update`, `unit_state`, `health` | as an app's entry has them, and only while a revision is in place |
 
-A feature whose stop waits has the `update` state `AwaitingApproval` or
-`Denied` with the reason `removal`.
+A feature whose stop waits has the `update` state `awaiting-approval` or
+`denied` with the reason `removal`.
 
 **A feature from start to stop.** A release that lists a feature
 `clock-ondemand`, with an image of the app and the signal
@@ -1190,11 +1190,11 @@ modified last. A megabyte is 1 000 000 bytes. At each look, in this order:
    less 10 MB together, the oldest is deleted, all its files; the archive
    being written goes last. The 10 MB are room for what the logger writes
    until the next look, so the directory stays within the limit.
-3. While the collection is `Active`, the free space of the directory's
+3. While the collection is `active`, the free space of the directory's
    file system (`statvfs`, the space a process other than root may use; of
    its nearest existing ancestor while it does not exist) is read: below
    `--metrics-min-free-megabytes` (20) the logger is stopped (see below).
-4. While the collection is `Active`, when the archive being written has
+4. While the collection is `active`, when the archive being written has
    reached 5 MB the agent asks
    `systemctl kill --kill-whom=main --signal=SIGUSR2 pmlogger.service`:
    the logger, the unit's main process, ends that archive and re-executes
@@ -1215,9 +1215,9 @@ be deleted allows
 
 QM's storage is shared with the apps, and the recording gives way first.
 When a look finds less than `--metrics-min-free-megabytes` (20 MB) free
-while the collection is `Active`, the agent stops `pmlogger.service` alone
+while the collection is `active`, the agent stops `pmlogger.service` alone
 (not `pmcd.service`, no app, no feature) and reports `metrics.qm`
-`{"state": "Failed", "interval_seconds": null, "reason": "storage-full"}`;
+`{"state": "failed", "interval_seconds": null, "reason": "storage-full"}`;
 the archives stay, and the looks keep them within their limits. Before a
 start of a logger that is not active the floor is read too: while it is not
 met nothing is started, and the reason is `storage-full`, not
@@ -1270,12 +1270,12 @@ Where the collection stands is the inventory's `metrics.qm`:
 
 | `state` | `interval_seconds` | `reason` | When |
 |---|---|---|---|
-| `Active` | the interval | null | `pmlogger.service` is active and the configuration has the desired interval |
-| `Inactive` | null | null | `metrics` is off and neither unit is active, or the image has no PCP and `metrics` is off |
-| `Failed` | null | `metrics-start-failed` | the configuration cannot be written or given its modes, a start exits non-zero, or `pmlogger.service` is `failed` or not active 60 s after the start was asked for, or a switch on or a look after a start panicked; a configuration written for a start or restart that exits non-zero, or that cannot be given its modes, is replaced by the one there before (or removed when there was none), so that a logger running on at the interval before is not taken for one at the new interval; the start is asked for again at the next desired state |
-| `Failed` | null | `metrics-unavailable` | `metrics` is on and QM's systemd has no `pmlogger.service` loaded; nothing of PCP is asked again until the host agent names another booted OS image |
-| `Failed` | null | `storage-full` | `metrics` is on and the file system of the archive directory has less than `--metrics-min-free-megabytes` free: a look stopped `pmlogger.service`, or a start was not asked for ([A full storage](#a-full-storage)); the first desired state that finds enough free starts the collection again |
-| `Failed` | null | `metrics-stop-failed` | `metrics` is off and a stop exits non-zero or a unit is still active after it, or the switch off panicked; the stop is tried again at the next desired state |
+| `active` | the interval | null | `pmlogger.service` is active and the configuration has the desired interval |
+| `inactive` | null | null | `metrics` is off and neither unit is active, or the image has no PCP and `metrics` is off |
+| `failed` | null | `metrics-start-failed` | the configuration cannot be written or given its modes, a start exits non-zero, or `pmlogger.service` is `failed` or not active 60 s after the start was asked for, or a switch on or a look after a start panicked; a configuration written for a start or restart that exits non-zero, or that cannot be given its modes, is replaced by the one there before (or removed when there was none), so that a logger running on at the interval before is not taken for one at the new interval; the start is asked for again at the next desired state |
+| `failed` | null | `metrics-unavailable` | `metrics` is on and QM's systemd has no `pmlogger.service` loaded; nothing of PCP is asked again until the host agent names another booted OS image |
+| `failed` | null | `storage-full` | `metrics` is on and the file system of the archive directory has less than `--metrics-min-free-megabytes` free: a look stopped `pmlogger.service`, or a start was not asked for ([A full storage](#a-full-storage)); the first desired state that finds enough free starts the collection again |
+| `failed` | null | `metrics-stop-failed` | `metrics` is off and a stop exits non-zero or a unit is still active after it, or the switch off panicked; the stop is tried again at the next desired state |
 
 A start is asked for without waiting for it. While its outcome is open the
 entry stays as it was and the inventory names the change before
@@ -1301,8 +1301,8 @@ and fails the step it was made for.
 | `metrics-pruned` | info | a look deleted archives, once per rule | `archives` (their base names), `why` (`age` or `size`) |
 | `metrics-prune-failed` | warn | a file of an archive could not be deleted; tried again at the next look, `metrics.qm` unchanged | `file`, `error` |
 | `metrics-look-failed` | warn | the archive directory or its free space could not be read (error: the look panicked); looked at again | `reason` |
-| `metrics-failed` | warn | the collection is `Failed` | `reason`, `output` (what the program printed, or why the call could not run or did not end) |
-| `metrics-not-switched` | error | a switch or a look at the logger after a start panicked; the entry is then `Failed` for the desired state's change, with `metrics-start-failed` while `metrics` is on and `metrics-stop-failed` while it is off (logged as `metrics-failed` too), and the next desired state switches again | `reason` |
+| `metrics-failed` | warn | the collection is `failed` | `reason`, `output` (what the program printed, or why the call could not run or did not end) |
+| `metrics-not-switched` | error | a switch or a look at the logger after a start panicked; the entry is then `failed` for the desired state's change, with `metrics-start-failed` while `metrics` is on and `metrics-stop-failed` while it is off (logged as `metrics-failed` too), and the next desired state switches again | `reason` |
 
 `test/device/metrics_test.go` switches collection on, to another interval
 and off with the built `fleetctl` and its waits, against a `systemctl`
@@ -1337,8 +1337,8 @@ with, and the OS image with the next round with the host agent, so within
 apps are reconciled one at a time: a change whose turn comes after an app
 whose image is being pulled, or whose health is awaited, is activated after
 that, and is listed as held until then. It
-then leaves `changes` and takes the usual course to `Updated`, `RolledBack`
-or `Failed`. Update mode `automatic`, a change that restarts nothing (a
+then leaves `changes` and takes the usual course to `updated`, `rolled-back`
+or `failed`. Update mode `automatic`, a change that restarts nothing (a
 `reload` or `none` change of config files the unit already shows), and the
 return after a failed health check or a failed boot check ask for no
 approval and list nothing.
@@ -1350,20 +1350,20 @@ An entry of the inventory's `changes`:
 | `id` | `app-<name>-<the first 12 hexadecimal digits of the revision>`, `app-<name>-removal`, `feature-<name>-stop`, or `os-<the first 12 hexadecimal digits of the digest>` |
 | `kind`, `target` | `app` and the app's name, `feature` and the feature's name, or `os` and `os` |
 | `summary` | `restart <app> for revision <12 digits>`, `remove <app>`, `stop <feature>`, or `reboot into <12 digits>` |
-| `state` | `AwaitingApproval`, or `Denied` once the operator denied it; the app's `update.state`, or `os_update.state`, is the same |
+| `state` | `awaiting-approval`, or `denied` once the operator denied it; the app's `update.state`, or `os_update.state`, is the same |
 | `reason` | why it waits: `device-state-unavailable` when the device's approval cannot be read, else `device-not-safe` when the signal is not `true`, else `operator-approval-missing`, or `operator-denied` for a denied change the device approves |
 | `operator` | `approved`, `denied` or `none`: the decision of the desired state for this id |
 | `device` | `approved`, `not-safe` or `unavailable` |
 
-A denied change stays staged in `Denied` until a later desired state
+A denied change stays staged in `denied` until a later desired state
 carries `approved` for it or asks for it no more; another revision or image
 is another change, with no decision.
 
 **Force.** A desired state that carries `"force": true`
 ([api.md](api.md#forcing)) has the agent activate every change it holds in
-`AwaitingApproval`, and every disruptive change of that desired state it
+`awaiting-approval`, and every disruptive change of that desired state it
 stages later, without the operator's approval and whatever `safe-to-update`
-says; a change in `Denied` stays denied. A desired state taken in later
+says; a change in `denied` stays denied. A desired state taken in later
 comes without `force` unless an operator forced that one too. What force
 activated is marked: the app's `update`, or `os_update`, carries `"forced":
 true` for as long as it is for that revision or image, also after the agent
@@ -1458,12 +1458,12 @@ name them too to convert them.
 The host agent tells whether the host records as `metrics` of read status,
 and the QM agent sends it as the inventory's `metrics.host`
 (`fleetctl device show <did>` shows it as `actual.metrics.host`):
-`{"state": "Active"}` while `pmlogger.service` is active on an image built
-with the option, `{"state": "Inactive"}` otherwise, and
-`{"state": "Unknown", "reason": "host-agent-unreachable"}` while the host
+`{"state": "active"}` while `pmlogger.service` is active on an image built
+with the option, `{"state": "inactive"}` otherwise, and
+`{"state": "unknown", "reason": "host-agent-unreachable"}` while the host
 agent is silent. A logger that did not start or stopped costs the device
 nothing: no unit requires it, the boot, the host agent and QM go on, no
-check after an OS update looks at it, and the entry is `Inactive`.
+check after an OS update looks at it, and the entry is `inactive`.
 
 `test/device/metrics_test.go` shows the entry for two devices, one whose
 host-metrics file says on and one off, against the host's `systemctl`

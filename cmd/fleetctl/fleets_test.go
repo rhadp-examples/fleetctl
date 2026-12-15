@@ -626,50 +626,50 @@ func TestFleetSetWaitThatRunsOutPrintsTheDevicesReachedAndExitsOne(t *testing.T)
 
 func TestFleetSetWaitGoesOnWhileADevicesReportLagsTheChangeOrAnAppIsOnItsWay(t *testing.T) {
 	t.Parallel()
-	updated := waitUpdate{Target: "ticker", State: "Updated"}
+	updated := waitUpdate{Target: "ticker", State: "updated"}
 	tests := []struct {
 		name   string
 		device string
 		want   waitDevice
 	}{
 		{"a report that names an earlier change than the desired state's",
-			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReport("d", 8, testutil.InventoryApp("ticker", "Updated", ""))),
+			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReport("d", 8, testutil.InventoryApp("ticker", "updated", ""))),
 			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{updated}}},
 		{"a report that names no change",
-			reportingDevice(did1, 9, "r2", "online", `{"did":"d","qm":"Running"}`),
+			reportingDevice(did1, 9, "r2", "online", `{"did":"d","qm":"running"}`),
 			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{}}},
 		{"an app that is activating",
-			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReport("d", 9, testutil.InventoryApp("ticker", "Updated", ""), testutil.InventoryApp("ticker-extra", "Activating", ""))),
-			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{updated, {Target: "ticker-extra", State: "Activating"}}}},
+			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReport("d", 9, testutil.InventoryApp("ticker", "updated", ""), testutil.InventoryApp("ticker-extra", "activating", ""))),
+			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{updated, {Target: "ticker-extra", State: "activating"}}}},
 		{"an app that is staging",
-			reportingDevice(did1, 10, "r2", "online", testutil.InventoryReport("d", 10, testutil.InventoryApp("ticker-extra", "Staging", ""))),
-			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "ticker-extra", State: "Staging"}}}},
+			reportingDevice(did1, 10, "r2", "online", testutil.InventoryReport("d", 10, testutil.InventoryApp("ticker-extra", "staging", ""))),
+			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "ticker-extra", State: "staging"}}}},
 		{"an app in a state the wait does not know",
-			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReport("d", 9, testutil.InventoryApp("ticker-extra", "Verifying", ""))),
-			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "ticker-extra", State: "Verifying"}}}},
+			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReport("d", 9, testutil.InventoryApp("ticker-extra", "verifying", ""))),
+			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "ticker-extra", State: "verifying"}}}},
 		{"an OS update that is staging",
-			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReportWithOS("d", 9, testutil.InventoryOSUpdate("Staging", ""), testutil.InventoryApp("ticker", "Updated", ""))),
-			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "os", State: "Staging"}, updated}}},
+			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReportWithOS("d", 9, testutil.InventoryOSUpdate("staging", ""), testutil.InventoryApp("ticker", "updated", ""))),
+			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "os", State: "staging"}, updated}}},
 		{"an OS update that is activating",
-			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReportWithOS("d", 9, testutil.InventoryOSUpdate("Activating", ""), testutil.InventoryApp("ticker", "Updated", ""))),
-			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "os", State: "Activating"}, updated}}},
+			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReportWithOS("d", 9, testutil.InventoryOSUpdate("activating", ""), testutil.InventoryApp("ticker", "updated", ""))),
+			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "os", State: "activating"}, updated}}},
 		{"an OS update that is ready and not held",
-			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReportWithOS("d", 9, testutil.InventoryOSUpdate("ReadyToActivate", ""))),
-			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "os", State: "ReadyToActivate"}}}},
+			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReportWithOS("d", 9, testutil.InventoryOSUpdate("ready-to-activate", ""))),
+			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "os", State: "ready-to-activate"}}}},
 		{"an OS update in a state only an app rests in",
-			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReportWithOS("d", 9, testutil.InventoryOSUpdate("Blocked", "os-too-old"))),
-			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "os", State: "Blocked", Reason: ptr("os-too-old")}}}},
+			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReportWithOS("d", 9, testutil.InventoryOSUpdate("blocked", "os-too-old"))),
+			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "os", State: "blocked", Reason: ptr("os-too-old")}}}},
 		{"an OS update that rests beside an app that is on its way",
-			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReportWithOS("d", 9, testutil.InventoryOSUpdate("Updated", ""), testutil.InventoryApp("ticker", "Staging", ""))),
-			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "os", State: "Updated"}, {Target: "ticker", State: "Staging"}}}},
+			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReportWithOS("d", 9, testutil.InventoryOSUpdate("updated", ""), testutil.InventoryApp("ticker", "staging", ""))),
+			waitDevice{DID: did1, State: "online", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "os", State: "updated"}, {Target: "ticker", State: "staging"}}}},
 		{"an offline device whose last report names an OS update that is activating",
-			reportingDevice(did1, 9, "r2", "offline", testutil.InventoryReportWithOS("d", 9, testutil.InventoryOSUpdate("Activating", ""), testutil.InventoryApp("ticker", "Updated", ""))),
-			waitDevice{DID: did1, State: "offline", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "os", State: "Activating"}, updated}}},
+			reportingDevice(did1, 9, "r2", "offline", testutil.InventoryReportWithOS("d", 9, testutil.InventoryOSUpdate("activating", ""), testutil.InventoryApp("ticker", "updated", ""))),
+			waitDevice{DID: did1, State: "offline", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "os", State: "activating"}, updated}}},
 		{"an offline device that was activating an OS image when it last reported, for an earlier change",
-			reportingDevice(did1, 9, "r2", "offline", testutil.InventoryReportWithOS("d", 5, testutil.InventoryOSUpdate("Activating", ""))),
-			waitDevice{DID: did1, State: "offline", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "os", State: "Activating"}}}},
+			reportingDevice(did1, 9, "r2", "offline", testutil.InventoryReportWithOS("d", 5, testutil.InventoryOSUpdate("activating", ""))),
+			waitDevice{DID: did1, State: "offline", DesiredRelease: ptr("r2"), Updates: []waitUpdate{{Target: "os", State: "activating"}}}},
 		{"an offline device whose desired state is not worked out under the change yet",
-			reportingDevice(did1, 8, "r1", "offline", testutil.InventoryReport("d", 8, testutil.InventoryApp("ticker", "Updated", ""))),
+			reportingDevice(did1, 8, "r1", "offline", testutil.InventoryReport("d", 8, testutil.InventoryApp("ticker", "updated", ""))),
 			waitDevice{DID: did1, State: "offline", DesiredRelease: ptr("r1"), Updates: []waitUpdate{updated}}},
 	}
 	for _, tt := range tests {
@@ -677,7 +677,7 @@ func TestFleetSetWaitGoesOnWhileADevicesReportLagsTheChangeOrAnAppIsOnItsWay(t *
 			t.Parallel()
 			// A second device that rests, so that the first alone holds the
 			// wait.
-			resting := reportingDevice(did2, 9, "r2", "online", testutil.InventoryReport("d", 9, testutil.InventoryApp("ticker", "Updated", "")))
+			resting := reportingDevice(did2, 9, "r2", "online", testutil.InventoryReport("d", 9, testutil.InventoryApp("ticker", "updated", "")))
 			s := &waitServer{change: 9, devices: func(int, string) string { return devicePage("", tt.device, resting) }}
 			flags := startWaitServer(t, s)
 			start := time.Now()
@@ -704,20 +704,20 @@ func TestFleetSetWaitEndsOnceEveryDeviceRestsAndPrintsEachAppsUpdate(t *testing.
 	// second on every device rests, each in its own way.
 	s := &waitServer{change: 7, devices: func(pass int, _ string) string {
 		first := reportingDevice(did1, 7, "r2", "online", testutil.InventoryReport("d", 7,
-			testutil.InventoryApp("gateway", "Activating", ""), testutil.InventoryApp("ticker", "", "")))
+			testutil.InventoryApp("gateway", "activating", ""), testutil.InventoryApp("ticker", "", "")))
 		if pass >= 2 {
 			first = reportingDevice(did1, 7, "r2", "online", testutil.InventoryReport("d", 8,
-				testutil.InventoryApp("gateway", "Updated", ""),
+				testutil.InventoryApp("gateway", "updated", ""),
 				testutil.InventoryApp("ticker", "", ""),
-				testutil.InventoryApp("ticker-extra", "RolledBack", "health-check-failed"),
-				testutil.InventoryApp("logger", "Failed", "pull-failed"),
-				testutil.InventoryApp("maps", "Blocked", "os-too-old"),
-				testutil.InventoryApp("radio", "AwaitingApproval", ""),
-				testutil.InventoryApp("nav", "Denied", "")))
+				testutil.InventoryApp("ticker-extra", "rolled-back", "health-check-failed"),
+				testutil.InventoryApp("logger", "failed", "pull-failed"),
+				testutil.InventoryApp("maps", "blocked", "os-too-old"),
+				testutil.InventoryApp("radio", "awaiting-approval", ""),
+				testutil.InventoryApp("nav", "denied", "")))
 		}
 		return devicePage("", first,
 			// Away: its last report, of an earlier change, is all there is.
-			reportingDevice(did2, 7, "r2", "offline", testutil.InventoryReport("d", 5, testutil.InventoryApp("gateway", "Activating", ""))),
+			reportingDevice(did2, 7, "r2", "offline", testutil.InventoryReport("d", 5, testutil.InventoryApp("gateway", "activating", ""))),
 			// Never reported.
 			reportingDevice(did3, 7, "r2", "enrolled", "null"))
 	}}
@@ -733,14 +733,14 @@ func TestFleetSetWaitEndsOnceEveryDeviceRestsAndPrintsEachAppsUpdate(t *testing.
 	}
 	want := []waitDevice{
 		{DID: did1, State: "online", DesiredRelease: ptr("r2"), Done: true, Updates: []waitUpdate{
-			{Target: "gateway", State: "Updated"},
-			{Target: "ticker-extra", State: "RolledBack", Reason: ptr("health-check-failed")},
-			{Target: "logger", State: "Failed", Reason: ptr("pull-failed")},
-			{Target: "maps", State: "Blocked", Reason: ptr("os-too-old")},
-			{Target: "radio", State: "AwaitingApproval"},
-			{Target: "nav", State: "Denied"},
+			{Target: "gateway", State: "updated"},
+			{Target: "ticker-extra", State: "rolled-back", Reason: ptr("health-check-failed")},
+			{Target: "logger", State: "failed", Reason: ptr("pull-failed")},
+			{Target: "maps", State: "blocked", Reason: ptr("os-too-old")},
+			{Target: "radio", State: "awaiting-approval"},
+			{Target: "nav", State: "denied"},
 		}},
-		{DID: did2, State: "offline", DesiredRelease: ptr("r2"), Done: true, Updates: []waitUpdate{{Target: "gateway", State: "Activating"}}},
+		{DID: did2, State: "offline", DesiredRelease: ptr("r2"), Done: true, Updates: []waitUpdate{{Target: "gateway", State: "activating"}}},
 		{DID: did3, State: "enrolled", DesiredRelease: ptr("r2"), Done: true, Updates: []waitUpdate{}},
 	}
 	if got := printedDevices(t, stdout); !reflect.DeepEqual(got, want) {
@@ -756,18 +756,20 @@ func TestFleetSetWaitEndsOnceEveryDeviceRestsAndPrintsEachAppsUpdate(t *testing.
 
 func TestFleetSetWaitEndsOnAnOSUpdateThatRestsAndPrintsItAsTheTargetOS(t *testing.T) {
 	t.Parallel()
-	updated := waitUpdate{Target: "ticker", State: "Updated"}
+	updated := waitUpdate{Target: "ticker", State: "updated"}
 	tests := []struct {
 		name          string
 		state, reason string
 		want          []waitUpdate
 	}{
 		{"no OS update", "", "", []waitUpdate{updated}},
-		{"Updated", "Updated", "", []waitUpdate{{Target: "os", State: "Updated"}, updated}},
-		{"RolledBack", "RolledBack", "boot-failed", []waitUpdate{{Target: "os", State: "RolledBack", Reason: ptr("boot-failed")}, updated}},
-		{"Failed", "Failed", "type-mismatch", []waitUpdate{{Target: "os", State: "Failed", Reason: ptr("type-mismatch")}, updated}},
-		{"AwaitingApproval", "AwaitingApproval", "", []waitUpdate{{Target: "os", State: "AwaitingApproval"}, updated}},
-		{"Denied", "Denied", "", []waitUpdate{{Target: "os", State: "Denied"}, updated}},
+		{"updated", "updated", "", []waitUpdate{{Target: "os", State: "updated"}, updated}},
+		{"rolled-back", "rolled-back", "boot-failed", []waitUpdate{{Target: "os", State: "rolled-back", Reason: ptr("boot-failed")}, updated}},
+		{"failed", "failed", "type-mismatch", []waitUpdate{{Target: "os", State: "failed", Reason: ptr("type-mismatch")}, updated}},
+		{"awaiting-approval", "awaiting-approval", "", []waitUpdate{{Target: "os", State: "awaiting-approval"}, updated}},
+		{"denied", "denied", "", []waitUpdate{{Target: "os", State: "denied"}, updated}},
+		{"RolledBack of an earlier agent", "RolledBack", "boot-failed", []waitUpdate{{Target: "os", State: "rolled-back", Reason: ptr("boot-failed")}, updated}},
+		{"AwaitingApproval of an earlier agent", "AwaitingApproval", "", []waitUpdate{{Target: "os", State: "awaiting-approval"}, updated}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -775,12 +777,12 @@ func TestFleetSetWaitEndsOnAnOSUpdateThatRestsAndPrintsItAsTheTargetOS(t *testin
 			// The first pass shows the OS image being staged; from the second
 			// on the OS update is as the case says, and the app rests.
 			s := &waitServer{change: 9, devices: func(pass int, _ string) string {
-				os := testutil.InventoryOSUpdate("Staging", "")
+				os := testutil.InventoryOSUpdate("staging", "")
 				if pass >= 2 {
 					os = testutil.InventoryOSUpdate(tt.state, tt.reason)
 				}
 				return devicePage("", reportingDevice(did1, 9, "r2", "online",
-					testutil.InventoryReportWithOS("d", 9, os, testutil.InventoryApp("ticker", "Updated", ""))))
+					testutil.InventoryReportWithOS("d", 9, os, testutil.InventoryApp("ticker", "updated", ""))))
 			}}
 			flags := startWaitServer(t, s)
 			stdout, stderr, exit := runFleetctl(t, nil, append([]string{"fleet", "set", "f1", "--release", "r2", "--wait", "30"}, flags...)...)
@@ -931,8 +933,8 @@ func reportingMetrics(did, state string, change, reported int, qm string) string
 
 func TestMetricsCommandsWithWaitReturnOnceEveryDeviceConcernedReportsWhereItsCollectionStands(t *testing.T) {
 	t.Parallel()
-	active := testutil.InventoryQMMetrics("Active", 5, "")
-	inactive := testutil.InventoryQMMetrics("Inactive", 0, "")
+	active := testutil.InventoryQMMetrics("active", 5, "")
+	inactive := testutil.InventoryQMMetrics("inactive", 0, "")
 	tests := []struct {
 		name         string
 		args         []string
@@ -1065,8 +1067,8 @@ func TestMetricsCommandsWithAWaitThatIsNotOneToThreeThousandSixHundredSecondsSen
 
 func TestADeviceMetricsWaitCountsTheDeviceDoneOnceItsReportForTheChangeSaysWhereItsCollectionStands(t *testing.T) {
 	t.Parallel()
-	active := testutil.InventoryQMMetrics("Active", 5, "")
-	withOS := strings.TrimSuffix(testutil.InventoryReportWithOS("d", 9, testutil.InventoryOSUpdate("Activating", "")), "}") +
+	active := testutil.InventoryQMMetrics("active", 5, "")
+	withOS := strings.TrimSuffix(testutil.InventoryReportWithOS("d", 9, testutil.InventoryOSUpdate("activating", "")), "}") +
 		`,"metrics":{"qm":` + active + `}}`
 	tests := []struct {
 		name    string
@@ -1082,14 +1084,14 @@ func TestADeviceMetricsWaitCountsTheDeviceDoneOnceItsReportForTheChangeSaysWhere
 		{"a report whose metrics have no entry for QM",
 			reportingDevice(did1, 9, "r2", "online", `{"did":"d","desired_change":9,"apps":[],"metrics":{}}`), false, "null"},
 		{"collection Active", reportingMetrics(did1, "online", 9, 9, active), true, active},
-		{"collection Inactive", reportingMetrics(did1, "online", 9, 10, testutil.InventoryQMMetrics("Inactive", 0, "")),
-			true, testutil.InventoryQMMetrics("Inactive", 0, "")},
-		{"collection Failed", reportingMetrics(did1, "online", 9, 9, testutil.InventoryQMMetrics("Failed", 0, "pmcd-not-found")),
-			true, testutil.InventoryQMMetrics("Failed", 0, "pmcd-not-found")},
-		{"collection Starting", reportingMetrics(did1, "online", 9, 9, testutil.InventoryQMMetrics("Starting", 5, "")),
-			false, testutil.InventoryQMMetrics("Starting", 5, "")},
+		{"collection Inactive", reportingMetrics(did1, "online", 9, 10, testutil.InventoryQMMetrics("inactive", 0, "")),
+			true, testutil.InventoryQMMetrics("inactive", 0, "")},
+		{"collection Failed", reportingMetrics(did1, "online", 9, 9, testutil.InventoryQMMetrics("failed", 0, "pmcd-not-found")),
+			true, testutil.InventoryQMMetrics("failed", 0, "pmcd-not-found")},
+		{"collection Starting", reportingMetrics(did1, "online", 9, 9, testutil.InventoryQMMetrics("starting", 5, "")),
+			false, testutil.InventoryQMMetrics("starting", 5, "")},
 		{"an app staging beside collection Active",
-			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReportWithMetrics("d", 9, active, testutil.InventoryApp("ticker", "Staging", ""))),
+			reportingDevice(did1, 9, "r2", "online", testutil.InventoryReportWithMetrics("d", 9, active, testutil.InventoryApp("ticker", "staging", ""))),
 			true, active},
 		{"an OS image activating beside collection Active", reportingDevice(did1, 9, "r2", "online", withOS), true, active},
 		{"a report that is a list", reportingDevice(did1, 9, "r2", "online", `[{"metrics":{"qm":`+active+`}}]`), false, "null"},
@@ -1132,7 +1134,7 @@ func TestADeviceMetricsWaitCountsTheDeviceDoneOnceItsReportForTheChangeSaysWhere
 
 func TestFleetMetricsWaitThatRunsOutPrintsTheDevicesReachedAndExitsOne(t *testing.T) {
 	t.Parallel()
-	active := testutil.InventoryQMMetrics("Active", 5, "")
+	active := testutil.InventoryQMMetrics("active", 5, "")
 	s := &waitServer{change: 9, devices: func(int, string) string {
 		// The second member never names the change.
 		return devicePage("", reportingMetrics(did1, "online", 9, 9, active), reportingMetrics(did2, "online", 4, 4, ""))
@@ -1230,7 +1232,7 @@ func TestDeviceShowPrintsTheDevicesLastReportAndWhenItArrivedOrNullForBoth(t *te
 			shown["actual"], shown["last_seen"])
 	}
 
-	report := `{"did":"` + did1 + `","qm":"Running","os":{"booted":{"digest":"sha256:abc"}}}`
+	report := `{"did":"` + did1 + `","qm":"running","os":{"booted":{"digest":"sha256:abc"}}}`
 	device.Publish(t, fleetdtest.InventoryPublication(did1, []byte(report)))
 	deadline := time.Now().Add(10 * time.Second)
 	shown := show()

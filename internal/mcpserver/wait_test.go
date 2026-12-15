@@ -277,17 +277,17 @@ func TestFleetSetWithWaitSecondsRunsOutWhileAMemberDoesNotRest(t *testing.T) {
 		want   []waitedUpdate
 	}{
 		{"an app that is activating",
-			testutil.InventoryReport(did(1), laterChange, testutil.InventoryApp("ticker", "Updated", ""), testutil.InventoryApp("ticker-extra", "Activating", "")),
-			[]waitedUpdate{{Target: "ticker", State: "Updated"}, {Target: "ticker-extra", State: "Activating"}}},
+			testutil.InventoryReport(did(1), laterChange, testutil.InventoryApp("ticker", "updated", ""), testutil.InventoryApp("ticker-extra", "activating", "")),
+			[]waitedUpdate{{Target: "ticker", State: "updated"}, {Target: "ticker-extra", State: "activating"}}},
 		{"a report that names an earlier change than the desired state's",
-			testutil.InventoryReport(did(1), 1, testutil.InventoryApp("ticker", "Updated", "")),
-			[]waitedUpdate{{Target: "ticker", State: "Updated"}}},
+			testutil.InventoryReport(did(1), 1, testutil.InventoryApp("ticker", "updated", "")),
+			[]waitedUpdate{{Target: "ticker", State: "updated"}}},
 		{"an OS update that is staging",
-			testutil.InventoryReportWithOS(did(1), laterChange, testutil.InventoryOSUpdate("Staging", ""), testutil.InventoryApp("ticker", "Updated", "")),
-			[]waitedUpdate{{Target: "os", State: "Staging"}, {Target: "ticker", State: "Updated"}}},
+			testutil.InventoryReportWithOS(did(1), laterChange, testutil.InventoryOSUpdate("staging", ""), testutil.InventoryApp("ticker", "updated", "")),
+			[]waitedUpdate{{Target: "os", State: "staging"}, {Target: "ticker", State: "updated"}}},
 		{"an OS update that is activating",
-			testutil.InventoryReportWithOS(did(1), laterChange, testutil.InventoryOSUpdate("Activating", "")),
-			[]waitedUpdate{{Target: "os", State: "Activating"}}},
+			testutil.InventoryReportWithOS(did(1), laterChange, testutil.InventoryOSUpdate("activating", "")),
+			[]waitedUpdate{{Target: "os", State: "activating"}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -333,7 +333,7 @@ func TestFleetSetWithWaitSecondsRunsOutWhileAnOfflineMemberIsAwayActivatingItsOS
 		defer mu.Unlock()
 		return now
 	}
-	svc := startFleetOfTwoWithAReportAt(t, testutil.InventoryReportWithOS(did(1), laterChange, testutil.InventoryOSUpdate("Activating", "")), clock)
+	svc := startFleetOfTwoWithAReportAt(t, testutil.InventoryReportWithOS(did(1), laterChange, testutil.InventoryOSUpdate("activating", "")), clock)
 	mu.Lock()
 	now = now.Add(fleets.OnlineFor)
 	mu.Unlock()
@@ -352,7 +352,7 @@ func TestFleetSetWithWaitSecondsRunsOutWhileAnOfflineMemberIsAwayActivatingItsOS
 	}
 	reached := membersByDID(t, []byte(resultText(t, res)))
 	want := waitedDevice{DID: did(1), State: "offline", DesiredRelease: reached[did(1)].DesiredRelease,
-		Updates: []waitedUpdate{{Target: "os", State: "Activating"}}}
+		Updates: []waitedUpdate{{Target: "os", State: "activating"}}}
 	if got := reached[did(1)]; !reflect.DeepEqual(got, want) || nameOf(got.DesiredRelease) != "r2" {
 		t.Errorf("the member that is away is %+v with the release %s, want %+v with r2", got, nameOf(got.DesiredRelease), want)
 	}
@@ -363,13 +363,13 @@ func TestFleetSetWithWaitSecondsRunsOutWhileAnOfflineMemberIsAwayActivatingItsOS
 
 func TestFleetSetWithWaitSecondsReturnsEachMembersUpdatesOnceEveryMemberRests(t *testing.T) {
 	svc := startFleetOfTwoWithAReport(t, testutil.InventoryReport(did(1), laterChange,
-		testutil.InventoryApp("ticker-extra", "Updated", ""),
+		testutil.InventoryApp("ticker-extra", "updated", ""),
 		testutil.InventoryApp("ticker", "", ""),
-		testutil.InventoryApp("gateway", "RolledBack", "health-check-failed"),
-		testutil.InventoryApp("logger", "Failed", "pull-failed"),
-		testutil.InventoryApp("maps", "Blocked", "os-too-old"),
-		testutil.InventoryApp("radio", "AwaitingApproval", ""),
-		testutil.InventoryApp("nav", "Denied", "")))
+		testutil.InventoryApp("gateway", "rolled-back", "health-check-failed"),
+		testutil.InventoryApp("logger", "failed", "pull-failed"),
+		testutil.InventoryApp("maps", "blocked", "os-too-old"),
+		testutil.InventoryApp("radio", "awaiting-approval", ""),
+		testutil.InventoryApp("nav", "denied", "")))
 	session := connect(t, svc, svc.AdminToken)
 
 	start := time.Now()
@@ -391,12 +391,12 @@ func TestFleetSetWithWaitSecondsReturnsEachMembersUpdatesOnceEveryMemberRests(t 
 	}
 	why := func(reason string) *string { return &reason }
 	want := waitedDevice{DID: did(1), State: "online", DesiredRelease: members[did(1)].DesiredRelease, Done: true, Updates: []waitedUpdate{
-		{Target: "ticker-extra", State: "Updated"},
-		{Target: "gateway", State: "RolledBack", Reason: why("health-check-failed")},
-		{Target: "logger", State: "Failed", Reason: why("pull-failed")},
-		{Target: "maps", State: "Blocked", Reason: why("os-too-old")},
-		{Target: "radio", State: "AwaitingApproval"},
-		{Target: "nav", State: "Denied"},
+		{Target: "ticker-extra", State: "updated"},
+		{Target: "gateway", State: "rolled-back", Reason: why("health-check-failed")},
+		{Target: "logger", State: "failed", Reason: why("pull-failed")},
+		{Target: "maps", State: "blocked", Reason: why("os-too-old")},
+		{Target: "radio", State: "awaiting-approval"},
+		{Target: "nav", State: "denied"},
 	}}
 	if got := members[did(1)]; !reflect.DeepEqual(got, want) || nameOf(got.DesiredRelease) != "r2" {
 		t.Errorf("the member that reports is %+v with the release %s, want %+v with r2", got, nameOf(got.DesiredRelease), want)
@@ -408,23 +408,24 @@ func TestFleetSetWithWaitSecondsReturnsEachMembersUpdatesOnceEveryMemberRests(t 
 
 func TestFleetSetWithWaitSecondsEndsOnAnOSUpdateThatRestsAndReturnsItAsTheTargetOS(t *testing.T) {
 	why := func(reason string) *string { return &reason }
-	updated := waitedUpdate{Target: "ticker", State: "Updated"}
+	updated := waitedUpdate{Target: "ticker", State: "updated"}
 	tests := []struct {
 		name          string
 		state, reason string
 		want          []waitedUpdate
 	}{
 		{"no OS update", "", "", []waitedUpdate{updated}},
-		{"Updated", "Updated", "", []waitedUpdate{{Target: "os", State: "Updated"}, updated}},
-		{"RolledBack", "RolledBack", "boot-failed", []waitedUpdate{{Target: "os", State: "RolledBack", Reason: why("boot-failed")}, updated}},
-		{"Failed", "Failed", "type-mismatch", []waitedUpdate{{Target: "os", State: "Failed", Reason: why("type-mismatch")}, updated}},
-		{"AwaitingApproval", "AwaitingApproval", "", []waitedUpdate{{Target: "os", State: "AwaitingApproval"}, updated}},
-		{"Denied", "Denied", "", []waitedUpdate{{Target: "os", State: "Denied"}, updated}},
+		{"updated", "updated", "", []waitedUpdate{{Target: "os", State: "updated"}, updated}},
+		{"rolled-back", "rolled-back", "boot-failed", []waitedUpdate{{Target: "os", State: "rolled-back", Reason: why("boot-failed")}, updated}},
+		{"failed", "failed", "type-mismatch", []waitedUpdate{{Target: "os", State: "failed", Reason: why("type-mismatch")}, updated}},
+		{"awaiting-approval", "awaiting-approval", "", []waitedUpdate{{Target: "os", State: "awaiting-approval"}, updated}},
+		{"denied", "denied", "", []waitedUpdate{{Target: "os", State: "denied"}, updated}},
+		{"RolledBack of an earlier agent", "RolledBack", "boot-failed", []waitedUpdate{{Target: "os", State: "rolled-back", Reason: why("boot-failed")}, updated}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			svc := startFleetOfTwoWithAReport(t, testutil.InventoryReportWithOS(did(1), laterChange,
-				testutil.InventoryOSUpdate(tt.state, tt.reason), testutil.InventoryApp("ticker", "Updated", "")))
+				testutil.InventoryOSUpdate(tt.state, tt.reason), testutil.InventoryApp("ticker", "updated", "")))
 			session := connect(t, svc, svc.AdminToken)
 
 			start := time.Now()
@@ -653,7 +654,7 @@ func metricsWaitedByDID(t *testing.T, result []byte) map[string]metricsWaited {
 }
 
 func TestMetricsToolsWithWaitSecondsReturnOnceTheDevicesConcernedReportWhereTheirCollectionStands(t *testing.T) {
-	active := testutil.InventoryQMMetrics("Active", 5, "")
+	active := testutil.InventoryQMMetrics("active", 5, "")
 	// The member that reports names no metrics collection until the wait of
 	// the first call has begun.
 	svc, device := startFleetOfTwoReporting(t, testutil.InventoryReport(did(1), laterChange), nil)

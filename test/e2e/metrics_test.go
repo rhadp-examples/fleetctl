@@ -242,7 +242,7 @@ func TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM(t *tes
 	took := awaitOn(t, devices, firstReportTimeout, "it was approved", func(d listedDevice) string {
 		shown := op.Show(t, *d.DID)
 		if shown.State == "online" && shown.Desired != nil && shown.Actual != nil &&
-			shown.Actual.DesiredChange == shown.Desired.Change && shown.App("ticker").state() == "Updated" {
+			shown.Actual.DesiredChange == shown.Desired.Change && shown.App("ticker").state() == "updated" {
 			return ""
 		}
 		return "the fleet service shows it as " + shown.State + ", want Online with ticker Updated"
@@ -288,7 +288,7 @@ func TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM(t *tes
 	if len(strings.Split(before, "\n")) != 2 {
 		t.Fatalf("device %d: in QM, podman ps lists\n%s\nwant ticker and qm-agent", d.Index, before)
 	}
-	waitForMetrics(t, op, did, collectionEntry("Active", recordedInterval, nil),
+	waitForMetrics(t, op, did, collectionEntry("active", recordedInterval, nil),
 		"enable", did, "--interval", strconv.Itoa(recordedInterval))
 	if active := inQM(t, d, "systemctl is-active pmlogger.service; true"); active != "active" {
 		t.Errorf("device %d: in QM, systemctl is-active pmlogger.service prints %q, want active", d.Index, active)
@@ -329,7 +329,7 @@ func TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM(t *tes
 	// recording stays.
 	// The archive's own files: its volumes, its index and its metadata.
 	files := inQM(t, d, "ls "+metricsArchive+" | grep -E '[.](meta|index|[0-9]+)$'")
-	waitForMetrics(t, op, did, collectionEntry("Inactive", nil, nil), "disable", did)
+	waitForMetrics(t, op, did, collectionEntry("inactive", nil, nil), "disable", did)
 	if active := strings.Fields(inQM(t, d, "systemctl is-active pmcd.service pmlogger.service; true")); strings.Join(active, " ") != "inactive inactive" {
 		t.Errorf("device %d: in QM, systemctl is-active pmcd.service pmlogger.service prints %q after the disable, want inactive twice", d.Index, active)
 	}
@@ -346,7 +346,7 @@ func TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM(t *tes
 	// of ticker's unit and one of QM as a whole, as Performance Co-Pilot's
 	// own dump prints them, are data points of the conversion with their
 	// name, unit, value and time, their control group and the partition.
-	waitForMetrics(t, op, did, collectionEntry("Active", convertedInterval, nil),
+	waitForMetrics(t, op, did, collectionEntry("active", convertedInterval, nil),
 		"enable", did, "--interval", strconv.Itoa(convertedInterval))
 	time.Sleep(35 * time.Second)
 	archive = newestArchive(t, inTheQM, d)
@@ -713,7 +713,7 @@ func keepsTheRecording(t *testing.T, op operator, d listedDevice, when string, r
 	t.Helper()
 	keptArchives(t, inTheQM, d, when, recorded, writing)
 
-	want, _ := json.Marshal(collectionEntry("Active", convertedInterval, nil))
+	want, _ := json.Marshal(collectionEntry("active", convertedInterval, nil))
 	began := time.Now()
 	for {
 		entry := op.collection(t, *d.DID)
@@ -846,7 +846,7 @@ func awaitHostMetrics(t *testing.T, op operator, d listedDevice, want string, re
 			switch {
 			case host != want:
 				missing = fmt.Sprintf("fleetctl device show prints metrics.host %s, want %s", host, want)
-			case qm.State != "Inactive":
+			case qm.State != "inactive":
 				missing = fmt.Sprintf("fleetctl device show prints metrics.qm %s, want it Inactive", metrics["qm"])
 			default:
 				missing = ready()
@@ -917,7 +917,7 @@ func TestTheHostOfABootedDeviceRecordsFromBootOnlyWhenItsImageWasBuiltWithHostMe
 	// inventory says the host records while QM does not, and the host runs
 	// the collector, the logger and the keeper, which looks at the host's
 	// archive directory.
-	awaitHostMetrics(t, op, d, `{"state":"Active"}`, hostUnitsActive(t, d))
+	awaitHostMetrics(t, op, d, `{"state":"active"}`, hostUnitsActive(t, d))
 	if keeper := onHost(t, d, "journalctl -b --no-pager -o cat -u metrics-keeper | grep '\"started\"' | head -n 1"); !strings.Contains(keeper, `"dir":"`+metricsArchive+`"`) {
 		t.Errorf("device %d: on the host, metrics-keeper logged no start looking at %s: %q", d.Index, metricsArchive, keeper)
 	}
@@ -984,7 +984,7 @@ func bootAnEnrolledDevice(t *testing.T, deviceType string) (operator, listedDevi
 // collection disabled, as before.
 func hostRecordsNothing(t *testing.T, op operator, d listedDevice) {
 	t.Helper()
-	awaitHostMetrics(t, op, d, `{"state":"Inactive"}`, func() string { return "" })
+	awaitHostMetrics(t, op, d, `{"state":"inactive"}`, func() string { return "" })
 	if out, installed, err := onDevice(d.SSHPort, "rpm -q pcp"); err != nil || installed || !strings.Contains(out, "not installed") {
 		t.Errorf("device %d: on the host, rpm -q pcp printed %q (exit 0: %t, error %v), want the package not installed", d.Index, strings.TrimSpace(out), installed, err)
 	}
@@ -1055,7 +1055,7 @@ func hostKeepsRecordingOverAReboot(t *testing.T, op operator, d listedDevice) {
 	recorded, writing := listArchives(t, onTheHost, d)
 	rebootAndWait(t, d)
 	keptArchives(t, onTheHost, d, "after the reboot", recorded, writing)
-	awaitHostMetrics(t, op, d, `{"state":"Active"}`, func() string {
+	awaitHostMetrics(t, op, d, `{"state":"active"}`, func() string {
 		if why := hostUnitsActive(t, d)(); why != "" {
 			return why
 		}

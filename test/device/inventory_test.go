@@ -36,12 +36,12 @@ func standInOS() map[string]any {
 
 // unknownPart is a part of the inventory that the device could not read.
 func unknownPart(reason string) map[string]any {
-	return map[string]any{"state": "Unknown", "reason": reason}
+	return map[string]any{"state": "unknown", "reason": reason}
 }
 
 // knownSignals is the signals part of an inventory that holds values.
 func knownSignals(values map[string]any) map[string]any {
-	return map[string]any{"state": "Known", "values": values}
+	return map[string]any{"state": "known", "values": values}
 }
 
 // sentAt reads the time an inventory names as the one it was sent at, and
@@ -95,7 +95,7 @@ func TestAConnectedDeviceSendsItsInventoryOnConnectingAndWithin5sOfAChangedSigna
 	var first shownDevice
 	eventually(t, inventoryLimit, func() string {
 		first = c.Show(t, d.DID)
-		return differs(first.Actual, standInOS(), "Running", knownSignals(map[string]any{}))
+		return differs(first.Actual, standInOS(), "running", knownSignals(map[string]any{}))
 	})
 	if first.LastSeen == nil || first.LastSeen.Sub(connected) > inventoryLimit {
 		t.Errorf("the first inventory arrived at %v, want within %s of the connection at %s", first.LastSeen, inventoryLimit, connected)
@@ -135,7 +135,7 @@ func TestAConnectedDeviceSendsItsInventoryOnConnectingAndWithin5sOfAChangedSigna
 	var changed shownDevice
 	eventually(t, inventoryLimit, func() string {
 		changed = c.Show(t, d.DID)
-		return differs(changed.Actual, standInOS(), "Running", knownSignals(map[string]any{"accessory": "connected"}))
+		return differs(changed.Actual, standInOS(), "running", knownSignals(map[string]any{"accessory": "connected"}))
 	})
 	if sent := sentAt(t, changed.Actual); !sent.After(sentAt(t, first.Actual)) || sent.Sub(set) > inventoryLimit {
 		t.Errorf("the inventory with the changed signal was sent at %s, want after the first and within %s of the change at %s", sent, inventoryLimit, set)
@@ -150,7 +150,7 @@ func TestAConnectedDeviceSendsItsInventoryOnConnectingAndWithin5sOfAChangedSigna
 	os := standInOS()
 	os["rollback"] = nil
 	eventually(t, inventoryLimit, func() string {
-		return differs(c.Show(t, d.DID).Actual, os, "Stopped", knownSignals(map[string]any{"accessory": "connected"}))
+		return differs(c.Show(t, d.DID).Actual, os, "stopped", knownSignals(map[string]any{"accessory": "connected"}))
 	})
 }
 
@@ -161,7 +161,7 @@ func TestAConnectedDeviceSendsItsInventoryAgainAtItsIntervalWhileNothingChanges(
 	var last map[string]any
 	eventually(t, inventoryLimit, func() string {
 		last = c.Stored(t, d.DID).Actual
-		return differs(last, standInOS(), "Running", knownSignals(map[string]any{}))
+		return differs(last, standInOS(), "running", knownSignals(map[string]any{}))
 	})
 	// The desired state the device takes in on connecting changes its
 	// inventory once; from then on nothing does.
@@ -201,7 +201,7 @@ func TestADeviceReportsAsUnknownWhatItsHostAgentOrItsDeviceStateServiceDoesNotAn
 	d.Set(t, "accessory=connected")
 	signals := knownSignals(map[string]any{"accessory": "connected"})
 	eventually(t, inventoryLimit, func() string {
-		return differs(c.Show(t, d.DID).Actual, standInOS(), "Running", signals)
+		return differs(c.Show(t, d.DID).Actual, standInOS(), "running", signals)
 	})
 
 	if code := d.HostAgent.Stop(t); code != 0 {
@@ -211,7 +211,7 @@ func TestADeviceReportsAsUnknownWhatItsHostAgentOrItsDeviceStateServiceDoesNotAn
 	var shown shownDevice
 	eventually(t, unknownLimit, func() string {
 		shown = c.Show(t, d.DID)
-		return differs(shown.Actual, silent, "Unknown", silent)
+		return differs(shown.Actual, silent, "unknown", silent)
 	})
 	if shown.State != "online" {
 		t.Errorf("the device whose host agent is silent is %s, want Online", shown.State)
@@ -224,14 +224,14 @@ func TestADeviceReportsAsUnknownWhatItsHostAgentOrItsDeviceStateServiceDoesNotAn
 	// device-state service only the signals are missing.
 	d.StartHostAgent(t)
 	eventually(t, unknownLimit, func() string {
-		return differs(c.Show(t, d.DID).Actual, standInOS(), "Running", signals)
+		return differs(c.Show(t, d.DID).Actual, standInOS(), "running", signals)
 	})
 	if code := d.DeviceState.Stop(t); code != 0 {
 		t.Fatalf("the device-state service ended on SIGTERM with the exit code %d, want 0", code)
 	}
 	eventually(t, unknownLimit, func() string {
 		shown = c.Show(t, d.DID)
-		return differs(shown.Actual, standInOS(), "Running", unknownPart("device-state-unavailable"))
+		return differs(shown.Actual, standInOS(), "running", unknownPart("device-state-unavailable"))
 	})
 	if shown.State != "online" {
 		t.Errorf("the device whose device-state service is away is %s, want Online", shown.State)
@@ -261,12 +261,12 @@ func TestADeviceSendsAnInventoryTheBrokerDidNotTakeAgainAfter5s(t *testing.T) {
 	if notSent.Fields["level"] != "warn" || notSent.Fields["reason"] == nil {
 		t.Errorf("the line %s, want the level warn and a reason", notSent.Text)
 	}
-	if stored := c.Stored(t, d.DID); differs(stored.Actual, standInOS(), "Running", knownSignals(map[string]any{"accessory": "connected"})) == "" {
+	if stored := c.Stored(t, d.DID); differs(stored.Actual, standInOS(), "running", knownSignals(map[string]any{"accessory": "connected"})) == "" {
 		t.Fatalf("the fleet service holds the inventory the broker in between refused")
 	}
 
 	eventually(t, 10*time.Second, func() string {
-		return differs(c.Stored(t, d.DID).Actual, standInOS(), "Running", knownSignals(map[string]any{"accessory": "connected"}))
+		return differs(c.Stored(t, d.DID).Actual, standInOS(), "running", knownSignals(map[string]any{"accessory": "connected"}))
 	})
 	sent := between.Sent(withTheSignal)
 	if len(sent) != 2 {

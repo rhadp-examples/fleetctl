@@ -1166,7 +1166,7 @@ fn the_inventory_lists_each_app_with_its_image_its_unit_its_health_and_its_updat
         "unit_state": "active",
         "health": "healthy",
         "update": {
-            "state": "Updated",
+            "state": "updated",
             "reason": null,
             "revision": sha256('1'),
             "failed_revision": null,
@@ -1315,7 +1315,7 @@ fn an_app_of_the_os_image_is_listed_as_baked_until_and_after_a_desired_state_nam
             "unit_state": "active",
             "health": "healthy",
             "update": {
-                "state": "Updated",
+                "state": "updated",
                 "reason": null,
                 "revision": sha256('2'),
                 "failed_revision": null,
@@ -2027,7 +2027,7 @@ fn the_agent_brings_the_apps_to_the_desired_state_it_kept_when_it_starts() {
     let (_, update) = event(&qm, "app-update", Duration::from_secs(10))
         .unwrap_or_else(|| panic!("no app-update in {:?}", qm.stderr()));
     assert_eq!(update["app"], "ticker-extra");
-    assert_eq!(update["state"], "Updated");
+    assert_eq!(update["state"], "updated");
     assert_eq!(update["revision"], sha256('1'));
     // Beside the apps, the agent asks whether Performance Co-Pilot runs,
     // which the collection of metrics does apart from them.

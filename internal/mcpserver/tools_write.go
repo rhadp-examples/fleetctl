@@ -436,7 +436,7 @@ func approvalWriteActions() []Action {
 		{
 			Name: "approval_deny",
 			Description: "Deny a change a device in safe mode holds back: the denial is stored with who gave it and when, and " +
-				"the device is nudged; the change stays staged in Denied until it is approved or leaves the desired state, " +
+				"the device is nudged; the change stays staged in denied until it is approved or leaves the desired state, " +
 				"and an update with force does not activate it. Returns the change as approval_list lists it. Needs " +
 				"approvals:write.",
 			Method: http.MethodPost,

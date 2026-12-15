@@ -144,13 +144,13 @@ func TestKeepsADevicesLastInventoryAsItCameWithTheTimeItArrived(t *testing.T) {
 		t.Fatalf("a device that never reported is shown with the report %s seen at %v, want null for both", d.Actual, d.LastSeen)
 	}
 
-	first := report(firstApproved, `"qm":"Running"`)
+	first := report(firstApproved, `"qm":"running"`)
 	device.Publish(t, fleetdtest.InventoryPublication(firstApproved, []byte(first)))
 	waitForReport(t, svc, firstApproved, first)
 
 	// Keys the fleet service does not know, white space and a number no
 	// float holds are all the device's: the report is kept as it came.
-	second := `{ "did": "` + firstApproved + `", "qm": "Stopped",
+	second := `{ "did": "` + firstApproved + `", "qm": "stopped",
 		"x": {"kept": [1, 2.50, "as it came", null]}, "serial": 12345678901234567890 }`
 	sent := time.Now()
 	device.Publish(t, fleetdtest.InventoryPublication(firstApproved, []byte(second)))
@@ -183,7 +183,7 @@ func TestDoesNotKeepAnInventoryThatIsNotTheDevicesOwnJSONObjectOfAtMost256KiB(t 
 	// device's: the broker admits no such device.
 	stranger := b.Connect(t, broker.FleetService)
 
-	good := report(firstApproved, `"qm":"Running"`)
+	good := report(firstApproved, `"qm":"running"`)
 	device.Publish(t, fleetdtest.InventoryPublication(firstApproved, []byte(good)))
 	before := waitForReport(t, svc, firstApproved, good)
 
@@ -202,7 +202,7 @@ func TestDoesNotKeepAnInventoryThatIsNotTheDevicesOwnJSONObjectOfAtMost256KiB(t 
 		reason  string
 	}{
 		{"the DID of another device", device, firstApproved, report(secondApproved), "did-mismatch"},
-		{"no DID", device, firstApproved, `{"qm":"Running"}`, "did-mismatch"},
+		{"no DID", device, firstApproved, `{"qm":"running"}`, "did-mismatch"},
 		{"a DID that is no string", device, firstApproved, `{"did":7}`, "did-mismatch"},
 		{"an array", device, firstApproved, `["` + firstApproved + `"]`, "not-an-object"},
 		{"a string", device, firstApproved, `"` + firstApproved + `"`, "not-an-object"},

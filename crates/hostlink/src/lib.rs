@@ -113,7 +113,7 @@ pub const QM_AGENT_NOT_CONNECTED: &str = "qm-agent-not-connected";
 pub const APP_UNHEALTHY: &str = "app-unhealthy:";
 
 /// The `state` of a part of the device that could not be read.
-pub const UNKNOWN: &str = "Unknown";
+pub const UNKNOWN: &str = "unknown";
 
 /// What the QM agent may ask of the host agent. The list is complete: the
 /// host agent refuses every other resource of its own.
@@ -237,6 +237,7 @@ impl Metrics {
 
 /// Whether the host's collection of metrics records.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
 pub enum MetricsState {
     /// The image was built with host metrics and its logger runs.
     Active,
@@ -331,6 +332,7 @@ pub struct PlatformApp {
 
 /// How far an OS update got.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
 pub enum OsUpdateState {
     /// The image is being checked and pulled.
     Staging,
@@ -403,6 +405,7 @@ pub struct Image {
 
 /// Whether QM runs.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
 pub enum Qm {
     /// `qm.service` is active.
     Running,
@@ -418,8 +421,8 @@ impl Qm {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Qm::Running => "Running",
-            Qm::Stopped => "Stopped",
+            Qm::Running => "running",
+            Qm::Stopped => "stopped",
             Qm::Unknown => UNKNOWN,
         }
     }
@@ -565,8 +568,8 @@ mod tests {
         let text = r#"{"did": "d", "architecture": "aarch64", "device_type": "demo-a",
             "os": {"booted": {"image": "ghcr.io/ns/os:1", "digest": "sha256:ab", "version": "1"},
                    "staged": null, "rollback": null},
-            "qm": "Running", "os_update": null, "rolled_back_digest": null,
-            "metrics": {"state": "Active"}}"#;
+            "qm": "running", "os_update": null, "rolled_back_digest": null,
+            "metrics": {"state": "active"}}"#;
         let new: Status = serde_json::from_str(text).expect("a status");
         let booted = Image {
             image: "ghcr.io/ns/os:1".into(),
@@ -585,7 +588,7 @@ mod tests {
         assert_eq!(new.metrics, Metrics::ACTIVE);
         assert_eq!(
             serde_json::to_value(Metrics::INACTIVE).expect("JSON"),
-            serde_json::json!({"state": "Inactive"})
+            serde_json::json!({"state": "inactive"})
         );
         assert_eq!(new.os_update, None);
         assert_eq!(old.os_update, None);
@@ -600,7 +603,7 @@ mod tests {
         let unknown = serde_json::to_value(Os::unknown(BOOTC_UNAVAILABLE)).expect("JSON");
         assert_eq!(
             unknown,
-            serde_json::json!({"state": "Unknown", "reason": "bootc-unavailable"})
+            serde_json::json!({"state": "unknown", "reason": "bootc-unavailable"})
         );
         assert_eq!(
             serde_json::from_value::<Os>(unknown).expect("an OS part"),
@@ -611,7 +614,7 @@ mod tests {
     #[test]
     fn an_os_update_names_its_state_and_digest_and_a_reason_only_when_it_has_one() {
         let staging = OsUpdate::new(OsUpdateState::Staging, "sha256:ab");
-        let text = serde_json::json!({"state": "Staging", "digest": "sha256:ab"});
+        let text = serde_json::json!({"state": "staging", "digest": "sha256:ab"});
         assert_eq!(serde_json::to_value(&staging).expect("JSON"), text);
         assert_eq!(
             serde_json::from_value::<OsUpdate>(text).expect("an update"),
@@ -620,12 +623,12 @@ mod tests {
 
         let failed = OsUpdate::failed("sha256:ab", TYPE_MISMATCH);
         let text = serde_json::json!(
-            {"state": "Failed", "digest": "sha256:ab", "reason": "type-mismatch"}
+            {"state": "failed", "digest": "sha256:ab", "reason": "type-mismatch"}
         );
         assert_eq!(serde_json::to_value(&failed).expect("JSON"), text);
 
         let checked = serde_json::json!({
-            "state": "RolledBack", "digest": "sha256:ab", "reason": "health-check-failed",
+            "state": "rolled-back", "digest": "sha256:ab", "reason": "health-check-failed",
             "failed_checks": ["qm-not-running"],
         });
         let read: OsUpdate = serde_json::from_value(checked.clone()).expect("an update");
@@ -645,14 +648,14 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&fell_back).expect("JSON"),
             serde_json::json!(
-                {"state": "RolledBack", "digest": "sha256:ab", "reason": "boot-failed"}
+                {"state": "rolled-back", "digest": "sha256:ab", "reason": "boot-failed"}
             )
         );
 
         // In a status it is null until the host agent was asked for one.
         let status: Status = serde_json::from_value(serde_json::json!({
             "did": "d", "architecture": "aarch64",
-            "os_update": {"state": "ReadyToActivate", "digest": "sha256:ab"},
+            "os_update": {"state": "ready-to-activate", "digest": "sha256:ab"},
         }))
         .expect("a status");
         assert_eq!(

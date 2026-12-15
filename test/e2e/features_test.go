@@ -185,7 +185,7 @@ func TestAnEntitledFeatureIsStagedOnBootedDevicesRunsWhileTheirSignalIsOnAndIsGo
 	took := awaitOn(t, devices, firstReportTimeout, "it was approved", func(d listedDevice) string {
 		shown := op.Show(t, *d.DID)
 		if shown.State == "online" && shown.Desired != nil && shown.Actual != nil &&
-			shown.Actual.DesiredChange == shown.Desired.Change && shown.App("ticker").state() == "Updated" {
+			shown.Actual.DesiredChange == shown.Desired.Change && shown.App("ticker").state() == "updated" {
 			return ""
 		}
 		return fmt.Sprintf("the fleet service shows it as %s with the apps %+v, want Online with ticker Updated", shown.State, shown.Actual)
@@ -207,7 +207,7 @@ func TestAnEntitledFeatureIsStagedOnBootedDevicesRunsWhileTheirSignalIsOnAndIsGo
 		op.Run(t, deviceMakeTimeout, "", "entitlement", "grant", *d.DID, demoFeature)
 	}
 	took = awaitOn(t, devices, stageTimeout, "the grant", func(d listedDevice) string {
-		if listed, ok := op.showFeature(t, *d.DID, demoFeature); !ok || listed.State != "Staged" {
+		if listed, ok := op.showFeature(t, *d.DID, demoFeature); !ok || listed.State != "staged" {
 			return fmt.Sprintf("fleetctl device show prints the feature as %+v (listed: %v), want Staged", listed, ok)
 		}
 		return ""
@@ -237,7 +237,7 @@ func TestAnEntitledFeatureIsStagedOnBootedDevicesRunsWhileTheirSignalIsOnAndIsGo
 		return ""
 	}
 	active := func(d listedDevice) string {
-		if listed, _ := op.showFeature(t, *d.DID, demoFeature); listed.State != "Active" || listed.UnitState != "active" {
+		if listed, _ := op.showFeature(t, *d.DID, demoFeature); listed.State != "active" || listed.UnitState != "active" {
 			return fmt.Sprintf("fleetctl device show prints the feature as %+v, want Active with the unit state active", listed)
 		}
 		return ""
@@ -269,7 +269,7 @@ func TestAnEntitledFeatureIsStagedOnBootedDevicesRunsWhileTheirSignalIsOnAndIsGo
 	})
 	t.Logf("the feature's container was stopped on both devices %s after device-state set %s", took, demoSignalOff)
 	awaitOn(t, devices, reportTimeout, "the feature was stopped", func(d listedDevice) string {
-		if listed, _ := op.showFeature(t, *d.DID, demoFeature); listed.State != "Staged" || listed.UnitState != "inactive" {
+		if listed, _ := op.showFeature(t, *d.DID, demoFeature); listed.State != "staged" || listed.UnitState != "inactive" {
 			return fmt.Sprintf("fleetctl device show prints the feature as %+v, want Staged with the unit state inactive", listed)
 		}
 		return ""
@@ -288,7 +288,7 @@ func TestAnEntitledFeatureIsStagedOnBootedDevicesRunsWhileTheirSignalIsOnAndIsGo
 		op.Run(t, deviceMakeTimeout, "", "entitlement", "revoke", *d.DID, demoFeature)
 	}
 	took = awaitOn(t, devices, removeTimeout, "the revoke", func(d listedDevice) string {
-		if listed, ok := op.showFeature(t, *d.DID, demoFeature); ok && (listed.State != "NotEntitled" || listed.Revision != nil || listed.UnitState != "") {
+		if listed, ok := op.showFeature(t, *d.DID, demoFeature); ok && (listed.State != "not-entitled" || listed.Revision != nil || listed.UnitState != "") {
 			return fmt.Sprintf("fleetctl device show prints the feature as %+v, want no installed feature", listed)
 		}
 		if unit, container := featureUnit(t, d, demoFeature), featureContainer(t, d, demoFeature); unit != "not-found inactive" || container != "none" {
