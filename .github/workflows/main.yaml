@@ -10,10 +10,32 @@ on:
     #  - '.github/workflows/**'
 
 jobs:
-  build-rhas-bootc:
+  build-fleetd:
     uses: ./.github/workflows/build.yaml
     with:
       container_name: fleetd
+    secrets: inherit
+    permissions:
+      packages: write
+      contents: read
+      id-token: write
+      attestations: write
+
+  build-qm-agent:
+    uses: ./.github/workflows/build.yaml
+    with:
+      container_name: qm-agent
+    secrets: inherit
+    permissions:
+      packages: write
+      contents: read
+      id-token: write
+      attestations: write
+
+  build-host-programs:
+    uses: ./.github/workflows/build.yaml
+    with:
+      container_name: host-programs
     secrets: inherit
     permissions:
       packages: write

@@ -1,0 +1,53 @@
+# The image of the QM agent, ghcr.io/rhadp/qm-agent, which QM runs, with the
+# clients of QM's Podman and systemd. The device's manifests take it from
+# the registry. GitHub Actions builds it (.github/workflows/main.yaml), for
+# amd64 and arm64. To build it by hand, from the repository's root, which
+# holds the Rust workspace:
+#
+#   podman build -f containers/qm-agent/Containerfile \
+#     --ignorefile containers/qm-agent/Containerfile.dockerignore .
+#
+# It is built on the C library of RHEL 10, the one AutoSD 10 has.
+
+FROM registry.access.redhat.com/ubi10/ubi:latest AS build
+
+# The toolchain the workspace is developed with; it needs at least the
+# rust-version of Cargo.toml.
+ARG RUST_VERSION=1.98.1
+
+# gcc and make for the crates that build C; CMake for the Paho MQTT C client
+# and Perl for the OpenSSL it is linked with, both of which the MQTT transport
+# builds from source.
+RUN dnf install -y gcc make cmake perl && dnf clean all
+ENV RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    PATH=/opt/cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+    sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY third_party ./third_party
+# Cargo's build directory and the crates it downloads are cache mounts: they
+# stay out of the layer, which holds the program under /out and nothing else.
+RUN --mount=type=cache,target=/src/target \
+    --mount=type=cache,target=/opt/cargo/registry \
+    cargo build --release --locked -p qm-agent && \
+    mkdir /out && \
+    cp target/release/qm-agent /out/
+
+# The QM agent acts on QM with `podman` and `systemctl`. QM's Podman is
+# reached over its API socket, by the client; systemctl comes with systemd.
+FROM registry.access.redhat.com/ubi10/ubi-minimal:latest AS files
+RUN microdnf install -y podman-remote systemd && microdnf clean all && \
+    ln -s podman-remote /usr/bin/podman
+COPY --from=build /out/qm-agent /usr/bin/qm-agent
+
+# The installation replaces files of the base image, which leaves the layer
+# marks for the files that went. The image builder copies QM's images into
+# the device image file by file and fails on such a mark, so the agent's
+# image is one layer that holds files only.
+FROM scratch
+COPY --from=files / /
+ENTRYPOINT ["/usr/bin/qm-agent"]

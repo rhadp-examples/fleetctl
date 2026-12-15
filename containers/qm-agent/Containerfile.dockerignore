@@ -1,0 +1,9 @@
+# The build reads the Rust workspace and nothing else: without this file the
+# whole repository, target/ and the device images included, is sent to the
+# builder. BuildKit reads it beside the Containerfile; Podman takes it with
+# --ignorefile.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!third_party

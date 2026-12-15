@@ -1,0 +1,44 @@
+# The programs of the device's host, ghcr.io/rhadp/host-programs:
+# device-state, host-agent and metrics-keeper under /usr/bin. The image is
+# never run: a build of the device image copies the programs out of it into
+# device/build/, and the manifest adds them to the host (metrics-keeper only
+# to an image built with HOST_METRICS=on). GitHub Actions builds it
+# (.github/workflows/main.yaml), for amd64 and arm64. To build it by hand,
+# from the repository's root, which holds the Rust workspace:
+#
+#   podman build -f containers/host-programs/Containerfile \
+#     --ignorefile containers/host-programs/Containerfile.dockerignore .
+#
+# The programs are built on the C library of RHEL 10, the one AutoSD 10 has,
+# so that they run on the device's host.
+
+FROM registry.access.redhat.com/ubi10/ubi:latest AS build
+
+# The toolchain the workspace is developed with; it needs at least the
+# rust-version of Cargo.toml.
+ARG RUST_VERSION=1.98.1
+
+# gcc and make for the crates that build C.
+RUN dnf install -y gcc make && dnf clean all
+ENV RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    PATH=/opt/cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+    sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY third_party ./third_party
+# Cargo's build directory and the crates it downloads are cache mounts: they
+# stay out of the layer, which holds the three programs under /out and
+# nothing else.
+RUN --mount=type=cache,target=/src/target \
+    --mount=type=cache,target=/opt/cargo/registry \
+    cargo build --release --locked -p device-state -p host-agent -p metrics-keeper && \
+    mkdir /out && \
+    cp target/release/device-state target/release/host-agent \
+       target/release/metrics-keeper /out/
+
+FROM scratch
+COPY --from=build /out/device-state /out/host-agent /out/metrics-keeper /usr/bin/
