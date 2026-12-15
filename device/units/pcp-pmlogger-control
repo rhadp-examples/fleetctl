@@ -1,6 +1,6 @@
 # The one archive logger of Performance Co-Pilot in QM, the primary one,
 # which pmlogger.service starts. It takes the place of the package's own
-# control.d/local: it reads the configuration the QM agent writes for the
+# control.d/local: it reads the configuration the app agent writes for the
 # interval it is asked for, in the agent's state directory, and writes its
 # archive files to a directory of its own under QM's /var/log/pcp. The
 # fields are those of pmlogger.control(5).
@@ -8,7 +8,7 @@
 # === VARIABLE ASSIGNMENTS ===
 # DO NOT REMOVE OR EDIT THE FOLLOWING LINE
 $version=1.1
-# The QM agent alone keeps the archives within their limits, and leaves
+# The app agent alone keeps the archives within their limits, and leaves
 # them as the logger wrote them: Performance Co-Pilot's own housekeeping,
 # which pmlogger_check runs when the logger starts or stops and
 # pmlogger_daily runs from the timers pmlogger.service binds to, neither
@@ -19,4 +19,4 @@ $PCP_CULLAFTER=never
 
 # === LOGGER CONTROL SPECIFICATIONS ===
 #Host		P?  S?	directory			args
-LOCALHOSTNAME	y   n	/var/log/pcp/pmlogger/fleet	-r -c /var/lib/qm-agent/metrics/pmlogger.config
+LOCALHOSTNAME	y   n	/var/log/pcp/pmlogger/fleet	-r -c /var/lib/app-agent/metrics/pmlogger.config

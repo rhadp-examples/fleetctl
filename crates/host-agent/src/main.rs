@@ -16,7 +16,7 @@
 //! status the OS images are unknown, with the reason `bootc-unavailable`:
 //! see [`os`].
 //!
-//! It tells the QM agent the device type of the booted image, the one line of
+//! It tells the app agent the device type of the booted image, the one line of
 //! the file `--device-type-file` names (default `/usr/lib/fleet/device-type`);
 //! a host without that file has none to tell, and a file that holds anything
 //! but one name of the catalog ends the start.
@@ -49,8 +49,8 @@
 //! agent that starts again in the same boot knows that the host did not
 //! reboot, and does not take the image for one that failed to boot. When it
 //! starts again on that image it checks, for `--post-boot-timeout-seconds` (default
-//! 300) from its start, that QM runs, that the QM agent asks it something,
-//! and that the QM agent names no platform-bound app that is not healthy;
+//! 300) from its start, that QM runs, that the app agent asks it something,
+//! and that the app agent names no platform-bound app that is not healthy;
 //! an image that does not pass in that time is left again, with
 //! `bootc rollback` and another reboot, and is not staged a second time.
 //! Asked to roll back, it queues the rollback image with `bootc rollback`,

@@ -1,4 +1,4 @@
-//! The OS image: what the QM agent asks the host agent for when the desired
+//! The OS image: what the app agent asks the host agent for when the desired
 //! state names one, and what the inventory says of the update.
 //!
 //! With every round of its questions to the host agent ([`crate::host`]) the

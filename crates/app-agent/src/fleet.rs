@@ -123,7 +123,7 @@ impl FleetService {
             .max_idle_connections(0)
             .http_status_as_error(false)
             .timeout_global(Some(REQUEST_LIMIT))
-            .user_agent("qm-agent")
+            .user_agent("app-agent")
             .build()
             .new_agent();
         Ok(FleetService {

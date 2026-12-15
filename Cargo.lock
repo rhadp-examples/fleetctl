@@ -64,6 +64,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "app-agent"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "hostlink",
+ "libc",
+ "metrics-keeper",
+ "rcgen",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "testkit",
+ "time",
+ "tokio",
+ "up-rust",
+ "up-transport-mqtt5",
+ "up-transport-zenoh",
+ "ureq",
+ "x509-parser",
+]
+
+[[package]]
 name = "ar_archive_writer"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2665,31 +2690,6 @@ checksum = "4dcd034599e63b970727f70d79e02d62390a4a84f7c6b827c27c46d5ac3fa622"
 dependencies = [
  "ar_archive_writer",
  "cc",
-]
-
-[[package]]
-name = "qm-agent"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "hostlink",
- "libc",
- "metrics-keeper",
- "rcgen",
- "ring",
- "rustls",
- "serde",
- "serde_json",
- "tempfile",
- "testkit",
- "time",
- "tokio",
- "up-rust",
- "up-transport-mqtt5",
- "up-transport-zenoh",
- "ureq",
- "x509-parser",
 ]
 
 [[package]]

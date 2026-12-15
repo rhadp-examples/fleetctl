@@ -60,7 +60,7 @@ you, or `fleetctl fleet set --wait`, tell that a device has caught up.
 sequenceDiagram
     actor Op as Operator
     participant F as fleetd
-    participant Q as qm-agent (device)
+    participant Q as app-agent (device)
 
     Op->>F: fleetctl fleet set f1 --release r2
     Note over F: one transaction: take change 42,<br/>work out every affected device,<br/>store desired.change = 42

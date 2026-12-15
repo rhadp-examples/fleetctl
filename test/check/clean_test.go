@@ -25,7 +25,7 @@ var cleanImages = []string{
 	"localhost/fleet-device-demo-a:latest",
 	"ghcr.io/rhadp-examples/demo-a-os:1",
 	"ghcr.io/rhadp/host-programs:latest",
-	"ghcr.io/rhadp/qm-agent:latest",
+	"ghcr.io/rhadp/app-agent:latest",
 	"ghcr.io/rhadp/host-programs:t1",
 	"quay.io/centos-sig-automotive/automotive-image-builder:latest",
 	"ghcr.io/rhadp/fleetd:latest",
@@ -52,7 +52,7 @@ func cleanTree(t *testing.T, podmanDown bool) (tree, tools, log string) {
 		}
 	}
 	for _, file := range []string{".vms/1/disk.qcow2", ".fleetd/admin-token", "images/demo-a-aarch64.qcow2",
-		"device/build/device-type", "target/release/qm-agent", "release-1.json", "release-2.json", "keep/release-3.json", "notes.json"} {
+		"device/build/device-type", "target/release/app-agent", "release-1.json", "release-2.json", "keep/release-3.json", "notes.json"} {
 		if err := os.WriteFile(filepath.Join(tree, file), []byte("x\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}

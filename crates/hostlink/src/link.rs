@@ -26,7 +26,7 @@ pub struct Link {
 }
 
 impl Link {
-    /// Connects to the host agent's socket as the QM agent.
+    /// Connects to the host agent's socket as the app agent.
     ///
     /// # Errors
     ///

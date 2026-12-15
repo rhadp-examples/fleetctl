@@ -9,7 +9,7 @@ its exporter, by examples/bin/device:
 
 The device image is a development image: root logs in on the console with
 the password `password` (docs/device.md). A seed written after the first boot
-is found by the QM agent, which looks for one every 10 s until it has one.
+is found by the app agent, which looks for one every 10 s until it has one.
 """
 
 import base64

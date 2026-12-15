@@ -1,5 +1,5 @@
 # The host agent: it listens on the socket in /run/hostlink, the one
-# directory of the host's /run that QM is shown, and answers the QM agent.
+# directory of the host's /run that QM is shown, and answers the app agent.
 #
 # systemd makes /run/hostlink before the agent starts and keeps it when the
 # agent stops: the QM container mounts the directory when it starts, and a

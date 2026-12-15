@@ -1,6 +1,6 @@
 [package]
 name = "hostlink"
-description = "The local link between the host agent and the QM agent: its names, operations, payloads and Zenoh configuration"
+description = "The local link between the host agent and the app agent: its names, operations, payloads and Zenoh configuration"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

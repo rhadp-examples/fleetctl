@@ -12,7 +12,7 @@ This document is for operators who admit devices, for device developers who
 need to know what the device sends, and for anyone running the fleet service
 on OpenShift with cert-manager. The operator endpoints are in
 [api.md](api.md#enrollment), the commands in [cli.md](cli.md#enrollment), and
-the device's side in [device.md](device.md#the-qm-agent). For the overall
+the device's side in [device.md](device.md#the-app-agent). For the overall
 picture, see [architecture.md](architecture.md).
 
 ## Contents
@@ -35,7 +35,7 @@ picture, see [architecture.md](architecture.md).
 A device starts with a **seed**: three files in `/etc/fleet/seed` that say
 where the fleet service is (`endpoint`), which CA to trust it by (`ca.crt`),
 and a one-time enrollment **token** (`token`). With a seed and no certificate,
-the QM agent on the device makes a new key and sends an **enrollment
+the app agent on the device makes a new key and sends an **enrollment
 request**: the token, its DID, its device type, its architecture, and a
 certificate signing request (CSR) for its key. The token is used up, and the
 request waits as `pending`.
@@ -51,7 +51,7 @@ that certificate.
 sequenceDiagram
     actor Op as Operator
     participant F as fleetd
-    participant Q as qm-agent (device)
+    participant Q as app-agent (device)
     participant B as MQTT broker
 
     Op->>F: fleetctl enrollment token create

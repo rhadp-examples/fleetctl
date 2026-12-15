@@ -103,7 +103,7 @@ func keysOf(t *testing.T, raw []byte) []string {
 }
 
 // askDesired has the client ask for the desired state of did, as the
-// device's QM agent does, and returns the fleet service's response to that
+// device's app agent does, and returns the fleet service's response to that
 // request. The client is subscribed to fleet/<did>.
 func askDesired(t *testing.T, client *fleetdtest.Client, did string) *paho.Publish {
 	t.Helper()

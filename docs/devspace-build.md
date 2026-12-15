@@ -50,9 +50,9 @@ and devices built with the earlier builder need to be built again
 Neither build compiles a program or builds a container. The device
 programs come from the images GitHub Actions builds: the host's programs
 are copied out of `ghcr.io/rhadp/host-programs`, and the manifest pulls the
-QM agent from `ghcr.io/rhadp/qm-agent:latest` and names it
-`localhost/fleet-qm-agent:latest` in the image, the name its unit
-`device/units/qm-agent.container` runs
+app agent from `ghcr.io/rhadp/app-agent:latest` and names it
+`localhost/fleet-app-agent:latest` in the image, the name its unit
+`device/units/app-agent.container` runs
 ([ADR 32](adr/32-build-the-device-image-with-aib-and-caib-from-the-makefile.md)).
 
 ```mermaid
@@ -276,5 +276,5 @@ JSON output names.
 | `podman create` cannot pull `ghcr.io/rhadp/host-programs` | No network access to the registry, or no image for the machine's architecture. Build the image yourself from `containers/host-programs/Containerfile`, name it in `HOST_PROGRAMS_IMAGE`, and set `PULL=never`. |
 | The image is `amd64` | The machine runs on `x86_64`, as a DevSpace on an `amd64` node does; the devices are `arm64`. |
 | `caib` cannot reach or authenticate to the build API | No `caib login` (`jmp-login`), or an expired token. |
-| The build fails pulling `ghcr.io/rhadp/qm-agent` | The package is private: make it public, or check the login file `--registry-auth-file` names. |
-| QM's unit fails on the device with an image not found | The image's `name` in the manifest is not `localhost/fleet-qm-agent:latest`, the name `qm-agent.container` runs. |
+| The build fails pulling `ghcr.io/rhadp/app-agent` | The package is private: make it public, or check the login file `--registry-auth-file` names. |
+| QM's unit fails on the device with an image not found | The image's `name` in the manifest is not `localhost/fleet-app-agent:latest`, the name `app-agent.container` runs. |

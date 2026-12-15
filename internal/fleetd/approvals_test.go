@@ -64,7 +64,7 @@ func (e approvalEntry) decided() string {
 	return show(e.Decision) + " by " + show(e.DecidedBy) + " at " + show(e.DecidedAt)
 }
 
-// held is a held change of a device's report, as the QM agent lists it.
+// held is a held change of a device's report, as the app agent lists it.
 func held(id, kind, target, summary, state, reason string) string {
 	raw, err := json.Marshal(map[string]string{
 		"id": id, "kind": kind, "target": target, "summary": summary, "state": state, "reason": reason,
@@ -830,7 +830,7 @@ var forceBody = map[string]any{"force": true, "wait_seconds": 1}
 
 // updateAnswered posts an update on demand as updateNow does, while each of
 // the devices takes the one nudge it is sent and acknowledges it, as a
-// device's QM agent does at once: the update is answered then, and not when
+// device's app agent does at once: the update is answered then, and not when
 // its wait has run out. It returns the nudges of the answer.
 func updateAnswered(t *testing.T, svc *fleetdtest.Service, path, token string, body any, devices ...*fleetdtest.Client) []nudgeOutcome {
 	t.Helper()

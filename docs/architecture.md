@@ -48,7 +48,7 @@ flowchart LR
             Bootc["bootc"]
         end
         subgraph QM["QM partition"]
-            QMAgent["qm-agent"]
+            AppAgent["app-agent"]
             Apps["apps and features<br/>(containers)"]
         end
     end
@@ -56,12 +56,12 @@ flowchart LR
     CLI -- HTTPS --> API
     AI -- HTTPS --> API
     API -- "MQTT over mutual TLS" --> Broker
-    QMAgent -- "HTTPS, only to enroll" --> API
-    QMAgent -- "MQTT over mutual TLS" --> Broker
-    QMAgent -- "Unix socket" --> HostAgent
+    AppAgent -- "HTTPS, only to enroll" --> API
+    AppAgent -- "MQTT over mutual TLS" --> Broker
+    AppAgent -- "Unix socket" --> HostAgent
     HostAgent --> DeviceState
     HostAgent --> Bootc
-    QMAgent --> Apps
+    AppAgent --> Apps
 ```
 
 **In the cloud** runs the fleet service, `fleetd`. It has two parts:
@@ -85,12 +85,12 @@ with the same permissions and the same audit log.
 split into the host, which owns the OS image, and the QM partition, which
 runs the workloads in isolation from the host:
 
-- `qm-agent` runs in QM. It does everything that involves the network: it
+- `app-agent` runs in QM. It does everything that involves the network: it
   enrolls the device, holds the device's only connection to the cloud,
   reports the device's state, asks for the desired state, and brings the
   apps in QM to the revisions the desired state names.
 - `host-agent` runs on the host. It answers a short, fixed list of requests
-  from the QM agent over a Unix socket (read status, read signals, stage an
+  from the app agent over a Unix socket (read status, read signals, stage an
   OS image, activate it, roll back, drop) and refuses everything else. It
   changes the OS image with `bootc` and checks every new image after the
   reboot. [hostlink.md](hostlink.md) describes the link between the two
@@ -103,7 +103,7 @@ An image built with host metrics also runs `metrics-keeper` on the host,
 which keeps the host's metrics recording within its limits.
 
 See [device.md](device.md) for the device side and [broker.md](broker.md)
-for the broker. [uplink.md](uplink.md) describes what the QM agent and the
+for the broker. [uplink.md](uplink.md) describes what the app agent and the
 fleet service say to each other through the broker.
 
 ## The model
@@ -149,7 +149,7 @@ fleet service holds (or cert-manager holds for it on OpenShift).
   connection within seconds. A device may publish only on its own topic and
   subscribe only to its own topic, so it can neither read nor impersonate
   another device.
-- **Inside the device**, the QM agent cannot touch the host. It can only ask
+- **Inside the device**, the app agent cannot touch the host. It can only ask
   the host agent for the fixed set of operations above, and the host agent
   installs only OS images that are pinned by digest and labelled for the
   device's own type.
@@ -167,7 +167,7 @@ approves it. Nothing about the device needs to be known in advance.
 sequenceDiagram
     actor Op as Operator
     participant FS as Fleet service
-    participant QA as qm-agent
+    participant QA as app-agent
     participant HA as host-agent
     participant B as Broker
 
@@ -205,7 +205,7 @@ sequenceDiagram
     actor Op as Operator
     participant FS as Fleet service
     participant B as Broker
-    participant QA as qm-agent
+    participant QA as app-agent
     participant HA as host-agent
 
     Op->>FS: fleetctl fleet set lab --release r2 --wait 1800
@@ -246,7 +246,7 @@ stateDiagram-v2
     staging --> failed: label is not this device type (type-mismatch)<br/>or pull/switch failed 3 times (pull-failed)
     staging --> ready_to_activate: bootc switch succeeded
     ready_to_activate --> activating: activate (at once, or after approval in safe mode)
-    activating --> updated: after reboot, QM runs, the QM agent connects<br/>and platform apps are healthy
+    activating --> updated: after reboot, QM runs, the app agent connects<br/>and platform apps are healthy
     activating --> rolled_back: check failed within 5 minutes (health-check-failed)<br/>or the image did not boot (boot-failed)
     updated --> [*]
     rolled_back --> [*]
@@ -265,7 +265,7 @@ What the host agent does in each step:
 2. **Activate.** It records what it is about to do in its state file, then
    reboots.
 3. **Check.** After the reboot it checks, for up to 5 minutes, that QM
-   runs, that the QM agent has connected to it, and that every
+   runs, that the app agent has connected to it, and that every
    platform-bound app is healthy. If all of these hold, the update is
    `updated`. Otherwise it queues the previous image with `bootc rollback`,
    reboots again, and reports `rolled-back` with the failed checks. The
@@ -273,7 +273,7 @@ What the host agent does in each step:
    does not boot.
 
 Apps in QM go through a similar cycle (pull, stage, activate, health check,
-return to the previous revision on failure), run by the QM agent. See
+return to the previous revision on failure), run by the app agent. See
 [device.md](device.md).
 
 ## Holding disruptive changes
@@ -322,7 +322,7 @@ through without either approval (`fleetctl device update <did> --now
 - **Everything is pinned.** OS images and app images are referenced by
   digest, so a release means the same bytes on every device.
 - **The device protects itself.** The host agent checks every new OS image
-  after the reboot and rolls back on its own; the QM agent does the same for
+  after the reboot and rolls back on its own; the app agent does the same for
   apps. Neither needs the cloud to recover.
   ([ADR 20](adr/20-update-the-os-image-through-the-host-agents-own-checks-and-state.md))
 - **Least privilege on the device.** The networked agent lives in QM, and

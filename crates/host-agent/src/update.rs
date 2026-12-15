@@ -38,8 +38,8 @@
 //! not the one from before either, which means another image took the
 //! pending one's place before the reboot: then nothing is pending and
 //! nothing was left. If it is that one, the host agent checks every [`POLL`], for the time it was
-//! given from its start, that QM runs, that the QM agent has asked it
-//! something since the start, and that the last read status of the QM agent
+//! given from its start, that QM runs, that the app agent has asked it
+//! something since the start, and that the last read status of the app agent
 //! named no platform-bound app that is not healthy. Once all three hold the
 //! update is `Updated`. If they do not when the time has ended, it queues
 //! the image from before with `bootc rollback`, writes the failure to its
@@ -65,9 +65,9 @@ use std::time::Duration;
 
 use hostlink::Dropped;
 use hostlink::{
-    pinned, Os, OsUpdate, OsUpdateState, Qm, APP_UNHEALTHY, BOOTC_UNAVAILABLE, BOOT_FAILED, BUSY,
-    DROP_FAILED, HEALTH_CHECK_FAILED, NOT_PINNED, NOT_STAGED, NO_ROLLBACK_IMAGE, PULL_FAILED,
-    QM_AGENT_NOT_CONNECTED, QM_NOT_RUNNING, ROLLBACK_FAILED, ROLLED_BACK, TYPE_MISMATCH,
+    pinned, Os, OsUpdate, OsUpdateState, Qm, APP_AGENT_NOT_CONNECTED, APP_UNHEALTHY,
+    BOOTC_UNAVAILABLE, BOOT_FAILED, BUSY, DROP_FAILED, HEALTH_CHECK_FAILED, NOT_PINNED, NOT_STAGED,
+    NO_ROLLBACK_IMAGE, PULL_FAILED, QM_NOT_RUNNING, ROLLBACK_FAILED, ROLLED_BACK, TYPE_MISMATCH,
 };
 use serde_json::{json, Value};
 use tokio::time::Instant;
@@ -91,7 +91,7 @@ const DEVICE_TYPE_LABEL: &str = "device.type";
 /// reboot, and before it tries again what the host's programs refused then.
 const POLL: Duration = Duration::from_secs(2);
 
-/// The name of a platform-bound app that the QM agent told without one.
+/// The name of a platform-bound app that the app agent told without one.
 const UNNAMED: &str = "?";
 
 /// The message of the refusal of an activate request whose record could not
@@ -143,7 +143,7 @@ struct State {
     update: Option<OsUpdate>,
     /// What the state file holds.
     kept: Kept,
-    /// Whether the QM agent has asked anything since the start.
+    /// Whether the app agent has asked anything since the start.
     asked: bool,
     /// The platform-bound apps the last read status named, each with
     /// whether it is healthy.
@@ -242,7 +242,7 @@ impl Updates {
     /// What a status tells of the OS update: the update last asked for and
     /// how far it got, and the digest of the image the host left again.
     ///
-    /// `payload` is the read status request's, which counts as the QM
+    /// `payload` is the read status request's, which counts as the app
     /// agent's sign of life and may name the platform-bound apps with their
     /// health, as `{"platform_apps": [{"name", "healthy"}]}`: both are read
     /// for the check after a reboot and for nothing else. A request without
@@ -264,7 +264,7 @@ impl Updates {
         told
     }
 
-    /// Notes that the QM agent asked something.
+    /// Notes that the app agent asked something.
     pub fn asked(&self) {
         self.inner.lock().asked = true;
     }
@@ -999,7 +999,7 @@ impl Inner {
     }
 
     /// The checks of the booted image that fail now: QM does not run, the
-    /// QM agent has asked nothing, a platform-bound app is not healthy.
+    /// app agent has asked nothing, a platform-bound app is not healthy.
     async fn failed_checks(&self) -> Vec<String> {
         let qm = self.host.qm().await;
         let state = self.lock();
@@ -1008,7 +1008,7 @@ impl Inner {
             failed.push(QM_NOT_RUNNING.to_string());
         }
         if !state.asked {
-            failed.push(QM_AGENT_NOT_CONNECTED.to_string());
+            failed.push(APP_AGENT_NOT_CONNECTED.to_string());
         }
         failed.extend(
             state

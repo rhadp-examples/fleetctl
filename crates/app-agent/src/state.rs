@@ -1,4 +1,4 @@
-//! The QM agent's state directory: the device's key and the certificate
+//! The app agent's state directory: the device's key and the certificate
 //! request for it, and once the device is enrolled its certificate, the CA
 //! certificates the fleet service trusts and the broker's address, with the
 //! SHA-256 of the enrollment token they were made with, or of the one the

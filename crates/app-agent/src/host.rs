@@ -1,4 +1,4 @@
-//! The link to the host agent: the QM agent asks for the device's status
+//! The link to the host agent: the app agent asks for the device's status
 //! and its signals over the shared socket, again and again, logs what is new
 //! in the answers, and keeps the last ones as a [`Reading`] for the
 //! inventory.

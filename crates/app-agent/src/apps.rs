@@ -246,7 +246,7 @@ const REVISIONS: &str = "revisions";
 const DROP_IN: &str = "10-fleet.conf";
 
 /// How the unit and the drop-in the agent writes begin.
-const WRITER: &str = "# Written by the QM agent for the revision the fleet service names:\n\
+const WRITER: &str = "# Written by the app agent for the revision the fleet service names:\n\
                       # a change made here is overwritten.\n";
 
 /// The longest pause between two looks at whether a program has ended.

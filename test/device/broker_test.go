@@ -304,7 +304,7 @@ func (b *brokerBetween) pass(device net.Conn) {
 }
 
 // deviceBehind gives a test a device that is in the cloud's fleet and has
-// taken its desired state in, and whose QM agent then started again, with
+// taken its desired state in, and whose app agent then started again, with
 // args, behind a brokerBetween: the device's stored address of the broker is
 // replaced by the stand-in's. arm, when it is not nil, names the faults of
 // the stand-in before the agent connects to it. It returns once the agent
@@ -314,7 +314,7 @@ func deviceBehind(t *testing.T, c *cloud, arm func(*brokerBetween), args ...stri
 	d, qm, _ := connectedDevice(t, c)
 	takenIn(t, c, d.DID, reconcileLimit)
 	if code := qm.Stop(t); code != 0 {
-		t.Fatalf("the QM agent ended on SIGTERM with the exit code %d, want 0", code)
+		t.Fatalf("the app agent ended on SIGTERM with the exit code %d, want 0", code)
 	}
 	between := startBrokerBetween(t, c, d.DID)
 	if arm != nil {

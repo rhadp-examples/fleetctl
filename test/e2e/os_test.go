@@ -278,7 +278,7 @@ func pushHealthyOSImage(t *testing.T, podman string, env []string, root, port, r
 // pushUnhealthyOSImage pushes, as <repository>:<name>, an OS image that is
 // the device image with its name in osMarkerPath and with a health check of
 // ticker, the app that comes with the image, that always fails, and returns
-// its digest. The image boots, and QM and the QM agent run in it.
+// its digest. The image boots, and QM and the app agent run in it.
 func pushUnhealthyOSImage(t *testing.T, podman string, env []string, root, port, repository, deviceType, name string) (digest string) {
 	t.Helper()
 	unit, err := os.ReadFile(filepath.Join(root, "device/units/ticker.container"))
@@ -696,7 +696,7 @@ func TestADeviceUpdatesToAHealthyOSImageReturnsToItsFirstOnRequestAndLeavesOneWh
 	}
 
 	// A release with the second image: the device pulls it, reboots into it,
-	// its host agent finds QM, the QM agent and ticker as they should be, and
+	// its host agent finds QM, the app agent and ticker as they should be, and
 	// the operator's wait sees it Updated.
 	osRelease("second", second)
 	shown := op.setOSAndWait(t, root, "second", d)

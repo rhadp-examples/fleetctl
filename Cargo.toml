@@ -39,7 +39,7 @@ up-rust = { version = "0.9", features = ["communication"] }
 up-transport-mqtt5 = { version = "0.4.0", default-features = false }
 up-transport-zenoh = "0.9.1"
 # Without its default features ureq brings no TLS library and no root
-# certificates of its own: the QM agent gives it rustls on ring and the one
+# certificates of its own: the app agent gives it rustls on ring and the one
 # CA of the seed.
 ureq = { version = "3.6", default-features = false, features = ["json", "rustls-no-provider"] }
 # Reads when the device's certificate expires, and whom and which key a

@@ -1,6 +1,6 @@
 package device_test
 
-// The OS image of a device: the QM agent asks the host agent for the image
+// The OS image of a device: the app agent asks the host agent for the image
 // of its desired state, the host agent checks, stages and boots it with the
 // device's stand-ins for bootc, skopeo and systemctl, and the operator sees
 // where the update stands.
@@ -150,7 +150,7 @@ func TestAnOperatorAssignsAReleaseWithANewOSImageAndTheDeviceRebootsIntoItAndRef
 	// up with the staged image booted, and both start again.
 	eventually(t, 30*time.Second, func() string {
 		if calls := d.hostChanges(t); count(calls, "systemctl reboot") != 1 {
-			return fmt.Sprintf("the host agent asked for no reboot: its stand-ins' record holds %v; the QM agent's log:\n%s", calls, qm.Log())
+			return fmt.Sprintf("the host agent asked for no reboot: its stand-ins' record holds %v; the app agent's log:\n%s", calls, qm.Log())
 		}
 		return ""
 	})
@@ -164,11 +164,11 @@ func TestAnOperatorAssignsAReleaseWithANewOSImageAndTheDeviceRebootsIntoItAndRef
 	select {
 	case w := <-wait:
 		if w.err != nil {
-			t.Fatalf("fleet set --release r2 --wait 60: %v: %s%s\nthe host agent's log:\n%s\nthe QM agent's log:\n%s", w.err, w.stdout, w.stderr, host.Log(), qm.Log())
+			t.Fatalf("fleet set --release r2 --wait 60: %v: %s%s\nthe host agent's log:\n%s\nthe app agent's log:\n%s", w.err, w.stdout, w.stderr, host.Log(), qm.Log())
 		}
 		testutil.DecodeOneJSON(t, w.stdout, &printed)
 	case <-time.After(70 * time.Second):
-		t.Fatalf("fleet set --release r2 --wait 60 has not ended after 70 s; the host agent's log:\n%s\nthe QM agent's log:\n%s", host.Log(), qm.Log())
+		t.Fatalf("fleet set --release r2 --wait 60 has not ended after 70 s; the host agent's log:\n%s\nthe app agent's log:\n%s", host.Log(), qm.Log())
 	}
 	if len(printed.Devices) != 1 || printed.Devices[0].DID != d.DID || !printed.Devices[0].Done {
 		t.Fatalf("fleet set --release r2 --wait printed the devices %+v, want %s alone and done", printed.Devices, d.DID)

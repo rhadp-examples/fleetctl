@@ -1,6 +1,6 @@
 package device_test
 
-// How a device replaces its certificate before it runs out: the QM agent
+// How a device replaces its certificate before it runs out: the app agent
 // asks the fleet service for one for a new key over its connection to the
 // broker, connects with what it is answered, and keeps what it had whenever
 // that does not work. The fleet service signs with a signer the test steers,
@@ -367,7 +367,7 @@ func TestADeviceKeepsItsCertificateWhenTheNewOneIsNotForItsKeyOrTheBrokerRefuses
 				t.Errorf("the device says its certificate was renewed: %v", said)
 			}
 			if !qm.Running() {
-				t.Fatalf("the QM agent ended after a renewal that failed; its log:\n%s", qm.Log())
+				t.Fatalf("the app agent ended after a renewal that failed; its log:\n%s", qm.Log())
 			}
 		})
 	}
@@ -428,7 +428,7 @@ func TestADeviceGoesBackToItsCertificateWhenTheCAsItWasAnsweredDoNotVerifyTheBro
 		t.Errorf("the device says its certificate was renewed: %v", said)
 	}
 	if !qm.Running() {
-		t.Fatalf("the QM agent ended after a renewal that failed; its log:\n%s", qm.Log())
+		t.Fatalf("the app agent ended after a renewal that failed; its log:\n%s", qm.Log())
 	}
 }
 
@@ -630,7 +630,7 @@ func TestADeviceWhoseCertificateHasExpiredIsRefusedByTheBrokerAndEnrollsAnewOnly
 	c.Signer.Refuse("the test keeps the device from renewing")
 	eventually(t, connectLimit, func() string {
 		if !d.HasState("device.crt") {
-			return "the approved device has stored no certificate; the QM agent's log:\n" + qm.Log()
+			return "the approved device has stored no certificate; the app agent's log:\n" + qm.Log()
 		}
 		return ""
 	})
@@ -684,7 +684,7 @@ func TestADeviceWhoseCertificateHasExpiredIsRefusedByTheBrokerAndEnrollsAnewOnly
 		t.Errorf("the refused device changed its key or its certificate")
 	}
 	if !qm.Running() {
-		t.Fatalf("the QM agent ended after the broker refused it; its log:\n%s", qm.Log())
+		t.Fatalf("the app agent ended after the broker refused it; its log:\n%s", qm.Log())
 	}
 
 	// Nothing renews a certificate that ran out. The operator deletes the
@@ -845,7 +845,7 @@ func TestADeviceLeftUnderTheOldCAIsRefusedByTheBrokerAfterTheOverlapAndComesBack
 		t.Errorf("the refused device changed its key or its certificate")
 	}
 	if !qm.Running() {
-		t.Fatalf("the QM agent ended after the broker refused it; its log:\n%s", qm.Log())
+		t.Fatalf("the app agent ended after the broker refused it; its log:\n%s", qm.Log())
 	}
 
 	// The fleet service's address shows a certificate under the new CA from

@@ -1,7 +1,7 @@
-# The uplink: how the QM agent talks to the fleet service
+# The uplink: how the app agent talks to the fleet service
 
 Once a device is enrolled, everything between it and the fleet service goes
-over one connection: the QM agent's MQTT 5 connection to the broker. The
+over one connection: the app agent's MQTT 5 connection to the broker. The
 device reports its inventory and asks for its desired state, a feature or a
 new certificate. The fleet service answers, nudges the device when its
 desired state changes, and tells it to renew its certificate. All of it is
@@ -9,13 +9,13 @@ uProtocol messages, carried as MQTT publications on the device's one pair
 of topics.
 
 Read this page if you troubleshoot a device that is enrolled but does not
-take its desired state, if you change the QM agent or the fleet service's
+take its desired state, if you change the app agent or the fleet service's
 side of the conversation, or if you want to know exactly what goes over the
 wire. Whom the broker admits and why, and the fleet service's side of the
 connection, are in [broker.md](broker.md). What the device does with what it
-receives is in [device.md](device.md#the-qm-agent). Before enrollment the
-QM agent talks to the fleet service over HTTPS instead
-([enrollment.md](enrollment.md)). The link between the QM agent and the
+receives is in [device.md](device.md#the-app-agent). Before enrollment the
+app agent talks to the fleet service over HTTPS instead
+([enrollment.md](enrollment.md)). The link between the app agent and the
 host agent is in [hostlink.md](hostlink.md).
 
 ## Contents
@@ -42,7 +42,7 @@ host agent is in [hostlink.md](hostlink.md).
 
 ```mermaid
 sequenceDiagram
-    participant Q as qm-agent (DID)
+    participant Q as app-agent (DID)
     participant B as MQTT broker
     participant F as fleetd
     Q->>B: CONNECT (client id DID, client certificate)
@@ -78,7 +78,7 @@ sequenceDiagram
 | broker address | `broker_url` from the device's approval ([enrollment.md](enrollment.md)), stored in the file `broker` of the state directory; `tls://`, `ssl://` or `mqtts://` with a host and port |
 | protocol | MQTT 5, through uProtocol's MQTT 5 transport (`up-transport-mqtt5` 0.4.0) in its off-vehicle mode |
 | client id | the device's DID |
-| client certificate | `device.crt` and `device.key` of the state directory (`/var/lib/qm-agent`); its common name is the DID |
+| client certificate | `device.crt` and `device.key` of the state directory (`/var/lib/app-agent`); its common name is the DID |
 | trusted CAs | `ca.crt` of the state directory and nothing else, not even the system's CAs |
 | broker name | the broker's certificate must name the host of `broker_url` ([ADR 13](adr/13-build-the-mqtt-transport-from-a-copy-that-checks-the-brokers-name.md)) |
 | clean start | on: nothing of an earlier session is kept |
@@ -92,7 +92,7 @@ sends names the device in its payload to prove who it is.
 Each connection is a new transport, with its own runtime, and ends with
 everything that transport started. The agent, not the transport, decides
 when to connect again
-([ADR 12](adr/12-reconnect-to-the-broker-in-the-qm-agent-not-in-the-mqtt-transport.md)).
+([ADR 12](adr/12-reconnect-to-the-broker-in-the-app-agent-not-in-the-mqtt-transport.md)).
 
 ## Topics and addresses
 
@@ -113,7 +113,7 @@ Each end is a uProtocol entity, version 1:
 | Entity | Authority | Entity id | Resources |
 |---|---|---|---|
 | fleet service | `fleet` | 1 | `0` takes inventories and responses; methods `1` desired state, `2` feature, `3` renewal; `0x8002` sends the word to renew |
-| QM agent | the DID | 2 (the same entity as on the [host link](hostlink.md)) | `0` sends requests and takes responses; method `1` reconcile; `0x8001` sends the inventory |
+| App agent | the DID | 2 (the same entity as on the [host link](hostlink.md)) | `0` sends requests and takes responses; method `1` reconcile; `0x8001` sends the inventory |
 
 A URI is written `//<authority>/<entity>/<version>/<resource>` in hex, so
 the device's inventory comes from
@@ -132,7 +132,7 @@ desired state goes to `//fleet/1/1/1`.
 | renew | notification | fleet `0x8002` | device `0` | `{"renew": true}` | none | none |
 
 A failed request is answered with a response whose status is the error's
-code, such as `PERMISSION_DENIED` or `INTERNAL`. The QM agent logs it as
+code, such as `PERMISSION_DENIED` or `INTERNAL`. The app agent logs it as
 `status-<CODE>` in the event of the request that failed.
 
 When each message is sent:
@@ -204,7 +204,7 @@ stateDiagram-v2
    connects again 1 s later, logged `broker-unreachable` with
    `not-listening`: on that connection a second subscription could be
    silently skipped
-   ([ADR 15](adr/15-replace-a-connection-the-qm-agent-could-not-listen-on-in-time.md)).
+   ([ADR 15](adr/15-replace-a-connection-the-app-agent-could-not-listen-on-in-time.md)).
    A subscription the broker refuses is tried again 5 s later on the same
    connection.
 3. **Catch up.** Once it listens, the agent asks for its desired state
@@ -253,7 +253,7 @@ connection:
 
 ```mermaid
 sequenceDiagram
-    participant Q as qm-agent
+    participant Q as app-agent
     participant B as broker
     participant F as fleetd
     Q->>F: renewal request {"csr": ...} (old connection)
@@ -299,14 +299,14 @@ when the device never connects. Once it does connect:
 
 | Symptom | Look for |
 |---|---|
-| connects again every few seconds | `broker-unreachable` with `connection-lost` or `not-listening` in the QM agent's log; `disconnected` with a reason in the broker's |
-| online, but does not take a new desired state | `desired-state-unavailable` in the QM agent's log: `no-answer` (the fleet service did not answer in 5 s), `status-<CODE>` (it refused), `not-connected`; in the fleet service's log `message-dropped` for the device's topic |
-| `fleetctl device update <did> --now` does not report the nudge as `acknowledged` | `nudged` missing in the QM agent's log: the device is not subscribed (see `not-listening`) or not connected; `nudge-not-acknowledged` if it could not send its response |
+| connects again every few seconds | `broker-unreachable` with `connection-lost` or `not-listening` in the app agent's log; `disconnected` with a reason in the broker's |
+| online, but does not take a new desired state | `desired-state-unavailable` in the app agent's log: `no-answer` (the fleet service did not answer in 5 s), `status-<CODE>` (it refused), `not-connected`; in the fleet service's log `message-dropped` for the device's topic |
+| `fleetctl device update <did> --now` does not report the nudge as `acknowledged` | `nudged` missing in the app agent's log: the device is not subscribed (see `not-listening`) or not connected; `nudge-not-acknowledged` if it could not send its response |
 | the inventory is stale | `message-dropped` in the fleet service's log with `too-large`, `not-an-object` or `did-mismatch` |
 | a feature is not installed | `PERMISSION_DENIED` for the feature request: the device's desired state does not name it |
 | the certificate is not renewed | `renewal-failed` and its `reason` ([device.md](device.md#renewing-the-certificate)) |
 
-On the device, the QM agent's log is
-`qmc exec -- journalctl -b -o cat -u qm-agent`; its events for the
+On the device, the app agent's log is
+`qmc exec -- journalctl -b -o cat -u app-agent`; its events for the
 connection, the desired state and renewal are listed in
 [device.md](device.md#the-connection-to-the-broker).

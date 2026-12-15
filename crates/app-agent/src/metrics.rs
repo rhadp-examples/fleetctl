@@ -241,7 +241,7 @@ pub fn configuration(interval_seconds: u64) -> String {
         .map(|metric| format!("    {metric}\n"))
         .collect();
     format!(
-        "# Written by the QM agent: the resource metrics of QM as a whole and of\n\
+        "# Written by the app agent: the resource metrics of QM as a whole and of\n\
          # each control group in it, at the interval the desired state names.\n\
          {LOGGED_AT}{interval_seconds} sec {{\n{metrics}}}\n"
     )

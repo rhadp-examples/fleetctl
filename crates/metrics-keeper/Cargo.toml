@@ -1,6 +1,6 @@
 [package]
 name = "metrics-keeper"
-description = "Keeps a recording of Performance Co-Pilot within its limits: the look at its archives the QM agent and the host share, and the program that runs it on the host"
+description = "Keeps a recording of Performance Co-Pilot within its limits: the look at its archives the app agent and the host share, and the program that runs it on the host"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

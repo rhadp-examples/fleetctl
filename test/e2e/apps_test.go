@@ -10,7 +10,7 @@ package e2e_test
 
 // The apps of booted devices: `make e2e-device DEVICE_TYPE=<type>` boots two
 // devices from the image of that device type and has the operator give them
-// releases, which the QM agent of each applies with QM's own podman and
+// releases, which the app agent of each applies with QM's own podman and
 // systemd. The images of the releases are built here from ticker's and
 // pushed to a registry of the test's own, a container of this machine's
 // Podman that a QEMU device reaches at the address of its host.

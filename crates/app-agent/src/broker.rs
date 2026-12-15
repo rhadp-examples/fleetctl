@@ -92,7 +92,7 @@ pub fn fleet_uri(resource_id: u16) -> UUri {
         .expect("the fleet service's authority is valid")
 }
 
-/// The URI of a resource of the QM agent of the device `did`, which is the
+/// The URI of a resource of the app agent of the device `did`, which is the
 /// entity it is on the link to the host agent, under the device's DID as
 /// its authority.
 ///

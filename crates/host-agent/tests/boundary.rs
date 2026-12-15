@@ -53,8 +53,8 @@ async fn answers_read_status_with_the_did_the_architecture_and_the_device_type()
         assert_eq!(status.architecture, architecture());
         assert_eq!(status.device_type.as_deref(), device_type);
 
-        // The QM agent logs what it was told, the device type included.
-        let qm = host.qm_agent();
+        // The app agent logs what it was told, the device type included.
+        let qm = host.app_agent();
         let (_, logged) = event(&qm, "host-status", Duration::from_secs(5))
             .unwrap_or_else(|| panic!("no host-status in {:?}", qm.stderr()));
         assert_eq!(logged["did"], DID);
@@ -113,7 +113,7 @@ async fn answers_read_status_with_the_os_images_bootc_names_and_whether_qm_is_ac
         );
     }
 
-    // On the link the status is the object the QM agent reads: three slots,
+    // On the link the status is the object the app agent reads: three slots,
     // each null or an image, and QM's state as a word.
     host.set_systemctl(&printing("active"));
     let answer = link
@@ -342,7 +342,7 @@ async fn answers_read_status_with_an_unknown_os_while_bootc_does_not_tell_its_st
     }
 }
 
-/// A bootc that never answers must not keep the status from the QM agent,
+/// A bootc that never answers must not keep the status from the app agent,
 /// which waits 5 s for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn answers_read_status_within_its_limit_while_bootc_and_systemctl_hang() {

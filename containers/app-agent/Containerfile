@@ -1,11 +1,11 @@
-# The image of the QM agent, ghcr.io/rhadp/qm-agent, which QM runs, with the
+# The image of the app agent, ghcr.io/rhadp/app-agent, which QM runs, with the
 # clients of QM's Podman and systemd. The device's manifests take it from
 # the registry. GitHub Actions builds it (.github/workflows/main.yaml), for
 # amd64 and arm64. To build it by hand, from the repository's root, which
 # holds the Rust workspace:
 #
-#   podman build -f containers/qm-agent/Containerfile \
-#     --ignorefile containers/qm-agent/Containerfile.dockerignore .
+#   podman build -f containers/app-agent/Containerfile \
+#     --ignorefile containers/app-agent/Containerfile.dockerignore .
 #
 # It is built on the C library of RHEL 10, the one AutoSD 10 has.
 
@@ -33,16 +33,16 @@ COPY third_party ./third_party
 # stay out of the layer, which holds the program under /out and nothing else.
 RUN --mount=type=cache,target=/src/target \
     --mount=type=cache,target=/opt/cargo/registry \
-    cargo build --release --locked -p qm-agent && \
+    cargo build --release --locked -p app-agent && \
     mkdir /out && \
-    cp target/release/qm-agent /out/
+    cp target/release/app-agent /out/
 
-# The QM agent acts on QM with `podman` and `systemctl`. QM's Podman is
+# The app agent acts on QM with `podman` and `systemctl`. QM's Podman is
 # reached over its API socket, by the client; systemctl comes with systemd.
 FROM registry.access.redhat.com/ubi10/ubi-minimal:latest AS files
 RUN microdnf install -y podman-remote systemd && microdnf clean all && \
     ln -s podman-remote /usr/bin/podman
-COPY --from=build /out/qm-agent /usr/bin/qm-agent
+COPY --from=build /out/app-agent /usr/bin/app-agent
 
 # The installation replaces files of the base image, which leaves the layer
 # marks for the files that went. The image builder copies QM's images into
@@ -50,4 +50,4 @@ COPY --from=build /out/qm-agent /usr/bin/qm-agent
 # image is one layer that holds files only.
 FROM scratch
 COPY --from=files / /
-ENTRYPOINT ["/usr/bin/qm-agent"]
+ENTRYPOINT ["/usr/bin/app-agent"]

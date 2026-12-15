@@ -13,11 +13,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use qm_agent::approval;
-use qm_agent::apps::{self, Config, Entry, Observer, Reconciler};
-use qm_agent::desired::DesiredState;
-use qm_agent::host::{self, Reading};
-use qm_agent::{features, inventory, metrics, os};
+use app_agent::approval;
+use app_agent::apps::{self, Config, Entry, Observer, Reconciler};
+use app_agent::desired::DesiredState;
+use app_agent::host::{self, Reading};
+use app_agent::{features, inventory, metrics, os};
 use serde_json::Value;
 use testkit::{Device, StandIns};
 use tokio::sync::{oneshot, watch};
@@ -306,7 +306,7 @@ impl Agent {
         .iter()
         .map(ToString::to_string)
         .collect();
-        let options = qm_agent::parse_args(&args).expect("the agent's options");
+        let options = app_agent::parse_args(&args).expect("the agent's options");
         let mut apps_config = Config::new(&options.state_dir, &options.units_dir);
         apps_config.programs.podman = device.stand_ins().program("podman");
         apps_config.programs.systemctl = device.stand_ins().program("systemctl");

@@ -6,9 +6,9 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use qm_agent::approval;
-use qm_agent::apps::{Entry, Observer, Update, UpdateState};
-use qm_agent::desired::{self, DesiredState};
+use app_agent::approval;
+use app_agent::apps::{Entry, Observer, Update, UpdateState};
+use app_agent::desired::{self, DesiredState};
 use serde_json::{json, Value};
 use testkit::{event, Device};
 
@@ -2022,7 +2022,7 @@ fn the_agent_brings_the_apps_to_the_desired_state_it_kept_when_it_starts() {
         .expect("the kept desired state");
     let _host = device.host_agent();
 
-    let qm = device.qm_agent();
+    let qm = device.app_agent();
 
     let (_, update) = event(&qm, "app-update", Duration::from_secs(10))
         .unwrap_or_else(|| panic!("no app-update in {:?}", qm.stderr()));

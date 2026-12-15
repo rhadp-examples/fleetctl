@@ -3,7 +3,7 @@
 #
 # Builds the example OS image at <version>: the device image of
 # device/manifests/device.aib.yml (the host agent, the device-state service,
-# QM and the QM agent), plus the two workloads the OS image carries, from
+# QM and the app agent), plus the two workloads the OS image carries, from
 # the images examples/bin/images pushed at the same version:
 #
 #   host  watchdog, the container localhost/example-watchdog, run by the

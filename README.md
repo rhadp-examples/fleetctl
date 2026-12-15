@@ -51,16 +51,16 @@ work together.
   to.
 - **`fleetctl`** is the CLI that people, scripts and AI agents use to drive
   the fleet service.
-- **`qm-agent`** runs in the device's QM partition. It enrolls the device,
+- **`app-agent`** runs in the device's QM partition. It enrolls the device,
   holds its one connection to the broker, reports the device's state, and
   brings the apps to what the desired state names.
 - **`host-agent`** runs on the device's host. It answers a small, fixed set
-  of requests from the QM agent, and updates the OS image with bootc,
+  of requests from the app agent, and updates the OS image with bootc,
   checking each new image after the reboot.
 - **`device-state`** holds the device's signals, such as
   `safe-to-update=true`, that the vehicle's own software sets.
 
-A device image is an AutoSD bootc system whose QM partition holds the QM
+A device image is an AutoSD bootc system whose QM partition holds the app
 agent and no workload of its own. `make image` builds a disk image to boot
 in QEMU, and `make device-image` builds the OS image a release rolls out, on
 OpenShift with caib. GitHub Actions builds the container images (the fleet
@@ -73,7 +73,7 @@ on the host and in QM, are in [examples/](examples/README.md)
 `make build` and `make check` need Go 1.27 and Rust 1.88 or later with
 `rustfmt` and `clippy`. `go build ./...` alone needs no Rust, and
 `cargo build` alone needs no Go. The Rust workspace also needs a C compiler,
-CMake and Perl: the QM agent's MQTT transport builds the Paho C client and
+CMake and Perl: the app agent's MQTT transport builds the Paho C client and
 OpenSSL from source.
 
 ```sh
@@ -87,10 +87,10 @@ make clean                                    # stop the local setup and delete 
 ```
 
 The container images are not built by the Makefile: GitHub Actions builds
-`ghcr.io/rhadp/fleetd`, `ghcr.io/rhadp/qm-agent` and
+`ghcr.io/rhadp/fleetd`, `ghcr.io/rhadp/app-agent` and
 `ghcr.io/rhadp/host-programs` from `containers/<name>/Containerfile` (see
 [docs/openshift.md](docs/openshift.md#the-image)). A device image takes the
-QM agent and the host's programs from the last two.
+app agent and the host's programs from the last two.
 
 ## Running the fleet service on OpenShift
 

@@ -1,5 +1,5 @@
 //! The three device programs together: an operator sets signals on the
-//! host, and the QM agent reads them through the host agent.
+//! host, and the app agent reads them through the host agent.
 
 use std::time::Duration;
 
@@ -7,13 +7,13 @@ use serde_json::json;
 use testkit::{event, network_sockets, Device, DID, SIGTERM};
 
 #[test]
-fn the_qm_agent_reads_the_signals_an_operator_set_through_the_host_agent() {
+fn the_app_agent_reads_the_signals_an_operator_set_through_the_host_agent() {
     let device = Device::new();
     let mut state = device.device_state();
     let mut host = device.host_agent();
     device.set(&["safe-to-update=true", "accessory=connected"]);
 
-    let mut qm = device.qm_agent();
+    let mut qm = device.app_agent();
     let (status_line, status) = event(&qm, "host-status", Duration::from_secs(5))
         .unwrap_or_else(|| panic!("no host-status in {:?}", qm.stderr()));
     let (signals_line, signals) = event(&qm, "signals", Duration::from_secs(5))
@@ -42,11 +42,11 @@ fn the_qm_agent_reads_the_signals_an_operator_set_through_the_host_agent() {
     );
 
     if let Some(sockets) = network_sockets(qm.id()) {
-        assert_eq!(sockets, "", "the QM agent holds network sockets");
+        assert_eq!(sockets, "", "the app agent holds network sockets");
     }
 
     for (name, program) in [
-        ("qm-agent", &mut qm),
+        ("app-agent", &mut qm),
         ("host-agent", &mut host),
         ("device-state", &mut state),
     ] {

@@ -1,4 +1,4 @@
-//! `qm-agent` and the link to the host agent: a silent host agent, the
+//! `app-agent` and the link to the host agent: a silent host agent, the
 //! socket it uses, a start without what enrolling needs, and its end.
 
 use std::io::ErrorKind;
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use testkit::{event, network_sockets, Device, Program, DID, SIGINT, SIGTERM};
 
-const QM_AGENT: &str = env!("CARGO_BIN_EXE_qm-agent");
+const APP_AGENT: &str = env!("CARGO_BIN_EXE_app-agent");
 
 /// The two waits are given as options, so that the test takes seconds: the
 /// defaults are checked where the command line is read.
@@ -21,7 +21,7 @@ fn logs_a_silent_host_agent_keeps_running_and_recovers_when_one_starts() {
     let device = Device::new();
     let socket = device.socket();
     let mut qm = Program::start(
-        QM_AGENT,
+        APP_AGENT,
         [
             "--socket",
             socket.to_str().expect("a path"),
@@ -30,7 +30,7 @@ fn logs_a_silent_host_agent_keeps_running_and_recovers_when_one_starts() {
             "--ask-again-seconds",
             "2",
         ],
-        &[("PATH", &device.qm_agent_path())],
+        &[("PATH", &device.app_agent_path())],
     );
 
     // The second round would log at the earliest after both waits and the
@@ -43,7 +43,7 @@ fn logs_a_silent_host_agent_keeps_running_and_recovers_when_one_starts() {
         "logged after {:?}",
         line.at
     );
-    assert!(qm.is_running(), "the QM agent gave up");
+    assert!(qm.is_running(), "the app agent gave up");
 
     let _host = device.host_agent();
     let started = Instant::now();
@@ -61,9 +61,9 @@ fn takes_the_socket_from_the_flag_then_from_the_variable() {
     let socket = device.socket();
     let socket = socket.to_str().expect("a path");
 
-    let path = device.qm_agent_path();
+    let path = device.app_agent_path();
     let by_env = Program::start(
-        QM_AGENT,
+        APP_AGENT,
         [""; 0],
         &[("HOSTLINK_SOCKET", socket), ("PATH", &path)],
     );
@@ -75,7 +75,7 @@ fn takes_the_socket_from_the_flag_then_from_the_variable() {
 
     let nowhere = device.path("none.sock");
     let by_flag = Program::start(
-        QM_AGENT,
+        APP_AGENT,
         ["--socket", socket],
         &[
             ("HOSTLINK_SOCKET", nowhere.to_str().expect("a path")),
@@ -153,7 +153,7 @@ fn does_not_enroll_without_a_seed_or_a_device_type_and_still_reads_the_host() {
         }
         let _state = device.device_state();
         let _host = device.host_agent();
-        let mut qm = device.qm_agent();
+        let mut qm = device.app_agent();
 
         let (_, logged) = event(&qm, "not-enrolled", Duration::from_secs(5))
             .unwrap_or_else(|| panic!("{case}: no not-enrolled in {:?}", qm.stderr()));
@@ -174,17 +174,17 @@ fn does_not_enroll_without_a_seed_or_a_device_type_and_still_reads_the_host() {
         // Long enough for a request that was on its way to arrive.
         thread::sleep(Duration::from_millis(500));
         if let Some(sockets) = network_sockets(qm.id()) {
-            assert_eq!(sockets, "", "{case}: the QM agent holds network sockets");
+            assert_eq!(sockets, "", "{case}: the app agent holds network sockets");
         }
         match fleet_service.accept() {
             Err(err) if err.kind() == ErrorKind::WouldBlock => {}
-            other => panic!("{case}: the QM agent connected to the seed's endpoint: {other:?}"),
+            other => panic!("{case}: the app agent connected to the seed's endpoint: {other:?}"),
         }
         assert!(
             !device.state_dir().join("device.key").exists(),
-            "{case}: the QM agent made a key"
+            "{case}: the app agent made a key"
         );
-        assert!(qm.is_running(), "{case}: the QM agent gave up");
+        assert!(qm.is_running(), "{case}: the app agent gave up");
         qm.signal(SIGTERM);
         assert_eq!(qm.exit_code(Duration::from_secs(2)), Some(0), "{case}");
     }
@@ -197,7 +197,7 @@ fn looks_again_every_10_s_for_what_kept_it_from_enrolling() {
     let device = Device::new();
     device.set_device_type("demo-a");
     let _host = device.host_agent();
-    let qm = device.qm_agent();
+    let qm = device.app_agent();
     let (first, _) = event(&qm, "not-enrolled", Duration::from_secs(5))
         .unwrap_or_else(|| panic!("no not-enrolled in {:?}", qm.stderr()));
 
@@ -260,7 +260,7 @@ fn says_that_it_was_told_no_broker_and_keeps_running() {
     }
     let _state = device.device_state();
     let _host = device.host_agent();
-    let mut qm = device.qm_agent();
+    let mut qm = device.app_agent();
 
     let (_, logged) = event(&qm, "broker-unknown", Duration::from_secs(5))
         .unwrap_or_else(|| panic!("no broker-unknown in {:?}", qm.stderr()));
@@ -270,11 +270,11 @@ fn says_that_it_was_told_no_broker_and_keeps_running() {
     // Long enough for a request that was on its way to arrive.
     thread::sleep(Duration::from_millis(500));
     if let Some(sockets) = network_sockets(qm.id()) {
-        assert_eq!(sockets, "", "the QM agent holds network sockets");
+        assert_eq!(sockets, "", "the app agent holds network sockets");
     }
     match fleet_service.accept() {
         Err(err) if err.kind() == ErrorKind::WouldBlock => {}
-        other => panic!("the QM agent connected to the seed's endpoint: {other:?}"),
+        other => panic!("the app agent connected to the seed's endpoint: {other:?}"),
     }
     let said = qm
         .stderr()
@@ -282,7 +282,7 @@ fn says_that_it_was_told_no_broker_and_keeps_running() {
         .filter(|line| line.text.contains("broker-unknown"))
         .count();
     assert_eq!(said, 1, "{:?}", qm.stderr());
-    assert!(qm.is_running(), "the QM agent gave up");
+    assert!(qm.is_running(), "the app agent gave up");
     qm.signal(SIGTERM);
     assert_eq!(qm.exit_code(Duration::from_secs(2)), Some(0));
 }
@@ -298,7 +298,7 @@ fn ends_on_a_signal_whether_or_not_the_host_agent_is_reachable() {
             thread::spawn(move || {
                 let device = Device::new();
                 let _host = with_host.then(|| device.host_agent());
-                let mut qm = device.qm_agent();
+                let mut qm = device.app_agent();
                 thread::sleep(Duration::from_secs(1));
                 assert!(qm.is_running(), "host agent {with_host}: ended by itself");
                 qm.signal(signal);

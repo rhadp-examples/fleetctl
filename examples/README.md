@@ -43,7 +43,7 @@ repository's own pieces: the device image of `device/manifests/`, the root
 ## The example devices
 
 An example device is the repository's device image (the host agent, the
-device-state service, QM and the QM agent; see
+device-state service, QM and the app agent; see
 [../docs/device.md](../docs/device.md)) with two workloads of its own, one
 on each side of the partition, and a third that a release can add:
 
@@ -51,7 +51,7 @@ on each side of the partition, and a third that a release can add:
  ┌─ host (root partition) ─────────────────────────────────────────────┐
  │  host-agent   device-state   watchdog ← in the OS image             │
  │ ┌─ QM ─────────────────────────────────────────────────────────────┐│
- │ │  qm-agent   ticker ← in the OS image                             ││
+ │ │  app-agent   ticker ← in the OS image                             ││
  │ │             tocker ← installed by a release (scenarios 3 and 4)  ││
  │ └──────────────────────────────────────────────────────────────────┘│
  └─────────────────────────────────────────────────────────────────────┘
@@ -60,8 +60,8 @@ on each side of the partition, and a third that a release can add:
 | Workload | Where it runs | How it gets there | How it is updated |
 |---|---|---|---|
 | `watchdog` | on the host, a container of the host's Podman | in the OS image: `/usr/share/containers/systemd/watchdog.container` | with a new OS image |
-| `ticker` | in QM, a container of QM's Podman | in the OS image: QM's `/etc/containers/systemd/ticker.container`; the QM agent reports it as a platform-bound app | with a new OS image |
-| `tocker` | in QM, a container of QM's Podman | a release names its image, and the QM agent installs it | with a new release |
+| `ticker` | in QM, a container of QM's Podman | in the OS image: QM's `/etc/containers/systemd/ticker.container`; the app agent reports it as a platform-bound app | with a new OS image |
+| `tocker` | in QM, a container of QM's Podman | a release names its image, and the app agent installs it | with a new release |
 
 All three are small Rust programs of this directory's workspace
 (`crates/`). `ticker` writes `ticker: tick` every 10 s and answers a health
@@ -161,7 +161,7 @@ It is the repository's generic run-through, with the example devices. The
 other scenarios start where it ends.
 
 **How it works.** A new device boots from a disk with a *seed*: the fleet
-service's URL, its CA certificate and a one-time enrollment token. Its QM
+service's URL, its CA certificate and a one-time enrollment token. Its app
 agent asks to enroll with the token; you approve the request, the fleet
 service issues the device's certificate, and the device connects to the
 broker. A device whose labels match a fleet's selector is a member of the
@@ -284,7 +284,7 @@ On a device:
 examples/bin/device run 1 'bootc status'                                  # booted: version 1
 examples/bin/device run 1 'podman ps'                                     # the host's containers: watchdog
 examples/bin/device run 1 'journalctl -u watchdog -n 3 -o cat'            # watchdog 1: qm.service is running
-examples/bin/device run 1 'qmc exec -- podman ps'                         # QM's: qm-agent and ticker
+examples/bin/device run 1 'qmc exec -- podman ps'                         # QM's: app-agent and ticker
 examples/bin/device run 1 'qmc exec -- journalctl -u ticker -n 3 -o cat'  # ticker 1: started …, ticker: tick
 ```
 
@@ -299,11 +299,11 @@ of QM at once, with a new OS image: `watchdog` and `ticker` go from version
 it, checks itself, and goes back to the old image by itself if the check
 fails.
 
-**How it works.** The new release names a new OS image digest. The QM agent
+**How it works.** The new release names a new OS image digest. The app agent
 asks the host agent to stage it; the host agent stages only an image whose
-label `device.type` is its own, runs `bootc switch`, and on the QM agent's
+label `device.type` is its own, runs `bootc switch`, and on the app agent's
 word reboots into it. After the reboot it checks, for up to 300 s, that QM
-runs, that the QM agent talks to it, and that every platform-bound app,
+runs, that the app agent talks to it, and that every platform-bound app,
 `ticker` among them, is healthy. When the check passes the update is
 `updated`; when it does not, the host agent runs `bootc rollback` and
 reboots into the previous image
@@ -343,11 +343,11 @@ switch back to version 1 the same way.
 ## Scenario 3: Update a container in QM
 
 **What it shows.** One container in QM gets a new image; the rest of the
-device is not touched. The QM agent restarts that container, and the OS
+device is not touched. The app agent restarts that container, and the OS
 does not reboot.
 
 **How it works.** An independent app of a release is a container image,
-pinned by digest, and its config files. The QM agent pulls the image into
+pinned by digest, and its config files. The app agent pulls the image into
 QM, writes the app's quadlet unit, starts it, and gives it 120 s to be
 active and healthy (the image's `HEALTHCHECK`, here `tocker health`). An
 app that is not healthy in time gets its previous revision back, by itself
@@ -384,7 +384,7 @@ examples/bin/status          # tocker version 2, update updated
 ```
 
 **4. Look again.** The boot id is the same; `tocker` is a new container,
-of the image of version 2; `watchdog`, `ticker` and the QM agent are the
+of the image of version 2; `watchdog`, `ticker` and the app agent are the
 containers they were.
 
 ```sh
@@ -404,7 +404,7 @@ for a feature with a signal, while the device's signal is on.
 
 **How it works.** A feature is an app of class `feature-on-demand` in the
 release. A device's desired state lists it only once the device gets it,
-and the QM agent then installs it like an independent app and starts it
+and the app agent then installs it like an independent app and starts it
 ([../docs/desired-state.md](../docs/desired-state.md#features),
 [../docs/device.md](../docs/device.md#features)). The feature here is
 [apps/tocker-ondemand.json](apps/tocker-ondemand.json): the `tocker` image
@@ -444,7 +444,7 @@ sleep 60; examples/bin/status        # no feature: its container and unit are go
 
 **4. Optional: a feature that runs on a signal.** The vehicle's own software
 tells the device-state service on the host when an accessory is there; the
-QM agent starts the feature while the signal is on, without a round trip to
+app agent starts the feature while the signal is on, without a round trip to
 the cloud. An entitlement gives the device the feature for a time.
 
 ```sh
@@ -487,7 +487,7 @@ registry.
 | `images` or `os-image` cannot push | the Podman login to `REGISTRY` and its right to push to `NAMESPACE` |
 | `os-image` fails pulling `watchdog` or `ticker`, or a device cannot pull `tocker` | the package is still private: make it public |
 | a local `os-image` fails in osbuild with `Unknown pipeline '…'` | a failure of the image builder's cache, seen once: run `os-image` again |
-| no enrollment request appears | locally the device's console; on OpenShift `examples/bin/device run <n> 'qmc exec -- journalctl -u qm-agent -o cat -n 20'`: `fleet-service-unreachable` means the device does not reach the fleet service's route |
+| no enrollment request appears | locally the device's console; on OpenShift `examples/bin/device run <n> 'qmc exec -- journalctl -u app-agent -o cat -n 20'`: `fleet-service-unreachable` means the device does not reach the fleet service's route |
 | an OS update ends `failed`, `pull-failed` | the device reaches the registry and the package is public; `journalctl -u host-agent` on the device |
 | an OS update ends `rolled-back` | `failed_checks` in `fleetctl device show`: `app-unhealthy:ticker` means `ticker` was not healthy after the reboot |
 | an app ends `rolled-back` or `failed`, `health-check-failed` | `qmc exec -- journalctl -u <app>` on the device |

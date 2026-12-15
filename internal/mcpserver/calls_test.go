@@ -651,7 +651,7 @@ func TestStatusAndTheTwoUpdatesAreToolsOfTheirCommandsAndAnUpdateReturnsTheNudge
 		}
 	}
 
-	// Device 1 answers its nudges as a device's QM agent does; device 2 is
+	// Device 1 answers its nudges as a device's app agent does; device 2 is
 	// not connected.
 	nudged := b.Connect(t, did(1)).AnswerNudges(t, 0)
 	type nudge struct {
@@ -740,7 +740,7 @@ func TestAnUpdateToolSendsNothingWithoutNowOrWithATimeTheEndpointDoesNotTake(t *
 }
 
 // holdingReport is a report of the device did that holds back the changes
-// ids, each waiting for the operator, as a QM agent in safe mode lists them.
+// ids, each waiting for the operator, as a app agent in safe mode lists them.
 func holdingReport(did string, ids ...string) string {
 	changes := []map[string]string{}
 	for _, id := range ids {

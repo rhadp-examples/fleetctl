@@ -1,6 +1,6 @@
 package device_test
 
-// How a device comes to hold its desired state: the QM agent asks the fleet
+// How a device comes to hold its desired state: the app agent asks the fleet
 // service for it when it connects, when the fleet service nudges it and at
 // its own interval, takes in what it is answered, and names it in its
 // inventory, with the operator's changes made by the built fleetctl.
@@ -94,7 +94,7 @@ func takenIn(t *testing.T, c *cloud, did string, limit time.Duration) shownDevic
 	return stored
 }
 
-// noneDropped fails the test when the fleet service or the QM agent logged
+// noneDropped fails the test when the fleet service or the app agent logged
 // that it dropped a message.
 func noneDropped(t *testing.T, c *cloud, qm *process) {
 	t.Helper()
@@ -102,7 +102,7 @@ func noneDropped(t *testing.T, c *cloud, qm *process) {
 		t.Errorf("the fleet service dropped messages: %v", dropped)
 	}
 	if dropped := qm.Events("message-dropped", nil); len(dropped) != 0 {
-		t.Errorf("the QM agent dropped messages; its log:\n%s", qm.Log())
+		t.Errorf("the app agent dropped messages; its log:\n%s", qm.Log())
 	}
 }
 
@@ -656,7 +656,7 @@ func TestADeviceWhoseSubscriptionWasNeverAcknowledgedSubscribesAgainAndTakesItsD
 	}
 }
 
-// takenInBehind waits until the QM agent that started behind a stand-in
+// takenInBehind waits until the app agent that started behind a stand-in
 // broker has taken its desired state in, and returns the change it names.
 func takenInBehind(t *testing.T, d *device, qm *process) int64 {
 	t.Helper()

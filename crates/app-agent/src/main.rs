@@ -1,9 +1,9 @@
-//! `qm-agent`, the OTA agent in QM: the program of the library `qm_agent`,
+//! `app-agent`, the OTA agent in QM: the program of the library `app_agent`,
 //! which says how it is called and what it does.
 
 use std::process::ExitCode;
 
-use qm_agent::{parse_args, run, USAGE};
+use app_agent::{parse_args, run, USAGE};
 use serde_json::json;
 use tokio::signal::unix::{signal, SignalKind};
 
@@ -13,7 +13,7 @@ async fn main() -> ExitCode {
     let options = match parse_args(&args) {
         Ok(options) => options,
         Err(err) => {
-            eprintln!("qm-agent: {err}; {USAGE}");
+            eprintln!("app-agent: {err}; {USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -22,7 +22,7 @@ async fn main() -> ExitCode {
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
     ) else {
-        eprintln!("qm-agent: cannot wait for signals");
+        eprintln!("app-agent: cannot wait for signals");
         return ExitCode::from(1);
     };
     hostlink::log("info", "started", json!({"socket": socket}));

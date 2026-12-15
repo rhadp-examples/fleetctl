@@ -26,7 +26,7 @@ devices through a passthrough route ([openshift.md](openshift.md)).
   fleet service tells the broker whom to admit.
 - [The fleet service's side](#the-fleet-services-side): its connection,
   settings and log.
-- [The device's side](#the-devices-side): what the QM agent sends and
+- [The device's side](#the-devices-side): what the app agent sends and
   receives.
 - [When a device does not connect](#when-a-device-does-not-connect): a
   checklist for operators.
@@ -68,7 +68,7 @@ Only MQTT 5 clients are admitted.
 
 ```mermaid
 sequenceDiagram
-    participant Q as qm-agent (device)
+    participant Q as app-agent (device)
     participant B as MQTT broker
     Q->>B: TLS handshake with client certificate
     Note over B: handshake completes for any certificate
@@ -96,7 +96,7 @@ The broker logs every refusal with its reason:
 | `not-enrolled` | is a device whose DID is not in the list | CONNACK Not authorized (0x87) |
 | `too-many-clients` | is a device, and 10 000 clients are connected | CONNACK Server busy (0x89) |
 
-The QM agent does not see the reason: any CONNACK that does not admit it is
+The app agent does not see the reason: any CONNACK that does not admit it is
 `broker-refused` in its log. When the broker cannot read its CA file at a
 CONNECT, it logs `ca-unreadable` and closes the connection without a CONNACK,
 so the client sees a failed connection, not a refusal.
@@ -124,7 +124,7 @@ to renew, goes on that device's `fleet/<did>`
 
 ```mermaid
 sequenceDiagram
-    participant Q as qm-agent (DID)
+    participant Q as app-agent (DID)
     participant B as MQTT broker
     participant F as fleetd
     F->>B: SUBSCRIBE +/fleet
@@ -264,7 +264,7 @@ The reasons of `message-dropped`:
 
 ## The device's side
 
-The QM agent connects with the certificate enrollment gave it, to the
+The app agent connects with the certificate enrollment gave it, to the
 `broker_url` it was told, trusting only the CA certificates it was given
 ([device.md](device.md#the-connection-to-the-broker)). It subscribes to
 `fleet/<did>` for the fleet service's answers, its nudges and its word to
@@ -299,11 +299,11 @@ on OpenShift; the fleet service's is `.fleetd/fleetd.log` or
    | `no-device-list` | get the fleet service connected (step 1) |
    | `untrusted`, `expired` | the certificate is under a CA no longer trusted, or expired: compare `certificate` in `fleetctl device show <did>` with `fleetctl ca show`; delete the device and enroll it again with a new token and the current CA in its seed ([enrollment.md](enrollment.md#replacing-the-ca)) |
    | `too-many-clients` | the broker is full; wait, or remove devices |
-   | `no-certificate` | the client did not present a certificate: it is not an enrolled QM agent |
+   | `no-certificate` | the client did not present a certificate: it is not an enrolled app agent |
    | `ca-unreadable` (no `refused` line) | the broker cannot read `FLEETD_CA_CERT_FILE`: fix the file or its mount |
 
 4. **No line for the device at all?** Its connection never reached the
-   broker. In the QM agent's log on the device
+   broker. In the app agent's log on the device
    ([device.md](device.md#the-connection-to-the-broker)):
    - `broker-unreachable` with reason `connect`: the address in `broker_url`
      (from `FLEETD_BROKER_PUBLIC_URL`) is wrong or unreachable from the

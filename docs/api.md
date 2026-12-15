@@ -362,7 +362,7 @@ This is the typical path of new software to a fleet.
 sequenceDiagram
     actor Op as Operator
     participant F as fleetd
-    participant D as Device (QM agent)
+    participant D as Device (app agent)
     Note over F,D: fleetd and the device talk over the MQTT broker
     Op->>F: POST /api/v1/releases (r2)
     F-->>Op: 201 release r2

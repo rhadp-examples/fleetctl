@@ -1,6 +1,6 @@
 package device_test
 
-// The features of a device as the fleet service shows them: the QM agent
+// The features of a device as the fleet service shows them: the app agent
 // installs a feature when something calls for it, starts and stops it by the
 // signal its release names for it, and asks the fleet service for one it
 // does not have when that signal turns on.

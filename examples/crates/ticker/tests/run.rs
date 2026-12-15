@@ -90,7 +90,7 @@ fn saying(message: &str, port: u16) -> String {
     )
 }
 
-/// Replaces the config file in one step, as the QM agent does.
+/// Replaces the config file in one step, as the app agent does.
 fn rewrite(path: &Path, text: &str) {
     let new = path.with_extension("new");
     std::fs::write(&new, text).expect("the new config file");

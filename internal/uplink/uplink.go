@@ -66,7 +66,7 @@ const FormatJSON = 3
 const FleetAuthority = "fleet"
 
 // The entities of the two ends, each in its version 1: the fleet service is
-// entity 1, and the QM agent of a device entity 2, as on the device's local
+// entity 1, and the app agent of a device entity 2, as on the device's local
 // link.
 const (
 	fleetEntity  = 1
@@ -182,7 +182,7 @@ func Fleet(resource uint16) URI {
 	return URI{Authority: FleetAuthority, Entity: fleetEntity, Version: version, Resource: resource}
 }
 
-// Device is the resource of the QM agent of the device did:
+// Device is the resource of the app agent of the device did:
 // //<did>/2/1/<resource>.
 func Device(did string, resource uint16) URI {
 	return URI{Authority: did, Entity: deviceEntity, Version: version, Resource: resource}
