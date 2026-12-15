@@ -2,7 +2,8 @@
 //! them do.
 //!
 //! For a status it reads the OS images from `bootc status --json`, and
-//! whether QM runs from `systemctl is-active qm.service`. On an image built
+//! whether QM runs from `systemctl is-active qm.service`; on an image built
+//! without QM it asks nothing of QM, which is `absent`. On an image built
 //! with host metrics it also asks `systemctl is-active pmlogger.service`
 //! whether the host's logger runs; on one built without it asks nothing of
 //! the kind. Each program is run for every status, with these arguments and
@@ -53,24 +54,26 @@ const ACTIVE: &str = "active";
 /// where bootc puts the cause of an error.
 const STDERR_LOGGED: usize = 4096;
 
-/// The host's two programs, whether its image was built with host metrics,
-/// and whether `bootc` last told its status.
+/// The host's two programs, whether its image was built with host metrics
+/// and with QM, and whether `bootc` last told its status.
 pub struct Host {
     bootc: PathBuf,
     systemctl: PathBuf,
     host_metrics: bool,
+    qm: bool,
     bootc_unavailable: AtomicBool,
 }
 
 impl Host {
     /// The host whose `bootc` and `systemctl` are these programs: paths, or
     /// names to find on `PATH`, and whose image was built with host metrics
-    /// or not.
-    pub fn new(bootc: PathBuf, systemctl: PathBuf, host_metrics: bool) -> Host {
+    /// or not, and with QM or not.
+    pub fn new(bootc: PathBuf, systemctl: PathBuf, host_metrics: bool, qm: bool) -> Host {
         Host {
             bootc,
             systemctl,
             host_metrics,
+            qm,
             bootc_unavailable: AtomicBool::new(false),
         }
     }
@@ -126,8 +129,12 @@ impl Host {
         }
     }
 
-    /// Whether QM runs: only a `systemctl` that prints `active` says so.
+    /// Whether QM runs: only a `systemctl` that prints `active` says so. On
+    /// an image built without QM nothing is asked, and QM is `Absent`.
     pub async fn qm(&self) -> Qm {
+        if !self.qm {
+            return Qm::Absent;
+        }
         match run(&self.systemctl, &["is-active", QM_UNIT], LIMIT).await {
             // systemctl exits 0 exactly when it prints `active`; what it
             // prints is what counts.

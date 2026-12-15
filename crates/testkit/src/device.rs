@@ -348,6 +348,23 @@ impl Device {
         std::fs::write(self.host_metrics_file(), format!("{value}\n")).expect("the host metrics");
     }
 
+    /// The file that says whether the image has QM, which a new device does
+    /// not have: it has QM.
+    #[must_use]
+    pub fn qm_file(&self) -> PathBuf {
+        self.path("qm-file")
+    }
+
+    /// Writes the file that says whether the image has QM as an image holds
+    /// it: `on` or `off` on one line.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the file cannot be written.
+    pub fn set_qm(&self, value: &str) {
+        std::fs::write(self.qm_file(), format!("{value}\n")).expect("the QM file");
+    }
+
     /// The directory of the seed, which a new device does not have.
     #[must_use]
     pub fn seed_dir(&self) -> PathBuf {
@@ -459,6 +476,8 @@ impl Device {
             self.device_type_file().into(),
             "--host-metrics-file".into(),
             self.host_metrics_file().into(),
+            "--qm-file".into(),
+            self.qm_file().into(),
             "--bootc".into(),
             self.bootc().into(),
             "--systemctl".into(),

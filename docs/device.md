@@ -131,14 +131,19 @@ requests and refuses anything else (`PERMISSION_DENIED`,
 - `os` is what `bootc status --json` names as booted, staged and rollback.
   When bootc cannot be run, fails or takes more than 3 s, it is
   `{"state":"unknown","reason":"bootc-unavailable"}`.
-- `qm` is `running` when `qm.service` is active, else `stopped`.
+- `qm` is `running` when `qm.service` is active, else `stopped`; on an
+  image built without QM it is `absent`, and `qm.service` is not asked
+  about. Whether the image has QM is read once at the start from
+  `/usr/lib/fleet/qm`: only `off` says it has none; without the file, or
+  with anything else in it, the image has QM
+  ([ADR 37](adr/37-tell-qm-absent-on-an-image-the-qm-file-says-has-none.md)).
 - `metrics` is `{"state":"active"}` when the image was built with host
   metrics and `pmlogger.service` is active, else `{"state":"inactive"}`
   ([The host's metrics](#the-hosts-metrics)).
 
 ```sh
 host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>]
-           [--device-type-file <path>] [--host-metrics-file <path>]
+           [--device-type-file <path>] [--host-metrics-file <path>] [--qm-file <path>]
            [--bootc <program>] [--systemctl <program>] [--skopeo <program>]
            [--state-dir <path>] [--boot-id-file <path>]
            [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]
@@ -146,7 +151,7 @@ host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <
 
 The defaults are what a device uses: the socket `$HOSTLINK_SOCKET`, else
 `/run/hostlink/hostlink.sock`; the files named above and
-`/usr/lib/fleet/host-metrics`; `bootc`, `systemctl` and `skopeo` from
+`/usr/lib/fleet/host-metrics`; `/usr/lib/fleet/qm`; `bootc`, `systemctl` and `skopeo` from
 `PATH`; the state directory `/var/lib/host-agent`; the boot id from
 `/proc/sys/kernel/random/boot_id`; a pull retry wait of 5 s and a post-boot
 check of 300 s.
@@ -238,7 +243,7 @@ the next activate tries again.
 **The post-boot check.** For up to 300 s after the reboot, every 2 s, the
 host agent checks that:
 
-- `qm.service` is active (else `qm-not-running`);
+- `qm.service` is active (else `qm-not-running`), on an image with QM;
 - the app agent has sent it a request since it started (else
   `app-agent-not-connected`);
 - every platform-bound app is healthy, as the app agent last reported
@@ -471,7 +476,7 @@ fleet service keeps the last one and shows it as the device's `actual`
 |---|---|
 | `desired_change`, `update_mode` | of the desired state last taken in (`0` and `automatic` before the first). An inventory names change N only once its apps, OS update and metrics reflect N, so a wait for a change can trust it. |
 | `os`, `os_update` | the host's OS images, and the OS update ([The OS update](#the-os-update), [The OS image](#the-os-image)) |
-| `qm` | `running`, `stopped` or `unknown` |
+| `qm` | `running`, `stopped`, `absent` (an image without QM) or `unknown` |
 | `signals` | `{"state":"known","values":{…}}`, or `unknown` with reason `device-state-unavailable` |
 | `apps`, `features` | [The apps](#the-apps), [Features](#features) |
 | `changes` | what is held in update mode `safe` ([Approvals](#approvals)); also an entry of kind `desired-state`, `failed`, `invalid-desired-state` while the last answer could not be taken in |

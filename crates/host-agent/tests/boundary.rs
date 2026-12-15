@@ -364,6 +364,32 @@ async fn answers_read_status_within_its_limit_while_bootc_and_systemctl_hang() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tells_qm_absent_and_asks_systemctl_nothing_of_it_on_an_image_without_qm() {
+    // A systemctl that calls every unit active: only the file decides.
+    for (file, qm) in [
+        (Some("off"), Qm::Absent),
+        (Some("on"), Qm::Running),
+        (Some("no"), Qm::Running),
+        (None, Qm::Running),
+    ] {
+        let host = Device::new();
+        if let Some(file) = file {
+            host.set_qm(file);
+        }
+        let _agent = host.host_agent();
+        let link = link(&host).await;
+        let status = link.read_status().await.expect("a status");
+        assert_eq!(status.qm, qm, "{file:?}");
+        let asked = host
+            .host_stand_ins()
+            .calls()
+            .iter()
+            .any(|call| call == "systemctl is-active qm.service");
+        assert_eq!(asked, qm != Qm::Absent, "{file:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn answers_read_signals_with_what_the_device_state_service_holds() {
     let host = Device::new();
     let _service = host.device_state();
