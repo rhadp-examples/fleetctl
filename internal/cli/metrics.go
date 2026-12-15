@@ -155,7 +155,7 @@ func (n *decimalInt) Set(s string) error {
 // addWaitFlag gives the metrics command cmd its flag --wait.
 func addWaitFlag(cmd *cobra.Command) {
 	cmd.Flags().Int("wait", 0, "Wait up to this many seconds (1-3600) until every device concerned is done: it never "+
-		"reported or is Offline, or its report names the change of its desired state and its metrics collection in QM "+
+		"reported or is offline, or its report names the change of its desired state and its metrics collection in QM "+
 		"as Active, Inactive or Failed")
 }
 

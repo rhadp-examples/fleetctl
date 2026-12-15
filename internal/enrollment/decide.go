@@ -210,6 +210,6 @@ func signerUnavailable(c echo.Context, err error) error {
 		why = refused.Reason
 	}
 	return apikit.WriteAPIErrorWithType(c, http.StatusServiceUnavailable,
-		"the device certificate could not be issued: "+why+"; the request stays Pending, try again later",
+		"the device certificate could not be issued: "+why+"; the request stays pending, try again later",
 		errorTypeUnavailable)
 }

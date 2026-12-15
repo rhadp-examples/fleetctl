@@ -353,6 +353,10 @@ func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time, opts ...O
 	if err := addDeviceColumns(db.SqlDB); err != nil {
 		return nil, err
 	}
+	// A database made while the states were capitalized holds Enrolled.
+	if _, err := db.SqlDB.Exec(`UPDATE devices SET state = ? WHERE state = 'Enrolled'`, StateEnrolled); err != nil {
+		return nil, fmt.Errorf("lowercasing the states of the devices: %w", err)
+	}
 	s := &Store{db: db, cat: cat, now: now}
 	for _, opt := range opts {
 		opt(s)
@@ -743,15 +747,15 @@ var ErrUnknownDevice = errors.New("unknown device")
 // an unknown update mode. The error's own message names what it cannot use.
 var ErrInvalidDevice = errors.New("invalid device")
 
-// The states of a device. A device is Enrolled from its addition until its
-// first report, then Online while its last report arrived less than
-// OnlineFor ago, and Offline otherwise. The state is worked out when a
+// The states of a device. A device is enrolled from its addition until its
+// first report, then online while its last report arrived less than
+// OnlineFor ago, and offline otherwise. The state is worked out when a
 // device is read, from the time its last report arrived and the clock; the
-// state column of the device table holds Enrolled for every device.
+// state column of the device table holds enrolled for every device.
 const (
-	StateEnrolled = "Enrolled"
-	StateOnline   = "Online"
-	StateOffline  = "Offline"
+	StateEnrolled = "enrolled"
+	StateOnline   = "online"
+	StateOffline  = "offline"
 )
 
 // OnlineFor is how long after its last report a device is Online.

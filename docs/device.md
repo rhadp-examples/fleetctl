@@ -520,8 +520,8 @@ verify under it. Then it asks for the outcome with the signed
 | Event | Level | When | Fields |
 |---|---|---|---|
 | `enrollment-requested` | info | the fleet service took the request | `did` |
-| `enrolled` | info | the outcome is `Approved` and what it holds is stored | `did`, `broker` |
-| `enrollment-rejected` | warn | the outcome is `Rejected`; logged once per rejection, and the agent asks again every `--rejected-interval-seconds` (default 300), so a reopened and approved request still reaches it | `reason` |
+| `enrolled` | info | the outcome is `approved` and what it holds is stored | `did`, `broker` |
+| `enrollment-rejected` | warn | the outcome is `rejected`; logged once per rejection, and the agent asks again every `--rejected-interval-seconds` (default 300), so a reopened and approved request still reaches it | `reason` |
 | `enrollment-refused` | error | the request was refused, as a revoked or used token is with 401 `invalid-enrollment-token`; logged once, and nothing more is sent until the seed holds another token, by an agent that is started again either | `status`, `error_type`, `message` |
 | `fleet-service-unreachable` | warn | no connection, a certificate that does not verify, or an answer the agent retries; the waits are 1 s, 2 s, 4 s and so on up to `--retry-cap-seconds` (default 300) | `reason` (`connect`, `untrusted-certificate`, `status-<code>` or `invalid-answer`), `retry_seconds`, `error` |
 | `not-enrolled` | info | the agent cannot enroll; it looks again every 10 s and logs when the reason changes | `reason`: `no-seed`, `incomplete-seed` with the `file`, or `device-type-unknown` |

@@ -365,7 +365,7 @@ func TestListsTheHeldChangesOfTheDevicesLastReportsInTheOrderOfDeviceAndChange(t
 
 	// A device that is away is listed with what its last report held.
 	clock.Advance(time.Hour)
-	if d := showDevice(t, svc, firstApproved); d.State != "Offline" {
+	if d := showDevice(t, svc, firstApproved); d.State != "offline" {
 		t.Fatalf("an hour after its report the device is %s, want Offline", d.State)
 	}
 	if got, _ := listApprovals(t, svc, svc.AdminToken, ""); !slices.Equal(namesOf(got), want) {
@@ -896,7 +896,7 @@ func TestAForcedUpdateOnDemandHasEachDeviceActivateWithoutApprovalUntilItsDesire
 	// With force the answer is the same list, the device is nudged once, and
 	// the desired state it fetches says so for the change number it has.
 	nudges := updateAnswered(t, svc, devicePath(firstApproved), token, forceBody, device)
-	if !reflect.DeepEqual(nudges, plain) || !reflect.DeepEqual(nudges, []nudgeOutcome{outcome(firstApproved, "Acknowledged")}) {
+	if !reflect.DeepEqual(nudges, plain) || !reflect.DeepEqual(nudges, []nudgeOutcome{outcome(firstApproved, "acknowledged")}) {
 		t.Errorf("the forced update answered %v, want what the update without force answered, %v", nudges, plain)
 	}
 	expectNothing(t, device, "after the one nudge of the forced update")
@@ -932,7 +932,7 @@ func TestAForcedUpdateOnDemandHasEachDeviceActivateWithoutApprovalUntilItsDesire
 	members := []string{firstApproved, secondApproved}
 	sort.Strings(members)
 	nudges = updateAnswered(t, svc, fleetPath("all"), token, forceBody, device, second)
-	if want := []nudgeOutcome{outcome(members[0], "Acknowledged"), outcome(members[1], "Acknowledged")}; !reflect.DeepEqual(nudges, want) {
+	if want := []nudgeOutcome{outcome(members[0], "acknowledged"), outcome(members[1], "acknowledged")}; !reflect.DeepEqual(nudges, want) {
 		t.Errorf("the fleet's forced update answered %v, want %v", nudges, want)
 	}
 	for _, member := range []*fleetdtest.Client{device, second} {
@@ -1004,7 +1004,7 @@ func TestAForcedUpdateOnDemandIsStoredWithoutABrokerConnectionAndDeliveredOnceTh
 	// No nudge leaves: the device is listed as one that was not reached, and
 	// the force is recorded all the same.
 	nudges, _ := updateNow(t, svc, devicePath(firstApproved), svc.AdminToken, forceBody)
-	if want := []nudgeOutcome{outcome(firstApproved, "Expired")}; !reflect.DeepEqual(nudges, want) {
+	if want := []nudgeOutcome{outcome(firstApproved, "expired")}; !reflect.DeepEqual(nudges, want) {
 		t.Errorf("without a broker the forced update answered %v, want %v", nudges, want)
 	}
 	if got, want := audited(t, svc, "approval.force"), []string{"approvals/" + firstApproved + "/" + webChange}; !slices.Equal(got, want) {
@@ -1118,7 +1118,7 @@ func TestRefusesAForcedUpdateOnDemandWholeWithoutThePermissionToForce(t *testing
 	for _, path := range []string{devicePath(firstApproved), fleetPath("f")} {
 		for _, body := range []map[string]any{{"wait_seconds": 1}, {"force": false, "wait_seconds": 1}} {
 			nudges := updateAnswered(t, svc, path, token, body, device)
-			if want := []nudgeOutcome{outcome(firstApproved, "Acknowledged")}; !reflect.DeepEqual(nudges, want) {
+			if want := []nudgeOutcome{outcome(firstApproved, "acknowledged")}; !reflect.DeepEqual(nudges, want) {
 				t.Errorf("POST %s with %v answered %v, want %v", path, body, nudges, want)
 			}
 		}
@@ -1174,7 +1174,7 @@ func TestRefusesAnUpdateOnDemandWhoseForceIsNoBooleanAndTakesTrueAndFalse(t *tes
 	}{{`{"force": false, "wait_seconds": 1}`, false}, {`{"force": true, "wait_seconds": 1}`, true}} {
 		for _, path := range paths {
 			nudges := updateAnswered(t, svc, path, svc.AdminToken, []byte(tt.body), device)
-			if want := []nudgeOutcome{outcome(firstApproved, "Acknowledged")}; !reflect.DeepEqual(nudges, want) {
+			if want := []nudgeOutcome{outcome(firstApproved, "acknowledged")}; !reflect.DeepEqual(nudges, want) {
 				t.Errorf("POST %s with %s answered %v, want %v", path, tt.body, nudges, want)
 			}
 			if _, forced := deliveredForce(t, device); forced != tt.want {

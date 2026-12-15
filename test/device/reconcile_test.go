@@ -596,7 +596,7 @@ func TestAnOperatorChangesAFleetsReleaseAndSeesTheDeviceTakeTheChangeIn(t *testi
 	first := shownTakenIn(t, c, d.DID, reconcileLimit)
 	osPart, _ := first.Actual["os"].(map[string]any)
 	booted, _ := osPart["booted"].(map[string]any)
-	if first.State != "Online" || booted["digest"] != bootedDigest || first.Actual["qm"] != "Running" {
+	if first.State != "online" || booted["digest"] != bootedDigest || first.Actual["qm"] != "Running" {
 		t.Errorf("fleetctl device show prints the state %s, the booted digest %v and qm %v, want Online, %s and Running",
 			first.State, booted["digest"], first.Actual["qm"], bootedDigest)
 	}
@@ -612,7 +612,7 @@ func TestAnOperatorChangesAFleetsReleaseAndSeesTheDeviceTakeTheChangeIn(t *testi
 	}
 
 	nudges, _ := c.UpdateNow(t, "device", d.DID)
-	if len(nudges) != 1 || nudges[0] != (nudgeOutcome{d.DID, "Acknowledged"}) {
+	if len(nudges) != 1 || nudges[0] != (nudgeOutcome{d.DID, "acknowledged"}) {
 		t.Errorf("fleetctl device update --now printed the nudges %v, want %s Acknowledged alone", nudges, d.DID)
 	}
 	if status := c.Status(t); status.Broker != "connected" || status.Devices.Online != 1 || status.Devices.Offline != 0 || status.Devices.Enrolled != 0 {

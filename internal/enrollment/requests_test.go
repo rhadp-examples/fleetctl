@@ -151,7 +151,7 @@ func addPendingRequests(t *testing.T, svc *fleetdtest.Service, n int) {
 	now := time.Now().UnixNano()
 	for i := range n {
 		if _, err := tx.Exec(`INSERT INTO enrollment_requests (did, state, device_type, architecture, csr, token_id, requested_ns)
-			VALUES (?, 'Pending', 'demo-a', 'aarch64', '', '', ?)`, didOf(1000000+i), now); err != nil {
+			VALUES (?, 'pending', 'demo-a', 'aarch64', '', '', ?)`, didOf(1000000+i), now); err != nil {
 			t.Fatalf("add pending request %d: %v", i, err)
 		}
 	}
@@ -180,7 +180,7 @@ func TestEnrollmentRequestWithAnUnusedTokenIsPendingAndUsesTheToken(t *testing.T
 	}
 	var answer map[string]any
 	fleetdtest.Decode(t, raw, &answer)
-	if want := map[string]any{"did": did, "state": "Pending"}; !reflect.DeepEqual(answer, want) {
+	if want := map[string]any{"did": did, "state": "pending"}; !reflect.DeepEqual(answer, want) {
 		t.Errorf("answered %v, want %v", answer, want)
 	}
 
@@ -193,7 +193,7 @@ func TestEnrollmentRequestWithAnUnusedTokenIsPendingAndUsesTheToken(t *testing.T
 	if err != nil {
 		t.Fatalf("read request %s: %v", did, err)
 	}
-	if req.DID != did || req.State != "Pending" || req.DeviceType != "demo-a" || req.Architecture != "aarch64" {
+	if req.DID != did || req.State != "pending" || req.DeviceType != "demo-a" || req.Architecture != "aarch64" {
 		t.Errorf("stored request %+v, want %s Pending demo-a aarch64", req, did)
 	}
 	if !req.RequestedAt.Equal(clock.Now()) {
@@ -202,8 +202,8 @@ func TestEnrollmentRequestWithAnUnusedTokenIsPendingAndUsesTheToken(t *testing.T
 	if req.Reason != nil || req.DecidedAt != nil {
 		t.Errorf("pending request has reason %v and decided_at %v, want neither", req.Reason, req.DecidedAt)
 	}
-	page := listEnrollments(t, svc, "state=Pending")
-	if len(page.Items) != 1 || page.Items[0].DID != did || page.Items[0].State != "Pending" {
+	page := listEnrollments(t, svc, "state=pending")
+	if len(page.Items) != 1 || page.Items[0].DID != did || page.Items[0].State != "pending" {
 		t.Errorf("pending list %+v, want the request of %s", page.Items, did)
 	}
 }
@@ -326,7 +326,7 @@ func TestRepeatedEnrollmentRequestIsAnsweredWithItsCurrentStateAndStoresNothingN
 		}
 		fleetdtest.Decode(t, raw, &answers[i])
 	}
-	if want := map[string]any{"did": did, "state": "Pending"}; !reflect.DeepEqual(answers[0], want) || !reflect.DeepEqual(answers[1], want) {
+	if want := map[string]any{"did": did, "state": "pending"}; !reflect.DeepEqual(answers[0], want) || !reflect.DeepEqual(answers[1], want) {
 		t.Errorf("answered %v and %v, want %v twice", answers[0], answers[1], want)
 	}
 	if n := requestCount(t, svc); n != 1 {
@@ -340,7 +340,7 @@ func TestRepeatedEnrollmentRequestIsAnsweredWithItsCurrentStateAndStoresNothingN
 	}
 	var again map[string]any
 	fleetdtest.Decode(t, raw, &again)
-	if again["did"] != did || again["state"] != "Rejected" {
+	if again["did"] != did || again["state"] != "rejected" {
 		t.Errorf("answered %v after rejection, want did %s state Rejected", again, did)
 	}
 

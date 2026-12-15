@@ -613,7 +613,7 @@ func TestIssuesNothingWhenTheSignerSignsUnderACAItDoesNotTrust(t *testing.T) {
 			DID string `json:"did"`
 		} `json:"items"`
 	}
-	fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/enrollments?state=Pending", nil, http.StatusOK), &pending)
+	fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/enrollments?state=pending", nil, http.StatusOK), &pending)
 	if len(pending.Items) != 1 || pending.Items[0].DID != secondApproved {
 		t.Errorf("after that approval the Pending enrollment requests are %+v, want the one of %s", pending.Items, secondApproved)
 	}

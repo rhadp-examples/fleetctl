@@ -140,7 +140,7 @@ func TestADeviceWithASeedAsksToEnrollAndIsPending(t *testing.T) {
 		if !found {
 			return "fleetctl enrollment list does not show " + d.DID + "; the QM agent's log:\n" + qm.Log()
 		}
-		if request.State != "Pending" || request.DeviceType != deviceType || request.Architecture != architecture() {
+		if request.State != "pending" || request.DeviceType != deviceType || request.Architecture != architecture() {
 			t.Fatalf("fleetctl enrollment list shows %+v, want Pending, %s and %s", request, deviceType, architecture())
 		}
 		return ""
@@ -215,7 +215,7 @@ func TestAPendingDeviceAsksForItsOutcomeAtTheInterval(t *testing.T) {
 		t.Errorf("the device asked for its outcome %d times in %s at an interval of 1 s, want 4 to 6", len(polls), window)
 	}
 	for _, e := range polls {
-		if e.Status != http.StatusOK || e.State() != "Pending" {
+		if e.Status != http.StatusOK || e.State() != "pending" {
 			t.Errorf("a request for the outcome was answered %d %s, want 200 with the state Pending", e.Status, e.Answer)
 		}
 	}
@@ -262,7 +262,7 @@ func TestARejectedDeviceSaysWhyAsksLessOftenAndEnrollsOnceReopenedAndApproved(t 
 	rejected := func() []exchange {
 		var found []exchange
 		for _, e := range c.Asked.Of(d.DID, http.MethodGet) {
-			if e.State() == "Rejected" {
+			if e.State() == "rejected" {
 				found = append(found, e)
 			}
 		}
@@ -436,7 +436,7 @@ func TestARestartedDeviceAsksForTheOutcomeOfTheRequestItSent(t *testing.T) {
 		if len(polls) <= asked {
 			return "the restarted device has not asked for its outcome; its log:\n" + again.Log()
 		}
-		if last := polls[len(polls)-1]; last.Status != http.StatusOK || last.State() != "Pending" {
+		if last := polls[len(polls)-1]; last.Status != http.StatusOK || last.State() != "pending" {
 			t.Fatalf("the restarted device's request for the outcome was answered %d %s, want 200 Pending", last.Status, last.Answer)
 		}
 		return ""
@@ -482,7 +482,7 @@ func approvalReaches(t *testing.T, c *cloud, d *device, qm *process, token strin
 		if len(polls) <= asked {
 			return "the device has not asked for its outcome; its log:\n" + qm.Log()
 		}
-		if last := polls[len(polls)-1]; last.Status != http.StatusOK || last.State() != "Pending" {
+		if last := polls[len(polls)-1]; last.Status != http.StatusOK || last.State() != "pending" {
 			t.Fatalf("the device's request for the outcome was answered %d %s, want 200 Pending", last.Status, last.Answer)
 		}
 		return ""

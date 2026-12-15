@@ -95,7 +95,7 @@ func TestAnUpdateOnDemandIsAcknowledgedByAConnectedDeviceWhichReconcilesAtOnce(t
 
 	began := time.Now()
 	nudges, took := c.UpdateNow(t, "device", d.DID)
-	if len(nudges) != 1 || nudges[0] != (nudgeOutcome{d.DID, "Acknowledged"}) {
+	if len(nudges) != 1 || nudges[0] != (nudgeOutcome{d.DID, "acknowledged"}) {
 		t.Errorf("fleetctl device update --now printed the nudges %v, want %s Acknowledged alone", nudges, d.DID)
 	}
 	if took > 10*time.Second {
@@ -116,7 +116,7 @@ func TestAnUpdateOnDemandIsAcknowledgedByAConnectedDeviceWhichReconcilesAtOnce(t
 	// The fleet's update reaches the same device, as its one member, with
 	// the times the operator gives.
 	nudges, took = c.UpdateNow(t, "fleet", fleetName, "--ttl", "30", "--wait", "5")
-	if len(nudges) != 1 || nudges[0] != (nudgeOutcome{d.DID, "Acknowledged"}) || took > 5*time.Second {
+	if len(nudges) != 1 || nudges[0] != (nudgeOutcome{d.DID, "acknowledged"}) || took > 5*time.Second {
 		t.Errorf("fleetctl fleet update --now printed the nudges %v after %s, want %s Acknowledged alone within 5 s", nudges, took, d.DID)
 	}
 	qm.WaitCount(t, 5*time.Second, 2, "nudged", nil)

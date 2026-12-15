@@ -126,7 +126,7 @@ func TestAConnectedDeviceSendsItsInventoryOnConnectingAndWithin5sOfAChangedSigna
 			t.Errorf("the inventory's %s is %s, want an empty list", list, got)
 		}
 	}
-	if first.State != "Online" {
+	if first.State != "online" {
 		t.Errorf("the device that reported is %s, want Online", first.State)
 	}
 
@@ -213,7 +213,7 @@ func TestADeviceReportsAsUnknownWhatItsHostAgentOrItsDeviceStateServiceDoesNotAn
 		shown = c.Show(t, d.DID)
 		return differs(shown.Actual, silent, "Unknown", silent)
 	})
-	if shown.State != "Online" {
+	if shown.State != "online" {
 		t.Errorf("the device whose host agent is silent is %s, want Online", shown.State)
 	}
 	if shown.Actual["did"] != d.DID {
@@ -233,7 +233,7 @@ func TestADeviceReportsAsUnknownWhatItsHostAgentOrItsDeviceStateServiceDoesNotAn
 		shown = c.Show(t, d.DID)
 		return differs(shown.Actual, standInOS(), "Running", unknownPart("device-state-unavailable"))
 	})
-	if shown.State != "Online" {
+	if shown.State != "online" {
 		t.Errorf("the device whose device-state service is away is %s, want Online", shown.State)
 	}
 }

@@ -171,7 +171,7 @@ func TestKeepsADevicesLastInventoryAsItCameWithTheTimeItArrived(t *testing.T) {
 	if early, late := sent.Add(-2*time.Second), time.Now().Add(2*time.Second); seen.Before(early) || seen.After(late) {
 		t.Errorf("last_seen is %s, want within 2 s of the report's arrival at about %s", seen, sent)
 	}
-	if string(d.Desired) == "null" || d.State != "Online" {
+	if string(d.Desired) == "null" || d.State != "online" {
 		t.Errorf("the device is shown %s with desired %s, want Online with its desired state beside the report", d.State, d.Desired)
 	}
 }
@@ -268,7 +268,7 @@ func assertState(t *testing.T, svc *fleetdtest.Service, when, want string) {
 	if got := listedStates(t, svc, "")[firstApproved]; got != want {
 		t.Errorf("%s the device is listed %s, want %s", when, got, want)
 	}
-	for _, state := range []string{"Enrolled", "Online", "Offline"} {
+	for _, state := range []string{"enrolled", "online", "offline"} {
 		listed := listedStates(t, svc, "?state="+state)
 		got, in := listed[firstApproved]
 		if in != (state == want) || (in && got != want) {
@@ -281,30 +281,30 @@ func TestShowsADeviceEnrolledUntilItReportsThenOnlineAndOfflineOnceItsLastReport
 	clock := newStepClock()
 	_, svc, device := startWithDevice(t, fleetdtest.Config{Now: clock.Now})
 
-	assertState(t, svc, "without a report", "Enrolled")
+	assertState(t, svc, "without a report", "enrolled")
 
 	first := report(firstApproved, `"n":1`)
 	device.Publish(t, fleetdtest.InventoryPublication(firstApproved, []byte(first)))
 	seen := waitForReport(t, svc, firstApproved, first)
-	assertState(t, svc, "after a report", "Online")
+	assertState(t, svc, "after a report", "online")
 	if at, err := time.Parse(time.RFC3339Nano, *seen.LastSeen); err != nil || !at.Equal(clock.Now()) {
 		t.Errorf("last_seen is %s (%v), want the fleet service's clock at the report's arrival, %s", *seen.LastSeen, err, clock.Now())
 	}
 
 	clock.Advance(179 * time.Second)
-	assertState(t, svc, "179 s after the report", "Online")
+	assertState(t, svc, "179 s after the report", "online")
 	clock.Advance(time.Second - time.Nanosecond)
-	assertState(t, svc, "a nanosecond short of 180 s after the report", "Online")
+	assertState(t, svc, "a nanosecond short of 180 s after the report", "online")
 
 	clock.Advance(time.Nanosecond)
-	assertState(t, svc, "180 s after the report", "Offline")
+	assertState(t, svc, "180 s after the report", "offline")
 	clock.Advance(time.Hour)
-	assertState(t, svc, "an hour later", "Offline")
+	assertState(t, svc, "an hour later", "offline")
 
 	second := report(firstApproved, `"n":2`)
 	device.Publish(t, fleetdtest.InventoryPublication(firstApproved, []byte(second)))
 	waitForReport(t, svc, firstApproved, second)
-	assertState(t, svc, "after a new report", "Online")
+	assertState(t, svc, "after a new report", "online")
 
 	// A state that is none is refused as before, and names the three.
 	status, raw := svc.Do(t, http.MethodGet, "/api/v1/devices?state=Sleeping", svc.AdminToken, nil)
@@ -312,7 +312,7 @@ func TestShowsADeviceEnrolledUntilItReportsThenOnlineAndOfflineOnceItsLastReport
 	if status != http.StatusBadRequest || e.Error.ErrorType != "invalid-request" {
 		t.Errorf("state=Sleeping: status %d, error type %s; want 400 invalid-request", status, e.Error.ErrorType)
 	}
-	for _, state := range []string{"Enrolled", "Online", "Offline"} {
+	for _, state := range []string{"enrolled", "online", "offline"} {
 		if !strings.Contains(e.Error.Message, state) {
 			t.Errorf("the refusal %q does not name the state %s", e.Error.Message, state)
 		}
@@ -327,7 +327,7 @@ func TestListsTheDevicesOfAStateByPagesThatHoldOnlyThatState(t *testing.T) {
 
 	// Six devices, in the order of their DIDs: Offline, Enrolled, Online,
 	// and the same again.
-	states := []string{"Offline", "Enrolled", "Online", "Offline", "Enrolled", "Online"}
+	states := []string{"offline", "enrolled", "online", "offline", "enrolled", "online"}
 	dids := make([]string, len(states))
 	clients := make([]*fleetdtest.Client, len(states))
 	for i := range states {
@@ -346,11 +346,11 @@ func TestListsTheDevicesOfAStateByPagesThatHoldOnlyThatState(t *testing.T) {
 			waitForReport(t, svc, dids[i], report(dids[i]))
 		}
 	}
-	send("Offline")
+	send("offline")
 	clock.Advance(180 * time.Second)
-	send("Online")
+	send("online")
 
-	for _, state := range []string{"Enrolled", "Online", "Offline"} {
+	for _, state := range []string{"enrolled", "online", "offline"} {
 		var want []string
 		for i, s := range states {
 			if s == state {

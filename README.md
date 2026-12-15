@@ -168,16 +168,16 @@ enrollment request once it has booted, within a few minutes. Approval
 issues its certificate, and the label puts it in the fleet's selector.
 
 ```sh
-bin/fleetctl enrollment list --state Pending
+bin/fleetctl enrollment list --state pending
 
-for did in $(bin/fleetctl enrollment list --state Pending | jq -r '.items[].did'); do
+for did in $(bin/fleetctl enrollment list --state pending | jq -r '.items[].did'); do
   bin/fleetctl enrollment approve "$did" --label site=lab
 done
 
 echo '{"name": "lab", "device_type": "demo-a", "selector": {"site": "lab"}}' \
   | bin/fleetctl fleet create -
 
-bin/fleetctl device list --fleet lab   # both devices, Online once connected to the broker
+bin/fleetctl device list --fleet lab   # both devices, online once connected to the broker
 bin/fleetctl status
 ```
 

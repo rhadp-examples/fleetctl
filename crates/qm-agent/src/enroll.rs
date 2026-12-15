@@ -355,12 +355,12 @@ impl<'a> Enrollment<'a> {
             return self.unreachable(&format!("status-{}", answer.status), "");
         }
         match answer.body["state"].as_str() {
-            Some("Pending") => {
+            Some("pending") => {
                 self.back_off.reset();
                 self.rejected = None;
                 Next::After(self.options.outcome_interval)
             }
-            Some("Rejected") => {
+            Some("rejected") => {
                 self.back_off.reset();
                 let reason = answer.body["reason"].as_str().unwrap_or_default();
                 if self.rejected.as_deref() != Some(reason) {
@@ -370,7 +370,7 @@ impl<'a> Enrollment<'a> {
                 // An operator may reopen the request and approve it.
                 Next::After(self.options.rejected_interval)
             }
-            Some("Approved") => match self.store(&answer) {
+            Some("approved") => match self.store(&answer) {
                 Ok(broker) => {
                     self.back_off.reset();
                     hostlink::log("info", "enrolled", json!({"did": did, "broker": broker}));

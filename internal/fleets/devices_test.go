@@ -118,7 +118,7 @@ func TestAddedDeviceIsShownWithEveryFieldOfTheDeviceObject(t *testing.T) {
 	if !slices.Equal(keys, want) {
 		t.Errorf("show answered the fields %v, want %v: %s", keys, want, raw)
 	}
-	if shown["did"] != didOf(1) || shown["device_type"] != "demo-a" || shown["state"] != "Enrolled" {
+	if shown["did"] != didOf(1) || shown["device_type"] != "demo-a" || shown["state"] != "enrolled" {
 		t.Errorf("show answered did %v, device_type %v, state %v; want %s, demo-a, Enrolled",
 			shown["did"], shown["device_type"], shown["state"], didOf(1))
 	}
@@ -280,7 +280,7 @@ func TestLabelChangeSetsAndRemovesOnlyTheGivenLabels(t *testing.T) {
 	if d.Change <= last {
 		t.Errorf("change %d, want more than the last %d", d.Change, last)
 	}
-	if d.DID != didOf(1) || d.DeviceType != "demo-a" || d.State != "Enrolled" {
+	if d.DID != didOf(1) || d.DeviceType != "demo-a" || d.State != "enrolled" {
 		t.Errorf("the label change answered %+v, want the device", d)
 	}
 }

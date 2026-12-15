@@ -764,7 +764,7 @@ func TestAnOperatorDeploysTheFleetServiceAndEnrollsADeviceUnderCertManagersCA(t 
 	// device's certificate and answers it to the device.
 	d.mustFleetctl(t, d.AdminToken, "enrollment", "approve", did)
 	state, certificate, _ := d.enrollmentOutcome(t, key, did)
-	if state != "Approved" {
+	if state != "approved" {
 		t.Fatalf("the device's outcome is %q, want Approved", state)
 	}
 	cert := parseOneCertificate(t, []byte(certificate))
@@ -816,7 +816,7 @@ func TestTheBrokerAdmitsTheFleetServiceThroughItsServiceAndADeviceThroughItsRout
 	// certificate it is answered is its way in.
 	did, key := d.approveNewDevice(t)
 	state, certificate, brokerURL := d.enrollmentOutcome(t, key, did)
-	if state != "Approved" {
+	if state != "approved" {
 		t.Fatalf("the device's outcome is %q, want Approved", state)
 	}
 	if want := "tls://" + host + ":443"; brokerURL != want {
@@ -1191,7 +1191,7 @@ func TestAfterTheCAIsReplacedAndTheOverlapEndedTheBrokerShowsAndAdmitsTheNewCAAl
 	deviceOf := func(did string, key *ecdsa.PrivateKey) (*tls.Certificate, *x509.Certificate) {
 		t.Helper()
 		state, certificate, _ := d.enrollmentOutcome(t, key, did)
-		if state != "Approved" {
+		if state != "approved" {
 			t.Fatalf("the device's outcome is %q, want Approved", state)
 		}
 		leaf := parseOneCertificate(t, []byte(certificate))

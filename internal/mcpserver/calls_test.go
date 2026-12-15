@@ -413,7 +413,7 @@ func TestAChangingToolDoesItsActionAndReturnsWhatItsEndpointReturns(t *testing.T
 	}, "/api/v1/fleets/prod")
 	call(t, "fleet_set", map[string]any{"name": "prod", "update_mode": "safe", "release": nil}, "/api/v1/fleets/prod")
 
-	if got := call(t, "enrollment_approve", map[string]any{"did": did(1), "labels": map[string]any{"env": "prod"}}, ""); got["state"] != "Approved" {
+	if got := call(t, "enrollment_approve", map[string]any{"did": did(1), "labels": map[string]any{"env": "prod"}}, ""); got["state"] != "approved" {
 		t.Errorf("enrollment_approve: state %v, want Approved", got["state"])
 	}
 	call(t, "device_label", map[string]any{"did": did(1), "labels": map[string]any{"site": "berlin", "env": nil}}, "/api/v1/devices/"+did(1))
@@ -426,10 +426,10 @@ func TestAChangingToolDoesItsActionAndReturnsWhatItsEndpointReturns(t *testing.T
 		t.Errorf("device labels %v, want site=berlin alone", device["labels"])
 	}
 
-	if got := call(t, "enrollment_deny", map[string]any{"did": did(2), "reason": "unknown site"}, ""); got["state"] != "Rejected" {
+	if got := call(t, "enrollment_deny", map[string]any{"did": did(2), "reason": "unknown site"}, ""); got["state"] != "rejected" {
 		t.Errorf("enrollment_deny: state %v, want Rejected", got["state"])
 	}
-	if got := call(t, "enrollment_reopen", map[string]any{"did": did(2)}, ""); got["state"] != "Pending" {
+	if got := call(t, "enrollment_reopen", map[string]any{"did": did(2)}, ""); got["state"] != "pending" {
 		t.Errorf("enrollment_reopen: state %v, want Pending", got["state"])
 	}
 
@@ -663,7 +663,7 @@ func TestStatusAndTheTwoUpdatesAreToolsOfTheirCommandsAndAnUpdateReturnsTheNudge
 	}
 	raw := resultJSON(t, callTool(t, session, "device_update", map[string]any{"did": did(1), "now": true}))
 	fleetdtest.Decode(t, raw, &updated)
-	if want := []nudge{{did(1), "Acknowledged"}}; !slices.Equal(updated.Nudges, want) || nudged() != 1 {
+	if want := []nudge{{did(1), "acknowledged"}}; !slices.Equal(updated.Nudges, want) || nudged() != 1 {
 		t.Errorf("device_update returned %s after %d nudges, want %v after one", raw, nudged(), want)
 	}
 	if rest := mustDo(t, svc, http.MethodPost, "/api/v1/devices/"+did(1)+"/update", map[string]any{}, http.StatusOK); !jsonEqual(t, raw, rest) {
@@ -674,7 +674,7 @@ func TestStatusAndTheTwoUpdatesAreToolsOfTheirCommandsAndAnUpdateReturnsTheNudge
 	raw = resultJSON(t, callTool(t, session, "fleet_update", map[string]any{"name": "prod", "now": true, "ttl_seconds": 60, "wait_seconds": 1}))
 	took := time.Since(began)
 	fleetdtest.Decode(t, raw, &updated)
-	if want := []nudge{{did(1), "Acknowledged"}, {did(2), "Sent"}}; !slices.Equal(updated.Nudges, want) {
+	if want := []nudge{{did(1), "acknowledged"}, {did(2), "sent"}}; !slices.Equal(updated.Nudges, want) {
 		t.Errorf("fleet_update returned %s, want %v", raw, want)
 	}
 	if took < time.Second || took > 3*time.Second {
@@ -937,7 +937,7 @@ func TestTheApprovalToolsListAndDecideHeldChangesAndAForcedUpdateNeedsThePermiss
 		} `json:"nudges"`
 	}
 	fleetdtest.Decode(t, raw, &updated)
-	if len(updated.Nudges) != 1 || updated.Nudges[0].DID != did(1) || updated.Nudges[0].State != "Acknowledged" {
+	if len(updated.Nudges) != 1 || updated.Nudges[0].DID != did(1) || updated.Nudges[0].State != "acknowledged" {
 		t.Errorf("device_update with force returned %s, want the acknowledged nudge of %s", raw, did(1))
 	}
 	if got := forces(); len(got) != 1 || !strings.HasPrefix(got[0], forcer+" on approvals/"+did(1)+"/") {

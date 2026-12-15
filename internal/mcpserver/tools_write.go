@@ -61,7 +61,7 @@ var (
 	nudgeTTLArg = Arg{Name: "ttl_seconds", Kind: KindInteger, Minimum: int64Ptr(1), Maximum: int64Ptr(86400),
 		Description: "How many seconds each nudge lives, 1 to 86400; 300 when left out."}
 	nudgeWaitArg = Arg{Name: "wait_seconds", Kind: KindInteger, Minimum: int64Ptr(1), Maximum: int64Ptr(300),
-		Description: "The longest the fleet service waits for the devices to acknowledge, in seconds, 1 to 300; 10 when left out. A device that has not answered a nudge that still lives by then is returned as Sent."}
+		Description: "The longest the fleet service waits for the devices to acknowledge, in seconds, 1 to 300; 10 when left out. A device that has not answered a nudge that still lives by then is returned as sent."}
 )
 
 // int64Ptr returns a pointer to n, for an argument's bounds.
@@ -70,9 +70,9 @@ func int64Ptr(n int64) *int64 { return &n }
 // updateDescription is what the tool of an update on demand of whom says.
 func updateDescription(whom, permission string) string {
 	return "Nudge " + whom + " to reconcile now: to fetch the desired state and take it in. Returns nudges, " +
-		"each with a device's did and what became of its nudge: Acknowledged when the device answered within the " +
-		"nudge's time-to-live, Expired when the time-to-live ended without an answer or the fleet service is not " +
-		"connected to the broker, Sent when wait_seconds ended first. The devices' desired state stays as it is. With " +
+		"each with a device's did and what became of its nudge: acknowledged when the device answered within the " +
+		"nudge's time-to-live, expired when the time-to-live ended without an answer or the fleet service is not " +
+		"connected to the broker, sent when wait_seconds ended first. The devices' desired state stays as it is. With " +
 		"force true, every device nudged activates the changes of its desired state that it holds back in safe mode, or " +
 		"would hold back, without the operator's and without its own approval, and each forced change is recorded in the " +
 		"audit log; a change an operator denied stays denied. Needs " + permission + ", and approvals:force with force true."
@@ -285,7 +285,7 @@ func enrollmentWriteActions() []Action {
 		},
 		{
 			Name:        "enrollment_approve",
-			Description: "Approve a pending enrollment request: the device's certificate is signed and the device is added, with the labels given, in state Enrolled. Needs enrollments:write.",
+			Description: "Approve a pending enrollment request: the device's certificate is signed and the device is added, with the labels given, in state enrolled. Needs enrollments:write.",
 			Method:      http.MethodPost,
 			Path:        "/enrollments/:did/approve",
 			Args: []Arg{

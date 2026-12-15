@@ -21,7 +21,7 @@ func newEnrollmentCmd() *cobra.Command {
 	cmd.AddCommand(
 		newEnrollmentTokenCmd(),
 		newCatalogListCmd("/enrollments", "List enrollment requests, newest first",
-			catalogFilter{name: "state", usage: "Only requests in this state: Pending, Approved or Rejected"},
+			catalogFilter{name: "state", usage: "Only requests in this state: pending, approved or rejected"},
 		),
 		newEnrollmentApproveCmd(),
 		newEnrollmentDenyCmd(),

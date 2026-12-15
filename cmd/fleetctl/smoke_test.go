@@ -340,7 +340,7 @@ func TestOperatorGivesAFleetAReleaseAndWaitsUntilEveryMemberIsTold(t *testing.T)
 	members := map[string]bool{}
 	for _, d := range waited.Devices {
 		members[d.DID] = true
-		if !d.Done || d.State != "Enrolled" || d.DesiredRelease == nil || *d.DesiredRelease != "r1" {
+		if !d.Done || d.State != "enrolled" || d.DesiredRelease == nil || *d.DesiredRelease != "r1" {
 			t.Errorf("fleet set printed device %+v, want done, Enrolled, on r1", d)
 		}
 	}
@@ -505,7 +505,7 @@ func TestDeviceEnrollsWithATokenIsApprovedAndReceivesItsCertificate(t *testing.T
 			DeviceType string `json:"device_type"`
 		} `json:"items"`
 	}
-	testutil.DecodeOneJSON(t, run(0, "enrollment", "list", "--state", "Pending"), &pending)
+	testutil.DecodeOneJSON(t, run(0, "enrollment", "list", "--state", "pending"), &pending)
 	if len(pending.Items) != 1 || pending.Items[0].DID != did || pending.Items[0].DeviceType != "demo-a" {
 		t.Fatalf("enrollment list --state Pending printed %+v, want the device's request", pending.Items)
 	}
@@ -514,7 +514,7 @@ func TestDeviceEnrollsWithATokenIsApprovedAndReceivesItsCertificate(t *testing.T
 		State string `json:"state"`
 	}
 	testutil.DecodeOneJSON(t, run(0, "enrollment", "approve", did, "--label", "region=eu"), &approved)
-	if approved.DID != did || approved.State != "Approved" {
+	if approved.DID != did || approved.State != "approved" {
 		t.Fatalf("enrollment approve printed %+v, want %s Approved", approved, did)
 	}
 
@@ -533,7 +533,7 @@ func TestDeviceEnrollsWithATokenIsApprovedAndReceivesItsCertificate(t *testing.T
 		CACertificates string `json:"ca_certificates"`
 	}
 	fleetdtest.Decode(t, answer, &outcome)
-	if outcome.State != "Approved" {
+	if outcome.State != "approved" {
 		t.Fatalf("the outcome is %q, want Approved: %s", outcome.State, answer)
 	}
 	assertDeviceCertificate(t, outcome.Certificate, device, shownCA(t, run))
@@ -765,7 +765,7 @@ func assertEnrolledMember(t *testing.T, run func(want int, args ...string) strin
 		} `json:"desired"`
 	}
 	testutil.DecodeOneJSON(t, run(0, "device", "show", did), &shown)
-	if shown.State != "Enrolled" || shown.DeviceType != deviceType || !maps.Equal(shown.Labels, labels) {
+	if shown.State != "enrolled" || shown.DeviceType != deviceType || !maps.Equal(shown.Labels, labels) {
 		t.Errorf("device show printed state %q, type %q, labels %v; want Enrolled, %s, %v", shown.State, shown.DeviceType, shown.Labels, deviceType, labels)
 	}
 	if shown.Fleet == nil || *shown.Fleet != fleet || shown.Desired.Release == nil || *shown.Desired.Release != release {

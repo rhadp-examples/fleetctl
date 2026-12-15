@@ -373,7 +373,7 @@ func TestADeletedDeviceStartedAgainWithANewTokenEnrollsWithANewKeyAndConnects(t 
 	again := d.StartQM(t, "--outcome-interval-seconds", "1")
 	eventually(t, 15*time.Second, func() string {
 		request, found := c.Enrollment(t, d.DID)
-		if !found || request.State != "Pending" {
+		if !found || request.State != "pending" {
 			return "fleetctl enrollment list shows no pending request of " + d.DID + "; the QM agent's log:\n" + again.Log()
 		}
 		return ""
@@ -523,7 +523,7 @@ func TestADeviceEnrollsWithItsSeedAndConnectsToTheBrokerOnceTheOperatorApproves(
 
 	eventually(t, 15*time.Second, func() string {
 		r, ok := c.Enrollment(t, d.DID)
-		if !ok || r.State != "Pending" {
+		if !ok || r.State != "pending" {
 			return fmt.Sprintf("fleetctl enrollment list shows the request of %s as %+v, want it Pending", d.DID, r)
 		}
 		return ""

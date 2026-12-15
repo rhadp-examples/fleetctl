@@ -37,12 +37,12 @@ const (
 	TokenExpired = "expired"
 )
 
-// The states of an enrollment request: Pending until an operator decides,
-// then Approved or Rejected.
+// The states of an enrollment request: pending until an operator decides,
+// then approved or rejected.
 const (
-	StatePending  = "Pending"
-	StateApproved = "Approved"
-	StateRejected = "Rejected"
+	StatePending  = "pending"
+	StateApproved = "approved"
+	StateRejected = "rejected"
 )
 
 // MaxPending is how many enrollment requests may be Pending at once; a
@@ -216,6 +216,10 @@ func NewStore(db *apikit.DB, fl *fleets.Store, now func() time.Time, signer Sign
 	}
 	if _, err := db.SqlDB.Exec(`CREATE INDEX IF NOT EXISTS enrollment_requests_state ON enrollment_requests (state)`); err != nil {
 		return nil, fmt.Errorf("creating enrollment request index: %w", err)
+	}
+	// A database made while the states were capitalized holds them so.
+	if _, err := db.SqlDB.Exec(`UPDATE enrollment_requests SET state = lower(state) WHERE state IN ('Pending', 'Approved', 'Rejected')`); err != nil {
+		return nil, fmt.Errorf("lowercasing the states of the enrollment requests: %w", err)
 	}
 	if _, err := db.SqlDB.Exec(`CREATE INDEX IF NOT EXISTS enrollment_requests_requested ON enrollment_requests (requested_ns, did)`); err != nil {
 		return nil, fmt.Errorf("creating enrollment request index: %w", err)

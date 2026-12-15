@@ -287,7 +287,7 @@ func notPending(t *testing.T, fleetctl, stateDir, token, deviceType string, devi
 				continue
 			}
 			found = true
-			if r.State != "Pending" || r.DeviceType != deviceType {
+			if r.State != "pending" || r.DeviceType != deviceType {
 				t.Fatalf("device %d: its enrollment request is %s under the device type %q, want Pending under %s",
 					d.Index, r.State, r.DeviceType, deviceType)
 			}

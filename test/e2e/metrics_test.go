@@ -241,7 +241,7 @@ func TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM(t *tes
 	// metrics off.
 	took := awaitOn(t, devices, firstReportTimeout, "it was approved", func(d listedDevice) string {
 		shown := op.Show(t, *d.DID)
-		if shown.State == "Online" && shown.Desired != nil && shown.Actual != nil &&
+		if shown.State == "online" && shown.Desired != nil && shown.Actual != nil &&
 			shown.Actual.DesiredChange == shown.Desired.Change && shown.App("ticker").state() == "Updated" {
 			return ""
 		}
@@ -367,7 +367,7 @@ func TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM(t *tes
 	recorded, writing := listArchives(t, inTheQM, d)
 	rebootAndWait(t, d)
 	online := time.Now()
-	for shown := op.Show(t, did); shown.State != "Online"; shown = op.Show(t, did) {
+	for shown := op.Show(t, did); shown.State != "online"; shown = op.Show(t, did) {
 		if time.Since(online) > firstReportTimeout {
 			logAgentJournals(t, devices[:1], 40)
 			t.Fatalf("device %d: %s after its reboot the fleet service shows it as %s, want Online", d.Index, firstReportTimeout, shown.State)
@@ -831,7 +831,7 @@ func awaitHostMetrics(t *testing.T, op operator, d listedDevice, want string, re
 		state, metrics := op.shownMetrics(t, *d.DID)
 		missing := ""
 		switch {
-		case state != "Online":
+		case state != "online":
 			missing = "the fleet service shows it as " + state + ", want Online"
 		default:
 			if online.IsZero() {

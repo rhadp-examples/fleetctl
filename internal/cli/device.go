@@ -44,7 +44,7 @@ func newDeviceListCmd() *cobra.Command {
 		catalogFilter{name: "fleet", usage: "Only the members of this fleet"},
 		catalogFilter{name: "type", usage: "Only devices of this device type"},
 		catalogFilter{name: "label", usage: "Only devices with this label k=v (repeatable)", repeatable: true},
-		catalogFilter{name: "state", usage: "Only devices in this state: Enrolled, Online or Offline"},
+		catalogFilter{name: "state", usage: "Only devices in this state: enrolled, online or offline"},
 	)
 }
 
@@ -179,7 +179,7 @@ func newUpdateNowCmd(noun, arg, collection, short string) *cobra.Command {
 		Long: short + ".\n\n" +
 			"The fleet service sends each device a nudge that lives --ttl seconds, and answers once every\n" +
 			"device has acknowledged its nudge or the nudge has expired, after --wait seconds at the\n" +
-			"latest. Each device is printed as Acknowledged, as Expired, or as Sent when it had not\n" +
+			"latest. Each device is printed as acknowledged, as expired, or as sent when it had not\n" +
 			"answered a nudge that still lives when the wait ended.\n\n" +
 			"With --force every device nudged activates the changes of its desired state that it holds\n" +
 			"back in safe mode, or would hold back, without the operator's and without its own approval;\n" +

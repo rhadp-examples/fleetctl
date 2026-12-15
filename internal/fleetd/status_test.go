@@ -122,7 +122,7 @@ func TestStatusSaysUnreachableUntilTheBrokerGrantsTheSubscriptionToWhatTheDevice
 	device := b.Connect(t, firstApproved)
 	device.Subscribe(t, "fleet/"+firstApproved)
 	nudges, took := updateNow(t, svc, devicePath(firstApproved), svc.AdminToken, map[string]any{"ttl_seconds": 60, "wait_seconds": 60})
-	if want := []nudgeOutcome{outcome(firstApproved, "Expired")}; !reflect.DeepEqual(nudges, want) || took > time.Second {
+	if want := []nudgeOutcome{outcome(firstApproved, "expired")}; !reflect.DeepEqual(nudges, want) || took > time.Second {
 		t.Errorf("an update answered %v after %s, want %v within 1 s", nudges, took, want)
 	}
 	if p := device.Within(300 * time.Millisecond); p != nil {
@@ -147,7 +147,7 @@ func TestStatusSaysUnreachableUntilTheBrokerGrantsTheSubscriptionToWhatTheDevice
 		done <- nudges
 	}()
 	device.Publish(t, fleetdtest.NudgeResponse(nextNudge(t, device, nudgePatience)))
-	if nudges, want := <-done, []nudgeOutcome{outcome(firstApproved, "Acknowledged")}; !reflect.DeepEqual(nudges, want) {
+	if nudges, want := <-done, []nudgeOutcome{outcome(firstApproved, "acknowledged")}; !reflect.DeepEqual(nudges, want) {
 		t.Errorf("an update of the subscribed fleet service answered %v, want %v", nudges, want)
 	}
 }
