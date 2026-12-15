@@ -340,14 +340,6 @@ To go back, set the fleet's release to `os-1` again: a release never
 changes, so it names exactly what the devices ran before, and the devices
 switch back to version 1 the same way.
 
-Run this scenario before scenario 3, as here. An app that a release
-installed in QM does not come back after a reboot yet: QM's `/etc`, where
-the QM agent writes the app's unit, is lost when QM stops, and nothing
-writes the unit again ([../docs/device.md](../docs/device.md#the-apps),
-"Limitations today"). After an OS update such an app is reported
-`inactive`, its update still `updated`. The workloads of the OS image,
-`watchdog` and `ticker`, are not affected.
-
 ## Scenario 3: Update a container in QM
 
 **What it shows.** One container in QM gets a new image; the rest of the
@@ -495,7 +487,6 @@ registry.
 | `images` or `os-image` cannot push | the Podman login to `REGISTRY` and its right to push to `NAMESPACE` |
 | `os-image` fails pulling `watchdog` or `ticker`, or a device cannot pull `tocker` | the package is still private: make it public |
 | a local `os-image` fails in osbuild with `Unknown pipeline '…'` | a failure of the image builder's cache, seen once: run `os-image` again |
-| after an OS update, an app a release installed is `inactive` | QM's units do not survive a reboot yet ([Scenario 2](#scenario-2-update-the-full-os)) |
 | no enrollment request appears | locally the device's console; on OpenShift `examples/bin/device run <n> 'qmc exec -- journalctl -u qm-agent -o cat -n 20'`: `fleet-service-unreachable` means the device does not reach the fleet service's route |
 | an OS update ends `failed`, `pull-failed` | the device reaches the registry and the package is public; `journalctl -u host-agent` on the device |
 | an OS update ends `rolled-back` | `failed_checks` in `fleetctl device show`: `app-unhealthy:ticker` means `ticker` was not healthy after the reboot |

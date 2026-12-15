@@ -2062,3 +2062,67 @@ fn the_agent_brings_the_apps_to_the_desired_state_it_kept_when_it_starts() {
         .collect();
     assert_eq!(warned, [""; 0]);
 }
+
+#[test]
+fn a_unit_or_drop_in_lost_with_a_restart_of_the_device_is_put_back_and_the_app_started_without_approval(
+) {
+    let mut qm = Qm::quick();
+    std::fs::write(qm.unit("ticker"), BAKED_UNIT).expect("the baked unit");
+    let extra = image("ticker-extra", 'a');
+    let apps = [
+        app("ticker-extra", Some(&extra), "one\n", '1'),
+        app("ticker", None, "fleet\n", '3'),
+    ];
+    let entries = qm.reconcile(&automatic(&apps));
+    let (unit, drop_in) = (read(&qm.unit("ticker-extra")), read(&qm.drop_in("ticker")));
+
+    // The device restarts: QM's /etc loses what the agent wrote there and
+    // keeps what the OS image holds, and the agent starts again.
+    std::fs::remove_file(qm.unit("ticker-extra")).expect("the unit removed");
+    std::fs::remove_dir_all(qm.drop_in("ticker").parent().expect("a directory"))
+        .expect("the drop-in removed");
+    qm.restart();
+    qm.stand_ins.forget_calls();
+
+    // In safe mode too: what is put back is what ran.
+    let again = qm.reconcile(&desired("safe", &apps));
+
+    assert_eq!(read(&qm.unit("ticker-extra")), unit);
+    assert_eq!(read(&qm.drop_in("ticker")), drop_in);
+    assert_eq!(read(&qm.unit("ticker")), BAKED_UNIT);
+    assert_eq!(
+        qm.changes(),
+        [
+            "systemctl daemon-reload",
+            "systemctl restart ticker-extra.service",
+            "systemctl daemon-reload",
+            "systemctl restart ticker.service",
+        ]
+    );
+    // Nothing is pulled, and the app is checked as after any activation.
+    assert_eq!(qm.calls("podman pull"), [""; 0]);
+    assert_eq!(qm.calls(&health_check("ticker-extra")).len(), 1);
+    assert_eq!(again, entries);
+    assert_eq!(entry(&again, "ticker-extra").update, updated('1'));
+    assert_eq!(entry(&again, "ticker").update, updated('3'));
+
+    // Once it is back, nothing is done again.
+    qm.stand_ins.forget_calls();
+    assert_eq!(qm.reconcile(&desired("safe", &apps)), entries);
+    assert_eq!(qm.changes(), [""; 0]);
+}
+
+#[test]
+fn a_unit_that_is_there_with_another_content_is_not_put_back() {
+    let mut qm = Qm::quick();
+    let extra = image("ticker-extra", 'a');
+    let apps = [app("ticker-extra", Some(&extra), "one\n", '1')];
+    let entries = qm.reconcile(&automatic(&apps));
+    let changed = format!("{}# changed by hand\n", read(&qm.unit("ticker-extra")));
+    std::fs::write(qm.unit("ticker-extra"), &changed).expect("the unit changed");
+    qm.stand_ins.forget_calls();
+
+    assert_eq!(qm.reconcile(&automatic(&apps)), entries);
+    assert_eq!(read(&qm.unit("ticker-extra")), changed);
+    assert_eq!(qm.changes(), [""; 0]);
+}

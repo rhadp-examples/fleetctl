@@ -1770,3 +1770,64 @@ fn does_not_call_a_feature_staged_whose_unit_systemd_did_not_read() {
         [installed("heated-seats", State::Staged, Some("a=1"), '2')]
     );
 }
+
+#[test]
+fn puts_back_the_units_of_installed_features_lost_with_a_restart_of_the_device() {
+    let mut qm = Qm::quick();
+    let (scent, seats) = (image("scent", 'a'), image("seats", 'b'));
+    let wanted = desired(
+        "safe",
+        &[],
+        &[
+            feature("cabin-scent", &scent, '1', None, false, false),
+            feature("heated-seats", &seats, '2', Some("a=1"), true, false),
+        ],
+    );
+    let on = holding(true);
+    let reconcile = |qm: &mut Qm| {
+        qm.stand_ins.forget_calls();
+        qm.reconciler
+            .reconcile_with(&wanted, Some(BOOTED), &|| approval::Device::NotSafe, &on);
+        qm.reconciler.reports().borrow().clone()
+    };
+    let report = reconcile(&mut qm);
+    assert_eq!(state_of(&report, "cabin-scent"), Some(State::Active));
+    assert_eq!(state_of(&report, "heated-seats"), Some(State::Active));
+    let units = [
+        read(&qm.unit("cabin-scent")),
+        read(&qm.unit("heated-seats")),
+    ];
+
+    // The device restarts: QM's /etc loses the units, and the agent starts
+    // again.
+    std::fs::remove_file(qm.unit("cabin-scent")).expect("the unit removed");
+    std::fs::remove_file(qm.unit("heated-seats")).expect("the unit removed");
+    qm.restart();
+
+    let again = reconcile(&mut qm);
+
+    assert_eq!(
+        [
+            read(&qm.unit("cabin-scent")),
+            read(&qm.unit("heated-seats"))
+        ],
+        units
+    );
+    // The feature without a signal is started and checked as it ran; the
+    // one with a signal is put in place, and its signal starts it.
+    assert_eq!(
+        qm.changes(),
+        [
+            "systemctl daemon-reload",
+            "systemctl restart cabin-scent.service",
+            "systemctl daemon-reload",
+            "systemctl start heated-seats.service",
+        ]
+    );
+    assert_eq!(qm.calls("podman pull"), [""; 0]);
+    assert_eq!(again.features, report.features);
+    assert_eq!(again.pending, []);
+
+    assert_eq!(reconcile(&mut qm).features, report.features);
+    assert_eq!(qm.changes(), [""; 0]);
+}

@@ -21,7 +21,8 @@ ends conmon and restarts the app. And the drop-in of a platform-bound app
 whose baked unit mounts a config file's path, as `ticker`'s does, clears
 the unit's volumes and names the others again, because Podman refuses two
 mounts at one path. Units the agent writes do not outlast a restart of the
-device: QM's `/etc` is not kept.
+device, because QM's `/etc` is not kept: the agent writes them again
+([ADR 35](../adr/35-put-back-the-units-qm-loses-when-the-device-restarts.md)).
 
 **A first config restarts.** The package has a config change with the
 activation mode `reload` or `none` reach the app without a restart. That

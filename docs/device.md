@@ -608,9 +608,22 @@ with no desired state removes nothing. In update mode `safe`, removing a
 running app is held like a restart
 ([ADR 17](adr/17-hold-a-removal-that-stops-or-restarts-an-app-in-safe-mode.md)).
 
-Limitations today: QM's `/etc` is lost when QM stops, so units the agent
-wrote are gone after the device restarts and nothing writes them again yet.
-QM's containers share one network, so two apps cannot listen on one port.
+**After a restart of the device.** QM's `/etc` is not kept: only what the
+OS image holds there comes back, so the units and drop-ins the agent wrote
+are gone. The agent keeps everything else under `/var`: the apps' state,
+their config files and images, and the last desired state. Its first
+reconcile, from that desired state and without the fleet service, finds an
+app or feature whose revision runs and whose unit or drop-in is missing,
+writes the file again, runs `daemon-reload`, and starts it as it ran: an
+app or a feature without a signal with `restart` and the health check, in
+update mode `safe` too, without an approval; a feature with a signal is
+put in place, and its signal starts it. A unit that is there with another
+content is left as it is. Until then such an app does not run, and an app
+of the OS image runs with its baked config
+([ADR 35](adr/35-put-back-the-units-qm-loses-when-the-device-restarts.md)).
+
+Limitations today: QM's containers share one network, so two apps cannot
+listen on one port.
 
 **In the inventory**, an `apps` entry has the app's `name` and `class`; its
 running `revision` (`baked` for a platform-bound app the fleet gave none,
@@ -627,6 +640,7 @@ apps at revision `baked`.
 |---|---|---|---|
 | `app-update` | info | an app's update ended, in whatever state | `app`, `revision`, `state`, `reason` |
 | `app-removed` | info | an app that left the desired state was removed | `app`, `class` |
+| `unit-lost` | info | the unit or drop-in of an app or feature that runs is missing, and is put back | `app`, `revision`, `unit` |
 | `app-not-healthy` | warn | an app was not healthy in time | `app`, `seconds` |
 | `app-call-failed`, `app-call-timed-out` | warn | a `podman` or `systemctl` call failed, or was killed at its limit (1800 s per pull) | `program`, `args` |
 | `app-not-staged`, `app-not-activated`, `app-not-restored` | warn | a revision could not be staged, activated or put back | `app`, `revision`, `reason` |

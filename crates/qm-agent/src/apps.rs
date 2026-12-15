@@ -56,6 +56,17 @@
 //!   another revision for the app, whatever comes of that one, it is
 //!   forgotten and tried as any other when it is named again.
 //!
+//! - **Putting back** is for an app whose revision runs and whose unit, or
+//!   drop-in, is missing: QM's `/etc` is not kept when the device restarts,
+//!   so what the agent wrote there is gone after the restart, while what it
+//!   keeps under `/var` stays. Its update is `Staging`, not
+//!   `Updated` (see `Reconciler::unless_lost`), and the activation writes
+//!   the file again and starts the app as it ran, without an approval in
+//!   the update mode `safe`: an app, or a feature without a signal, with a
+//!   restart and the check that follows it, and a feature with a signal is
+//!   put in place without a start, for its signal to start it. A unit that
+//!   is there with another content is left as it is.
+//!
 //! - **Waiting** is what an app with a `min_os_version` does on an OS image
 //!   that is older, `Blocked` for `os-too-old`, or whose version is unknown
 //!   or not dot-separated whole numbers, as when the minimum itself is not,
@@ -981,6 +992,13 @@ struct Kept {
 }
 
 impl Kept {
+    /// Whether `wanted` is the revision that runs, with no activation under
+    /// way: all that can be left to do for it is to put back what was lost
+    /// of it, as its unit after a restart of the device.
+    fn settled_on(&self, wanted: &Revision) -> bool {
+        self.activating.is_none() && self.running.as_ref() == Some(wanted)
+    }
+
     /// What is in place of a feature, as its entry says it: the revision,
     /// and whether it was started. None while none is.
     fn in_place(&self) -> Option<features::InPlace<'_>> {
@@ -1726,7 +1744,9 @@ impl Reconciler {
         let mut entries: Vec<Entry> = apps
             .iter()
             .map(|(app, class, kept)| {
-                entry(app, *class, kept, standing(app, kept, booted_os_version))
+                let update = standing(app, kept, booted_os_version);
+                let update = self.unless_lost(&app.name, *class, kept, update);
+                entry(app, *class, kept, update)
             })
             .collect();
         // An activation that was forced and did not settle is staged
@@ -1749,6 +1769,8 @@ impl Reconciler {
         for (feature, plan, kept) in &wanted {
             let manner = Manner::of(feature, *plan, kept);
             let update = feature_standing(feature, manner, kept, booted_os_version);
+            let class = Class::FeatureOnDemand;
+            let update = self.unless_lost(&feature.app.name, class, kept, update);
             installing.push(update.state == UpdateState::Staging);
             listed.push(feature_entry(feature, kept, update));
         }
@@ -2182,6 +2204,39 @@ impl Reconciler {
         }
     }
 
+    /// `update`, the standing of the app `name` of `class` worked out from
+    /// what is kept of it, or `Staging` when that says `Updated` while the
+    /// unit or the drop-in its running revision needs is not there. QM's
+    /// `/etc`, where the units are, is not kept when the device restarts,
+    /// so this is how a revision that runs is put back after a restart:
+    /// [`bring`](Reconciler::bring) writes the file again, has systemd read
+    /// it, and starts the app as it ran, without the approval a restart
+    /// needs in the update mode `safe`. Only a file that is missing is put
+    /// back; one with another content is left to what an update does.
+    fn unless_lost(&self, name: &str, class: Class, kept: &Kept, update: Update) -> Update {
+        if update.state != UpdateState::Updated {
+            return update;
+        }
+        let Some(running) = kept.running.as_ref().filter(|_| kept.activating.is_none()) else {
+            return update;
+        };
+        let Ok(unit) = self.unit(name, class, running) else {
+            return update;
+        };
+        if unit.content.is_none() || fs::symlink_metadata(&unit.path).is_ok() {
+            return update;
+        }
+        hostlink::log(
+            "info",
+            "unit-lost",
+            json!({"app": name, "revision": running.revision, "unit": unit.path}),
+        );
+        Update {
+            state: UpdateState::Staging,
+            ..update
+        }
+    }
+
     /// The restart of `app` as a change that is held back, when its desired
     /// revision is staged already and all that is left of it is a restart
     /// `hold` holds. None for an app [`bring`] has anything else to do for,
@@ -2262,6 +2317,18 @@ impl Reconciler {
             );
         };
         let wanted = Revision::of(app, class, manner.by_signal);
+        // What runs is put back without the approval of a restart: an app
+        // and a feature without a signal are started as they ran, and a
+        // feature with one is put in place for its signal to start it.
+        let restoring = kept.settled_on(&wanted);
+        let manner = if restoring {
+            Manner {
+                stopped: kept.stopped || manner.by_signal,
+                ..manner
+            }
+        } else {
+            manner
+        };
         if let Some(reason) = unfit(app, class, &wanted) {
             refused("app-not-staged", reason);
             return failed("stage-failed");
@@ -2306,7 +2373,11 @@ impl Reconciler {
             return Update::of(UpdateState::Updated, &app.revision);
         }
         let activation = activation(app, unit_changes);
-        if activation == Activation::Restart && !interrupted && disturbs(class, manner, kept) {
+        if activation == Activation::Restart
+            && !interrupted
+            && !restoring
+            && disturbs(class, manner, kept)
+        {
             // Asked only now that the revision is staged: what the device
             // said while its image was pulled may be true no more.
             if let Some(approvals) = hold.approvals() {
