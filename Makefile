@@ -21,16 +21,15 @@ help: ## Show this help
 	@grep -hE '^[a-zA-Z0-9_-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*##"}; {printf "  %-14s %s\n", $$1, $$2}'
 
 .PHONY: build
-build: ## Build bin/fleetd, bin/fleetctl and bin/devkit, and the device programs under target/release; install fleetctl in GOBIN too
+build: ## Build bin/fleetd and bin/fleetctl, and the device programs under target/release; install fleetctl in GOBIN too
 	go build -ldflags "$(FLEETD_LDFLAGS)" -o bin/fleetd ./cmd/fleetd
 	go build -ldflags "$(FLEETCTL_LDFLAGS)" -o bin/fleetctl ./cmd/fleetctl
 	go install -ldflags "$(FLEETCTL_LDFLAGS)" ./cmd/fleetctl
-	go build -o bin/devkit ./cmd/devkit
 	cargo build --workspace --release
 
-# Where `make device-images` and `make devspace-image` push: REGISTRY/NAMESPACE,
-# tagged TAG where a target takes it. The fleet service's image is not built
-# here: GitHub Actions builds it from containers/fleetd/Containerfile.
+# Where `make device-image` pushes: REGISTRY/NAMESPACE, tagged TAG. The
+# Makefile builds no container image: GitHub Actions builds them from
+# containers/ (docs/adr/31-build-the-container-images-in-github-actions-from-containers.md).
 REGISTRY       ?= ghcr.io
 NAMESPACE      ?= rhadp-examples
 TAG            ?= $(COMMIT)
@@ -46,105 +45,139 @@ e2e-openshift: ## Run the OpenShift checks in FLEETD_E2E_NAMESPACE (FLEETD_E2E_I
 	FLEETD_E2E_NAMESPACE=$(FLEETD_E2E_NAMESPACE) FLEETD_E2E_FLEETCTL=$(CURDIR)/bin/fleetctl \
 		go test ./test/e2e/ -count=1 -v -timeout 30m
 
-# Whether the host of a device image records metrics: HOST_METRICS=on gives it
-# Performance Co-Pilot, recording from boot, and off, the default, none of it.
-# The variable reaches devkit only when it was given, so that devkit takes off
-# when it was not and refuses any value but on or off, an empty one too, with
-# `devkit: invalid-host-metrics: ...` and exit code 2 before anything is built.
-HOST_METRICS_FLAG = $(if $(filter undefined,$(origin HOST_METRICS)),,--host-metrics "$(HOST_METRICS)")
+# The device image. One manifest serves every device type:
+# device/manifests/device.aib.yml, or device-host-metrics.aib.yml, the same
+# with the host's Performance Co-Pilot, with HOST_METRICS=on (off unless
+# set). Before a build the Makefile puts under device/build what the manifest
+# takes from there: the host's programs, copied out of HOST_PROGRAMS_IMAGE,
+# and the files that hold the device type and HOST_METRICS. QM's image of the
+# QM agent the manifests take from ghcr.io/rhadp/qm-agent. GitHub Actions
+# builds both images from containers/; the Makefile builds no container.
+#
+# DEVICE_TYPE is required: a name of the catalog that can be part of an
+# image's name (docs/adr/11-build-only-device-types-that-are-image-names.md),
+# a-z and 0-9 in parts that one ".", one or two "_" or any "-" separate, 63
+# characters at most. Each check refuses before anything runs.
+HOST_METRICS        ?= off
+HOST_PROGRAMS_IMAGE ?= ghcr.io/rhadp/host-programs:latest
+HOST_PROGRAMS        = device-state host-agent metrics-keeper
+# What Podman does about HOST_PROGRAMS_IMAGE: newer pulls it when the
+# registry holds a newer one; never takes the one in Podman's storage, such
+# as one built by hand from containers/host-programs/Containerfile.
+PULL                ?= newer
+MANIFEST             = device/manifests/$(if $(filter on,$(HOST_METRICS)),device-host-metrics,device).aib.yml
+# The device's architecture is the machine's: by the image builder's names
+# and by the registry's.
+ARCH                := $(shell uname -m | sed -e 's/^arm64$$/aarch64/' -e 's/^amd64$$/x86_64/')
+PLATFORM_ARCH        = $(if $(filter aarch64,$(ARCH)),arm64,amd64)
+DISK                 = images/$(DEVICE_TYPE)-$(ARCH).qcow2
+DEVICE_TYPE_PATTERN  = ^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*$$
 
-# The device image: `make image DEVICE_TYPE=<type> [HOST_METRICS=on|off]`
-# builds the device programs for Linux in a container and, from
-# device/manifests/device.aib.yml, the bootc image of that device type, with
-# Podman as the only tool installed. With HOST_METRICS=on devkit adds
-# device/manifests/host-metrics.aib.yml to the host's content and builds from
-# the manifest that results. It prints the image's path,
-# images/<type>-<arch>.qcow2, as the last line of stdout; everything the build
-# prints goes to stderr. devkit refuses a DEVICE_TYPE that is missing or not a
-# name of the catalog.
+.PHONY: device-build
+device-build:
+	$(if $(strip $(DEVICE_TYPE)),,$(error DEVICE_TYPE is not set: give the device type to build the image of, DEVICE_TYPE=<device type>))
+	$(if $(filter on off,$(HOST_METRICS)),,$(error HOST_METRICS is "$(HOST_METRICS)": it is on or off))
+	@if [ $$(printf '%s' '$(DEVICE_TYPE)' | wc -c) -gt 63 ] || ! printf '%s\n' '$(DEVICE_TYPE)' | grep -Eq '$(DEVICE_TYPE_PATTERN)'; then \
+		echo 'DEVICE_TYPE "$(DEVICE_TYPE)" cannot be part of the name of a container image: a-z and 0-9 in parts that one ".", one or two "_" or any "-" separate, 63 characters at most' >&2; exit 2; fi
+	@command -v podman >/dev/null || { echo "podman is not on PATH: the host's programs are copied out of $(HOST_PROGRAMS_IMAGE) with Podman" >&2; exit 1; }
+	@mkdir -p device/build
+	@id=$$(podman create --pull=$(PULL) --platform linux/$(PLATFORM_ARCH) $(HOST_PROGRAMS_IMAGE) /usr/bin/host-agent) || exit 1; \
+		for p in $(HOST_PROGRAMS); do podman cp $$id:/usr/bin/$$p device/build/$$p >&2 || { podman rm $$id >/dev/null; exit 1; }; done; \
+		podman rm $$id >/dev/null
+	@printf '%s\n' '$(DEVICE_TYPE)' > device/build/device-type
+	@printf '%s\n' '$(HOST_METRICS)' > device/build/host-metrics
+
+# `make image DEVICE_TYPE=<type> [HOST_METRICS=on|off]` builds the device
+# image locally, as the bootc container image localhost/fleet-device-<type>
+# and its disk DISK, with the image builder in a privileged container
+# (device/bin/auto-image-builder.sh), which needs rootful Podman and runs
+# nowhere inside a container. It prints the disk's path as the last line of
+# stdout; everything the build prints goes to stderr. A failed build leaves
+# no disk of that device type.
 .PHONY: image
-image: ## Build the device image images/DEVICE_TYPE-<arch>.qcow2 (DEVICE_TYPE=... required; HOST_METRICS=on|off, default off)
-	@go build -o bin/devkit ./cmd/devkit >&2
-	@bin/devkit image --device-type "$(DEVICE_TYPE)" $(HOST_METRICS_FLAG)
+image: device-build ## Build the device image images/DEVICE_TYPE-<arch>.qcow2 locally with the image builder (DEVICE_TYPE=... required; HOST_METRICS=on|off, default off)
+	@[ "$$(podman info --format '{{.Host.Security.Rootless}}')" = false ] || { echo "Podman is rootless: the image builder needs rootful Podman (podman machine set --rootful)" >&2; exit 1; }
+	@rm -f $(DISK) && mkdir -p images
+	@export AIB_LOCAL_CONTAINER_STORAGE="$$(podman info --format '{{.Store.GraphRoot}}')" && \
+		device/bin/auto-image-builder.sh build-builder --if-needed >&2 && \
+		device/bin/auto-image-builder.sh build --target qemu $(MANIFEST) localhost/fleet-device-$(DEVICE_TYPE):latest $(DISK) >&2 || \
+		{ rm -f $(DISK); exit 1; }
+	@test -f $(DISK) || { echo "the image builder wrote no $(DISK)" >&2; exit 1; }
+	@echo $(DISK)
 
-# The images a release names: `make device-images DEVICE_TYPE=<type>
-# VERSION=<version> [NAMESPACE=<namespace>] [HOST_METRICS=on|off]` builds the OS
-# image of that device type as a bootc container image, its host recording
-# metrics with HOST_METRICS=on as `make image` builds it, and the image of
-# ticker, pushes them to
-# REGISTRY/NAMESPACE as <type>-os:<version> and ticker:<version> with the
-# login Podman holds, and prints their repositories and digests as one JSON
-# object, the only thing on stdout. VERSION has a value of its own above, for
-# the programs' builds, so it counts here only when the caller gave it, on
-# the command line or in the environment, with `make -e` too: its origin is
-# then `command line`, `environment` or `environment override`, and the
-# check takes the first word of each.
-.PHONY: device-images
-device-images: ## Build and push the OS image of DEVICE_TYPE and ticker's (DEVICE_TYPE=... VERSION=... required; NAMESPACE default rhadp-examples; HOST_METRICS=on|off, default off)
-	$(if $(and $(filter command environment,$(origin VERSION)),$(strip $(VERSION))),,$(error VERSION is not set: make device-images DEVICE_TYPE=<device type> VERSION=<version> NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/<device type>-os:<version>))
-	$(if $(strip $(NAMESPACE)),,$(error NAMESPACE is not set: make device-images DEVICE_TYPE=<device type> VERSION=<version> NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/<device type>-os:<version>))
-	@go build -o bin/devkit ./cmd/devkit >&2
-	@bin/devkit device-images --device-type "$(DEVICE_TYPE)" --version "$(VERSION)" --namespace "$(NAMESPACE)" --registry "$(REGISTRY)" $(HOST_METRICS_FLAG)
+# `make device-image DEVICE_TYPE=<type> [HOST_METRICS=on|off] [TAG=<tag>]`
+# has the cluster's build service build the device image with caib: the OS
+# image as OS_IMAGE and its disk as DISK_IMAGE, pushed there. caib sets no
+# label, so the OS image is then pulled, labelled with its device type and
+# TAG as its version, which the host agent and a release read, and pushed
+# again. It prints the images as one JSON object, the only thing on stdout.
+# It needs a login of caib (`caib login`) and Podman's to REGISTRY, from
+# AUTH_FILE, which caib is given too; see docs/devspace-build.md.
+OS_IMAGE   = $(REGISTRY)/$(NAMESPACE)/$(DEVICE_TYPE)-os:$(TAG)
+DISK_IMAGE = $(REGISTRY)/$(NAMESPACE)/$(DEVICE_TYPE)-os-disk:$(TAG)
+AUTH_FILE ?= $(firstword $(REGISTRY_AUTH_FILE) $(wildcard $(XDG_RUNTIME_DIR)/containers/auth.json) $(wildcard $(HOME)/.config/containers/auth.json))
+AUTH_FLAG  = $(if $(AUTH_FILE),--authfile $(AUTH_FILE))
 
-# The device image built on OpenShift: `make devspace-image
-# DEVICE_TYPE=<type> [HOST_METRICS=on|off]`, run in an OpenShift Dev Spaces
-# workspace, builds the device programs and QM's images with Podman, pushes
-# QM's images to REGISTRY/NAMESPACE, has the cluster's build service build
-# the OS image and its disk with caib from a copy of the manifest that takes
-# QM's images from there, labels the OS image with its device type and
-# prints the images as one JSON object, the only thing on stdout. The images
-# are tagged TAG, the short commit id unless set. It needs a login of caib
-# (`caib login`) and of Podman to the registry (`podman login`); see
-# docs/devspace-build.md.
-.PHONY: devspace-image
-devspace-image: ## From a DevSpace, build the device image of DEVICE_TYPE on the cluster with caib (DEVICE_TYPE=... required; NAMESPACE, TAG, HOST_METRICS)
-	$(if $(strip $(NAMESPACE)),,$(error NAMESPACE is not set: make devspace-image DEVICE_TYPE=<device type> NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/fleet-device-<device type>:$(TAG)))
-	@go build -o bin/devkit ./cmd/devkit >&2
-	@bin/devkit devspace-image --device-type "$(DEVICE_TYPE)" --namespace "$(NAMESPACE)" --registry "$(REGISTRY)" --tag "$(TAG)" $(HOST_METRICS_FLAG)
+.PHONY: device-image
+device-image: ## Build the device image of DEVICE_TYPE on the cluster with caib and push it (DEVICE_TYPE=... required; NAMESPACE, TAG, HOST_METRICS)
+	$(if $(strip $(NAMESPACE)),,$(error NAMESPACE is not set: make device-image DEVICE_TYPE=<device type> NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/<device type>-os:$(TAG)))
+	@printf '%s\n' '$(TAG)' | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$$' || { echo 'TAG "$(TAG)" is no tag a registry takes: 1 to 128 of A-Z, a-z, 0-9, _, . and -, not starting with . or -' >&2; exit 2; }
+	@command -v caib >/dev/null || { echo "caib is not on PATH: the cluster's build service builds the device image through caib" >&2; exit 1; }
+	@podman login --get-login $(AUTH_FLAG) $(REGISTRY) >/dev/null 2>&1 || { echo "Podman holds no login to $(REGISTRY)$(if $(AUTH_FILE), in $(AUTH_FILE)): log in with podman login $(REGISTRY) --authfile ~/.config/containers/auth.json" >&2; exit 1; }
+	@$(MAKE) --no-print-directory device-build
+	@name=$$(printf 'fleet-%s-%s' '$(DEVICE_TYPE)' '$(TAG)' | tr 'A-Z' 'a-z' | sed -e 's/[^a-z0-9-][^a-z0-9-]*/-/g' | cut -c1-48 | sed -e 's/-*$$//')-$$(date -u +%Y%m%d%H%M%S) && \
+		caib image build $(MANIFEST) --name "$$name" --target qemu --arch $(PLATFORM_ARCH) --distro autosd \
+			--push $(OS_IMAGE) --disk --format qcow2 --push-disk $(DISK_IMAGE) --follow \
+			$(if $(AUTH_FILE),--registry-auth-file $(AUTH_FILE)) >&2
+	@podman pull $(AUTH_FLAG) $(OS_IMAGE) >&2
+	@dir=$$(mktemp -d) && printf 'FROM %s\n' '$(OS_IMAGE)' > $$dir/Containerfile && \
+		podman build --pull=never --label device.type=$(DEVICE_TYPE) --label version=$(TAG) --tag $(OS_IMAGE) $$dir >&2; \
+		status=$$?; rm -rf $$dir; exit $$status
+	@digest=$$(mktemp) && podman push $(AUTH_FLAG) --digestfile $$digest $(OS_IMAGE) >&2 && \
+		printf '{"device_type": "%s", "os_image": {"repository": "%s", "digest": "%s"}, "disk": "%s"}\n' \
+			'$(DEVICE_TYPE)' '$(REGISTRY)/$(NAMESPACE)/$(DEVICE_TYPE)-os' "$$(cat $$digest)" '$(DISK_IMAGE)'; \
+		status=$$?; rm -f $$digest; exit $$status
 
-# Devices on this machine: `make vm-up N=<count> DEVICE_TYPE=<type>` starts
-# up to 8 devices in QEMU from the image `make image` built for that device
-# type, against the fleet service `make cloud-up` started in STATE_DIR. Each
-# device has its files under .vms/<index>/, the index counting from 1: its own
-# copy of the image, its serial log, and the fleet service's URL, its CA
-# certificate and a one-time enrollment token, which the built fleetctl
-# creates with the caller's credential (FLEETCTL_API_KEY or fleetctl's
-# configuration), which needs enrollments:write. devkit finds that fleetctl
-# on PATH. It ends by printing the devices as `make vm-list` does.
-.PHONY: vm-up
-vm-up: ## Start N devices of DEVICE_TYPE in QEMU against the local fleet service (N=... DEVICE_TYPE=... required)
-	@go build -o bin/devkit ./cmd/devkit >&2
-	@go build -ldflags "$(FLEETCTL_LDFLAGS)" -o bin/fleetctl ./cmd/fleetctl >&2
-	@PATH="$(CURDIR)/bin:$$PATH" bin/devkit vm up --count "$(N)" --device-type "$(DEVICE_TYPE)" --state-dir "$(STATE_DIR)"
+# A device on this machine: `make vm-run DEVICE_TYPE=<type> [VM=<name>]
+# [SSH_PORT=<port>]` boots the disk `make image` built in QEMU with
+# device/bin/air, in the foreground, its serial console on the terminal
+# (Ctrl-A X ends it). The device has its own copy of the disk under
+# .vms/VM/, and its seed there: the local fleet service's URL as the device
+# reaches it, the CA certificate of STATE_DIR and a one-time enrollment
+# token, which the built fleetctl creates with the caller's credential
+# (FLEETCTL_API_KEY or fleetctl's configuration), which needs
+# enrollments:write. A VM that has a disk and a seed boots from them again.
+# On Linux air shares the seed with the device; elsewhere QEMU gives it to
+# the device as a read-only drive labelled FLEETSEED.
+comma    := ,
+VM       ?= 1
+SSH_PORT ?= 2222
+TLS_PORT ?= 8443
+VM_DIR    = .vms/$(VM)
 
-# `make vm-list` prints the devices under .vms/ as one JSON array, the only
-# thing on stdout: each one's index, its DID once its serial log names it,
-# whether it is Running or Stopped, its SSH port and the path of its serial
-# log. Without devices it prints [].
-.PHONY: vm-list
-vm-list: ## Print the devices `make vm-up` started as JSON: index, DID, state, SSH port and serial log
-	@go build -o bin/devkit ./cmd/devkit >&2
-	@bin/devkit vm list
-
-# `make vm-down` stops every device, with SIGKILL for one that has not ended
-# 10 s after SIGTERM, and deletes .vms/ with every disk, serial log and seed.
-# The images and the enrollment tokens stay. A .vms/ that holds no device it
-# leaves as it is, unless it holds nothing, or nothing but its lock file.
-.PHONY: vm-down
-vm-down: ## Stop the devices `make vm-up` started and delete their disks, logs and seeds
-	@go build -o bin/devkit ./cmd/devkit >&2
-	@bin/devkit vm down
-
-# The checks that build a device image and boot devices from it in QEMU: they
-# need rootful Podman, QEMU and tens of minutes, up to the 90 the check gives
-# a first build of the image, which the timeout leaves room for. HOST_METRICS,
-# when given, reaches the checks as FLEETD_E2E_HOST_METRICS. `make check`
-# skips them.
-.PHONY: e2e-device
-e2e-device: ## Build the image of DEVICE_TYPE and check devices booted from it (DEVICE_TYPE=... required; HOST_METRICS=on|off)
-	$(if $(strip $(DEVICE_TYPE)),,$(error DEVICE_TYPE is not set: make e2e-device DEVICE_TYPE=<device type> builds its image and boots devices from it))
-	$(MAKE) --no-print-directory build
-	$(if $(filter undefined,$(origin HOST_METRICS)),,FLEETD_E2E_HOST_METRICS="$(HOST_METRICS)") FLEETD_E2E_DEVICE_TYPE="$(DEVICE_TYPE)" go test ./test/e2e/ -count=1 -v -timeout 120m
+.PHONY: vm-run
+vm-run: ## Boot a device from images/DEVICE_TYPE-<arch>.qcow2 in QEMU, enrolling with the local fleet service (DEVICE_TYPE=... required; VM, SSH_PORT)
+	$(if $(strip $(DEVICE_TYPE)),,$(error DEVICE_TYPE is not set: make vm-run DEVICE_TYPE=<device type> boots the image make image built))
+	@test -f $(DISK) || { echo "there is no $(DISK): build it with make image DEVICE_TYPE=$(DEVICE_TYPE)" >&2; exit 1; }
+	@command -v qemu-system-$(ARCH) >/dev/null || { echo "qemu-system-$(ARCH) is not on PATH: air starts the device with QEMU" >&2; exit 1; }
+	@mkdir -p $(VM_DIR)/seed && chmod 0700 $(VM_DIR)/seed
+	@test -f $(VM_DIR)/disk.qcow2 || cp $(DISK) $(VM_DIR)/disk.qcow2
+	@if [ ! -s $(VM_DIR)/seed/token ]; then \
+		test -f $(STATE_DIR)/ca.crt || { echo "there is no $(STATE_DIR)/ca.crt: start the local fleet service with make cloud-up" >&2; exit 1; }; \
+		go build -ldflags "$(FLEETCTL_LDFLAGS)" -o bin/fleetctl ./cmd/fleetctl >&2 && \
+		printf 'https://10.0.2.2:%s\n' '$(TLS_PORT)' > $(VM_DIR)/seed/endpoint && \
+		cp $(STATE_DIR)/ca.crt $(VM_DIR)/seed/ca.crt && \
+		bin/fleetctl enrollment token create --count 1 --endpoint-url https://localhost:$(TLS_PORT) --ca-file $(STATE_DIR)/ca.crt | \
+			python3 -c 'import json, sys; print(json.load(sys.stdin)["items"][0]["token"])' > $(VM_DIR)/seed/token.new && \
+		chmod 0600 $(VM_DIR)/seed/token.new && mv $(VM_DIR)/seed/token.new $(VM_DIR)/seed/token || \
+		{ rm -f $(VM_DIR)/seed/token.new; echo "fleetctl enrollment token create made no token: the credential needs the permission enrollments:write" >&2; exit 1; }; \
+	fi
+ifeq ($(shell uname -s),Linux)
+	device/bin/air --nographics --ssh-port $(SSH_PORT) --sharedir $(abspath $(VM_DIR)/seed) $(VM_DIR)/disk.qcow2
+else
+	device/bin/air --nographics --ssh-port $(SSH_PORT) $(VM_DIR)/disk.qcow2 \
+		-drive if=virtio,format=raw,readonly=on,file.driver=vvfat,file.dir=$(subst $(comma),$(comma)$(comma),$(abspath $(VM_DIR)/seed)),file.label=FLEETSEED
+endif
 
 # `make check` runs the Go tests and the Rust checks at the same time, as two
 # jobs of one more make: the Go tests in one, and in the other the Rust
@@ -202,23 +235,24 @@ cloud-down: ## Stop the local fleet service and its TLS proxy, keeping the state
 	@test -x bin/fleetd || $(MAKE) --no-print-directory build >&2
 	@bin/fleetd local down --state-dir $(STATE_DIR)
 
-# `make clean` resets the local setup. It stops the devices of `make vm-up`
-# when .vms/ exists and the fleet service of `make cloud-up` when STATE_DIR
-# exists, and stops there when either fails, so that nothing that still runs
-# loses its files. Then it deletes what the builds and the local runs leave
-# in the working tree, CLEAN_PATHS and the release files of the README's
-# walk-through, and removes from Podman the images whose names match
-# CLEAN_IMAGES: the device image's parts, the images `make device-images` and
-# `make devspace-image` tagged for REGISTRY/NAMESPACE, and the image builder's
-# image. Without a Podman that answers it leaves Podman as it is and says so
-# on stderr. The registry and the cluster keep what was pushed to them.
+# `make clean` resets the local setup. It stops the fleet service of `make
+# cloud-up` when STATE_DIR exists, and stops there when that fails, so that
+# nothing that still runs loses its files; the devices of `make vm-run` run
+# in the foreground and are stopped first. Then it deletes what the builds
+# and the local runs leave in the working tree, CLEAN_PATHS and the release
+# files of the README's walk-through, and removes from Podman the images
+# whose names match CLEAN_IMAGES: the device images `make image` built, the
+# OS images `make device-image` labelled for REGISTRY/NAMESPACE, the images
+# of the host's programs and of the QM agent the builds took, and the image
+# builder's image. Without a Podman that
+# answers it leaves Podman as it is and says so on stderr. The registry and
+# the cluster keep what was pushed to them.
 CLEAN_PATHS  = .vms $(STATE_DIR) images device/build bin target
-CLEAN_IMAGES = ^localhost/fleet-|^$(subst .,\.,$(REGISTRY)/$(NAMESPACE))/(ticker|fleet-[^/:]+|[^/:]+-os):|^quay\.io/centos-sig-automotive/automotive-image-builder:
+CLEAN_IMAGES = ^localhost/fleet-|^$(subst .,\.,$(REGISTRY)/$(NAMESPACE))/[^/:]+-os:|^ghcr\.io/rhadp/(host-programs|qm-agent):|^quay\.io/centos-sig-automotive/automotive-image-builder:
 
 .PHONY: clean
-clean: ## Stop the local devices and fleet service, delete their state, the builds and the images they made
+clean: ## Stop the local fleet service, delete its state and the devices', the builds and the images they made
 	$(if $(strip $(STATE_DIR)),,$(error STATE_DIR is empty: make clean deletes the state directory it names))
-	@if [ -d .vms ]; then { test -x bin/devkit || go build -o bin/devkit ./cmd/devkit; } >&2 && bin/devkit vm down; fi
 	@if [ -d "$(STATE_DIR)" ]; then { test -x bin/fleetd || go build -o bin/fleetd ./cmd/fleetd; } >&2 && bin/fleetd local down --state-dir "$(STATE_DIR)"; fi
 	rm -rf $(CLEAN_PATHS) release-*.json
 	@if command -v podman >/dev/null 2>&1 && podman info >/dev/null 2>&1; then \

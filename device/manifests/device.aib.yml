@@ -1,19 +1,21 @@
 # The device image: a minimal AutoSD bootc image with a QM partition. The
-# host runs the device-state service and the host agent; QM runs the QM agent
-# and the demo workload ticker.
+# host runs the device-state service and the host agent; QM runs the QM
+# agent. It carries no workload of its own.
 #
-# `devkit image` builds it, and before that everything under ../build: the
-# host's programs, built for Linux by ../Containerfile, the file that holds
+# `make image` builds it locally with the image builder, and `make
+# device-image` on the cluster with caib. Before either, the Makefile puts
+# under ../build what the manifest takes from there: the host's programs,
+# copied out of the image ghcr.io/rhadp/host-programs, the file that holds
 # the device type the image is built for, and the one that says whether the
-# host records metrics. The same build leaves QM's two container images in
-# Podman's storage. This manifest names no device type, so one manifest serves
-# them all.
+# host records metrics. QM's image of the QM agent comes from the registry,
+# ghcr.io/rhadp/qm-agent. This manifest names no device type, so one
+# manifest serves them all.
 #
-# It gives the host nothing of Performance Co-Pilot. Built with
-# `--host-metrics on`, devkit adds host-metrics.aib.yml to the host's content
-# and gives the builder the manifest that results, ../build/device.aib.yml,
-# in place of this one: the builder lets a manifest decide nothing by a
-# variable of the build.
+# It gives the host nothing of Performance Co-Pilot: device-host-metrics.aib.yml
+# is this manifest with the host's Performance Co-Pilot added, which the
+# Makefile builds from with HOST_METRICS=on, since the builder lets a
+# manifest decide nothing by a variable of the build. A change here is made
+# there too.
 #
 # The image ships no /etc/machine-id: every copy of the disk gets its own at
 # its first boot.
@@ -93,29 +95,19 @@ qm:
       - pcp-export-pcp2opentelemetry
       - python3-requests
     container_images:
-      - source: localhost/fleet-ticker
-        tag: latest
-        name: localhost/fleet-ticker
-        containers-transport: containers-storage
-      - source: localhost/fleet-qm-agent
+      # Taken from the registry by the image builder, local or the
+      # cluster's, and named in the image as the QM agent's unit names it.
+      - source: ghcr.io/rhadp/qm-agent
         tag: latest
         name: localhost/fleet-qm-agent
-        containers-transport: containers-storage
     make_dirs:
-      - path: /etc/ticker
-        parents: true
-        exist_ok: true
       # Where the QM agent's container finds what the host shows QM.
       - path: /etc/fleet/seed
         parents: true
         exist_ok: true
     add_files:
-      - path: /etc/containers/systemd/ticker.container
-        source_path: ../units/ticker.container
       - path: /etc/containers/systemd/qm-agent.container
         source_path: ../units/qm-agent.container
-      - path: /etc/ticker/config.toml
-        source_path: ../units/ticker-config.toml
       # In place of the package's own primary logger: the one that reads
       # the QM agent's configuration and writes to /var/log/pcp/pmlogger/fleet.
       - path: /etc/pcp/pmlogger/control.d/local

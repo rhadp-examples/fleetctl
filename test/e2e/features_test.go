@@ -1,3 +1,11 @@
+//go:build booted
+
+// The checks of a booted device are unlinked: they drove devkit, which is
+// gone, and the demo workload, which is no longer built
+// (docs/adr/32-build-the-device-image-with-aib-and-caib-from-the-makefile.md).
+// They build only with -tags booted, and they move to the repository of
+// examples with ticker.
+
 package e2e_test
 
 // The features of booted devices: `make e2e-device DEVICE_TYPE=<type>` boots

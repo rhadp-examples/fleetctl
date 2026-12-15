@@ -20,14 +20,16 @@ const cleanTimeout = 60 * time.Second
 var cleanSettings = append([]string{"STATE_DIR", "REGISTRY", "NAMESPACE"}, makeSettings...)
 
 // cleanImages are what the stand-in Podman lists: the first six are the
-// images a local setup makes, the others are not.
+// images a local setup makes or takes, the others are not.
 var cleanImages = []string{
 	"localhost/fleet-device-demo-a:latest",
-	"localhost/fleet-ticker:latest",
 	"ghcr.io/rhadp-examples/demo-a-os:1",
-	"ghcr.io/rhadp-examples/ticker:1",
+	"ghcr.io/rhadp/host-programs:latest",
+	"ghcr.io/rhadp/qm-agent:latest",
+	"ghcr.io/rhadp/host-programs:t1",
 	"quay.io/centos-sig-automotive/automotive-image-builder:latest",
-	"ghcr.io/rhadp-examples/fleet-ticker:t1",
+	"ghcr.io/rhadp/fleetd:latest",
+	"ghcr.io/rhadp-examples/ticker:1",
 	"ghcr.io/rhadp-examples/other:1",
 	"ghcr.io/someone/ticker:1",
 	"docker.io/library/registry:2",
@@ -35,7 +37,7 @@ var cleanImages = []string{
 }
 
 // cleanTree is a working tree with what a local setup leaves in it, the
-// stand-ins of bin/devkit and bin/fleetd, which log their arguments to log
+// stand-in of bin/fleetd, which log their arguments to log
 // and fail with the exit code in the file fail beside them when it exists,
 // and a directory with a stand-in Podman, which answers `info` unless
 // podmanDown, lists cleanImages and logs the rest. It returns the tree, the
@@ -50,7 +52,7 @@ func cleanTree(t *testing.T, podmanDown bool) (tree, tools, log string) {
 		}
 	}
 	for _, file := range []string{".vms/1/disk.qcow2", ".fleetd/admin-token", "images/demo-a-aarch64.qcow2",
-		"device/build/device-type", "target/release/ticker", "release-1.json", "release-2.json", "keep/release-3.json", "notes.json"} {
+		"device/build/device-type", "target/release/qm-agent", "release-1.json", "release-2.json", "keep/release-3.json", "notes.json"} {
 		if err := os.WriteFile(filepath.Join(tree, file), []byte("x\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -60,7 +62,7 @@ func cleanTree(t *testing.T, podmanDown bool) (tree, tools, log string) {
 			t.Fatal(err)
 		}
 	}
-	for _, name := range []string{"devkit", "fleetd"} {
+	for _, name := range []string{"fleetd"} {
 		standIn(filepath.Join(tree, "bin", name), `echo "`+name+` $*" >> `+log+`
 if [ -f "$0.fail" ]; then exit "$(cat "$0.fail")"; fi
 `)
@@ -121,7 +123,7 @@ func TestCleanStopsTheLocalSetupThenDeletesItsFilesAndItsImages(t *testing.T) {
 	}
 
 	calls := logged(t, log)
-	want := []string{"devkit vm down", "fleetd local down --state-dir .fleetd", "podman rmi -f " + strings.Join(cleanImages[:6], " ")}
+	want := []string{"fleetd local down --state-dir .fleetd", "podman rmi -f " + strings.Join(cleanImages[:6], " ")}
 	if !slices.Equal(calls, want) {
 		t.Errorf("make clean called\n%q\nwant\n%q", calls, want)
 	}
@@ -189,7 +191,7 @@ func TestCleanWithoutLocalRunsStopsNothing(t *testing.T) {
 		t.Fatalf("make clean exit = %d, want 0; stderr: %s", exit, stderr)
 	}
 	for _, call := range logged(t, log) {
-		if strings.HasPrefix(call, "devkit") || strings.HasPrefix(call, "fleetd") {
+		if strings.HasPrefix(call, "fleetd") {
 			t.Errorf("make clean stopped something no local run started: %s", call)
 		}
 	}

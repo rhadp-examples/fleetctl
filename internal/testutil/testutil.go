@@ -33,7 +33,6 @@ const FleetctlLDFlags = "-X github.com/txsvc/apikit/internal/cli.TokenPrefix=fle
 const (
 	FleetdPackage   = "github.com/rhadp/fleetctl/cmd/fleetd"
 	FleetctlPackage = "github.com/rhadp/fleetctl/cmd/fleetctl"
-	DevkitPackage   = "github.com/rhadp/fleetctl/cmd/devkit"
 )
 
 // Build builds the command pkg into dir/name, linked with ldflags (none when
