@@ -877,7 +877,7 @@ func approvedOutcome(t *testing.T, ep Endpoint, did string, key *ecdsa.PrivateKe
 		Certificate string `json:"certificate"`
 		BrokerURL   string `json:"broker_url"`
 	}
-	if err := json.Unmarshal(body, &outcome); resp.StatusCode != http.StatusOK || err != nil || outcome.State != "Approved" {
+	if err := json.Unmarshal(body, &outcome); resp.StatusCode != http.StatusOK || err != nil || outcome.State != "approved" {
 		t.Fatalf("the device's outcome: status %d, want 200 and Approved: %s", resp.StatusCode, body)
 	}
 	block, _ := pem.Decode([]byte(outcome.Certificate))

@@ -30,7 +30,7 @@ var waitSecondsArg = Arg{
 	Minimum: func() *int64 { n := minWaitSeconds; return &n }(),
 	Maximum: func() *int64 { n := maxWaitSeconds; return &n }(),
 	Description: fmt.Sprintf("With release: wait at most this many seconds, %d to %d, until every member of the fleet "+
-		"shows a desired state that has taken the change in and rests: the member never reported, or is Offline and was "+
+		"shows a desired state that has taken the change in and rests: the member never reported, or is offline and was "+
 		"not Activating an OS image when it last reported (such a member is away for the reboot), or its "+
 		"report names the change of its desired state, every app's update in it is Updated, RolledBack, Failed, "+
 		"Blocked, AwaitingApproval or Denied, and its OS update is one of these but Blocked. Returns the fleet with each "+
@@ -49,7 +49,7 @@ var metricsWaitSecondsArg = Arg{
 	Minimum: func() *int64 { n := minWaitSeconds; return &n }(),
 	Maximum: func() *int64 { n := maxWaitSeconds; return &n }(),
 	Description: fmt.Sprintf("Wait at most this many seconds, %d to %d, until every device the change concerns, the fleet's "+
-		"members or the one device, is done: its desired state shows the change, and it never reported or is Offline, or its "+
+		"members or the one device, is done: its desired state shows the change, and it never reported or is offline, or its "+
 		"last report names the change of its desired state and its metrics collection in QM, metrics.qm, as Active, Inactive "+
 		"or Failed; the updates of its apps and of its OS image are not looked at. Returns the fleet or the device with each "+
 		"device's did, state, done and metrics, the metrics.qm of its last report or null; when the seconds run out first, "+
@@ -100,8 +100,8 @@ type waitUpdate struct {
 // The states of a device that reports nothing a wait could wait for: one
 // that never reported, and one that is away.
 const (
-	stateEnrolled = "Enrolled"
-	stateOffline  = "Offline"
+	stateEnrolled = "enrolled"
+	stateOffline  = "offline"
 )
 
 // restingStates are the states of an app's update in which nothing more

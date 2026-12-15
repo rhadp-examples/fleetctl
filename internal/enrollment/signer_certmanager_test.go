@@ -328,7 +328,7 @@ func TestCertManagerSignerAsksForTheCertificateWithACertificateRequestAndDeletes
 	svc, keys := pendingWithCA(t, fake.signer(), did)
 
 	answer := mustDecide(t, svc, did, "approve", nil)
-	if want := map[string]any{"did": did, "state": "Approved"}; !reflect.DeepEqual(answer, want) {
+	if want := map[string]any{"did": did, "state": "approved"}; !reflect.DeepEqual(answer, want) {
 		t.Errorf("answered %v, want %v", answer, want)
 	}
 
@@ -409,7 +409,7 @@ func TestCertManagerRefusalLeavesTheRequestPendingAndDeletesTheCertificateReques
 			if tc.reason != "" && !strings.Contains(e.Error.Message, tc.reason) {
 				t.Errorf("message %q does not carry cert-manager's reason %q", e.Error.Message, tc.reason)
 			}
-			if got := requestState(t, svc, did); got != "Pending" {
+			if got := requestState(t, svc, did); got != "pending" {
 				t.Errorf("request is %s, want Pending", got)
 			}
 			if n := deviceCount(t, svc); n != devices {
@@ -419,7 +419,7 @@ func TestCertManagerRefusalLeavesTheRequestPendingAndDeletesTheCertificateReques
 
 			fake.set(certManagerIssues)
 			mustDecide(t, svc, did, "approve", nil)
-			if got := requestState(t, svc, did); got != "Approved" {
+			if got := requestState(t, svc, did); got != "approved" {
 				t.Errorf("request is %s once cert-manager issues, want Approved", got)
 			}
 			fake.waitUntilAllDeleted(t)
@@ -451,7 +451,7 @@ func TestCertManagerSignerThatCannotReachTheAPILeavesTheRequestPending(t *testin
 
 			status, raw := decide(t, svc, did, "approve", nil)
 			assertRefused(t, status, raw, http.StatusServiceUnavailable, "unavailable")
-			if got := requestState(t, svc, did); got != "Pending" {
+			if got := requestState(t, svc, did); got != "pending" {
 				t.Errorf("request is %s, want Pending", got)
 			}
 			if n := deviceCount(t, svc); n != devices {

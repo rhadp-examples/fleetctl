@@ -231,7 +231,7 @@ func startFleetOfTwoReporting(t *testing.T, report string, now func() time.Time)
 			Actual json.RawMessage `json:"actual"`
 		}
 		fleetdtest.Decode(t, mustDo(t, svc, http.MethodGet, "/api/v1/devices/"+did(1), nil, http.StatusOK), &stored)
-		if stored.State == "Online" && jsonEqual(t, stored.Actual, []byte(report)) {
+		if stored.State == "online" && jsonEqual(t, stored.Actual, []byte(report)) {
 			return svc, device
 		}
 		if time.Now().After(deadline) {
@@ -312,11 +312,11 @@ func TestFleetSetWithWaitSecondsRunsOutWhileAMemberDoesNotRest(t *testing.T) {
 			}
 			// The desired state of both was worked out for the change: the
 			// one that reports is what the wait still waits for.
-			want := waitedDevice{DID: did(1), State: "Online", DesiredRelease: reached[did(1)].DesiredRelease, Updates: tt.want}
+			want := waitedDevice{DID: did(1), State: "online", DesiredRelease: reached[did(1)].DesiredRelease, Updates: tt.want}
 			if got := reached[did(1)]; !reflect.DeepEqual(got, want) || nameOf(got.DesiredRelease) != "r2" {
 				t.Errorf("the member that reports is %+v with the release %s, want %+v with r2", got, nameOf(got.DesiredRelease), want)
 			}
-			if got := reached[did(2)]; !got.Done || got.State != "Enrolled" || nameOf(got.DesiredRelease) != "r2" || len(got.Updates) != 0 {
+			if got := reached[did(2)]; !got.Done || got.State != "enrolled" || nameOf(got.DesiredRelease) != "r2" || len(got.Updates) != 0 {
 				t.Errorf("the member that never reported is %+v, want done, Enrolled, with r2 and no updates", got)
 			}
 		})
@@ -351,12 +351,12 @@ func TestFleetSetWithWaitSecondsRunsOutWhileAnOfflineMemberIsAwayActivatingItsOS
 		t.Errorf("error = %+v, want the code 504 and error_type timeout", envelope.Error)
 	}
 	reached := membersByDID(t, []byte(resultText(t, res)))
-	want := waitedDevice{DID: did(1), State: "Offline", DesiredRelease: reached[did(1)].DesiredRelease,
+	want := waitedDevice{DID: did(1), State: "offline", DesiredRelease: reached[did(1)].DesiredRelease,
 		Updates: []waitedUpdate{{Target: "os", State: "Activating"}}}
 	if got := reached[did(1)]; !reflect.DeepEqual(got, want) || nameOf(got.DesiredRelease) != "r2" {
 		t.Errorf("the member that is away is %+v with the release %s, want %+v with r2", got, nameOf(got.DesiredRelease), want)
 	}
-	if got := reached[did(2)]; !got.Done || got.State != "Enrolled" {
+	if got := reached[did(2)]; !got.Done || got.State != "enrolled" {
 		t.Errorf("the member that never reported is %+v, want done and Enrolled", got)
 	}
 }
@@ -390,7 +390,7 @@ func TestFleetSetWithWaitSecondsReturnsEachMembersUpdatesOnceEveryMemberRests(t 
 		t.Fatalf("devices %+v, want the two members", members)
 	}
 	why := func(reason string) *string { return &reason }
-	want := waitedDevice{DID: did(1), State: "Online", DesiredRelease: members[did(1)].DesiredRelease, Done: true, Updates: []waitedUpdate{
+	want := waitedDevice{DID: did(1), State: "online", DesiredRelease: members[did(1)].DesiredRelease, Done: true, Updates: []waitedUpdate{
 		{Target: "ticker-extra", State: "Updated"},
 		{Target: "gateway", State: "RolledBack", Reason: why("health-check-failed")},
 		{Target: "logger", State: "Failed", Reason: why("pull-failed")},
@@ -401,7 +401,7 @@ func TestFleetSetWithWaitSecondsReturnsEachMembersUpdatesOnceEveryMemberRests(t 
 	if got := members[did(1)]; !reflect.DeepEqual(got, want) || nameOf(got.DesiredRelease) != "r2" {
 		t.Errorf("the member that reports is %+v with the release %s, want %+v with r2", got, nameOf(got.DesiredRelease), want)
 	}
-	if got := members[did(2)]; !got.Done || got.State != "Enrolled" || len(got.Updates) != 0 {
+	if got := members[did(2)]; !got.Done || got.State != "enrolled" || len(got.Updates) != 0 {
 		t.Errorf("the member that never reported is %+v, want done, Enrolled and no updates", got)
 	}
 }
@@ -433,7 +433,7 @@ func TestFleetSetWithWaitSecondsEndsOnAnOSUpdateThatRestsAndReturnsItAsTheTarget
 				t.Errorf("fleet_set returned after %s, want at once: every member rests", elapsed)
 			}
 			members := membersByDID(t, resultJSON(t, res))
-			want := waitedDevice{DID: did(1), State: "Online", DesiredRelease: members[did(1)].DesiredRelease, Done: true, Updates: tt.want}
+			want := waitedDevice{DID: did(1), State: "online", DesiredRelease: members[did(1)].DesiredRelease, Done: true, Updates: tt.want}
 			if got := members[did(1)]; !reflect.DeepEqual(got, want) || nameOf(got.DesiredRelease) != "r2" {
 				t.Errorf("the member that reports is %+v with the release %s, want %+v with r2", got, nameOf(got.DesiredRelease), want)
 			}
@@ -704,10 +704,10 @@ func TestMetricsToolsWithWaitSecondsReturnOnceTheDevicesConcernedReportWhereThei
 		if len(got) != 2 {
 			t.Fatalf("devices %+v, want the two members", got)
 		}
-		if d := got[did(1)]; !d.Done || d.State != "Online" || !jsonEqual(t, d.Metrics, []byte(active)) {
+		if d := got[did(1)]; !d.Done || d.State != "online" || !jsonEqual(t, d.Metrics, []byte(active)) {
 			t.Errorf("the member that reports is %+v, want done, Online, with the metrics %s", d, active)
 		}
-		if d := got[did(2)]; !d.Done || d.State != "Enrolled" || string(d.Metrics) != "null" {
+		if d := got[did(2)]; !d.Done || d.State != "enrolled" || string(d.Metrics) != "null" {
 			t.Errorf("the member that never reported is %+v, want done, Enrolled, with the metrics null", d)
 		}
 	})
@@ -737,7 +737,7 @@ func TestMetricsToolsWithWaitSecondsReturnOnceTheDevicesConcernedReportWhereThei
 				t.Errorf("result %s, want the device %s with its change and no fleet", result, did(1))
 			}
 			got := metricsWaitedByDID(t, result)
-			if d := got[did(1)]; len(got) != 1 || !d.Done || d.State != "Online" || !jsonEqual(t, d.Metrics, []byte(active)) {
+			if d := got[did(1)]; len(got) != 1 || !d.Done || d.State != "online" || !jsonEqual(t, d.Metrics, []byte(active)) {
 				t.Errorf("devices %+v, want %s alone, done, Online, with the metrics %s", got, did(1), active)
 			}
 		})
@@ -800,10 +800,10 @@ func TestMetricsToolsWhoseWaitRunsOutReturnTheTimeoutWithTheDevicesAndKeepTheCha
 			if len(got) != len(tt.dids) {
 				t.Fatalf("devices %+v, want %v", got, tt.dids)
 			}
-			if d := got[did(1)]; d.Done || d.State != "Online" || string(d.Metrics) != "null" {
+			if d := got[did(1)]; d.Done || d.State != "online" || string(d.Metrics) != "null" {
 				t.Errorf("the device that reports no metrics is %+v, want not done, Online, with the metrics null", d)
 			}
-			if d, ok := got[did(2)]; ok && (!d.Done || d.State != "Enrolled") {
+			if d, ok := got[did(2)]; ok && (!d.Done || d.State != "enrolled") {
 				t.Errorf("the member that never reported is %+v, want done and Enrolled", d)
 			}
 			tt.kept(t)

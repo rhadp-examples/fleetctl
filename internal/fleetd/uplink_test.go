@@ -85,7 +85,7 @@ func TestDropsAPublicationThatIsNoMessageForItAndWorksInTheDevicesNextOne(t *tes
 			}
 		})
 	}
-	if d := showDevice(t, svc, firstApproved); d.State != "Online" {
+	if d := showDevice(t, svc, firstApproved); d.State != "online" {
 		t.Errorf("the device is shown %s after its good inventories, want Online", d.State)
 	}
 }

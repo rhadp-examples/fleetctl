@@ -80,7 +80,7 @@ func TestOutcomeIsRefusedAlikeUnlessSignedInTimeByTheRequestsKey(t *testing.T) {
 		}
 		var answer map[string]any
 		fleetdtest.Decode(t, raw, &answer)
-		if want := map[string]any{"did": did, "state": "Pending"}; !reflect.DeepEqual(answer, want) {
+		if want := map[string]any{"did": did, "state": "pending"}; !reflect.DeepEqual(answer, want) {
 			t.Errorf("signed %s from the clock: answered %v, want %v", offset, answer, want)
 		}
 	}
@@ -146,19 +146,19 @@ func TestOutcomeAnswersEachStateWithTheCertificateOnceApproved(t *testing.T) {
 	svc, keys := pendingWithCA(t, nil, did)
 	key := keys[did]
 
-	if got, want := signedOutcome(t, svc, key, did), map[string]any{"did": did, "state": "Pending"}; !reflect.DeepEqual(got, want) {
+	if got, want := signedOutcome(t, svc, key, did), map[string]any{"did": did, "state": "pending"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("pending: answered %v, want %v", got, want)
 	}
 
 	mustDecide(t, svc, did, "deny", map[string]any{"reason": "unknown serial"})
-	if got, want := signedOutcome(t, svc, key, did), map[string]any{"did": did, "state": "Rejected", "reason": "unknown serial"}; !reflect.DeepEqual(got, want) {
+	if got, want := signedOutcome(t, svc, key, did), map[string]any{"did": did, "state": "rejected", "reason": "unknown serial"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("rejected: answered %v, want %v", got, want)
 	}
 
 	mustDecide(t, svc, did, "reopen", nil)
 	mustDecide(t, svc, did, "approve", nil)
 	answer := signedOutcome(t, svc, key, did)
-	if len(answer) != 5 || answer["did"] != did || answer["state"] != "Approved" {
+	if len(answer) != 5 || answer["did"] != did || answer["state"] != "approved" {
 		t.Fatalf("approved: answered %v, want did, state Approved, certificate, ca_certificates and broker_url", answer)
 	}
 	// The broker's address is the setting's value as it is, and only an

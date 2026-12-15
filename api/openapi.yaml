@@ -922,7 +922,7 @@ paths:
         Needs devices:write. fleetctl device update --now. Sends the device a
         nudge and answers as soon as it acknowledged or the nudge's
         time-to-live ended, after wait_seconds at the latest. While the fleet
-        service is not connected to the broker the device is Expired at once.
+        service is not connected to the broker the device is expired at once.
         Changes neither the desired state nor the stored report. Audit action
         device.update; a refusal sends no nudge and is not audited. With
         force true it needs approvals:force too, checked before the device
@@ -1305,7 +1305,7 @@ paths:
       description: >-
         Needs approvals:read. fleetctl approval list. The changes of each
         device's last report, in the order of the DIDs and then of the ids,
-        each with the decision stored for it. A device that is Offline is
+        each with the decision stored for it. A device that is offline is
         listed with what its last report held.
       operationId: approval.list
       parameters:
@@ -1538,7 +1538,7 @@ paths:
         service's CA for the key of the signing request, with the DID as
         common name, valid for 365 days, for client authentication; the device
         is added with the request's device type and the labels, in state
-        Enrolled. Every refusal leaves the request Pending with no device.
+        enrolled. Every refusal leaves the request pending with no device.
       operationId: enrollment.approve
       requestBody:
         required: false
@@ -1571,7 +1571,7 @@ paths:
               schema: {$ref: "#/components/schemas/Error"}
         "409":
           description: >-
-            The request is not Pending (error_type wrong-state, naming its
+            The request is not pending (error_type wrong-state, naming its
             state), or a device has the DID (error_type did-in-use).
           content:
             application/json:
@@ -1590,7 +1590,7 @@ paths:
       - $ref: "#/components/parameters/EnrollmentDID"
     post:
       summary: Deny a pending request with a reason
-      description: Needs enrollments:write. fleetctl enrollment deny. Audit action enrollment.deny. It stays Rejected until reopened.
+      description: Needs enrollments:write. fleetctl enrollment deny. Audit action enrollment.deny. It stays rejected until reopened.
       operationId: enrollment.deny
       requestBody:
         required: true
@@ -1624,7 +1624,7 @@ paths:
     parameters:
       - $ref: "#/components/parameters/EnrollmentDID"
     post:
-      summary: Put a rejected request back to Pending, with no new token
+      summary: Put a rejected request back to pending, with no new token
       description: Needs enrollments:write. fleetctl enrollment reopen. Audit action enrollment.reopen.
       operationId: enrollment.reopen
       responses:
@@ -1693,7 +1693,7 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
         "429":
-          description: 1000 requests are Pending (error_type too-many-pending).
+          description: 1000 requests are pending (error_type too-many-pending).
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -1726,9 +1726,9 @@ paths:
       responses:
         "200":
           description: >-
-            The request's state; with the reason when Rejected, and the
+            The request's state; with the reason when rejected, and the
             certificate, the CA certificates and, when the fleet service has
-            one, the MQTT broker's address when Approved.
+            one, the MQTT broker's address when approved.
           content:
             application/json:
               schema:
@@ -2015,10 +2015,10 @@ components:
     DeviceState:
       type: string
       description: >-
-        Worked out when the device is read: Enrolled until its first report,
-        Online while its last report arrived less than 180 s ago, else
-        Offline.
-      enum: [Enrolled, Online, Offline]
+        Worked out when the device is read: enrolled until its first report,
+        online while its last report arrived less than 180 s ago, else
+        offline.
+      enum: [enrolled, online, offline]
     Nudges:
       type: object
       required: [nudges]
@@ -2034,11 +2034,11 @@ components:
               state:
                 type: string
                 description: >-
-                  Acknowledged: the device's response arrived within the
-                  time-to-live. Expired: the time-to-live ended without one,
-                  or the fleet service is not connected to the broker. Sent:
+                  acknowledged: the device's response arrived within the
+                  time-to-live. expired: the time-to-live ended without one,
+                  or the fleet service is not connected to the broker. sent:
                   wait_seconds ended first.
-                enum: [Acknowledged, Sent, Expired]
+                enum: [acknowledged, sent, expired]
     Update:
       type: object
       additionalProperties: false
@@ -2249,7 +2249,7 @@ components:
         created_at: {type: string, format: date-time}
     EnrollmentState:
       type: string
-      enum: [Pending, Approved, Rejected]
+      enum: [pending, approved, rejected]
     EnrollmentToken:
       type: object
       required: [id, state, expires_at, created_at, used_by]
@@ -2271,13 +2271,13 @@ components:
         state: {$ref: "#/components/schemas/EnrollmentState"}
         device_type: {type: string}
         architecture: {type: string, enum: [aarch64, x86_64]}
-        reason: {type: [string, "null"], description: Set while Rejected}
+        reason: {type: [string, "null"], description: Set while rejected}
         requested_at: {type: string, format: date-time}
-        decided_at: {type: [string, "null"], format: date-time, description: Set while Approved or Rejected}
+        decided_at: {type: [string, "null"], format: date-time, description: Set while approved or rejected}
     Decision:
       type: object
       required: [did, state]
       properties:
         did: {$ref: "#/components/schemas/DID"}
         state: {$ref: "#/components/schemas/EnrollmentState"}
-        reason: {type: string, description: Present when Rejected}
+        reason: {type: string, description: Present when rejected}

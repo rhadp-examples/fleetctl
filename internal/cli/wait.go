@@ -55,8 +55,8 @@ type waitUpdate struct {
 // The states of a device that reports nothing a wait could wait for: one
 // that never reported, and one that is away.
 const (
-	stateEnrolled = "Enrolled"
-	stateOffline  = "Offline"
+	stateEnrolled = "enrolled"
+	stateOffline  = "offline"
 )
 
 // restingStates are the states of an app's update in which nothing more

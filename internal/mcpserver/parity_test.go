@@ -550,7 +550,7 @@ func parityRows(f parityFleet) []parityRow {
 			refused: map[string]any{"did": did(99)}, refusedREST: get("/devices/" + did(99))},
 		{tool: "enrollment_token_list", arguments: map[string]any{}, rest: get("/enrollment-tokens"),
 			refused: map[string]any{"cursor": "nope"}, refusedREST: get("/enrollment-tokens?cursor=nope")},
-		{tool: "enrollment_list", arguments: map[string]any{"state": "Pending"}, rest: get("/enrollments?state=Pending"),
+		{tool: "enrollment_list", arguments: map[string]any{"state": "pending"}, rest: get("/enrollments?state=pending"),
 			refused: map[string]any{"state": "Gone"}, refusedREST: get("/enrollments?state=Gone")},
 		{tool: "approval_list", arguments: map[string]any{"did": did(1), "limit": 1}, rest: get("/approvals?did=" + did(1) + "&limit=1"),
 			refused: map[string]any{"cursor": "nope"}, refusedREST: get("/approvals?cursor=nope")},

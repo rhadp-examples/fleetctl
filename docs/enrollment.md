@@ -21,11 +21,11 @@ fleetctl enrollment approve <did> --label region=eu
    request. Only its SHA-256 is stored.
 2. The device sends `POST /enroll/requests` with the token, its DID, its
    device type, its architecture and a certificate signing request for its
-   key. The request is stored as `Pending` and uses the token up.
-3. An operator lists the pending requests (`GET /api/v1/enrollments?state=Pending`)
+   key. The request is stored as `pending` and uses the token up.
+3. An operator lists the pending requests (`GET /api/v1/enrollments?state=pending`)
    and approves one (`POST /api/v1/enrollments/<did>/approve`, optionally with
-   labels) or denies it with a reason. A denied request stays `Rejected` until
-   an operator reopens it (`…/reopen`), which puts it back to `Pending` with no
+   labels) or denies it with a reason. A denied request stays `rejected` until
+   an operator reopens it (`…/reopen`), which puts it back to `pending` with no
    new token.
 4. The device asks for the outcome with a signed `GET /enroll/requests/<did>`
    and, once approved, receives its certificate, the CA certificates and
@@ -35,7 +35,7 @@ fleetctl enrollment approve <did> --label region=eu
 The device's side of this flow is the QM agent's
 ([device.md](device.md#the-qm-agent)).
 
-An approved device is listed by `GET /api/v1/devices` in state `Enrolled`,
+An approved device is listed by `GET /api/v1/devices` in state `enrolled`,
 with the request's device type and the approval's labels, and its desired
 state is worked out at once ([desired-state.md](desired-state.md)).
 
@@ -63,7 +63,7 @@ the audit log. Every refusal is the error envelope with an `error_type`.
 - `csr`: one PEM `CERTIFICATE REQUEST` for an ECDSA P-256 key, whose common
   name is the DID and whose signature verifies with its own key.
 
-The answer is 202 `{"did": "…", "state": "Pending"}`. The checks run in this
+The answer is 202 `{"did": "…", "state": "pending"}`. The checks run in this
 order, and every refusal stores nothing and leaves the token unused:
 
 | Check | Refusal |
@@ -71,12 +71,12 @@ order, and every refusal stores nothing and leaves the token unused:
 | a body over 16 KiB (16384 bytes) | 413 `too-large` (`the body is larger than 16384 bytes`), without reading the rest |
 | not one JSON object, an unknown field, a missing or invalid field, a signing request that does not parse, is for another key, names another common name or does not verify | 400 `invalid-request` naming the field (`invalid did: "…" is not 32 lowercase hexadecimal characters`, `invalid csr: not for an ECDSA P-256 key`, `invalid csr: common name "other" is not the did`, …) |
 | a token that is missing, unknown, expired, revoked or used by another request | 401 `invalid-enrollment-token` |
-| a DID that has an enrollment request (`Pending`, `Rejected`, or `Approved` with its device) or a device | 409 `did-in-use` |
-| 1000 requests `Pending` | 429 `too-many-pending` |
+| a DID that has an enrollment request (`pending`, `rejected`, or `approved` with its device) or a device | 409 `did-in-use` |
+| 1000 requests `pending` | 429 `too-many-pending` |
 
 A request with the same token, DID and signing request as one already
 accepted is a repeat: it is answered 202 with that request's current state
-(`Pending`, `Rejected` or `Approved`) and changes nothing, so a device whose
+(`pending`, `rejected` or `approved`) and changes nothing, so a device whose
 first answer was lost is not locked out by its own used token. The same token
 with another DID or another signing request is 401 `invalid-enrollment-token`.
 Using the token and storing the request happen in one transaction: two
@@ -96,13 +96,13 @@ request:
 The answer is 200 with one of:
 
 ```json
-{"did": "…", "state": "Pending"}
-{"did": "…", "state": "Rejected", "reason": "not one of ours"}
-{"did": "…", "state": "Approved", "certificate": "-----BEGIN CERTIFICATE-----…", "ca_certificates": "-----BEGIN CERTIFICATE-----…", "broker_url": "tls://broker.example:8883"}
+{"did": "…", "state": "pending"}
+{"did": "…", "state": "rejected", "reason": "not one of ours"}
+{"did": "…", "state": "approved", "certificate": "-----BEGIN CERTIFICATE-----…", "ca_certificates": "-----BEGIN CERTIFICATE-----…", "broker_url": "tls://broker.example:8883"}
 ```
 
 `broker_url` is the value of `FLEETD_BROKER_PUBLIC_URL`, read at each
-request, and is left out when that is not set; only an `Approved` answer
+request, and is left out when that is not set; only an `approved` answer
 carries it.
 
 `ca_certificates` is every CA certificate the fleet service trusts: the
@@ -120,8 +120,8 @@ A token is `unused`, `used` (by the DID in `used_by`), `revoked` or
 `expired`, in that order of precedence: a used or revoked token stays so
 after its expiry. Only an unused token can be revoked.
 
-A request is `Pending`, `Approved` or `Rejected`. Approve and deny need a
-`Pending` request, reopen a `Rejected` one. Reopening clears the reason. There
+A request is `pending`, `approved` or `rejected`. Approve and deny need a
+`pending` request, reopen a `rejected` one. Reopening clears the reason. There
 is one request per DID: deleting a device (`DELETE /api/v1/devices/<did>`)
 removes the enrollment request of its DID in the same transaction, so the
 device can enroll again with a new token and a new key ([ADR
@@ -131,13 +131,13 @@ device can enroll again with a new token and a new key ([ADR
 
 Approving checks, in order: the body is one JSON object with at most
 `labels`, an object of strings (else 400 `invalid-request`), the request is
-`Pending` (else 409 `wrong-state`), the labels are valid (keys and values 1 to 63 characters,
+`pending` (else 409 `wrong-state`), the labels are valid (keys and values 1 to 63 characters,
 else 400 `invalid-request`), the device type exists (else 404
 `unknown-device-type`, and the signer is not asked), and the signer issues the
 certificate (else 503 `unavailable`). Then, in one transaction, it adds the
-device and sets the request `Approved` with the certificate. A DID that has a
+device and sets the request `approved` with the certificate. A DID that has a
 device by then is 409 `did-in-use`. Every refusal leaves the request
-`Pending`, with no device and no certificate, and the approval can be repeated.
+`pending`, with no device and no certificate, and the approval can be repeated.
 
 The signer is chosen by `FLEETD_SIGNER`: `local`, also when unset, or
 `cert-manager`. Any other value stops `fleetd serve` at start with
@@ -155,7 +155,7 @@ the signer; a key or certificate file that is not set or cannot be read, a
 signer that does not answer in time, or a certificate that is under none of
 the CAs the fleet service trusts
 ([below](#renewing-a-certificate)), is 503 `unavailable`, with the message
-`the device certificate could not be issued: the signer is not configured, cannot read the CA or did not answer in time; the request stays Pending, try again later`.
+`the device certificate could not be issued: the signer is not configured, cannot read the CA or did not answer in time; the request stays pending, try again later`.
 
 ### The cert-manager signer
 
@@ -183,12 +183,12 @@ the pod's service account, read at each approval; the one right it needs is
 namespace.
 
 A refusal by cert-manager is 503 `unavailable` with cert-manager's reason:
-`the device certificate could not be issued: cert-manager <denied|failed|found invalid> the CertificateRequest <namespace>/<name>: <reason>: <message>; the request stays Pending, try again later`,
+`the device certificate could not be issued: cert-manager <denied|failed|found invalid> the CertificateRequest <namespace>/<name>: <reason>: <message>; the request stays pending, try again later`,
 the reason and the message being the condition's own when it has them.
 A certificate not issued within the approval's 30 s, a Kubernetes API that
 cannot be reached or refuses the credential, and service account files that
 cannot be read are 503 `unavailable` with the message above. Every refusal
-leaves the request `Pending`.
+leaves the request `pending`.
 
 ## Renewing a certificate
 
@@ -237,7 +237,7 @@ new CA starts the overlap then, and the device is answered both CAs. A
 certificate that is under none of the trusted CAs after that look is given
 to nobody: the renewal is answered UNAVAILABLE with `signer-unavailable`,
 the record stays as it was and the device asks again with its back-off; an
-approval is answered 503 `unavailable` and the request stays `Pending`. A
+approval is answered 503 `unavailable` and the request stays `pending`. A
 device is so never recorded under a CA the fleet service does not know.
 
 ## Replacing the CA
@@ -292,7 +292,7 @@ started again ([broker.md](broker.md#the-list-of-enrolled-devices)).
 
 A device that missed the overlap, or whose certificate expired, cannot renew:
 the broker refuses it (`refused`, reason `untrusted` or `expired`), it shows
-`Offline` once 180 s passed since its last report, with its `certificate.ca`
+`offline` once 180 s passed since its last report, with its `certificate.ca`
 still the old CA's. An operator brings it back as a deleted device:
 `fleetctl device delete <did> --confirm`, then a new enrollment token and
 the new CA certificate in the device's seed.

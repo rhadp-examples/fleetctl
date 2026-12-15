@@ -11,7 +11,7 @@ way.
 |---|---|
 | `login`, `user`, `keys`, `tokens`, `admin`, `version` | apikit's commands, unchanged (`admin users create`, `admin tokens create <user> --name <n> --permissions <list> [--expires 0\|30\|60\|90]`, …) |
 | `ca show` | `GET /api/v1/ca`: the CA certificates the fleet service trusts and, while a CA is being replaced, the overlap, its end and how many devices are still under the old CA |
-| `status` | `GET /api/v1/status`: whether the fleet service is connected to the broker, and how many devices are `Online`, `Offline` and `Enrolled` |
+| `status` | `GET /api/v1/status`: whether the fleet service is connected to the broker, and how many devices are `online`, `offline` and `enrolled` |
 | `audit list [--since <time>] [--user <id>] [--resource <kind>/<name>] [--limit <n>] [--cursor <c>]` | `GET /api/v1/audit`: audit entries, newest first, with the filters given |
 | `device-type create <file>` | `POST /api/v1/device-types` with the JSON object of the file, or of stdin for `-` |
 | `device-type list [--limit <n>] [--cursor <c>]` | `GET /api/v1/device-types`: a page of device types, in the order of their names |
@@ -43,7 +43,7 @@ way.
 | `enrollment token create [--count <n>] [--ttl <duration>]` | `POST /api/v1/enrollment-tokens` with the flags given; prints the tokens with their plaintexts, which no later command prints |
 | `enrollment token list [--limit <n>] [--cursor <c>]` | `GET /api/v1/enrollment-tokens`: a page of tokens with their states, newest first |
 | `enrollment token revoke <id>` | `DELETE /api/v1/enrollment-tokens/<id>`; prints `{}` |
-| `enrollment list [--state Pending\|Approved\|Rejected] [--limit <n>] [--cursor <c>]` | `GET /api/v1/enrollments`: a page of enrollment requests, newest first |
+| `enrollment list [--state pending\|approved\|rejected] [--limit <n>] [--cursor <c>]` | `GET /api/v1/enrollments`: a page of enrollment requests, newest first |
 | `enrollment approve <did> [--label k=v …]` | `POST /api/v1/enrollments/<did>/approve` with the labels given: the device gets its certificate and is added |
 | `enrollment deny <did> --reason <text>` | `POST /api/v1/enrollments/<did>/deny` |
 | `enrollment reopen <did>` | `POST /api/v1/enrollments/<did>/reopen`: a rejected request is pending again |
@@ -167,7 +167,7 @@ flags:
 ```
 fleetctl fleet create f1.json
 fleetctl fleet set f1 --release r1 --wait 60
-fleetctl device list --fleet f1 --label site=north --state Enrolled
+fleetctl device list --fleet f1 --label site=north --state enrolled
 fleetctl device label 0123456789abcdef0123456789abcdef site=north role-
 fleetctl device override set 0123456789abcdef0123456789abcdef --release r2
 fleetctl device show 0123456789abcdef0123456789abcdef
@@ -201,8 +201,8 @@ from the answer and lists the fleet's devices (`GET
 /api/v1/devices?fleet=<name>`, every page) once a second until each is done:
 it shows a desired state worked out under that number or a later one
 ([Change numbers](desired-state.md#change-numbers)), and it rests. A device
-rests when its state is `Enrolled` (it never reported), when its state is
-`Offline` and its last report does not name an OS update that is
+rests when its state is `enrolled` (it never reported), when its state is
+`offline` and its last report does not name an OS update that is
 `Activating`, or when its last report names the change of its desired state or a later one
 (`actual.desired_change`), every app's `update` in it is null, `Updated`,
 `RolledBack`, `Failed`, `Blocked`, `AwaitingApproval` or `Denied`
@@ -210,13 +210,13 @@ rests when its state is `Enrolled` (it never reported), when its state is
 null, `Updated`, `RolledBack`, `Failed`, `AwaitingApproval` or `Denied`
 ([device.md](device.md#the-os-image)). An app or an OS image in `Staging` or
 `Activating`, an OS image in `ReadyToActivate`, and a report that is no
-inventory, keep the wait going. So does a device that went `Offline` while
+inventory, keep the wait going. So does a device that went `offline` while
 its OS update was `Activating`: it is away for the reboot and reports the
 update's end when it is back, so the wait goes on until it does or the
 seconds run out. It then prints:
 
 ```json
-{"fleet": { … }, "devices": [{"did": "…", "state": "Online", "desired_release": "r1", "done": true,
+{"fleet": { … }, "devices": [{"did": "…", "state": "online", "desired_release": "r1", "done": true,
   "updates": [{"target": "os", "state": "Updated", "reason": null},
               {"target": "ticker-extra", "state": "Updated", "reason": null}]}]}
 ```
@@ -236,13 +236,13 @@ error and exits 1; the change itself stays accepted:
 
 ```json
 {"error": {"code": 1, "message": "1 of 2 members of fleet \"f1\", as last listed, had taken change 9 in and come to rest when 60 s ran out; the change stays accepted", "error_type": "timeout"},
- "devices": [{"did": "…", "state": "Online", "desired_release": "r1", "done": false,
+ "devices": [{"did": "…", "state": "online", "desired_release": "r1", "done": false,
    "updates": [{"target": "ticker-extra", "state": "Activating", "reason": null}]}, …]}
 ```
 
 A device in `fleet-conflict` is no member and is not waited for; a member
 with a `render-error` keeps its earlier change number, so a wait for it runs
-out. So does a wait for an `Online` device whose reports name no
+out. So does a wait for an `online` device whose reports name no
 `desired_change`, as those of an agent of an earlier version. `device
 override set` has no `--wait`.
 
@@ -272,14 +272,14 @@ With `--wait <seconds>` (a whole number from 1 to 3600, else `usage` naming
 and then, once a second, the devices the change concerns: the fleet's
 members (`GET /api/v1/devices?fleet=<name>`, every page), or the one device
 (`GET /api/v1/devices/<did>`). It waits until each is done: its desired
-state shows the change's number or a later one, and its state is `Enrolled`
-or `Offline`, or its last report names the change of its desired state or a
+state shows the change's number or a later one, and its state is `enrolled`
+or `offline`, or its last report names the change of its desired state or a
 later one and carries `metrics.qm` ([device.md](device.md#the-inventory))
 with the `state` `Active`, `Inactive` or `Failed`. Apps and the OS image are
 not looked at. It then prints:
 
 ```json
-{"fleet": { … }, "devices": [{"did": "…", "state": "Online", "done": true,
+{"fleet": { … }, "devices": [{"did": "…", "state": "online", "done": true,
   "metrics": {"state": "Active", "interval_seconds": 5, "reason": null}}]}
 ```
 
@@ -306,7 +306,7 @@ fleetctl fleet update f1 --now --ttl 60 --wait 60
 ```
 
 ```json
-{"nudges": [{"did": "0123456789abcdef0123456789abcdef", "state": "Acknowledged"}]}
+{"nudges": [{"did": "0123456789abcdef0123456789abcdef", "state": "acknowledged"}]}
 ```
 
 `--ttl` (1 to 86400, 300 when left out) is how many seconds each nudge
@@ -377,7 +377,7 @@ entitlement has no end. A refusal is printed as the error envelope with exit
 1: 404 `unknown-feature`, `unknown-fleet`, `unknown-device` or
 `unknown-entitlement`, 400 `invalid-request`, 403 `forbidden`.
 
-`device list --state` takes `Enrolled`, `Online` or `Offline`
+`device list --state` takes `enrolled`, `online` or `offline`
 ([api.md](api.md#devices)). `fleetctl status` prints:
 
 ```json
@@ -392,7 +392,7 @@ prompt: one token for the device, then the approval of its request
 
 ```
 fleetctl enrollment token create --count 1 --ttl 24h
-fleetctl enrollment list --state Pending
+fleetctl enrollment list --state pending
 fleetctl enrollment approve 0123456789abcdef0123456789abcdef --label region=eu
 fleetctl device show 0123456789abcdef0123456789abcdef
 ```

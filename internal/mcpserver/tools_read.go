@@ -139,7 +139,7 @@ func deviceReadActions() []Action {
 				{Name: "fleet", Kind: KindString, Description: "Only the members of this fleet."},
 				{Name: "type", Kind: KindString, Description: "Only devices of this device type."},
 				{Name: "label", Kind: KindStringList, Description: "Only devices with every one of these labels, each k=v."},
-				{Name: "state", Kind: KindString, Description: "Only devices in this state: Enrolled (never reported), Online (reported less than 180 s ago) or Offline."},
+				{Name: "state", Kind: KindString, Description: "Only devices in this state: enrolled (never reported), online (reported less than 180 s ago) or offline."},
 				limitArg, cursorArg,
 			},
 		},
@@ -169,7 +169,7 @@ func enrollmentReadActions() []Action {
 			Method:      http.MethodGet,
 			Path:        "/enrollments",
 			Args: []Arg{
-				{Name: "state", Kind: KindString, Description: "Only requests in this state: Pending, Approved or Rejected."},
+				{Name: "state", Kind: KindString, Description: "Only requests in this state: pending, approved or rejected."},
 				limitArg, cursorArg,
 			},
 		},

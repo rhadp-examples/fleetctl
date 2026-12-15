@@ -717,7 +717,7 @@ func TestADeviceToldToRenewBecauseTheCAWasReplacedHoldsACertificateUnderTheNewCA
 	c.Signer.SetValidity(enrollment.DeviceCertValidity)
 	// The fleet service has heard from the device: it is online.
 	eventually(t, inventoryLimit, func() string {
-		if state := c.Stored(t, d.DID).State; state != "Online" {
+		if state := c.Stored(t, d.DID).State; state != "online" {
 			return "the connected device is " + state + ", want Online"
 		}
 		return ""
@@ -788,7 +788,7 @@ func TestADeviceLeftUnderTheOldCAIsRefusedByTheBrokerAfterTheOverlapAndComesBack
 	c.Signer.SetValidity(300 * day)
 	d, qm, _ := connectedDevice(t, c, "--retry-cap-seconds", "2")
 	eventually(t, inventoryLimit, func() string {
-		if state := c.Stored(t, d.DID).State; state != "Online" {
+		if state := c.Stored(t, d.DID).State; state != "online" {
 			return "the connected device is " + state + ", want Online"
 		}
 		return ""
@@ -869,7 +869,7 @@ func TestADeviceLeftUnderTheOldCAIsRefusedByTheBrokerAfterTheOverlapAndComesBack
 		Items []shownDevice `json:"items"`
 	}
 	testutil.DecodeOneJSON(t, c.Fleetctl(t, "device", "list"), &listed)
-	if len(listed.Items) != 1 || listed.Items[0].DID != d.DID || listed.Items[0].State != "Offline" ||
+	if len(listed.Items) != 1 || listed.Items[0].DID != d.DID || listed.Items[0].State != "offline" ||
 		listed.Items[0].Certificate == nil || listed.Items[0].Certificate.CA != pki.Fingerprint(old.Cert) {
 		t.Errorf("fleetctl device list shows %+v, want the device %s Offline with its certificate under the old CA, %s", listed.Items, d.DID, pki.Fingerprint(old.Cert))
 	}
@@ -901,7 +901,7 @@ func TestADeviceLeftUnderTheOldCAIsRefusedByTheBrokerAfterTheOverlapAndComesBack
 	}
 	eventually(t, inventoryLimit, func() string {
 		stored := c.Stored(t, d.DID)
-		if stored.State != "Online" || stored.Certificate == nil || stored.Certificate.CA != pki.Fingerprint(next.Cert) {
+		if stored.State != "online" || stored.Certificate == nil || stored.Certificate.CA != pki.Fingerprint(next.Cert) {
 			return fmt.Sprintf("the device enrolled anew is %s with the certificate %+v, want Online under the new CA", stored.State, stored.Certificate)
 		}
 		return ""
@@ -955,7 +955,7 @@ func TestADeviceAboutToExpireRenewsByItselfAndTheOperatorSeesItsNewExpiry(t *tes
 	// device Online, with the expiry of the certificate it now holds.
 	eventually(t, inventoryLimit, func() string {
 		shown := c.Show(t, d.DID)
-		if shown.State != "Online" {
+		if shown.State != "online" {
 			return fmt.Sprintf("fleetctl device show has the device %s, want Online", shown.State)
 		}
 		if shown.Certificate == nil || !shown.Certificate.NotAfter.Equal(leaf.NotAfter) {

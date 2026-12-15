@@ -53,14 +53,14 @@ const (
 const (
 	// nudgeAcknowledged: the device's response arrived within the nudge's
 	// time-to-live.
-	nudgeAcknowledged = "Acknowledged"
+	nudgeAcknowledged = "acknowledged"
 	// nudgeSent: the wait ended first; the nudge is on its way, or with the
 	// device, and may still be acknowledged.
-	nudgeSent = "Sent"
+	nudgeSent = "sent"
 	// nudgeExpired: the time-to-live ended without a response, or the nudge
 	// never left: the fleet service is not connected to the broker, or the
 	// broker did not take it.
-	nudgeExpired = "Expired"
+	nudgeExpired = "expired"
 )
 
 // The error types of an update's refusals, which are those of the fleets'

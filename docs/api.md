@@ -429,7 +429,7 @@ change and a delete, except a change of its metrics setting, which is 404
   "did": "0123456789abcdef0123456789abcdef",
   "device_type": "demo-a",
   "labels": {"region": "eu"},
-  "state": "Enrolled",
+  "state": "enrolled",
   "fleet": "f1",
   "override": null,
   "metrics_override": null,
@@ -477,9 +477,9 @@ service's clock:
 
 | `state` | When |
 |---|---|
-| `Enrolled` | the device has never reported |
-| `Online` | its last report arrived less than 180 s ago |
-| `Offline` | its last report arrived 180 s ago or earlier |
+| `enrolled` | the device has never reported |
+| `online` | its last report arrived less than 180 s ago |
+| `offline` | its last report arrived 180 s ago or earlier |
 
 | Request | Answer |
 |---|---|
@@ -501,7 +501,7 @@ device type, each `label` (repeatable, `key=value`) the devices that have
 that label, and `state` the devices in that state. A `label` that is not
 `key=value` with both sides non-empty (`invalid label: "region" is not
 key=value`), or a `state` that is not a device state (`invalid state:
-"Sleeping" is not a device state (Enrolled, Online, Offline)`), is 400
+"Sleeping" is not a device state (enrolled, online, offline)`), is 400
 `invalid-request`.
 
 ### Updating on demand
@@ -524,14 +524,14 @@ and says what became of each. The body may be left out; with one, it is
 
 | `state` | Meaning |
 |---|---|
-| `Acknowledged` | the device's response arrived within the time-to-live |
-| `Expired` | the time-to-live ended without a response, the broker did not take the nudge, or the fleet service is not connected to the broker |
-| `Sent` | `wait_seconds` ended while the nudge was neither acknowledged nor expired |
+| `acknowledged` | the device's response arrived within the time-to-live |
+| `expired` | the time-to-live ended without a response, the broker did not take the nudge, or the fleet service is not connected to the broker |
+| `sent` | `wait_seconds` ended while the nudge was neither acknowledged nor expired |
 
 The answer is given as soon as every nudge is settled, and after
 `wait_seconds` at the latest; with a wait that is no shorter than the
-time-to-live it holds no `Sent`. While the fleet service is not connected to
-the broker, or has none, every device is `Expired` at once. A response that
+time-to-live it holds no `sent`. While the fleet service is not connected to
+the broker, or has none, every device is `expired` at once. A response that
 arrives after its nudge expired changes nothing. An update changes neither a
 device's desired state nor its stored report.
 
@@ -572,7 +572,7 @@ changes of each device's last report, with the decision stored for each.
 ```
 
 The list holds every change that the last report of its device lists, in
-the order of the DIDs and then of the ids; a device that is `Offline` is
+the order of the DIDs and then of the ids; a device that is `offline` is
 listed with what its last report held. `did` narrows it to one device, and
 `limit` and `cursor` page it as the other [lists](#lists) do, with
 `next_cursor` beside `approvals` when there is a further page. `kind`,
@@ -852,7 +852,7 @@ revoked`).
 ```json
 {
   "did": "0123456789abcdef0123456789abcdef",
-  "state": "Rejected",
+  "state": "rejected",
   "device_type": "demo-a",
   "architecture": "aarch64",
   "reason": "not one of ours",
@@ -861,21 +861,21 @@ revoked`).
 }
 ```
 
-`reason` is set only while the request is `Rejected`, `decided_at` while it
-is `Approved` or `Rejected`; each is null otherwise.
+`reason` is set only while the request is `rejected`, `decided_at` while it
+is `approved` or `rejected`; each is null otherwise.
 
 | Request | Answer |
 |---|---|
-| `GET /api/v1/enrollments[?state=Pending\|Approved\|Rejected]` | 200, a page of requests, newest first, only those in `state` when it is given; any other `state` is 400 (`invalid state: "Maybe" is not Pending, Approved or Rejected`) |
-| `POST /api/v1/enrollments/<did>/approve` with optionally `{"labels": {"k": "v"}}` | 200 `{"did", "state": "Approved"}`: the device certificate is issued and the device added with the request's device type and the labels, in state `Enrolled` with its desired state worked out |
-| `POST /api/v1/enrollments/<did>/deny` with `{"reason": "…"}` | 200 `{"did", "state": "Rejected", "reason"}`; no device is added and the token stays used |
-| `POST /api/v1/enrollments/<did>/reopen` | 200 `{"did", "state": "Pending"}`; no new token is needed |
+| `GET /api/v1/enrollments[?state=pending\|approved\|rejected]` | 200, a page of requests, newest first, only those in `state` when it is given; any other `state` is 400 (`invalid state: "Maybe" is not pending, approved or rejected`) |
+| `POST /api/v1/enrollments/<did>/approve` with optionally `{"labels": {"k": "v"}}` | 200 `{"did", "state": "approved"}`: the device certificate is issued and the device added with the request's device type and the labels, in state `enrolled` with its desired state worked out |
+| `POST /api/v1/enrollments/<did>/deny` with `{"reason": "…"}` | 200 `{"did", "state": "rejected", "reason"}`; no device is added and the token stays used |
+| `POST /api/v1/enrollments/<did>/reopen` | 200 `{"did", "state": "pending"}`; no new token is needed |
 
 A DID with no enrollment request, or a path segment that is not a DID, is
 404 `unknown-enrollment` (`unknown enrollment request "<did>": no enrollment
-request has this did`). Approve and deny need a `Pending` request, reopen a
-`Rejected` one; otherwise 409 `wrong-state` (`the enrollment request of <did>
-is Approved; only a Pending request can be approved`). A label key or value
+request has this did`). Approve and deny need a `pending` request, reopen a
+`rejected` one; otherwise 409 `wrong-state` (`the enrollment request of <did>
+is approved; only a pending request can be approved`). A label key or value
 that is empty or longer than 63 characters is 400 (`invalid labels: key ""
 is empty`); a reason that is missing, empty or longer than 500 characters is
 400 (`invalid reason: give a reason of 1 to 500 characters`). A body that is
@@ -890,4 +890,4 @@ cannot read the CA, refuses (the cert-manager signer's message then carries
 cert-manager's reason, [enrollment.md](enrollment.md#the-cert-manager-signer))
 or does not answer within 30 s is 503 `unavailable`; a
 DID that has a device by then is 409 `did-in-use`. Each leaves the request
-`Pending`, with no device and no certificate.
+`pending`, with no device and no certificate.

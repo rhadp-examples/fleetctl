@@ -184,7 +184,7 @@ func TestAnEntitledFeatureIsStagedOnBootedDevicesRunsWhileTheirSignalIsOnAndIsGo
 	// no device is entitled to it: nothing of it is brought to a device.
 	took := awaitOn(t, devices, firstReportTimeout, "it was approved", func(d listedDevice) string {
 		shown := op.Show(t, *d.DID)
-		if shown.State == "Online" && shown.Desired != nil && shown.Actual != nil &&
+		if shown.State == "online" && shown.Desired != nil && shown.Actual != nil &&
 			shown.Actual.DesiredChange == shown.Desired.Change && shown.App("ticker").state() == "Updated" {
 			return ""
 		}

@@ -163,7 +163,7 @@ func (o operator) SetAndWait(t *testing.T, release string, seconds int, devices 
 	testutil.DecodeOneJSON(t, out, &printed)
 	updates := map[string]map[string]string{}
 	for _, member := range printed.Devices {
-		if !member.Done || member.State != "Online" {
+		if !member.Done || member.State != "online" {
 			logAgentJournals(t, devices, 40)
 			t.Fatalf("fleet set --release %s --wait %d printed the member %+v, want it Online and done", release, seconds, member)
 		}
@@ -346,7 +346,7 @@ func TestAnOperatorAssignsAReleaseWithANewAppImageAndConfigToBootedDevicesAndSee
 	for _, d := range devices {
 		for {
 			shown := op.Show(t, *d.DID)
-			if shown.State == "Online" && shown.Desired != nil && shown.Actual != nil &&
+			if shown.State == "online" && shown.Desired != nil && shown.Actual != nil &&
 				shown.Actual.DesiredChange == shown.Desired.Change && shown.App("ticker").state() == "Updated" {
 				break
 			}

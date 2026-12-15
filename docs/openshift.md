@@ -287,7 +287,7 @@ What an operator has to know
   told both CAs again. Until then no device is admitted: a minute or two
   ([ADR 24](adr/24-issue-the-fleet-services-client-certificate-anew-when-the-broker-refuses-it-in-an-overlap.md)).
   The broker's own certificate is not issued anew before the overlap's end.
-- **A device that missed the overlap** is `Offline` and still shown under
+- **A device that missed the overlap** is `offline` and still shown under
   the old CA; delete it and start it again with a new token and the new CA
   certificate ([enrollment.md](enrollment.md#replacing-the-ca)).
 - None of this has run on a cluster yet; the check below is written and

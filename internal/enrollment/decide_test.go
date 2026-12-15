@@ -90,7 +90,7 @@ type enrollmentPage struct {
 }
 
 // listEnrollments asks for the list of enrollment requests with query, such
-// as "state=Pending", fails the test unless the fleet service answers 200,
+// as "state=pending", fails the test unless the fleet service answers 200,
 // and returns the page.
 func listEnrollments(t *testing.T, svc *fleetdtest.Service, query string) enrollmentPage {
 	t.Helper()
@@ -288,7 +288,7 @@ func TestApprovalAddsTheDeviceWithItsLabelsAndACertificateUnderTheCA(t *testing.
 	svc, keys := pendingWithCA(t, nil, did)
 
 	answer := mustDecide(t, svc, did, "approve", map[string]any{"labels": map[string]string{"region": "eu"}})
-	if want := map[string]any{"did": did, "state": "Approved"}; !reflect.DeepEqual(answer, want) {
+	if want := map[string]any{"did": did, "state": "approved"}; !reflect.DeepEqual(answer, want) {
 		t.Errorf("answered %v, want %v", answer, want)
 	}
 
@@ -296,7 +296,7 @@ func TestApprovalAddsTheDeviceWithItsLabelsAndACertificateUnderTheCA(t *testing.
 	if status != http.StatusOK {
 		t.Fatalf("show device: status %d, want 200", status)
 	}
-	if d.State != "Enrolled" || d.DeviceType != "demo-a" || !reflect.DeepEqual(d.Labels, map[string]string{"region": "eu"}) {
+	if d.State != "enrolled" || d.DeviceType != "demo-a" || !reflect.DeepEqual(d.Labels, map[string]string{"region": "eu"}) {
 		t.Errorf("device %+v, want Enrolled, demo-a, region=eu", d)
 	}
 	if d.Desired.Change == 0 || d.Desired.UpdateMode == "" {
@@ -304,7 +304,7 @@ func TestApprovalAddsTheDeviceWithItsLabelsAndACertificateUnderTheCA(t *testing.
 	}
 
 	page := listEnrollments(t, svc, "")
-	if len(page.Items) != 1 || page.Items[0].State != "Approved" || page.Items[0].DecidedAt == nil || page.Items[0].Reason != nil {
+	if len(page.Items) != 1 || page.Items[0].State != "approved" || page.Items[0].DecidedAt == nil || page.Items[0].Reason != nil {
 		t.Errorf("listed %+v, want one Approved request with decided_at and no reason", page.Items)
 	}
 
@@ -340,7 +340,7 @@ func TestApprovalForAnUnknownDeviceTypeLeavesTheRequestPending(t *testing.T) {
 	if !strings.Contains(e.Error.Message, "ghost") {
 		t.Errorf("message %q does not name the device type", e.Error.Message)
 	}
-	if got := requestState(t, svc, did); got != "Pending" {
+	if got := requestState(t, svc, did); got != "pending" {
 		t.Errorf("request is %s, want Pending", got)
 	}
 	if n := deviceCount(t, svc); n != 0 {
@@ -352,7 +352,7 @@ func TestApprovalForAnUnknownDeviceTypeLeavesTheRequestPending(t *testing.T) {
 
 	createDeviceType(t, svc, "ghost")
 	mustDecide(t, svc, did, "approve", nil)
-	if got := requestState(t, svc, did); got != "Approved" {
+	if got := requestState(t, svc, did); got != "approved" {
 		t.Errorf("request is %s after the type exists, want Approved", got)
 	}
 }
@@ -384,7 +384,7 @@ func TestApprovalWhileTheSignerCannotIssueLeavesTheRequestPending(t *testing.T) 
 			if elapsed := time.Since(start); elapsed > 10*time.Second {
 				t.Errorf("the refusal took %s, want it after the signing timeout", elapsed)
 			}
-			if got := requestState(t, svc, did); got != "Pending" {
+			if got := requestState(t, svc, did); got != "pending" {
 				t.Errorf("request is %s, want Pending", got)
 			}
 			if _, err := svc.Server.Fleets().Device(context.Background(), did); err == nil {
@@ -394,7 +394,7 @@ func TestApprovalWhileTheSignerCannotIssueLeavesTheRequestPending(t *testing.T) 
 			signer.set(signerWorks)
 			t.Setenv("FLEETD_CA_KEY_FILE", keyBefore)
 			mustDecide(t, svc, did, "approve", nil)
-			if got := requestState(t, svc, did); got != "Approved" {
+			if got := requestState(t, svc, did); got != "approved" {
 				t.Errorf("request is %s once the signer works, want Approved", got)
 			}
 		})
@@ -407,7 +407,7 @@ func TestDenialRejectsTheRequestWithItsReason(t *testing.T) {
 	tokens := allTokens(t, svc)
 
 	answer := mustDecide(t, svc, did, "deny", map[string]any{"reason": "not one of ours"})
-	if want := map[string]any{"did": did, "state": "Rejected", "reason": "not one of ours"}; !reflect.DeepEqual(answer, want) {
+	if want := map[string]any{"did": did, "state": "rejected", "reason": "not one of ours"}; !reflect.DeepEqual(answer, want) {
 		t.Errorf("answered %v, want %v", answer, want)
 	}
 
@@ -416,7 +416,7 @@ func TestDenialRejectsTheRequestWithItsReason(t *testing.T) {
 		t.Fatalf("listed %d requests, want 1", len(page.Items))
 	}
 	got := page.Items[0]
-	if got.State != "Rejected" || got.Reason == nil || *got.Reason != "not one of ours" || got.DecidedAt == nil {
+	if got.State != "rejected" || got.Reason == nil || *got.Reason != "not one of ours" || got.DecidedAt == nil {
 		t.Errorf("listed %+v, want Rejected with the reason and decided_at", got)
 	}
 	if n := deviceCount(t, svc); n != 0 {
@@ -433,19 +433,19 @@ func TestReopenedRequestIsPendingAgainWithoutANewToken(t *testing.T) {
 	tokens := allTokens(t, svc)
 
 	mustDecide(t, svc, did, "deny", map[string]any{"reason": "check the serial first"})
-	if got := requestState(t, svc, did); got != "Rejected" {
+	if got := requestState(t, svc, did); got != "rejected" {
 		t.Fatalf("request is %s after the denial, want Rejected", got)
 	}
 	answer := mustDecide(t, svc, did, "reopen", nil)
-	if want := map[string]any{"did": did, "state": "Pending"}; !reflect.DeepEqual(answer, want) {
+	if want := map[string]any{"did": did, "state": "pending"}; !reflect.DeepEqual(answer, want) {
 		t.Errorf("reopen answered %v, want %v", answer, want)
 	}
-	page := listEnrollments(t, svc, "state=Pending")
+	page := listEnrollments(t, svc, "state=pending")
 	if len(page.Items) != 1 || page.Items[0].DID != did || page.Items[0].Reason != nil || page.Items[0].DecidedAt != nil {
 		t.Errorf("pending list %+v, want %s with no reason and no decided_at", page.Items, did)
 	}
 	mustDecide(t, svc, did, "approve", nil)
-	if got := requestState(t, svc, did); got != "Approved" {
+	if got := requestState(t, svc, did); got != "approved" {
 		t.Errorf("request is %s after the approval, want Approved", got)
 	}
 	if n := deviceCount(t, svc); n != 1 {
@@ -473,12 +473,12 @@ func TestDecisionsOnTheWrongStateOrWithInvalidBodiesChangeNothing(t *testing.T) 
 		errorType string
 		message   string
 	}{
-		{"approve Approved", approved, "approve", nil, http.StatusConflict, "wrong-state", "Approved"},
-		{"approve Rejected", rejected, "approve", nil, http.StatusConflict, "wrong-state", "Rejected"},
-		{"deny Approved", approved, "deny", reason, http.StatusConflict, "wrong-state", "Approved"},
-		{"deny Rejected", rejected, "deny", reason, http.StatusConflict, "wrong-state", "Rejected"},
-		{"reopen Pending", pending, "reopen", nil, http.StatusConflict, "wrong-state", "Pending"},
-		{"reopen Approved", approved, "reopen", nil, http.StatusConflict, "wrong-state", "Approved"},
+		{"approve Approved", approved, "approve", nil, http.StatusConflict, "wrong-state", "approved"},
+		{"approve Rejected", rejected, "approve", nil, http.StatusConflict, "wrong-state", "rejected"},
+		{"deny Approved", approved, "deny", reason, http.StatusConflict, "wrong-state", "approved"},
+		{"deny Rejected", rejected, "deny", reason, http.StatusConflict, "wrong-state", "rejected"},
+		{"reopen Pending", pending, "reopen", nil, http.StatusConflict, "wrong-state", "pending"},
+		{"reopen Approved", approved, "reopen", nil, http.StatusConflict, "wrong-state", "approved"},
 		{"approve an unknown DID", unknown, "approve", nil, http.StatusNotFound, "unknown-enrollment", unknown},
 		{"deny an unknown DID", unknown, "deny", reason, http.StatusNotFound, "unknown-enrollment", unknown},
 		{"reopen an unknown DID", unknown, "reopen", nil, http.StatusNotFound, "unknown-enrollment", unknown},
@@ -553,14 +553,14 @@ func TestEnrollmentListIsNewestFirstPagedAndFilteredByState(t *testing.T) {
 		t.Errorf("second page %v with cursor %q, want %v and none", got, second.NextCursor, want)
 	}
 
-	for state, did := range map[string]string{"Pending": pending, "Approved": approved, "Rejected": rejected} {
+	for state, did := range map[string]string{"pending": pending, "approved": approved, "rejected": rejected} {
 		page := listEnrollments(t, svc, "state="+state)
 		if got := listedDIDs(page); !reflect.DeepEqual(got, []string{did}) || page.Items[0].State != state {
 			t.Errorf("state=%s listed %+v, want only %s", state, page.Items, did)
 		}
 	}
 
-	for _, query := range []string{"state=Maybe", "state=pending", "state=", "cursor=nonsense"} {
+	for _, query := range []string{"state=Maybe", "state=Pending", "state=", "cursor=nonsense"} {
 		status, raw := svc.Do(t, http.MethodGet, "/api/v1/enrollments?"+query, svc.AdminToken, nil)
 		e := assertRefused(t, status, raw, http.StatusBadRequest, "invalid-request")
 		param, _, _ := strings.Cut(query, "=")
@@ -584,8 +584,36 @@ func TestDeletedDeviceCanEnrollAgainWithANewToken(t *testing.T) {
 		t.Fatalf("enroll again: status %d, want 202: %s", status, raw)
 	}
 	page := listEnrollments(t, svc, "")
-	if len(page.Items) != 1 || page.Items[0].DID != did || page.Items[0].State != "Pending" {
+	if len(page.Items) != 1 || page.Items[0].DID != did || page.Items[0].State != "pending" {
 		t.Errorf("listed %+v, want one Pending request of %s", page.Items, did)
+	}
+}
+
+func TestStatesStoredCapitalizedAreLowercaseAfterARestart(t *testing.T) {
+	pending, approved, rejected := didOf(1), didOf(2), didOf(3)
+	svc, _ := pendingWithCA(t, nil, pending, approved, rejected)
+	mustDecide(t, svc, approved, "approve", nil)
+	mustDecide(t, svc, rejected, "deny", map[string]any{"reason": "not ours"})
+
+	// The database as it was while the states were capitalized.
+	db := svc.Server.DB().SqlDB
+	if _, err := db.Exec(`UPDATE enrollment_requests SET state = upper(substr(state, 1, 1)) || substr(state, 2)`); err != nil {
+		t.Fatalf("capitalize the request states: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE devices SET state = 'Enrolled'`); err != nil {
+		t.Fatalf("capitalize the device states: %v", err)
+	}
+	svc.Stop(t)
+
+	again := fleetdtest.StartWith(t, fleetdtest.Config{Dir: svc.Dir, AdminToken: svc.AdminToken})
+	for state, did := range map[string]string{"pending": pending, "approved": approved, "rejected": rejected} {
+		if got := listedDIDs(listEnrollments(t, again, "state="+state)); !reflect.DeepEqual(got, []string{did}) {
+			t.Errorf("listed %v in state %s after the restart, want [%s]", got, state, did)
+		}
+	}
+	var stored string
+	if err := again.Server.DB().SqlDB.QueryRow(`SELECT state FROM devices WHERE did = ?`, approved).Scan(&stored); err != nil || stored != "enrolled" {
+		t.Errorf("the device's stored state is %q, %v after the restart, want enrolled", stored, err)
 	}
 }
 
@@ -604,7 +632,7 @@ func TestApprovalCancelledByItsCallerIsNotReportedAsATimeout(t *testing.T) {
 	if msg := err.Error(); strings.Contains(msg, "within") || !strings.Contains(msg, "cancelled") {
 		t.Errorf("approve cancelled by its caller: %q, want it to say the approval was cancelled, not that the signer timed out", msg)
 	}
-	if got := requestState(t, svc, did); got != "Pending" {
+	if got := requestState(t, svc, did); got != "pending" {
 		t.Errorf("request is %s after the cancelled approval, want Pending", got)
 	}
 }

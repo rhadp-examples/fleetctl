@@ -524,7 +524,7 @@ func TestShowsTheOverlapItsEndAndHowManyDevicesAreStillUnderTheOldCABesideTheCAC
 	reportsNow(t, svc, renewing, "now")
 	staying := b.Connect(t, secondApproved)
 	reportsNow(t, svc, staying, "now")
-	for did, want := range map[string]string{firstApproved: "Online", secondApproved: "Online", thirdApproved: "Offline"} {
+	for did, want := range map[string]string{firstApproved: "online", secondApproved: "online", thirdApproved: "offline"} {
 		if d := showDevice(t, svc, did); d.State != want {
 			t.Fatalf("the device %s is %s, want %s", did, d.State, want)
 		}

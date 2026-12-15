@@ -203,7 +203,7 @@ func TestUpdatingADeviceOnDemandNudgesItWithTheTimeToLiveGivenAndSaysWhatBecameO
 		}
 	}
 	device.Publish(t, fleetdtest.NudgeResponse(nudge))
-	expect(<-done, "Acknowledged", 0, promptly, "answered at once")
+	expect(<-done, "acknowledged", 0, promptly, "answered at once")
 	if got, want := audited(t, svc, "device.update"), []string{"devices/" + firstApproved}; !reflect.DeepEqual(got, want) {
 		t.Errorf("the audit log holds device.update for %v, want %v", got, want)
 	}
@@ -218,14 +218,14 @@ func TestUpdatingADeviceOnDemandNudgesItWithTheTimeToLiveGivenAndSaysWhatBecameO
 	}
 	time.Sleep(time.Second)
 	device.Publish(t, fleetdtest.NudgeResponse(nudge))
-	expect(<-done, "Acknowledged", time.Second, time.Second+promptly, "answered after 1 s of 5 s")
+	expect(<-done, "acknowledged", time.Second, time.Second+promptly, "answered after 1 s of 5 s")
 	unchanged("after a nudge acknowledged late in its time")
 
 	// Without a response the nudge expires when its time-to-live ends, which
 	// ends the wait too.
 	done = update(map[string]any{"ttl_seconds": 1, "wait_seconds": 3})
 	silent := nextNudge(t, device, nudgePatience)
-	expect(<-done, "Expired", time.Second, time.Second+promptly, "not answered in 1 s")
+	expect(<-done, "expired", time.Second, time.Second+promptly, "not answered in 1 s")
 	unchanged("after an expired nudge")
 
 	// A response after that changes nothing: nothing waits for it.
@@ -242,7 +242,7 @@ func TestUpdatingADeviceOnDemandNudgesItWithTheTimeToLiveGivenAndSaysWhatBecameO
 	// on its way still.
 	done = update(map[string]any{"ttl_seconds": 60, "wait_seconds": 1})
 	pending := nextNudge(t, device, nudgePatience)
-	expect(<-done, "Sent", time.Second, time.Second+promptly, "not answered in a wait of 1 s of 60 s")
+	expect(<-done, "sent", time.Second, time.Second+promptly, "not answered in a wait of 1 s of 60 s")
 	unchanged("after a nudge that is on its way")
 	// Its response may still come, and is taken without a word.
 	device.Publish(t, fleetdtest.NudgeResponse(pending))
@@ -269,7 +269,7 @@ func TestUpdatingAFleetOnDemandNudgesEveryMemberAndListsEachInTheOrderOfTheDIDs(
 
 	nudges, took := updateNow(t, svc, fleetPath("f"), svc.AdminToken, map[string]any{"ttl_seconds": 2, "wait_seconds": 5})
 	want := []nudgeOutcome{
-		outcome(secondApproved, "Acknowledged"), outcome(thirdApproved, "Expired"), outcome(firstApproved, "Acknowledged"),
+		outcome(secondApproved, "acknowledged"), outcome(thirdApproved, "expired"), outcome(firstApproved, "acknowledged"),
 	}
 	if !reflect.DeepEqual(nudges, want) {
 		t.Errorf("the nudges are %v, want %v", nudges, want)
@@ -308,14 +308,14 @@ func TestAnUpdateOnDemandWhileTheBrokerIsAwayListsEveryDeviceAsExpiredWithoutWai
 	}
 
 	nudges, took := updateNow(t, svc, fleetPath("f"), svc.AdminToken, nil)
-	if want := []nudgeOutcome{outcome(secondApproved, "Expired"), outcome(firstApproved, "Expired")}; !reflect.DeepEqual(nudges, want) {
+	if want := []nudgeOutcome{outcome(secondApproved, "expired"), outcome(firstApproved, "expired")}; !reflect.DeepEqual(nudges, want) {
 		t.Errorf("the fleet's nudges are %v, want %v", nudges, want)
 	}
 	if took > time.Second {
 		t.Errorf("the fleet's answer took %s, want within 1 s", took)
 	}
 	nudges, took = updateNow(t, svc, devicePath(firstApproved), svc.AdminToken, map[string]any{"ttl_seconds": 60, "wait_seconds": 60})
-	if want := []nudgeOutcome{outcome(firstApproved, "Expired")}; !reflect.DeepEqual(nudges, want) {
+	if want := []nudgeOutcome{outcome(firstApproved, "expired")}; !reflect.DeepEqual(nudges, want) {
 		t.Errorf("the device's nudges are %v, want %v", nudges, want)
 	}
 	if took > time.Second {
@@ -336,7 +336,7 @@ func TestAnUpdateOnDemandOfAFleetServiceWithoutABrokerListsEveryDeviceAsExpired(
 
 	for _, path := range []string{devicePath(firstApproved), fleetPath("f")} {
 		nudges, took := updateNow(t, svc, path, svc.AdminToken, nil)
-		if want := []nudgeOutcome{outcome(firstApproved, "Expired")}; !reflect.DeepEqual(nudges, want) || took > time.Second {
+		if want := []nudgeOutcome{outcome(firstApproved, "expired")}; !reflect.DeepEqual(nudges, want) || took > time.Second {
 			t.Errorf("POST %s answered %v after %s, want %v within 1 s", path, nudges, took, want)
 		}
 	}
@@ -365,7 +365,7 @@ func TestAnUpdateOnDemandListsADeviceWhoseNudgeTheBrokerRefusedAsExpiredWithoutW
 	// Neither the time-to-live nor the wait is waited for: one nudge is
 	// acknowledged, and the other never left.
 	nudges, took := updateNow(t, svc, fleetPath("f"), svc.AdminToken, map[string]any{"ttl_seconds": 60, "wait_seconds": 30})
-	if want := []nudgeOutcome{outcome(secondApproved, "Expired"), outcome(firstApproved, "Acknowledged")}; !reflect.DeepEqual(nudges, want) {
+	if want := []nudgeOutcome{outcome(secondApproved, "expired"), outcome(firstApproved, "acknowledged")}; !reflect.DeepEqual(nudges, want) {
 		t.Errorf("the nudges are %v, want %v", nudges, want)
 	}
 	if took > promptly {
@@ -434,7 +434,7 @@ func TestUpdatingAFleetOfMoreMembersThanOneReadTakesNudgesEachMemberOnce(t *test
 		if _, err := svc.Server.Fleets().AddDevice(context.Background(), fleets.Device{DID: did, DeviceType: "demo-a"}); err != nil {
 			t.Fatalf("add the device %s: %v", did, err)
 		}
-		want[i] = outcome(did, "Expired")
+		want[i] = outcome(did, "expired")
 	}
 	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{"name": "f", "device_type": "demo-a"}, http.StatusCreated)
 
@@ -577,7 +577,7 @@ func TestAnUpdateOnDemandWithTimesOutOfRangeOrAnotherKeyIsRefusedAndNudgesNobody
 	for i, body := range accepted {
 		for j, path := range paths {
 			nudges, took := updateNow(t, svc, path, svc.AdminToken, []byte(body))
-			if want := []nudgeOutcome{outcome(firstApproved, "Acknowledged")}; !reflect.DeepEqual(nudges, want) || took > promptly {
+			if want := []nudgeOutcome{outcome(firstApproved, "acknowledged")}; !reflect.DeepEqual(nudges, want) || took > promptly {
 				t.Errorf("POST %s with %s answered %v after %s, want %v at once", path, body, nudges, took, want)
 			}
 			if want := i*len(paths) + j + 1; nudged() != want {
@@ -625,7 +625,7 @@ func TestAnUpdateOnDemandIsRefusedWithoutThePermissionToWriteTheDeviceOrTheFleet
 	device.AnswerNudges(t, 0)
 	for path, permission := range map[string]string{devicePath(firstApproved): "devices:write", fleetPath("f"): "fleets:write"} {
 		nudges, _ := updateNow(t, svc, path, svc.CreateToken(t, user, permission), nil)
-		if want := []nudgeOutcome{outcome(firstApproved, "Acknowledged")}; !reflect.DeepEqual(nudges, want) {
+		if want := []nudgeOutcome{outcome(firstApproved, "acknowledged")}; !reflect.DeepEqual(nudges, want) {
 			t.Errorf("POST %s with %s answered %v, want %v", path, permission, nudges, want)
 		}
 	}

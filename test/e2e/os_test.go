@@ -423,7 +423,7 @@ func (o operator) setOSAndWait(t *testing.T, root, release string, d listedDevic
 	out := o.Run(t, (osUpdateWait+60)*time.Second, "",
 		"fleet", "set", appsFleet, "--release", release, "--wait", strconv.Itoa(osUpdateWait))
 	testutil.DecodeOneJSON(t, out, &printed)
-	ok := len(printed.Devices) == 1 && printed.Devices[0].DID == *d.DID && printed.Devices[0].Done && printed.Devices[0].State == "Online" &&
+	ok := len(printed.Devices) == 1 && printed.Devices[0].DID == *d.DID && printed.Devices[0].Done && printed.Devices[0].State == "online" &&
 		len(printed.Devices[0].Updates) == 1 && printed.Devices[0].Updates[0].Target == "os" && printed.Devices[0].Updates[0].State == "Updated"
 	if !ok {
 		logAgentJournals(t, []listedDevice{d}, 40)
@@ -490,7 +490,7 @@ func TestADeviceWhoseNewOSImageDoesNotBootReturnsToItsFirstImageByItselfAndRepor
 	approved := time.Now()
 	for {
 		shown := op.showOS(t, *d.DID)
-		if shown.State == "Online" && shown.booted() == first {
+		if shown.State == "online" && shown.booted() == first {
 			if shown.Actual.OSUpdate != nil {
 				t.Fatalf("device %d: its first inventory names the OS update %s, want none", d.Index, shown.update())
 			}
@@ -538,7 +538,7 @@ func TestADeviceWhoseNewOSImageDoesNotBootReturnsToItsFirstImageByItselfAndRepor
 		if shown.Actual != nil {
 			u = shown.Actual
 		}
-		if shown.State == "Online" && u != nil && u.OSUpdate != nil && u.OSUpdate.State == "RolledBack" {
+		if shown.State == "online" && u != nil && u.OSUpdate != nil && u.OSUpdate.State == "RolledBack" {
 			if text(u.OSUpdate.Reason) != "boot-failed" || text(u.OSUpdate.Digest) != broken || shown.booted() != first {
 				logHost(t, root, d)
 				t.Fatalf("device %d: its inventory names the OS update %s with the booted image %q, want RolledBack for boot-failed of %s with the first image, %s, booted",
@@ -635,7 +635,7 @@ func TestADeviceUpdatesToAHealthyOSImageReturnsToItsFirstOnRequestAndLeavesOneWh
 	approved := time.Now()
 	for {
 		shown := op.showOS(t, *d.DID)
-		if shown.State == "Online" && shown.booted() == first {
+		if shown.State == "online" && shown.booted() == first {
 			if shown.Actual.OSUpdate != nil {
 				t.Fatalf("device %d: its first inventory names the OS update %s, want none", d.Index, shown.update())
 			}
@@ -744,7 +744,7 @@ func TestADeviceUpdatesToAHealthyOSImageReturnsToItsFirstOnRequestAndLeavesOneWh
 					d.Index, time.Since(set).Round(time.Second), shown.update(), shown.booted())
 			}
 		}
-		if shown.State == "Online" && u != nil && u.OSUpdate != nil && u.OSUpdate.State == "RolledBack" {
+		if shown.State == "online" && u != nil && u.OSUpdate != nil && u.OSUpdate.State == "RolledBack" {
 			if text(u.OSUpdate.Reason) != "health-check-failed" || text(u.OSUpdate.Digest) != unhealthy || shown.booted() != first ||
 				!contains(u.OSUpdate.FailedChecks, "app-unhealthy:ticker") {
 				logHost(t, root, d)

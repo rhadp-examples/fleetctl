@@ -64,8 +64,8 @@ func TestAnAgentSetsUpAFleetAndAdmitsADeviceThroughTheMCPServerAlone(t *testing.
 	// The agent passes the token to the device, which asks to enroll with it.
 	svc.RequestEnrollmentWith(t, issued.Items[0].Token, deviceDID, smokeDeviceType)
 
-	pending := resultJSON(t, callTool(t, session, "enrollment_list", map[string]any{"state": "Pending"}))
-	sameAsREST(t, svc, token, "enrollment_list", pending, "/api/v1/enrollments?"+url.Values{"state": {"Pending"}}.Encode())
+	pending := resultJSON(t, callTool(t, session, "enrollment_list", map[string]any{"state": "pending"}))
+	sameAsREST(t, svc, token, "enrollment_list", pending, "/api/v1/enrollments?"+url.Values{"state": {"pending"}}.Encode())
 	var requests struct {
 		Items []struct {
 			DID string `json:"did"`
@@ -83,7 +83,7 @@ func TestAnAgentSetsUpAFleetAndAdmitsADeviceThroughTheMCPServerAlone(t *testing.
 	fleetdtest.Decode(t, resultJSON(t, callTool(t, session, "enrollment_approve", map[string]any{
 		"did": deviceDID, "labels": map[string]any{"env": "prod"},
 	})), &decision)
-	if decision.DID != deviceDID || decision.State != "Approved" {
+	if decision.DID != deviceDID || decision.State != "approved" {
 		t.Fatalf("enrollment_approve decided %+v, want %s Approved", decision, deviceDID)
 	}
 
@@ -149,7 +149,7 @@ func checkSmokeDevice(t *testing.T, svc *fleetdtest.Service, session *mcp.Client
 		} `json:"desired"`
 	}
 	fleetdtest.Decode(t, shown, &device)
-	if device.State != "Enrolled" || nameOf(device.Fleet) != smokeFleet || nameOf(device.Desired.Release) != smokeRelease {
+	if device.State != "enrolled" || nameOf(device.Fleet) != smokeFleet || nameOf(device.Desired.Release) != smokeRelease {
 		t.Errorf("device_show returned state %q, fleet %q and desired release %q; want Enrolled, %s and %s",
 			device.State, nameOf(device.Fleet), nameOf(device.Desired.Release), smokeFleet, smokeRelease)
 	}

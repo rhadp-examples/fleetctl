@@ -18,10 +18,10 @@ func TestEnrollmentCommandsSendOneRequestAndPrintTheAnswer(t *testing.T) {
 		`{"id":"et_2","token":"fet_plaintext-2","expires_at":"2026-12-13T10:00:00Z","created_at":"2026-12-11T10:00:00Z"},` +
 		`{"id":"et_3","token":"fet_plaintext-3","expires_at":"2026-12-13T10:00:00Z","created_at":"2026-12-11T10:00:00Z"}]}`
 	tokenList := `{"items":[{"id":"et_1","state":"unused","expires_at":"2026-12-12T10:00:00Z","created_at":"2026-12-11T10:00:00Z","used_by":null}],"next_cursor":"next"}`
-	requestList := `{"items":[{"did":"` + did1 + `","state":"Pending","device_type":"demo-a","architecture":"aarch64"}],"next_cursor":"next"}`
-	approved := `{"did":"` + did1 + `","state":"Approved"}`
-	rejected := `{"did":"` + did1 + `","state":"Rejected","reason":"not ours"}`
-	pending := `{"did":"` + did1 + `","state":"Pending"}`
+	requestList := `{"items":[{"did":"` + did1 + `","state":"pending","device_type":"demo-a","architecture":"aarch64"}],"next_cursor":"next"}`
+	approved := `{"did":"` + did1 + `","state":"approved"}`
+	rejected := `{"did":"` + did1 + `","state":"rejected","reason":"not ours"}`
+	pending := `{"did":"` + did1 + `","state":"pending"}`
 	decide := "/api/v1/enrollments/" + did1
 	tests := []oneRequestCase{
 		{"token create with the fleet service's defaults", args("enrollment", "token", "create"),
@@ -38,11 +38,11 @@ func TestEnrollmentCommandsSendOneRequestAndPrintTheAnswer(t *testing.T) {
 			http.StatusNoContent, "", http.MethodDelete, "/api/v1/enrollment-tokens/et_1", url.Values{}, "", `{}`},
 		{"list", args("enrollment", "list"),
 			http.StatusOK, requestList, http.MethodGet, "/api/v1/enrollments", url.Values{}, "", requestList},
-		{"list by state", args("enrollment", "list", "--state", "Pending"),
-			http.StatusOK, requestList, http.MethodGet, "/api/v1/enrollments", url.Values{"state": {"Pending"}}, "", requestList},
-		{"list with limit and cursor", args("enrollment", "list", "--state", "Rejected", "--limit", "2", "--cursor", "c"),
+		{"list by state", args("enrollment", "list", "--state", "pending"),
+			http.StatusOK, requestList, http.MethodGet, "/api/v1/enrollments", url.Values{"state": {"pending"}}, "", requestList},
+		{"list with limit and cursor", args("enrollment", "list", "--state", "rejected", "--limit", "2", "--cursor", "c"),
 			http.StatusOK, requestList, http.MethodGet, "/api/v1/enrollments",
-			url.Values{"state": {"Rejected"}, "limit": {"2"}, "cursor": {"c"}}, "", requestList},
+			url.Values{"state": {"rejected"}, "limit": {"2"}, "cursor": {"c"}}, "", requestList},
 		{"approve without labels", args("enrollment", "approve", did1),
 			http.StatusOK, approved, http.MethodPost, decide + "/approve", url.Values{}, "", approved},
 		{"approve with two labels", args("enrollment", "approve", did1, "--label", "a=b", "--label", "c=d"),

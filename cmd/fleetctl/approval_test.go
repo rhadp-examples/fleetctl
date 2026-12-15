@@ -229,7 +229,7 @@ func TestApprovalCommandsSendOneRequestAndPrintTheAnswer(t *testing.T) {
 	list := `{"approvals":[{"did":"` + did1 + `","id":"` + heldWebChange + `","state":"AwaitingApproval","decision":null}],"next_cursor":"next"}`
 	approved := `{"did":"` + did1 + `","id":"` + heldWebChange + `","state":"AwaitingApproval","decision":"approved"}`
 	denied := `{"did":"` + did1 + `","id":"` + heldOSChange + `","state":"AwaitingApproval","decision":"denied"}`
-	nudges := `{"nudges":[{"did":"` + did1 + `","state":"Acknowledged"}]}`
+	nudges := `{"nudges":[{"did":"` + did1 + `","state":"acknowledged"}]}`
 	decide := "/api/v1/approvals/" + did1 + "/"
 	tests := []oneRequestCase{
 		{"list", args("approval", "list"),
