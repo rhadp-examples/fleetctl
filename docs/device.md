@@ -57,7 +57,9 @@ names.
 The two agents talk uProtocol over Zenoh on one Unix socket,
 `/run/hostlink/hostlink.sock`, which QM is shown. There is no network
 address and no peer discovery. The QM agent learns the device's DID from
-the host agent over this link.
+the host agent over this link. How the link works, from the socket to the
+polling rounds and what to check when it fails, is in
+[hostlink.md](hostlink.md).
 
 Every program exits 2 for a mistake in how it was called, 1 for a failure,
 and 0 when SIGTERM or SIGINT ends it. Each logs one JSON object per line on

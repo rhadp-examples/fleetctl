@@ -93,7 +93,8 @@ runs the workloads in isolation from the host:
   from the QM agent over a Unix socket (read status, read signals, stage an
   OS image, activate it, roll back, drop) and refuses everything else. It
   changes the OS image with `bootc` and checks every new image after the
-  reboot.
+  reboot. [hostlink.md](hostlink.md) describes the link between the two
+  agents.
 - `device-state` runs on the host and holds the device's signals,
   `name=value` pairs such as `safe-to-update=true`, that the vehicle's own
   software sets and that the fleet's rules read.

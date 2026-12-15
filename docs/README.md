@@ -68,5 +68,8 @@ what you want to do.
 - [device.md](device.md): what runs on a device and why, how OS and app
   updates, approvals, features and metrics work there, the device image, and
   how to run and troubleshoot devices in QEMU.
+- [hostlink.md](hostlink.md): the host link between the QM agent and the
+  host agent. The socket, the protocol, the six requests, and what to check
+  when the QM agent cannot reach the host.
 - [devspace-build.md](devspace-build.md): build the OS image a release
   rolls out, on OpenShift with caib.
