@@ -456,6 +456,69 @@ async fn gives_up_on_an_image_after_three_attempts_and_starts_anew_when_asked_ag
     assert_eq!(calls(&host, "bootc switch").len(), 1);
 }
 
+/// The lines the agent logged with this event.
+fn logged(agent: &Program, event: &str) -> Vec<Value> {
+    agent
+        .stderr()
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(&line.text).ok())
+        .filter(|line| line["event"] == event)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logs_what_bootc_wrote_to_its_standard_error_when_a_switch_failed() {
+    let host = demo_a_device();
+    let booted = bootc_slot(BOOTED_IMAGE, BOOTED_DIGEST, BOOTED_VERSION);
+    let error = "error: Switching: Cannot switch between aboot and non-aboot boot layouts";
+    host.set_bootc(&format!(
+        "#!/bin/sh\nif [ \"$1\" = switch ]; then\n  echo 'Fetching image' >&2\n  echo '{error}' >&2\n  exit 1\nfi\ncat <<'END_OF_ANSWER'\n{}\nEND_OF_ANSWER\n",
+        bootc_status(&booted, &Value::Null, &Value::Null)
+    ));
+    let agent = agent_that_retries_after_a_second(&host);
+    let link = link(&host).await;
+
+    stage(&link, &pinned('b')).await.expect("an answer");
+    let failed = update_in(&link, OsUpdateState::Failed, Duration::from_secs(8)).await;
+    assert_eq!(failed, OsUpdate::failed(&digest('b'), "pull-failed"));
+
+    let failures = logged(&agent, "program-failed");
+    assert_eq!(failures.len(), 3, "{:?}", agent.stderr());
+    for failure in &failures {
+        assert_eq!(failure["level"], "warn");
+        assert_eq!(failure["program"], json!(host.bootc()));
+        assert_eq!(failure["args"], json!(["switch", pinned('b')]));
+        assert_eq!(failure["code"], 1);
+        assert_eq!(failure["stderr"], format!("Fetching image\n{error}"));
+    }
+    // Each comes before the line that tells what became of the attempt.
+    let events: Vec<Value> = agent
+        .stderr()
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(&line.text).ok())
+        .map(|line| line["event"].clone())
+        .filter(|event| {
+            event
+                .as_str()
+                .is_some_and(|e| e.starts_with("stage-") || e == "program-failed")
+        })
+        .collect();
+    assert_eq!(
+        events,
+        json!([
+            "program-failed",
+            "stage-retry",
+            "program-failed",
+            "stage-retry",
+            "program-failed",
+            "stage-failed"
+        ])
+        .as_array()
+        .expect("an array")
+        .clone()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn answers_a_repeated_stage_request_with_its_state_and_refuses_another_image_while_staging() {
     let host = demo_a_device();

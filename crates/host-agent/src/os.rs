@@ -9,15 +9,18 @@
 //! no others, and each has [`LIMIT`] to answer. Nothing of Performance
 //! Co-Pilot is ever started, stopped or changed here. A `bootc` that cannot be run, fails, or prints
 //! something that is not its status leaves the OS images unknown, which is
-//! logged when it begins and when it ends, not with every status.
+//! logged when it begins and when it ends, not with every status; a `bootc`
+//! that failed adds what it wrote to its standard error.
 //!
 //! For an OS update it stages an image with `bootc switch <image>`, queues
 //! the rollback image with `bootc rollback`, and reboots with
-//! `systemctl reboot`: see [`crate::update`], which decides when. [`run`] is
-//! how the host agent runs every program of the host.
+//! `systemctl reboot`: see [`crate::update`], which decides when. Each of
+//! these that exits other than 0 is logged as `program-failed`, with what it
+//! wrote to its standard error, before the caller logs what that means for
+//! the update. [`run`] is how the host agent runs every program of the host.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -45,6 +48,10 @@ const LOGGER_UNIT: &str = "pmlogger.service";
 
 /// What `systemctl is-active` prints for a unit that runs.
 const ACTIVE: &str = "active";
+
+/// The most of a failed program's standard error that is logged: its end,
+/// where bootc puts the cause of an error.
+const STDERR_LOGGED: usize = 4096;
 
 /// The host's two programs, whether its image was built with host metrics,
 /// and whether `bootc` last told its status.
@@ -85,11 +92,16 @@ impl Host {
     /// `status.rollbackQueued`. The host agent keeps that to itself: it is
     /// no part of a status.
     pub async fn os_and_queue(&self) -> (Os, bool) {
-        let told = match run(&self.bootc, &["status", "--json"], LIMIT).await {
-            Ok((true, printed)) => images(&printed)
-                .map(|os| (os, rollback_queued(&printed)))
+        // What bootc wrote to its standard error, when it exited other than 0.
+        let mut stderr = None;
+        let told = match ran(&self.bootc, &["status", "--json"], LIMIT).await {
+            Ok(output) if output.status.success() => images(&output.stdout)
+                .map(|os| (os, rollback_queued(&output.stdout)))
                 .ok_or("no-status"),
-            Ok((false, _)) => Err("failed"),
+            Ok(output) => {
+                stderr = Some(end_of(&output.stderr));
+                Err("failed")
+            }
             Err(why) => Err(why),
         };
         let unavailable = told.is_err();
@@ -103,11 +115,11 @@ impl Host {
             }
             Err(why) => {
                 if changed {
-                    hostlink::log(
-                        "warn",
-                        BOOTC_UNAVAILABLE,
-                        json!({"bootc": self.bootc, "reason": why}),
-                    );
+                    let mut fields = json!({"bootc": self.bootc, "reason": why});
+                    if let Some(stderr) = stderr {
+                        fields["stderr"] = stderr.into();
+                    }
+                    hostlink::log("warn", BOOTC_UNAVAILABLE, fields);
                 }
                 (Os::unknown(BOOTC_UNAVAILABLE), false)
             }
@@ -140,29 +152,50 @@ impl Host {
     /// Pulls `image` and stages it for the next boot, with `bootc switch`.
     /// The caller has checked that the reference is pinned by digest.
     pub async fn switch(&self, image: &str) -> Result<(), &'static str> {
-        done(run(&self.bootc, &["switch", image], SWITCH_LIMIT).await)
+        done(&self.bootc, &["switch", image], SWITCH_LIMIT).await
     }
 
     /// Queues the rollback image for the next boot, with `bootc rollback`.
     /// Run a second time it would queue the booted image again.
     pub async fn rollback(&self) -> Result<(), &'static str> {
-        done(run(&self.bootc, &["rollback"], CHANGE_LIMIT).await)
+        done(&self.bootc, &["rollback"], CHANGE_LIMIT).await
     }
 
     /// Asks for the reboot of the host, with `systemctl reboot`.
     pub async fn reboot(&self) -> Result<(), &'static str> {
-        done(run(&self.systemctl, &["reboot"], CHANGE_LIMIT).await)
+        done(&self.systemctl, &["reboot"], CHANGE_LIMIT).await
     }
 }
 
-/// Whether a program that was run did what it was asked: it exited 0. Else
-/// why not.
-fn done(ran: Result<(bool, Vec<u8>), &'static str>) -> Result<(), &'static str> {
-    match ran {
-        Ok((true, _)) => Ok(()),
-        Ok((false, _)) => Err("failed"),
-        Err(why) => Err(why),
+/// Runs a program that changes the host and returns whether it did what it
+/// was asked: it exited 0. Else why not; a program that exited other than 0
+/// is logged as `program-failed`, with its exit code (null when a signal
+/// ended it) and the end of what it wrote to its standard error.
+async fn done(program: &Path, args: &[&str], limit: Duration) -> Result<(), &'static str> {
+    let output = ran(program, args, limit).await?;
+    if output.status.success() {
+        return Ok(());
     }
+    hostlink::log(
+        "warn",
+        "program-failed",
+        json!({
+            "program": program,
+            "args": args,
+            "code": output.status.code(),
+            "stderr": end_of(&output.stderr),
+        }),
+    );
+    Err("failed")
+}
+
+/// The last [`STDERR_LOGGED`] bytes of what a program wrote, as text,
+/// without the white space around it.
+fn end_of(written: &[u8]) -> String {
+    let start = written.len().saturating_sub(STDERR_LOGGED);
+    String::from_utf8_lossy(&written[start..])
+        .trim()
+        .to_string()
 }
 
 /// Runs a program with `args` and returns whether it exited 0 and what it
@@ -173,16 +206,24 @@ pub(crate) async fn run(
     args: &[&str],
     limit: Duration,
 ) -> Result<(bool, Vec<u8>), &'static str> {
+    let output = ran(program, args, limit).await?;
+    Ok((output.status.success(), output.stdout))
+}
+
+/// Runs a program with `args` and returns how it ended, what it printed and
+/// what it wrote to its standard error, or why there is no answer, as
+/// [`run`] does.
+async fn ran(program: &Path, args: &[&str], limit: Duration) -> Result<Output, &'static str> {
     let mut command = Command::new(program);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     let child = command.spawn().map_err(|_| "not-started")?;
     match timeout(limit, child.wait_with_output()).await {
-        Ok(Ok(output)) => Ok((output.status.success(), output.stdout)),
+        Ok(Ok(output)) => Ok(output),
         Ok(Err(_)) => Err("not-read"),
         Err(_) => Err("no-answer"),
     }
@@ -239,6 +280,15 @@ fn slot(entry: Option<&Value>) -> Option<Option<Image>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logs_the_end_of_a_failed_programs_standard_error_as_text() {
+        assert_eq!(end_of(b"\nerror: Cannot switch\n"), "error: Cannot switch");
+        assert_eq!(end_of(b""), "");
+        let long = [b"x".repeat(10), b"y".repeat(STDERR_LOGGED)].concat();
+        assert_eq!(end_of(&long), "y".repeat(STDERR_LOGGED));
+        assert_eq!(end_of(b"bad \xff byte"), "bad \u{fffd} byte");
+    }
 
     fn slot_of(image: &str, digest: &str, version: Value) -> Value {
         json!({
