@@ -8,7 +8,7 @@
 //!
 //! It looks at the archive directory `--dir` (default
 //! `/var/log/pcp/pmlogger/fleet`) when it starts and then every
-//! `--look-seconds` (default 30, at least 1), with the look the QM agent
+//! `--look-seconds` (default 30, at least 1), with the look the app agent
 //! applies to QM's recording (see the library [`metrics_keeper`]): it
 //! deletes every archive last written more than `--max-age-seconds` ago
 //! (default 86400), then the oldest while the archives take more than

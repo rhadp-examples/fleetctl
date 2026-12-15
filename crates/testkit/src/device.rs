@@ -1,7 +1,7 @@
 //! A device in a directory of one test: the socket shared with QM, the
 //! device-state service's socket, the machine-id file, the device-type file,
 //! the host-metrics file, the stand-ins for the host's `bootc`, `systemctl` and `skopeo`, the host
-//! agent's state directory, the file with the id of the host's boot, the seed and the QM agent's state, QM's units
+//! agent's state directory, the file with the id of the host's boot, the seed and the app agent's state, QM's units
 //! directory and the stand-ins for QM's `podman` and `systemctl`, with the
 //! programs started on them.
 
@@ -159,7 +159,7 @@ impl Device {
     /// ([`Device::host_stand_ins`]): `bootc status` names [`BOOTED_IMAGE`]
     /// as booted, [`ROLLBACK_IMAGE`] as the rollback and no staged image,
     /// `systemctl is-active` calls QM active, and every other call exits 0
-    /// and prints nothing. For the QM agent it has an empty units directory
+    /// and prints nothing. For the app agent it has an empty units directory
     /// and stand-ins for QM's `podman` and `systemctl` that succeed at
     /// everything.
     ///
@@ -297,7 +297,7 @@ impl Device {
         self.dir.path().join(name)
     }
 
-    /// The socket shared between the host agent and the QM agent.
+    /// The socket shared between the host agent and the app agent.
     #[must_use]
     pub fn socket(&self) -> PathBuf {
         self.path("l.sock")
@@ -367,14 +367,14 @@ impl Device {
         }
     }
 
-    /// The directory the QM agent keeps its key and certificate in, which it
+    /// The directory the app agent keeps its key and certificate in, which it
     /// makes itself.
     #[must_use]
     pub fn state_dir(&self) -> PathBuf {
         self.path("state")
     }
 
-    /// The directory the QM agent looks at the archives of the recording of
+    /// The directory the app agent looks at the archives of the recording of
     /// metrics in, in place of the one of QM's Performance Co-Pilot, so that
     /// no test reads or deletes the machine's own. The device does not have
     /// it before a test makes it.
@@ -494,26 +494,26 @@ impl Device {
         self.path("units")
     }
 
-    /// The stand-ins for the `podman` and `systemctl` the QM agent runs.
+    /// The stand-ins for the `podman` and `systemctl` the app agent runs.
     #[must_use]
     pub fn stand_ins(&self) -> &StandIns {
         &self.stand_ins
     }
 
-    /// The `PATH` of a QM agent on this device: the stand-ins for `podman`
+    /// The `PATH` of a app agent on this device: the stand-ins for `podman`
     /// and `systemctl` before everything else, so that no test runs the
     /// machine's own.
     #[must_use]
-    pub fn qm_agent_path(&self) -> String {
+    pub fn app_agent_path(&self) -> String {
         self.stand_ins.path_variable()
     }
 
-    /// The QM agent's arguments for this device: the shared socket, the
+    /// The app agent's arguments for this device: the shared socket, the
     /// seed, its state, QM's units directory and the directory of the
     /// recording's archives, so that no test reads or writes outside the
     /// device's directory.
     #[must_use]
-    pub fn qm_agent_args(&self) -> Vec<OsString> {
+    pub fn app_agent_args(&self) -> Vec<OsString> {
         vec![
             "--socket".into(),
             self.socket().into(),
@@ -528,14 +528,14 @@ impl Device {
         ]
     }
 
-    /// Starts the QM agent on this device's paths, with the device's
+    /// Starts the app agent on this device's paths, with the device's
     /// stand-ins first on its `PATH`.
     #[must_use]
-    pub fn qm_agent(&self) -> Program {
+    pub fn app_agent(&self) -> Program {
         Program::start(
-            program("qm-agent", "qm-agent"),
-            self.qm_agent_args(),
-            &[("PATH", &self.qm_agent_path())],
+            program("app-agent", "app-agent"),
+            self.app_agent_args(),
+            &[("PATH", &self.app_agent_path())],
         )
     }
 }

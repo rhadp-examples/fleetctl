@@ -122,16 +122,16 @@ type device struct {
 	// Dir is the device's directory. It is under /tmp, so that the socket
 	// paths stay within a Unix socket's limit.
 	Dir string
-	// SeedDir is where the QM agent reads its seed, and StateDir where it
+	// SeedDir is where the app agent reads its seed, and StateDir where it
 	// keeps its key and certificate.
 	SeedDir  string
 	StateDir string
 	// UnitsDir is QM's units directory, empty on a new device, and StandIns
 	// the directory of the stand-ins for QM's podman and systemctl, which is
-	// first on the QM agent's PATH.
+	// first on the app agent's PATH.
 	UnitsDir string
 	StandIns string
-	// ArchiveDir is where the QM agent looks at the recording's archives in
+	// ArchiveDir is where the app agent looks at the recording's archives in
 	// place of QM's /var/log/pcp/pmlogger/fleet, so that no test reads or
 	// deletes the machine's own. A new device does not have it.
 	ArchiveDir string
@@ -152,7 +152,7 @@ type device struct {
 // skopeo that record their calls and answer from a table: `bootc status`
 // names bootedImage as booted, rollbackImage as the rollback and no staged
 // image, `systemctl is-active` calls QM active, and every other call exits 0
-// and prints nothing. For the QM agent it has
+// and prints nothing. For the app agent it has
 // an empty units directory and stand-ins for QM's podman and systemctl that
 // succeed at everything and record their calls. It has no seed and runs no
 // program yet; its directory is removed when the test ends.
@@ -339,7 +339,7 @@ func (d *device) WriteSeed(t *testing.T, endpoint, caFile, token string) {
 	d.write(t, filepath.Join(d.SeedDir, "token"), token+"\n", 0o600)
 }
 
-// State reads a file of the QM agent's state directory, and fails the test
+// State reads a file of the app agent's state directory, and fails the test
 // when it is missing or readable by anyone but its owner.
 func (d *device) State(t *testing.T, name string) []byte {
 	t.Helper()
@@ -358,7 +358,7 @@ func (d *device) State(t *testing.T, name string) []byte {
 	return raw
 }
 
-// HasState says whether the QM agent's state directory holds the file name.
+// HasState says whether the app agent's state directory holds the file name.
 func (d *device) HasState(name string) bool {
 	_, err := os.Stat(filepath.Join(d.StateDir, name))
 	return err == nil
@@ -414,7 +414,7 @@ func (d *device) StartHostAgent(t *testing.T, args ...string) *process {
 	return d.HostAgent
 }
 
-// StartQM starts the QM agent on the device's socket, seed, state directory,
+// StartQM starts the app agent on the device's socket, seed, state directory,
 // units directory and archive directory, with args after them: the waits a
 // test shortens. The device's stand-ins for podman and systemctl are first
 // on its PATH, so that no test runs the machine's own. It is stopped when
@@ -422,7 +422,7 @@ func (d *device) StartHostAgent(t *testing.T, args ...string) *process {
 func (d *device) StartQM(t *testing.T, args ...string) *process {
 	t.Helper()
 	env := append(os.Environ(), "PATH="+d.StandIns+string(os.PathListSeparator)+os.Getenv("PATH"))
-	return startWith(t, env, "qm-agent", append([]string{
+	return startWith(t, env, "app-agent", append([]string{
 		"--socket", d.path("l.sock"), "--seed-dir", d.SeedDir, "--state-dir", d.StateDir,
 		"--units-dir", d.UnitsDir, "--metrics-dir", d.ArchiveDir,
 	}, args...)...)

@@ -1,5 +1,5 @@
 //! Stand-ins for the programs a device program runs, `podman` and
-//! `systemctl` for the QM agent, `bootc`, `systemctl` and `skopeo` for the
+//! `systemctl` for the app agent, `bootc`, `systemctl` and `skopeo` for the
 //! host agent: a directory to put first on `PATH`, or whose programs are
 //! named one by one, each of which records its calls and answers from a
 //! table the test writes.

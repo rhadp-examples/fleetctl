@@ -11,7 +11,7 @@ package e2e_test
 // The features of booted devices: `make e2e-device DEVICE_TYPE=<type>` boots
 // two devices from the image of that device type, whose release lists the
 // demo's feature, and has the operator grant and revoke the devices'
-// entitlements to it. The QM agent of each installs the feature with QM's
+// entitlements to it. The app agent of each installs the feature with QM's
 // own podman and systemd, which start and stop it as the device's signal
 // says: `device-state set`, run on the host.
 

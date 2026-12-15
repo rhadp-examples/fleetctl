@@ -4,7 +4,7 @@ fleetctl manages fleets of AutoSD devices. Operators group devices into
 fleets and tell each fleet which release to run: an OS image and a set of
 apps, pinned by digest. The fleet service, `fleetd`, works out what every
 device should run and delivers it over an MQTT broker. On each device, two
-agents apply it: the QM agent brings the apps in the QM partition up to
+agents apply it: the app agent brings the apps in the QM partition up to
 date, and the host agent updates the OS image with bootc. Each device
 reports back what it actually runs. People, scripts and AI agents drive the
 fleet service through the same API: with the `fleetctl` CLI, over REST, or
@@ -15,7 +15,7 @@ sequenceDiagram
     actor Op as Operator (fleetctl, API or MCP)
     participant FS as Fleet service (fleetd)
     participant B as MQTT broker
-    participant D as Device (qm-agent, host-agent)
+    participant D as Device (app-agent, host-agent)
 
     Op->>FS: enroll devices, define releases and fleets
     FS->>FS: work out each device's desired state
@@ -71,10 +71,10 @@ what you want to do.
 - [device.md](device.md): what runs on a device and why, how OS and app
   updates, approvals, features and metrics work there, the device image, and
   how to run and troubleshoot devices in QEMU.
-- [hostlink.md](hostlink.md): the host link between the QM agent and the
+- [hostlink.md](hostlink.md): the host link between the app agent and the
   host agent. The socket, the protocol, the six requests, and what to check
-  when the QM agent cannot reach the host.
-- [uplink.md](uplink.md): the QM agent's conversation with the fleet
+  when the app agent cannot reach the host.
+- [uplink.md](uplink.md): the app agent's conversation with the fleet
   service over the broker. The connection, the messages and their wire
   format, reconnecting, and what to check when a device does not take its
   desired state.

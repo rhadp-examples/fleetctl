@@ -1,7 +1,7 @@
 package device_test
 
 // The metrics setting of a fleet and of a device as an operator switches it
-// with fleetctl: it reaches the QM agent with the desired state, the agent
+// with fleetctl: it reaches the app agent with the desired state, the agent
 // takes it in, switches the collection in QM and reports where it stands,
 // a wait of fleetctl returns on that, and switching it starts, stops or
 // restarts no app.
@@ -537,7 +537,7 @@ func TestAnOperatorSeesTheRecordingCutBackToItsLimitWhileOnAndGoneOnceItPassesIt
 		t.Errorf("after the disable fleetctl device show prints actual.metrics.qm %v, want %v", shown, inactive)
 	}
 	for _, line := range qm.Events("metrics-failed", nil) {
-		t.Errorf("the QM agent logged %s", line.Text)
+		t.Errorf("the app agent logged %s", line.Text)
 	}
 	noneDropped(t, c, qm)
 }
@@ -549,7 +549,7 @@ const loggerQuestion = "systemctl is-active pmlogger.service"
 // connectedDeviceWithHostMetrics starts a device as connectedDevice does,
 // from an image whose host-metrics file holds value and on a host whose
 // systemctl says that the host's logger is active, and returns it with its
-// QM agent once the agent is connected.
+// app agent once the agent is connected.
 func connectedDeviceWithHostMetrics(t *testing.T, c *cloud, value string) (*device, *process) {
 	t.Helper()
 	d := newDevice(t)

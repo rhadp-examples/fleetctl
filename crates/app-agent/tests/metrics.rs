@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use qm_agent::apps::{self, Listed};
-use qm_agent::desired::{self, DesiredState};
-use qm_agent::host::Reading;
-use qm_agent::{inventory, metrics, os};
+use app_agent::apps::{self, Listed};
+use app_agent::desired::{self, DesiredState};
+use app_agent::host::Reading;
+use app_agent::{inventory, metrics, os};
 use serde_json::{json, Value};
 use testkit::{
     age_archive, as_root, bootc_slot, bootc_status, calls, demo_a_device, digest, event, files_of,
@@ -575,22 +575,22 @@ fn archive_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
     files_where(dir, |_| true)
 }
 
-/// Starts the QM agent of `device`, which looks at the archives every
+/// Starts the app agent of `device`, which looks at the archives every
 /// second.
-fn qm_agent_looking_every_second(device: &Device) -> Program {
-    qm_agent_looking_every_second_with(device, &[])
+fn app_agent_looking_every_second(device: &Device) -> Program {
+    app_agent_looking_every_second_with(device, &[])
 }
 
-/// As [`qm_agent_looking_every_second`], with `more` after the agent's
+/// As [`app_agent_looking_every_second`], with `more` after the agent's
 /// arguments: the limits of the recording a test shortens.
-fn qm_agent_looking_every_second_with(device: &Device, more: &[&str]) -> Program {
-    let mut args = device.qm_agent_args();
+fn app_agent_looking_every_second_with(device: &Device, more: &[&str]) -> Program {
+    let mut args = device.app_agent_args();
     args.extend(["--metrics-look-seconds".into(), "1".into()]);
     args.extend(more.iter().map(Into::into));
     Program::start(
-        testkit::program("qm-agent", "qm-agent"),
+        testkit::program("app-agent", "app-agent"),
         args,
-        &[("PATH", &device.qm_agent_path())],
+        &[("PATH", &device.app_agent_path())],
     )
 }
 
@@ -614,7 +614,7 @@ fn deletes_every_archive_past_the_age_with_all_its_files_and_keeps_a_younger_one
     // The agent built before the archives are aged, so that nothing but its
     // start comes between their ages and its first look: a build or a slow
     // start there would age the younger one past the limit too.
-    testkit::program("qm-agent", "qm-agent");
+    testkit::program("app-agent", "app-agent");
     // Archives last written 1 s, 11 s and 60 s ago, each with its three
     // files, against an age limit of 10 s.
     let (young, older, oldest) = ("20261213.11.59", "20261213.11.58", "20261213.11.50");
@@ -625,7 +625,7 @@ fn deletes_every_archive_past_the_age_with_all_its_files_and_keeps_a_younger_one
     let kept = files_of(&archives, young);
     assert_eq!(kept.len(), 3);
 
-    let qm = qm_agent_looking_every_second_with(&device, &["--metrics-max-age-seconds", "10"]);
+    let qm = app_agent_looking_every_second_with(&device, &["--metrics-max-age-seconds", "10"]);
 
     let (_, pruned) = event(&qm, "metrics-pruned", Duration::from_secs(3))
         .unwrap_or_else(|| panic!("no metrics-pruned within 3 s: {:?}", qm.stderr()));
@@ -659,7 +659,7 @@ fn deletes_the_oldest_archives_down_to_the_limit_less_10_mb_and_never_holds_more
         .collect();
     let _host = device.host_agent();
 
-    let qm = qm_agent_looking_every_second_with(&device, &["--metrics-max-megabytes", "12"]);
+    let qm = app_agent_looking_every_second_with(&device, &["--metrics-max-megabytes", "12"]);
 
     let (_, pruned) = event(&qm, "metrics-pruned", Duration::from_secs(3))
         .unwrap_or_else(|| panic!("no metrics-pruned within 3 s: {:?}", qm.stderr()));
@@ -728,7 +728,7 @@ fn the_agent_and_the_hosts_metrics_keeper_each_keep_their_own_directory_and_touc
     let host_stand_ins = StandIns::of(&device.path("host-bin"), &["systemctl"]);
     let _host = device.host_agent();
 
-    let qm = qm_agent_looking_every_second_with(
+    let qm = app_agent_looking_every_second_with(
         &device,
         &[
             "--metrics-max-megabytes",
@@ -779,7 +779,7 @@ fn the_agent_and_the_hosts_metrics_keeper_each_keep_their_own_directory_and_touc
     for (base, files) in host_five.iter().zip(&host_kept) {
         assert_eq!(&files_of(&host_dir, base), files, "the host's {base}");
     }
-    for (program, name) in [(&qm, "QM agent"), (&keeper, "metrics-keeper")] {
+    for (program, name) in [(&qm, "app agent"), (&keeper, "metrics-keeper")] {
         let pruned: Vec<_> = program
             .stderr()
             .into_iter()
@@ -946,7 +946,7 @@ async fn logs_a_file_it_cannot_delete_leaves_the_collection_as_it_is_and_deletes
         .collect();
     let undeletable = Undeletable::new(&archives);
     let _host = device.host_agent();
-    let qm = qm_agent_looking_every_second_with(&device, &["--metrics-max-age-seconds", "10"]);
+    let qm = app_agent_looking_every_second_with(&device, &["--metrics-max-age-seconds", "10"]);
     let (_, failed) = event(&qm, "metrics-prune-failed", Duration::from_secs(3))
         .unwrap_or_else(|| panic!("no metrics-prune-failed within 3 s: {:?}", qm.stderr()));
     assert_eq!(failed["level"], "warn", "{failed}");
@@ -1028,7 +1028,7 @@ fn the_agent_leaves_every_archive_in_place_when_it_starts_with_metrics_on_and_wi
     let two_looks = Duration::from_millis(2500);
 
     keep(&device, &answer(4, "automatic", &[], Some((true, 5))));
-    let mut qm = qm_agent_looking_every_second(&device);
+    let mut qm = app_agent_looking_every_second(&device);
     logged(&qm, "metrics-started");
     std::thread::sleep(two_looks);
     assert!(qm.is_running(), "{:?}", qm.stderr());
@@ -1041,7 +1041,7 @@ fn the_agent_leaves_every_archive_in_place_when_it_starts_with_metrics_on_and_wi
     qm.signal(libc::SIGTERM);
     assert!(qm.exit_code(SOON).is_some(), "the agent does not stop");
     keep(&device, &answer(5, "automatic", &[], Some((false, 5))));
-    let mut qm = qm_agent_looking_every_second(&device);
+    let mut qm = app_agent_looking_every_second(&device);
     std::thread::sleep(two_looks);
     assert!(qm.is_running(), "{:?}", qm.stderr());
     assert_eq!(
@@ -1513,7 +1513,7 @@ fn the_agent_starts_the_collection_its_kept_desired_state_has_on_when_it_starts(
     keep(&device, &answer(4, "automatic", &[], Some((true, 5))));
     let _host = device.host_agent();
 
-    let qm = device.qm_agent();
+    let qm = device.app_agent();
 
     let started = logged(&qm, "metrics-started");
     assert_eq!(started["interval_seconds"], 5, "{started}");
@@ -1537,7 +1537,7 @@ fn the_agent_stops_active_collection_when_it_starts_without_metrics_in_its_kept_
         units_keep_their_states(device.stand_ins(), true);
         let _host = device.host_agent();
 
-        let qm = device.qm_agent();
+        let qm = device.app_agent();
 
         logged(&qm, "metrics-stopped");
         let calls = device.stand_ins().calls();
@@ -1847,7 +1847,7 @@ const START_FAILS: [(&str, &str); 4] = [
 /// of its ways alone: the agent logs to its process's stderr, so each way
 /// runs in a process of its own, the test's own program again, whose
 /// stderr the test reads.
-const ONE_WAY: &str = "QM_AGENT_METRICS_START_FAILS";
+const ONE_WAY: &str = "APP_AGENT_METRICS_START_FAILS";
 
 /// The name of the test of the failed start, which its process for one way
 /// runs alone.
@@ -2369,7 +2369,7 @@ async fn stops_the_logger_alone_and_reports_storage_full_when_a_look_finds_too_l
     std::fs::create_dir_all(written.parent().expect("its directory")).expect("the directory");
     std::fs::write(&written, metrics::configuration(5)).expect("the configuration");
     let _host = device.host_agent();
-    let qm = qm_agent_looking_every_second_with(
+    let qm = app_agent_looking_every_second_with(
         &device,
         &["--metrics-min-free-megabytes", BEYOND_ANY_DISK_MEGABYTES],
     );

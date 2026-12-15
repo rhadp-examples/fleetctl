@@ -7,7 +7,7 @@
 #   podman build --format docker -f containers/Containerfile \
 #     --build-arg PROGRAM=ticker --build-arg VERSION=1 .
 #
-# --format docker keeps the HEALTHCHECK, which the QM agent runs to tell
+# --format docker keeps the HEALTHCHECK, which the app agent runs to tell
 # whether an app it installed is healthy. The programs are built on the C
 # library of RHEL 10, the one AutoSD 10 has.
 
@@ -50,7 +50,7 @@ COPY --from=build /out/ /
 
 # One layer that holds files only: the image builder copies QM's images into
 # the OS image file by file and fails on the marks a layer leaves for files
-# that went (as containers/qm-agent/Containerfile says).
+# that went (as containers/app-agent/Containerfile says).
 FROM scratch
 COPY --from=files / /
 ARG PROGRAM

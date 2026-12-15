@@ -41,7 +41,7 @@ type renewalAnswer struct {
 }
 
 // askRenewal has the client ask the fleet service for a new certificate with
-// the signing request csr as the device did, as the device's QM agent does,
+// the signing request csr as the device did, as the device's app agent does,
 // and returns the status and the payload of the response; the status is ""
 // for a response that did not fail. The client is subscribed to fleet/<did>.
 func askRenewal(t *testing.T, client *fleetdtest.Client, did, csr string) (status, payload string) {

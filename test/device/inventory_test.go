@@ -1,6 +1,6 @@
 package device_test
 
-// What a connected device tells the fleet service of itself: the QM agent's
+// What a connected device tells the fleet service of itself: the app agent's
 // inventory, with what the host agent answered it, as the operator reads it
 // with the built fleetctl.
 
@@ -113,7 +113,7 @@ func TestAConnectedDeviceSendsItsInventoryOnConnectingAndWithin5sOfAChangedSigna
 		t.Errorf("the inventory's did is %v, want %s", first.Actual["did"], d.DID)
 	}
 	if sent := sentAt(t, first.Actual); sent.Before(qm.Started) || sent.After(time.Now()) {
-		t.Errorf("the inventory was sent at %s, want a time since the QM agent started at %s", sent, qm.Started)
+		t.Errorf("the inventory was sent at %s, want a time since the app agent started at %s", sent, qm.Started)
 	}
 	// A device that took no desired state in yet names none, and one that
 	// has, which it does on connecting, names that one.

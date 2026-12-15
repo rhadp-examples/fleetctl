@@ -1,14 +1,14 @@
 # The device image whose host records metrics: a minimal AutoSD bootc image
 # with a QM partition. The host runs the device-state service and the host
-# agent; QM runs the QM agent. It carries no workload of its own.
+# agent; QM runs the app agent. It carries no workload of its own.
 #
 # `make image` builds it locally with the image builder, and `make
 # device-image` on the cluster with caib. Before either, the Makefile puts
 # under ../build what the manifest takes from there: the host's programs,
 # copied out of the image ghcr.io/rhadp/host-programs, the file that holds
 # the device type the image is built for, and the one that says whether the
-# host records metrics. QM's image of the QM agent comes from the registry,
-# ghcr.io/rhadp/qm-agent. This manifest names no device type, so one
+# host records metrics. QM's image of the app agent comes from the registry,
+# ghcr.io/rhadp/app-agent. This manifest names no device type, so one
 # manifest serves them all.
 #
 # This is device.aib.yml with the host's Performance Co-Pilot added, which
@@ -148,7 +148,7 @@ content:
       - pmfind.timer
 qm:
   content:
-    # Performance Co-Pilot, which the QM agent starts and stops when the
+    # Performance Co-Pilot, which the app agent starts and stops when the
     # desired state asks for metrics. Nothing of it runs before that. Its
     # exporter converts a recording to OpenTelemetry metrics in QM; it
     # imports requests, which its package does not require.
@@ -158,23 +158,23 @@ qm:
       - python3-requests
     container_images:
       # Taken from the registry by the image builder, local or the
-      # cluster's, and named in the image as the QM agent's unit names it.
-      - source: ghcr.io/rhadp/qm-agent
+      # cluster's, and named in the image as the app agent's unit names it.
+      - source: ghcr.io/rhadp/app-agent
         tag: latest
-        name: localhost/fleet-qm-agent
+        name: localhost/fleet-app-agent
     make_dirs:
-      # Where the QM agent's container finds what the host shows QM.
+      # Where the app agent's container finds what the host shows QM.
       - path: /etc/fleet/seed
         parents: true
         exist_ok: true
     add_files:
-      - path: /etc/containers/systemd/qm-agent.container
-        source_path: ../units/qm-agent.container
+      - path: /etc/containers/systemd/app-agent.container
+        source_path: ../units/app-agent.container
       # In place of the package's own primary logger: the one that reads
-      # the QM agent's configuration and writes to /var/log/pcp/pmlogger/fleet.
+      # the app agent's configuration and writes to /var/log/pcp/pmlogger/fleet.
       - path: /etc/pcp/pmlogger/control.d/local
         source_path: ../units/pcp-pmlogger-control
-      # Its archive directory, there before the QM agent's container, which
+      # Its archive directory, there before the app agent's container, which
       # mounts it, starts.
       - path: /usr/lib/tmpfiles.d/pcp-fleet-archives.conf
         source_path: ../units/pcp-fleet-archives.conf
@@ -196,7 +196,7 @@ qm:
       - path: /usr/bin/fleet-pcp2opentelemetry
         mode: "0755"
     # The package's presets would have some of its units start at boot: the
-    # QM agent starts the collector and the logger, and nothing else of
+    # app agent starts the collector and the logger, and nothing else of
     # Performance Co-Pilot runs on its own.
     systemd:
       disabled_services:

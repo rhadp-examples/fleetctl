@@ -360,7 +360,7 @@ const (
 
 // usableAppName reports whether a device can use name as an app's: it is the
 // name of a directory and of a unit there, and an argument of podman and
-// systemctl that must not read as an option. The QM agent refuses any other
+// systemctl that must not read as an option. The app agent refuses any other
 // name when it stages the app.
 func usableAppName(name string) bool {
 	if name == "" || name[0] == '.' || name[0] == '-' {
@@ -378,7 +378,7 @@ func usableAppName(name string) bool {
 
 // usableConfigPath reports whether a device can use path as a config
 // file's: it stands in a Volume= of the app's unit and below a directory of
-// the QM agent, which refuses a path that is not absolute, names nothing,
+// the app agent, which refuses a path that is not absolute, names nothing,
 // leads through '.' or '..', or holds a control character, white space or
 // ':'. A '%', a '$', a quote and a backslash are refused here as well:
 // systemd and quadlet may read each of them specially in a unit.

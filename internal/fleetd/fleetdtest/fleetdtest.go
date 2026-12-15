@@ -951,7 +951,7 @@ func UserProperty(p *paho.Publish, key string) string {
 	return p.Properties.User.Get(key)
 }
 
-// DesiredStateRequest is the publication the QM agent of the device did asks
+// DesiredStateRequest is the publication the app agent of the device did asks
 // for its desired state with, and the id it carries, which the response
 // names as its correlation data: what up-transport-mqtt5 writes for a request
 // from //<did>/2/1/0 to the method //fleet/1/1/1 that lives 5 s, under a new
@@ -960,7 +960,7 @@ func DesiredStateRequest(did string) (*paho.Publish, uuid.UUID) {
 	return request(did, "//fleet/1/1/1", nil)
 }
 
-// FeatureRequest is the publication the QM agent of the device did asks the
+// FeatureRequest is the publication the app agent of the device did asks the
 // fleet service for the feature with, and the id it carries: a request as
 // DesiredStateRequest writes one, to the method //fleet/1/1/2, with the JSON
 // payload {"feature": <feature>}.
@@ -972,7 +972,7 @@ func FeatureRequest(did, feature string) (*paho.Publish, uuid.UUID) {
 	return request(did, "//fleet/1/1/2", payload)
 }
 
-// RenewalRequest is the publication the QM agent of the device did asks the
+// RenewalRequest is the publication the app agent of the device did asks the
 // fleet service for a new certificate with, and the id it carries: a request
 // as DesiredStateRequest writes one, to the method //fleet/1/1/3, that lives
 // 60 s, with the JSON payload {"csr": <csr>}, where csr is a PEM certificate
@@ -1038,7 +1038,7 @@ func IsNudge(p *paho.Publish, did string) bool {
 	return p.Topic == "fleet/"+did && UserProperty(p, "2") == "up-req.v1" && UserProperty(p, "4") == "//"+did+"/2/1/1"
 }
 
-// NudgeResponse is the publication the QM agent of a device acknowledges the
+// NudgeResponse is the publication the app agent of a device acknowledges the
 // nudge with: what up-transport-mqtt5 writes for the response to that
 // request, from the method the nudge was for to where it came from, under a
 // new message id, with the nudge's id as its correlation data and the
@@ -1074,7 +1074,7 @@ func NudgeResponse(nudge *paho.Publish) *paho.Publish {
 
 // AnswerNudges subscribes the client, a device's, to what the fleet service
 // sends the device, and has it acknowledge every nudge from now to the end
-// of the test, each after delay, as the device's QM agent does at once. It
+// of the test, each after delay, as the device's app agent does at once. It
 // returns how many nudges the client has been sent so far. The client's
 // publications are taken by it: a test that calls it does not call Next or
 // Within.
@@ -1116,7 +1116,7 @@ func (c *Client) AnswerNudges(t testing.TB, delay time.Duration) (nudged func() 
 	return func() int { return int(count.Load()) }
 }
 
-// InventoryPublication is the publication the QM agent of the device did
+// InventoryPublication is the publication the app agent of the device did
 // sends payload as its inventory with: what up-transport-mqtt5 writes for a
 // notification from //<did>/2/1/8001 to //fleet/1/1/0 with a JSON payload,
 // under a new message id. It is written out here, not made by the fleet

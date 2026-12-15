@@ -1,6 +1,6 @@
 package device_test
 
-// The apps of a device as the fleet service shows them: the QM agent brings
+// The apps of a device as the fleet service shows them: the app agent brings
 // each app to the revision of its desired state, with the device's stand-ins
 // for QM's podman and systemctl, and tells the fleet service where each app
 // stands whenever that changes.

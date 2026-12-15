@@ -9,8 +9,8 @@
 
 use std::time::{Duration, Instant};
 
-use qm_agent::desired::{self, DesiredState};
-use qm_agent::inventory;
+use app_agent::desired::{self, DesiredState};
+use app_agent::inventory;
 use serde_json::{json, Value};
 use testkit::{calls, demo_a_device, digest, pinned, Device, Program, DID};
 

@@ -22,7 +22,7 @@
 #
 # The apps of examples/apps:
 #
-#   tocker           an independent app, installed by the QM agent
+#   tocker           an independent app, installed by the app agent
 #   tocker-ondemand  a feature on demand: a device gets it only once it is
 #                    added to the device or its fleet (fleetctl feature add)
 . "$(dirname "$0")/lib.sh"

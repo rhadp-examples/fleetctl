@@ -51,7 +51,7 @@ e2e-openshift: ## Run the OpenShift checks in FLEETD_E2E_NAMESPACE (FLEETD_E2E_I
 # set). Before a build the Makefile puts under device/build what the manifest
 # takes from there: the host's programs, copied out of HOST_PROGRAMS_IMAGE,
 # and the files that hold the device type and HOST_METRICS. QM's image of the
-# QM agent the manifests take from ghcr.io/rhadp/qm-agent. GitHub Actions
+# app agent the manifests take from ghcr.io/rhadp/app-agent. GitHub Actions
 # builds both images from containers/; the Makefile builds no container.
 #
 # DEVICE_TYPE is required: a name of the catalog that can be part of an
@@ -259,12 +259,12 @@ cloud-down: ## Stop the local fleet service and its TLS proxy, keeping the state
 # files of the README's walk-through, and removes from Podman the images
 # whose names match CLEAN_IMAGES: the device images `make image` built, the
 # OS images `make device-image` labelled for REGISTRY/NAMESPACE, the images
-# of the host's programs and of the QM agent the builds took, and the image
+# of the host's programs and of the app agent the builds took, and the image
 # builder's image. Without a Podman that
 # answers it leaves Podman as it is and says so on stderr. The registry and
 # the cluster keep what was pushed to them.
 CLEAN_PATHS  = .vms $(STATE_DIR) images device/build bin target
-CLEAN_IMAGES = ^localhost/fleet-|^$(subst .,\.,$(REGISTRY)/$(NAMESPACE))/[^/:]+-os:|^ghcr\.io/rhadp/(host-programs|qm-agent):|^quay\.io/centos-sig-automotive/automotive-image-builder:
+CLEAN_IMAGES = ^localhost/fleet-|^$(subst .,\.,$(REGISTRY)/$(NAMESPACE))/[^/:]+-os:|^ghcr\.io/rhadp/(host-programs|app-agent):|^quay\.io/centos-sig-automotive/automotive-image-builder:
 
 .PHONY: clean
 clean: ## Stop the local fleet service, delete its state and the devices', the builds and the images they made

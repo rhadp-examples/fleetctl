@@ -1116,7 +1116,7 @@ async fn answers_every_read_status_alike_whatever_its_payload_and_writes_nothing
 }
 
 /// One image that does not pass the check after its reboot: what QM's
-/// `systemctl` says, what the QM agent tells, if it asks at all, and the one
+/// `systemctl` says, what the app agent tells, if it asks at all, and the one
 /// check that fails.
 async fn leaves_an_image_that_fails(
     said: &'static str,
@@ -1205,7 +1205,7 @@ async fn rolls_back_and_reboots_when_the_check_after_the_reboot_has_not_passed_i
         tokio::spawn(leaves_an_image_that_fails(
             "active",
             None,
-            "qm-agent-not-connected",
+            "app-agent-not-connected",
         )),
         tokio::spawn(leaves_an_image_that_fails(
             "active",

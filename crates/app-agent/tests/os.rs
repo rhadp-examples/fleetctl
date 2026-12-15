@@ -1,4 +1,4 @@
-//! The OS image as the QM agent drives it: what it asks the host agent for
+//! The OS image as the app agent drives it: what it asks the host agent for
 //! when a desired state names an image, what it leaves alone, what it says
 //! of the update for the inventory, and what it tells the host agent of
 //! QM's apps with every status it reads.
@@ -12,14 +12,14 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use app_agent::approval;
+use app_agent::desired::{self, DesiredState};
+use app_agent::os::{Driver, Report};
 use async_trait::async_trait;
 use hostlink::{
     Dropped, Image, Link, Operation, Os, OsUpdate, OsUpdateState, Qm, Signals, Status,
     HOST_AUTHORITY,
 };
-use qm_agent::approval;
-use qm_agent::desired::{self, DesiredState};
-use qm_agent::os::{Driver, Report};
 use serde_json::{json, Value};
 use testkit::{
     calls, demo_a_device, digest, pinned, program, wait_started, Device, Program, BOOTED_DIGEST,
@@ -888,7 +888,7 @@ async fn keeps_which_image_a_forced_desired_state_rebooted_into_for_the_driver_t
     };
     assert_eq!(shown(&activating)["forced"], true);
     assert_eq!(calls(&host, "systemctl reboot"), ["systemctl reboot"]);
-    let kept_file = state_dir.path().join(qm_agent::os::FORCED);
+    let kept_file = state_dir.path().join(app_agent::os::FORCED);
     assert_eq!(
         std::fs::read_to_string(&kept_file)
             .expect("the kept digest")
@@ -1087,15 +1087,15 @@ async fn holds_a_reboot_on_each_looks_approvals_and_keeps_it_held_while_the_host
     assert_eq!(pending(&staging), Value::Null);
 }
 
-/// Starts the QM agent of `device` with a second between its rounds of
+/// Starts the app agent of `device` with a second between its rounds of
 /// questions to the host agent.
-fn qm_agent_asking_every_second(device: &Device) -> Program {
-    let mut args = device.qm_agent_args();
+fn app_agent_asking_every_second(device: &Device) -> Program {
+    let mut args = device.app_agent_args();
     args.extend(["--poll-interval-seconds".into(), "1".into()]);
     Program::start(
-        program("qm-agent", "qm-agent"),
+        program("app-agent", "app-agent"),
         args,
-        &[("PATH", &device.qm_agent_path())],
+        &[("PATH", &device.app_agent_path())],
     )
 }
 
@@ -1110,7 +1110,7 @@ fn the_agent_stages_the_os_image_of_its_desired_state_and_activates_it_in_automa
     );
     wait_started(&host);
 
-    let _qm = qm_agent_asking_every_second(&device);
+    let _qm = app_agent_asking_every_second(&device);
 
     // The reboot is asked for only once the host agent told the image as
     // ready, and with nothing in between that the agent was not asked for.
@@ -1183,7 +1183,7 @@ async fn tells_the_host_agent_the_platform_bound_apps_and_their_health_with_ever
     });
     keep(device, &kept(12, "automatic", None, &[extra]));
 
-    let _qm = qm_agent_asking_every_second(device);
+    let _qm = app_agent_asking_every_second(device);
 
     let told = |healthy: bool| json!({"platform_apps": [{"name": "ticker", "healthy": healthy}]});
     // Every read status, the first one too, names ticker and nothing else.

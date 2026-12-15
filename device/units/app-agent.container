@@ -1,4 +1,4 @@
-# The QM agent, run by QM's Podman from the image the device image holds. Of
+# The app agent, run by QM's Podman from the image the device image holds. Of
 # QM it is shown the directory of the socket it reaches the host agent on,
 # the device's seed, read-only, a directory of QM's own /var for its key
 # and certificate, what it brings QM's apps to their revisions with: QM's
@@ -10,21 +10,21 @@
 # an enrollment request only to the key the request was made for: it has to
 # be the same key after every restart, so it is kept outside the container.
 # So are the config files of the apps: a unit the agent writes shows an app
-# a file of /var/lib/qm-agent, which is the same path in QM.
+# a file of /var/lib/app-agent, which is the same path in QM.
 
 [Unit]
-Description=QM agent
+Description=App agent
 # QM's Podman answers on its socket only once the socket is asked for.
 Requires=podman.socket
 After=podman.socket
 
 [Container]
-ContainerName=qm-agent
-Image=localhost/fleet-qm-agent:latest
+ContainerName=app-agent
+Image=localhost/fleet-app-agent:latest
 Pull=never
 Volume=/run/hostlink:/run/hostlink
 Volume=/etc/fleet/seed:/etc/fleet/seed:ro
-Volume=/var/lib/qm-agent:/var/lib/qm-agent
+Volume=/var/lib/app-agent:/var/lib/app-agent
 # The directories, not the sockets in them: a socket that is made again
 # would leave the container the old one.
 Volume=/run/podman:/run/podman
@@ -42,7 +42,7 @@ Environment=CONTAINER_HOST=unix:///run/podman/podman.sock
 PodmanArgs=--pid=host
 
 [Service]
-# QM's systemd makes /var/lib/qm-agent before the container starts and keeps
+# QM's systemd makes /var/lib/app-agent before the container starts and keeps
 # it when the container stops. Others may pass through it but not list it:
 # Performance Co-Pilot's logger, which runs as its own user, reads the
 # configuration the agent writes under metrics/. The agent's key,
@@ -50,7 +50,7 @@ PodmanArgs=--pid=host
 # Whether a recording is written the agent judges by the logger's unit and
 # that configuration; of /var/log/pcp it is shown the logger's archive
 # directory alone.
-StateDirectory=qm-agent
+StateDirectory=app-agent
 StateDirectoryMode=0711
 Restart=always
 RestartSec=5

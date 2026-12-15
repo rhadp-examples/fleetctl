@@ -1,6 +1,6 @@
 package device_test
 
-// A device in safe mode and its two approvals: the QM agent holds an app's
+// A device in safe mode and its two approvals: the app agent holds an app's
 // restart until the operator has approved the change with fleetctl and the
 // device's signal safe-to-update is true, and the fleet service lists the
 // change while it waits.

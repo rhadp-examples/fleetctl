@@ -21,7 +21,7 @@ troubleshoot one. For the overall picture, read
   signals, such as `safe-to-update`.
 - [The host agent](#the-host-agent): the host's status, and
   [the OS update](#the-os-update) with bootc.
-- [The QM agent](#the-qm-agent): the device's side of the fleet.
+- [The app agent](#the-app-agent): the device's side of the fleet.
   - [Enrolling](#enrolling), [the connection to the broker](#the-connection-to-the-broker)
     and [renewing the certificate](#renewing-the-certificate).
   - [The inventory](#the-inventory) it reports and
@@ -44,11 +44,11 @@ troubleshoot one. For the overall picture, read
 | Program | Runs in | What it does |
 |---|---|---|
 | `device-state` | host, `device-state.service` | holds the device's signals, `name=value` pairs the vehicle's own software sets |
-| `host-agent` | host, `host-agent.service` | answers the QM agent's questions about the host, and changes the OS image with bootc |
-| `qm-agent` | QM, the container `qm-agent` | enrolls the device, holds its broker connection, reports the inventory, applies the desired state |
+| `host-agent` | host, `host-agent.service` | answers the app agent's questions about the host, and changes the OS image with bootc |
+| `app-agent` | QM, the container `app-agent` | enrolls the device, holds its broker connection, reports the inventory, applies the desired state |
 | `metrics-keeper` | host, only on images built with host metrics | keeps the host's metrics recording within its limits |
 
-The QM agent is the only program that talks to the cloud. It cannot change
+The app agent is the only program that talks to the cloud. It cannot change
 the host itself: it asks the host agent, which runs only its own programs
 with arguments it has checked. Nothing in these programs knows a vehicle:
 signals are plain `name=value` data, and an app is whatever image a release
@@ -56,7 +56,7 @@ names.
 
 The two agents talk uProtocol over Zenoh on one Unix socket,
 `/run/hostlink/hostlink.sock`, which QM is shown. There is no network
-address and no peer discovery. The QM agent learns the device's DID from
+address and no peer discovery. The app agent learns the device's DID from
 the host agent over this link. How the link works, from the socket to the
 polling rounds and what to check when it fails, is in
 [hostlink.md](hostlink.md).
@@ -70,7 +70,7 @@ This page lists the events you are likely to look for.
 ## The device-state service
 
 The device-state service holds the device's signals in memory. Other
-software on the device sets them; the QM agent reads them through the host
+software on the device sets them; the app agent reads them through the host
 agent. Two kinds of signal matter to fleetctl:
 
 - `safe-to-update=true` is the device's approval of disruptive changes in
@@ -106,7 +106,7 @@ service holds at most 256 signals.
 
 ## The host agent
 
-The host agent is the QM agent's only way to the host. It answers six
+The host agent is the app agent's only way to the host. It answers six
 requests and refuses anything else (`PERMISSION_DENIED`,
 `operation-not-allowed`, logged as `refused`):
 
@@ -159,13 +159,13 @@ device type, and after the reboot it checks the device's health and goes
 back to the previous image when the check fails. Nobody in the cloud or in
 QM can stop that return
 ([ADR 20](adr/20-update-the-os-image-through-the-host-agents-own-checks-and-state.md)).
-The QM agent decides *when* to ask ([The OS image](#the-os-image)); the host
+The app agent decides *when* to ask ([The OS image](#the-os-image)); the host
 agent decides *whether* it can.
 
 ```mermaid
 sequenceDiagram
     participant F as fleet service
-    participant QA as qm-agent
+    participant QA as app-agent
     participant HA as host-agent
     participant H as skopeo / bootc / systemctl
     F->>QA: desired state names os_image repo@sha256:…
@@ -181,7 +181,7 @@ sequenceDiagram
     HA->>H: systemctl reboot
     Note over HA,H: the device boots the new image
     HA->>HA: post-boot check, up to 300 s
-    alt qm.service active, QM agent connected, platform apps healthy
+    alt qm.service active, app agent connected, platform apps healthy
         Note over HA: updated
     else the check fails in time
         HA->>H: bootc rollback, systemctl reboot
@@ -218,7 +218,7 @@ stateDiagram-v2
 ```
 
 `activating` covers both the reboot and the check after it. In update mode
-`safe` the QM agent reports a `ready-to-activate` image as
+`safe` the app agent reports a `ready-to-activate` image as
 `awaiting-approval` or `denied` until it may activate it
 ([Approvals](#approvals)).
 
@@ -239,9 +239,9 @@ the next activate tries again.
 host agent checks that:
 
 - `qm.service` is active (else `qm-not-running`);
-- the QM agent has sent it a request since it started (else
-  `qm-agent-not-connected`);
-- every platform-bound app is healthy, as the QM agent last reported
+- the app agent has sent it a request since it started (else
+  `app-agent-not-connected`);
+- every platform-bound app is healthy, as the app agent last reported
   (else `app-unhealthy:<name>`).
 
 When all hold, the update is `updated`. When time runs out, the host agent
@@ -268,7 +268,7 @@ runs `bootc rollback` and reboots, and the update is `rolled-back`,
 after any reboot, an update that passed from one that failed to boot or
 never rebooted.
 
-**Refusals.** The QM agent reports a refusal as the update's `failed`
+**Refusals.** The app agent reports a refusal as the update's `failed`
 reason.
 
 | Message | Status | When |
@@ -297,9 +297,9 @@ reason.
 | `rollback-queued`, `dropped`, `drop-failed` | info, error | a roll back or a drop was done, or a drop failed |
 | `rollback-failed`, `reboot-failed`, `state-not-read`, `state-not-written` | warn, error | a program or the state file failed |
 
-## The QM agent
+## The app agent
 
-The QM agent is the device's side of the fleet. It reads the host's status
+The app agent is the device's side of the fleet. It reads the host's status
 and signals every 2 s, enrolls the device with its seed, and from the
 approval on holds the device's one connection to the cloud: the MQTT
 broker. Over it, it reports the inventory and fetches the desired state,
@@ -311,7 +311,7 @@ broker.
 |---|---|---|
 | `--socket` | `$HOSTLINK_SOCKET`, else `/run/hostlink/hostlink.sock` | the host agent's socket |
 | `--seed-dir` | `/etc/fleet/seed` | the seed: `endpoint`, `ca.crt`, `token` |
-| `--state-dir` | `/var/lib/qm-agent` | key, certificate, desired state, app state |
+| `--state-dir` | `/var/lib/app-agent` | key, certificate, desired state, app state |
 | `--units-dir` | `/etc/containers/systemd` | QM's quadlet units |
 | `--poll-interval-seconds`, `--answer-limit-seconds`, `--ask-again-seconds` | 2, 5, 10 | how often it asks the host agent, how long it waits, and the wait after no answer |
 | `--outcome-interval-seconds`, `--rejected-interval-seconds` | 10, 300 | how often it asks for the enrollment outcome, and after a rejection |
@@ -324,7 +324,7 @@ broker.
 | `--metrics-dir` | `/var/log/pcp/pmlogger/fleet` | the metrics archive directory |
 | `--metrics-look-seconds`, `--metrics-max-megabytes`, `--metrics-max-age-seconds`, `--metrics-min-free-megabytes` | 30, 50, 86400, 20 | the recording's limits ([Metrics](#metrics)); 0 turns the free-space check off |
 
-When the host agent does not answer, the QM agent logs
+When the host agent does not answer, the app agent logs
 `host-agent-unreachable`, keeps running, and treats nothing of the host as
 known until it answers again. It logs `host-status` and `signals` whenever
 they change.
@@ -338,7 +338,7 @@ A device enrolls once, with a one-time token, and an operator approves it
 
 ```mermaid
 sequenceDiagram
-    participant QA as qm-agent
+    participant QA as app-agent
     participant F as fleet service
     actor O as operator
     participant B as MQTT broker
@@ -372,7 +372,7 @@ still runs, without any network socket.
 | `fleet-service-unreachable` | warn | no connection, an untrusted certificate, or an answer to retry; back-off 1 s, 2 s, 4 s … up to 300 s | `reason` (`connect`, `untrusted-certificate`, `status-<code>`, `invalid-answer`), `retry_seconds`, `error` |
 | `not-enrolled` | info | the agent cannot enroll; it looks again every 10 s | `reason`: `no-seed`, `incomplete-seed` (with `file`), `device-type-unknown` |
 
-**The state directory** is QM's `/var/lib/qm-agent`, mounted into the
+**The state directory** is QM's `/var/lib/app-agent`, mounted into the
 agent's container, so it survives the container and OS updates. Its files
 are the agent's alone (mode 0600):
 
@@ -399,7 +399,7 @@ subscribes to `fleet/<did>` ([broker.md](broker.md)); the inventory and the
 desired state both travel over that pair
 ([ADR 14](adr/14-report-and-reconcile-over-the-devices-one-topic-pair.md)).
 The agent reconnects itself after a loss
-([ADR 12](adr/12-reconnect-to-the-broker-in-the-qm-agent-not-in-the-mqtt-transport.md)).
+([ADR 12](adr/12-reconnect-to-the-broker-in-the-app-agent-not-in-the-mqtt-transport.md)).
 Every message that goes over this connection, and how, is in
 [uplink.md](uplink.md).
 
@@ -547,7 +547,7 @@ the desired state names ([desired-state.md](desired-state.md)):
 
 The agent runs QM's own `podman` and `systemctl` from inside its container
 ([ADR 16](adr/16-apply-app-revisions-with-qms-own-programs-and-report-them-from-the-inventory.md),
-[ADR 19](adr/19-show-the-qm-agent-qms-podman-and-systemd-and-signal-the-container.md)).
+[ADR 19](adr/19-show-the-app-agent-qms-podman-and-systemd-and-signal-the-container.md)).
 It works on a thread of its own, so nudges are answered while an app
 updates, and handles each app on its own. It changes only units it wrote:
 an app whose unit someone else wrote is `failed`, `unit-not-ours`.
@@ -697,7 +697,7 @@ fleetctl entitlement revoke <did> clock-ondemand
 
 ### Metrics
 
-The QM agent records QM's resource metrics with Performance Co-Pilot (PCP)
+The app agent records QM's resource metrics with Performance Co-Pilot (PCP)
 while the desired state's `metrics` is on (for example `fleetctl fleet
 metrics enable <fleet> --interval 5`, [cli.md](cli.md#metrics)) and stops
 when it is off. The recording stays on the device; nothing sends it
@@ -733,7 +733,7 @@ When less than 20 MB is free, the recording gives way to the apps: the
 agent stops `pmlogger.service` and reports `failed`, `storage-full`, and
 the first desired state that finds enough space starts it again. The
 limits are the `--metrics-*` options
-([ADR 28](adr/28-keep-the-metrics-recording-within-its-limits-in-the-qm-agent-and-convert-it-uninterpolated.md)).
+([ADR 28](adr/28-keep-the-metrics-recording-within-its-limits-in-the-app-agent-and-convert-it-uninterpolated.md)).
 
 #### Converting a recording to OpenTelemetry
 
@@ -837,7 +837,7 @@ The archives are in the host's `/var/log/pcp/pmlogger/fleet` and survive
 reboots and OS updates. The first archive of a boot is named by the clock
 the image was built with, until chrony sets the time
 ([ADR 29](adr/29-build-the-host-metrics-image-from-a-manifest-devkit-writes.md)).
-`metrics-keeper.service` keeps them within 24 h and 50 MB, by the QM
+`metrics-keeper.service` keeps them within 24 h and 50 MB, by the app
 agent's rules without the free-space check:
 
 ```sh
@@ -846,7 +846,7 @@ metrics-keeper [--dir <path>] [--look-seconds <n>] [--max-megabytes <n>]
 ```
 
 Its defaults are `/var/log/pcp/pmlogger/fleet`, 30 s, 50 MB and 86400 s. It
-logs `started`, `stopped` and the QM agent's `metrics-pruned`,
+logs `started`, `stopped` and the app agent's `metrics-pruned`,
 `metrics-rolled` and failure events.
 
 Convert the host's recording as QM's, but on the host (`partition` is
@@ -889,7 +889,7 @@ not run inside a container; in a DevSpace, use `make device-image`
 | `PULL` | `newer` | `never` uses the `HOST_PROGRAMS_IMAGE` in Podman's storage, such as one built from `containers/host-programs/Containerfile` |
 | `AIB_IMAGE`, `DISTRO` | `quay.io/centos-sig-automotive/automotive-image-builder:1.3.8`, `autosd` | the image builder and distro |
 
-The QM agent comes from `ghcr.io/rhadp/qm-agent:latest`. GitHub Actions
+The app agent comes from `ghcr.io/rhadp/app-agent:latest`. GitHub Actions
 builds both container images from `containers/` on `main`
 ([ADR 31](adr/31-build-the-container-images-in-github-actions-from-containers.md)).
 `make image` and `make device-image` share one pinned builder, because
@@ -907,16 +907,16 @@ change one, change both.
 | host | `fleet-seed.service`, which copies the seed to `/var/lib/fleet/seed` once ([Devices in QEMU](#devices-in-qemu)) |
 | host | `sshd` with root login, and `chronyd` (without the time, the device trusts no certificate) |
 | host, with `HOST_METRICS=on` | PCP, `metrics-keeper.service` and `fleet-pcp2opentelemetry` |
-| QM | the QM agent's container `localhost/fleet-qm-agent`, run by the quadlet `qm-agent.container` |
+| QM | the app agent's container `localhost/fleet-app-agent`, run by the quadlet `app-agent.container` |
 | QM | PCP, stopped, and `fleet-pcp2opentelemetry` |
 | QM | of the host's files, only `/run/hostlink` and the seed (read-only at `/etc/fleet/seed`) |
 
-The image carries no workload: QM runs only the QM agent until a release
+The image carries no workload: QM runs only the app agent until a release
 gives the device apps. It ships no `/etc/machine-id`, so each copy of the
 disk gets its own at first boot, and that is the device's DID. The bootc
 image stays in Podman's storage as `localhost/fleet-device-<type>:latest`,
 labelled `device.type=<type>`. SELinux is permissive, because QM's policy
-would deny the QM agent the host agent's socket and QM the seed
+would deny the app agent the host agent's socket and QM the seed
 ([ADR 10](adr/10-build-the-device-image-as-aib-builds-a-bootc-image.md)).
 
 | Refusal | stderr |
@@ -1028,7 +1028,7 @@ On the device:
 |---|---|
 | the host agent's log, with `program-failed` and bootc's stderr | `journalctl -b -o cat -u host-agent` |
 | the log of the boot before, such as one that rolled back | `journalctl -b -1 -o cat -u host-agent` |
-| the QM agent's log | `qmc exec -- journalctl -b -o cat -u qm-agent` |
+| the app agent's log | `qmc exec -- journalctl -b -o cat -u app-agent` |
 | the OS images: booted, staged, rollback | `bootc status` |
 | the device's signals | `device-state get` |
 | the apps in QM | `qmc exec -- podman ps`, `qmc exec -- podman logs <app>`, `qmc exec -- systemctl status <app>` |
@@ -1041,7 +1041,7 @@ cloud side, `fleetctl device show <did>` shows the last inventory as
 
 | Symptom | Look for |
 |---|---|
-| the device never shows up as a pending enrollment | `not-enrolled` or `fleet-service-unreachable` in the QM agent's log |
+| the device never shows up as a pending enrollment | `not-enrolled` or `fleet-service-unreachable` in the app agent's log |
 | enrolled, but never online | `broker-unreachable`, `broker-refused` or `broker-unknown` |
 | an OS update ends `failed`, `pull-failed` | `program-failed` for `bootc switch` in the host agent's log; its `stderr` says why |
 | an OS update ends `rolled-back` | `failed_checks` in `os_update`, and `post-boot-check-failed` in the boot before |
@@ -1078,11 +1078,11 @@ target/release/host-agent --socket /tmp/dev/link.sock \
     --device-state-socket /tmp/dev/state.sock --machine-id-file /tmp/dev/machine-id \
     --device-type-file /tmp/dev/device-type &
 target/release/device-state set safe-to-update=true accessory=connected --socket /tmp/dev/state.sock
-target/release/qm-agent --socket /tmp/dev/link.sock --seed-dir /tmp/dev/seed --state-dir /tmp/dev/state
+target/release/app-agent --socket /tmp/dev/link.sock --seed-dir /tmp/dev/seed --state-dir /tmp/dev/state
 ```
 
 Without a device type in `/tmp/dev/device-type` and a seed in
-`/tmp/dev/seed`, the QM agent does not enroll.
+`/tmp/dev/seed`, the app agent does not enroll.
 
 `go run ./internal/evidencetests <identifier>...` runs tests by identifier
 and prints one JSON line each, `{"test": <identifier>, "status": "pass" |

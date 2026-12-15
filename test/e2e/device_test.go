@@ -78,7 +78,7 @@ const (
 	// returned, to boot, to show what the checks look for and to have their
 	// enrollment requests Pending at the fleet service.
 	deviceBootTimeout = 180 * time.Second
-	// hostStatusTimeout is how long the QM agent of a booted device has to
+	// hostStatusTimeout is how long the app agent of a booted device has to
 	// log the host agent's answer.
 	hostStatusTimeout = 60 * time.Second
 	// deviceMakeTimeout bounds one run of a vm- target or of fleetd local.
@@ -250,13 +250,13 @@ func awaitEnrollmentRequests(t *testing.T, fleetctl, stateDir, token, deviceType
 	t.Logf("both enrollment requests were Pending %s after make vm-up returned", time.Since(started).Round(time.Second))
 }
 
-// logAgentJournals logs the last lines of the QM agent's journal of each of
+// logAgentJournals logs the last lines of the app agent's journal of each of
 // the devices.
 func logAgentJournals(t *testing.T, devices []listedDevice, lines int) {
 	t.Helper()
 	for _, d := range devices {
-		journal, _, _ := onDevice(d.SSHPort, fmt.Sprintf("qmc exec -- journalctl -b --no-pager -o cat -u qm-agent | grep '^{' | tail -n %d", lines))
-		t.Logf("device %d: the end of the QM agent's journal:\n%s", d.Index, journal)
+		journal, _, _ := onDevice(d.SSHPort, fmt.Sprintf("qmc exec -- journalctl -b --no-pager -o cat -u app-agent | grep '^{' | tail -n %d", lines))
+		t.Logf("device %d: the end of the app agent's journal:\n%s", d.Index, journal)
 	}
 }
 
@@ -299,15 +299,15 @@ func notPending(t *testing.T, fleetctl, stateDir, token, deviceType string, devi
 	return ""
 }
 
-// checkStoredKey asserts that the QM agent of the device d keeps its key in
-// QM's own /var/lib/qm-agent, outside its container, for its owner alone: a
+// checkStoredKey asserts that the app agent of the device d keeps its key in
+// QM's own /var/lib/app-agent, outside its container, for its owner alone: a
 // container that is started again asks for the outcome with the key the
 // request was made for.
 func checkStoredKey(t *testing.T, d listedDevice) {
 	t.Helper()
-	mode, ok, err := onDevice(d.SSHPort, "qmc exec -- stat -c %a /var/lib/qm-agent/device.key")
+	mode, ok, err := onDevice(d.SSHPort, "qmc exec -- stat -c %a /var/lib/app-agent/device.key")
 	if err != nil || !ok || strings.TrimSpace(mode) != "600" {
-		t.Errorf("device %d: QM's /var/lib/qm-agent/device.key has the mode %q (exit 0: %t, error %v), want 600",
+		t.Errorf("device %d: QM's /var/lib/app-agent/device.key has the mode %q (exit 0: %t, error %v), want 600",
 			d.Index, strings.TrimSpace(mode), ok, err)
 	}
 }
@@ -633,7 +633,7 @@ func checkSeedToken(t *testing.T, vmDir string, d listedDevice) {
 	}
 }
 
-// checkHostStatus asserts that the QM agent of the device d reached the host
+// checkHostStatus asserts that the app agent of the device d reached the host
 // agent over the shared socket and logged the device's id. The agent asks
 // when it starts and again every 10 s, so the line may come after the device
 // shows its seed: the journal is read until it holds the line, at most for

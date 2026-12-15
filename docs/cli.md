@@ -267,7 +267,7 @@ with that change number (or a later one) and has come to rest.
 sequenceDiagram
     participant Op as fleetctl
     participant FS as fleetd
-    participant Dev as Device (QM agent)
+    participant Dev as Device (app agent)
     Op->>FS: PATCH fleet f1, release r2
     FS-->>Op: fleet, change 9
     FS->>Dev: desired state, change 9

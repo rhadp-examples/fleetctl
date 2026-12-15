@@ -1,6 +1,6 @@
 # ticker, the example workload that the OS image carries in QM: run by QM's
 # Podman from the image the OS image holds, under the name the image
-# builder gave it. The QM agent lists it as a platform-bound app at revision
+# builder gave it. The app agent lists it as a platform-bound app at revision
 # baked, and the host agent's check after an OS update waits for it to be
 # healthy. A new ticker reaches a device only with a new OS image.
 

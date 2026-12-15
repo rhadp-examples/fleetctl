@@ -21,10 +21,10 @@ jobs:
       id-token: write
       attestations: write
 
-  build-qm-agent:
+  build-app-agent:
     uses: ./.github/workflows/build.yaml
     with:
-      container_name: qm-agent
+      container_name: app-agent
     secrets: inherit
     permissions:
       packages: write

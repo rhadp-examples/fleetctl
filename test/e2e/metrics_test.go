@@ -9,7 +9,7 @@
 package e2e_test
 
 // The metrics of booted devices: the image holds Performance Co-Pilot in QM,
-// stopped and disabled, with a logger that reads the configuration the QM
+// stopped and disabled, with a logger that reads the configuration the app
 // agent writes and records into a directory of QM's own, and the operator
 // switches it on and off with the built fleetctl. The recording converts to
 // OpenTelemetry metrics in QM, and outlives a reboot and an OS update.
@@ -35,8 +35,8 @@ import (
 
 const (
 	// metricsConfig is the configuration of Performance Co-Pilot's logger
-	// that the QM agent writes, at the same path in QM and in its container.
-	metricsConfig = "/var/lib/qm-agent/metrics/pmlogger.config"
+	// that the app agent writes, at the same path in QM and in its container.
+	metricsConfig = "/var/lib/app-agent/metrics/pmlogger.config"
 	// metricsArchive is the directory of QM the logger writes its archive
 	// files to.
 	metricsArchive = "/var/log/pcp/pmlogger/fleet"
@@ -275,7 +275,7 @@ func TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM(t *tes
 		}
 		// Performance Co-Pilot's logger runs as its own user, which reaches
 		// the configuration in the agent's state directory.
-		inQM(t, d, "setpriv --reuid=pcp --regid=pcp --clear-groups test -x /var/lib/qm-agent")
+		inQM(t, d, "setpriv --reuid=pcp --regid=pcp --clear-groups test -x /var/lib/app-agent")
 	}
 
 	// The operator switches metrics on for one device at 2 s and waits for
@@ -283,10 +283,10 @@ func TestAnOperatorSwitchesMetricsOnABootedDeviceAndReadsTheRecordingInQM(t *tes
 	// app is restarted for it.
 	d := devices[0]
 	did := *d.DID
-	containers := "podman ps --format '{{.Names}} {{.StartedAt}}' | grep -E '^(ticker|qm-agent) ' | sort"
+	containers := "podman ps --format '{{.Names}} {{.StartedAt}}' | grep -E '^(ticker|app-agent) ' | sort"
 	before := inQM(t, d, containers)
 	if len(strings.Split(before, "\n")) != 2 {
-		t.Fatalf("device %d: in QM, podman ps lists\n%s\nwant ticker and qm-agent", d.Index, before)
+		t.Fatalf("device %d: in QM, podman ps lists\n%s\nwant ticker and app-agent", d.Index, before)
 	}
 	waitForMetrics(t, op, did, collectionEntry("active", recordedInterval, nil),
 		"enable", did, "--interval", strconv.Itoa(recordedInterval))

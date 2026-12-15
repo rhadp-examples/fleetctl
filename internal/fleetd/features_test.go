@@ -923,7 +923,7 @@ func TestGrantsRevokesAndListsEntitlements(t *testing.T) {
 }
 
 // askFeature has the client ask the fleet service for the feature as the
-// device did, as the device's QM agent does when the feature's signal turns
+// device did, as the device's app agent does when the feature's signal turns
 // on, and returns the status and the payload of the response; the status is
 // "" for a response that did not fail. The client is subscribed to
 // fleet/<did>.

@@ -40,7 +40,7 @@ pub fn listening(socket: &Path) -> Result<Config, UStatus> {
     ])
 }
 
-/// The configuration of the QM agent's session: it connects to `socket`,
+/// The configuration of the app agent's session: it connects to `socket`,
 /// to nothing else, and listens on nothing.
 ///
 /// # Errors
@@ -97,7 +97,7 @@ mod tests {
     }
 
     #[test]
-    fn the_qm_agent_connects_to_the_socket_and_to_nothing_else() {
+    fn the_app_agent_connects_to_the_socket_and_to_nothing_else() {
         let config = connecting(Path::new(SOCKET)).expect("a configuration");
         assert_eq!(endpoints(&config, "connect/endpoints"), [ENDPOINT]);
         assert!(endpoints(&config, "listen/endpoints").is_empty());

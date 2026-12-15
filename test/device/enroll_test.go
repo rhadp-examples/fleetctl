@@ -1,6 +1,6 @@
 package device_test
 
-// How a device enrolls: the QM agent, with the device's host side running,
+// How a device enrolls: the app agent, with the device's host side running,
 // against the fleet service behind TLS, with the operator's decisions made
 // by the built fleetctl.
 
@@ -24,12 +24,12 @@ import (
 	"github.com/rhadp/fleetctl/internal/pki"
 )
 
-// requestLimit is how long a device has, from the QM agent's start, to send
+// requestLimit is how long a device has, from the app agent's start, to send
 // its enrollment request.
 const requestLimit = 10 * time.Second
 
 // enrollingDevice starts a device with a seed for c and a new enrollment
-// token, its host side and its QM agent with args, and returns the device,
+// token, its host side and its app agent with args, and returns the device,
 // the agent and the token.
 func enrollingDevice(t *testing.T, c *cloud, args ...string) (*device, *process, string) {
 	t.Helper()
@@ -138,7 +138,7 @@ func TestADeviceWithASeedAsksToEnrollAndIsPending(t *testing.T) {
 	eventually(t, 15*time.Second, func() string {
 		request, found := c.Enrollment(t, d.DID)
 		if !found {
-			return "fleetctl enrollment list does not show " + d.DID + "; the QM agent's log:\n" + qm.Log()
+			return "fleetctl enrollment list does not show " + d.DID + "; the app agent's log:\n" + qm.Log()
 		}
 		if request.State != "pending" || request.DeviceType != deviceType || request.Architecture != architecture() {
 			t.Fatalf("fleetctl enrollment list shows %+v, want Pending, %s and %s", request, deviceType, architecture())
@@ -155,7 +155,7 @@ func TestADeviceWithASeedAsksToEnrollAndIsPending(t *testing.T) {
 		t.Fatalf("the fleet service took %d enrollment requests of the device, want one answered 202: %+v", len(sent), sent)
 	}
 	if took := sent[0].At.Sub(qm.Started); took > requestLimit {
-		t.Errorf("the request arrived %s after the QM agent's start, want within %s", took, requestLimit)
+		t.Errorf("the request arrived %s after the app agent's start, want within %s", took, requestLimit)
 	}
 	var body struct {
 		Token        string `json:"token"`
@@ -316,10 +316,10 @@ func TestADeviceWhoseTokenIsRefusedStopsAskingAndKeepsRunning(t *testing.T) {
 		t.Errorf("the device logged enrollment-refused %d times, want once", len(said))
 	}
 	if !qm.Running() {
-		t.Fatalf("the QM agent ended after its token was refused; its log:\n%s", qm.Log())
+		t.Fatalf("the app agent ended after its token was refused; its log:\n%s", qm.Log())
 	}
 	if code := qm.Stop(t); code != 0 {
-		t.Errorf("the QM agent ended on SIGTERM with the exit code %d, want 0", code)
+		t.Errorf("the app agent ended on SIGTERM with the exit code %d, want 0", code)
 	}
 
 	// The refusal holds for the token, not for the process that was told:
@@ -333,7 +333,7 @@ func TestADeviceWhoseTokenIsRefusedStopsAskingAndKeepsRunning(t *testing.T) {
 		t.Errorf("started again, the device sent %d more requests with the token that was refused: %+v", len(after)-len(before), after[len(before):])
 	}
 	if code := again.Stop(t); code != 0 {
-		t.Errorf("the QM agent that was started again ended on SIGTERM with the exit code %d, want 0", code)
+		t.Errorf("the app agent that was started again ended on SIGTERM with the exit code %d, want 0", code)
 	}
 }
 
@@ -424,7 +424,7 @@ func TestARestartedDeviceAsksForTheOutcomeOfTheRequestItSent(t *testing.T) {
 	qm.Wait(t, requestLimit, "enrollment-requested", nil)
 	key := d.State(t, "device.key")
 	if code := qm.Stop(t); code != 0 {
-		t.Fatalf("the QM agent ended on SIGTERM with the exit code %d, want 0", code)
+		t.Fatalf("the app agent ended on SIGTERM with the exit code %d, want 0", code)
 	}
 	asked := len(c.Asked.Of(d.DID, http.MethodGet))
 
@@ -520,7 +520,7 @@ func TestADeviceThatStoppedBeforeItNotedThatItsRequestWasTakenSendsTheSameReques
 	qm.Wait(t, requestLimit, "enrollment-requested", nil)
 	key := d.State(t, "device.key")
 	if code := qm.Stop(t); code != 0 {
-		t.Fatalf("the QM agent ended on SIGTERM with the exit code %d, want 0", code)
+		t.Fatalf("the app agent ended on SIGTERM with the exit code %d, want 0", code)
 	}
 	// As an agent leaves its state that ends between the fleet service's
 	// answer and the note of it.

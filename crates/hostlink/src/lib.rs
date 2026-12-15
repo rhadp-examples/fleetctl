@@ -1,6 +1,6 @@
-//! The local link between the host agent and the QM agent: uProtocol
+//! The local link between the host agent and the app agent: uProtocol
 //! messages over Zenoh, on one Unix socket that the host agent listens on
-//! and the QM agent connects to.
+//! and the app agent connects to.
 //!
 //! Both agents take everything about the link from here: who is who
 //! ([`HOST_AUTHORITY`], [`QM_AUTHORITY`]), what can be asked
@@ -28,10 +28,10 @@ pub const HOST_AUTHORITY: &str = "host";
 /// The host agent's entity id.
 pub const HOST_ENTITY: u32 = 1;
 
-/// The QM agent's uProtocol authority on the link.
+/// The app agent's uProtocol authority on the link.
 pub const QM_AUTHORITY: &str = "qm";
 
-/// The QM agent's entity id.
+/// The app agent's entity id.
 pub const QM_ENTITY: u32 = 2;
 
 /// The major version of both entities.
@@ -104,9 +104,9 @@ pub const BOOT_FAILED: &str = "boot-failed";
 /// The failed check of an image under which QM did not run.
 pub const QM_NOT_RUNNING: &str = "qm-not-running";
 
-/// The failed check of an image under which the QM agent asked the host
+/// The failed check of an image under which the app agent asked the host
 /// agent nothing.
-pub const QM_AGENT_NOT_CONNECTED: &str = "qm-agent-not-connected";
+pub const APP_AGENT_NOT_CONNECTED: &str = "app-agent-not-connected";
 
 /// What the failed check of an image under which a platform-bound app was
 /// not healthy begins with; the app's name follows.
@@ -115,7 +115,7 @@ pub const APP_UNHEALTHY: &str = "app-unhealthy:";
 /// The `state` of a part of the device that could not be read.
 pub const UNKNOWN: &str = "unknown";
 
-/// What the QM agent may ask of the host agent. The list is complete: the
+/// What the app agent may ask of the host agent. The list is complete: the
 /// host agent refuses every other resource of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
@@ -262,7 +262,7 @@ pub struct OsUpdate {
     pub reason: Option<String>,
     /// The checks that failed, for an update that was rolled back after the
     /// check that follows the reboot: [`QM_NOT_RUNNING`],
-    /// [`QM_AGENT_NOT_CONNECTED`], [`APP_UNHEALTHY`] with the app's name.
+    /// [`APP_AGENT_NOT_CONNECTED`], [`APP_UNHEALTHY`] with the app's name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_checks: Vec<String>,
 }
@@ -310,7 +310,7 @@ pub struct Dropped {
     pub digest: Option<String>,
 }
 
-/// What a read status request may carry: what the QM agent tells the host
+/// What a read status request may carry: what the app agent tells the host
 /// agent about itself. The host agent reads it for the check after a reboot
 /// into a new OS image and for nothing else.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -321,7 +321,7 @@ pub struct ReadStatus {
     pub platform_apps: Vec<PlatformApp>,
 }
 
-/// A platform-bound app of QM, as the QM agent tells it to the host agent.
+/// A platform-bound app of QM, as the app agent tells it to the host agent.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlatformApp {
     /// The app's name.
@@ -441,7 +441,7 @@ pub fn host() -> StaticUriProvider {
     StaticUriProvider::new(HOST_AUTHORITY, HOST_ENTITY, VERSION)
 }
 
-/// The QM agent as a uProtocol entity.
+/// The app agent as a uProtocol entity.
 #[must_use]
 pub fn qm() -> StaticUriProvider {
     StaticUriProvider::new(QM_AUTHORITY, QM_ENTITY, VERSION)
@@ -481,7 +481,7 @@ fn socket_path_from(flag: Option<&str>, env: Option<std::ffi::OsString>) -> Path
 /// a letter or a digit, so that no program reads the reference as an option
 /// or as more than one argument; the digest's 64 characters are `0-9` and
 /// `a-f`, as bootc prints a digest. Both agents check a reference with this,
-/// each for itself: the QM agent before it sends one, the host agent before
+/// each for itself: the app agent before it sends one, the host agent before
 /// it stages one.
 #[must_use]
 pub fn pinned(image: &str) -> Option<&str> {

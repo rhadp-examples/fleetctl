@@ -1,6 +1,6 @@
 package device_test
 
-// How an enrolled device holds its connection to the broker: the QM agent
+// How an enrolled device holds its connection to the broker: the app agent
 // with the certificate the fleet service issued, against the broker under
 // the same CA, with the operator's decisions made by the built fleetctl.
 
@@ -42,7 +42,7 @@ const (
 
 // connectedDevice starts a device as enrollingDevice does, with a request
 // for the outcome every second and args after it, has the operator approve
-// it, and returns once the QM agent and the broker have both logged the
+// it, and returns once the app agent and the broker have both logged the
 // connection.
 func connectedDevice(t *testing.T, c *cloud, args ...string) (*device, *process, string) {
 	t.Helper()
@@ -55,7 +55,7 @@ func connectedDevice(t *testing.T, c *cloud, args ...string) (*device, *process,
 }
 
 // deleteDevice has the operator delete a connected device, and returns once
-// the broker has closed the device's connection and the QM agent has been
+// the broker has closed the device's connection and the app agent has been
 // refused.
 func deleteDevice(t *testing.T, c *cloud, d *device, qm *process) {
 	t.Helper()
@@ -123,7 +123,7 @@ func networkSockets(t *testing.T, pid int) []socket {
 	t.Helper()
 	lsof, err := exec.LookPath("lsof")
 	if err != nil {
-		t.Skip("lsof is not installed: the QM agent's sockets cannot be listed")
+		t.Skip("lsof is not installed: the app agent's sockets cannot be listed")
 	}
 	// lsof exits 1 when it lists nothing, which is an answer.
 	out, _ := exec.Command(lsof, "-a", "-n", "-P", "-i", "-p", strconv.Itoa(pid)).Output()
@@ -155,7 +155,7 @@ func TestAnApprovedDeviceConnectsToTheBrokerAndAgainWhenItStartsWithItsStoredCer
 	c.Broker.Log.Wait(t, time.Second, map[string]any{"event": "connected", "did": d.DID})
 	checkEnrolled(t, c, d, token)
 	if code := qm.Stop(t); code != 0 {
-		t.Fatalf("the QM agent ended on SIGTERM with the exit code %d, want 0", code)
+		t.Fatalf("the app agent ended on SIGTERM with the exit code %d, want 0", code)
 	}
 
 	// A start with what the state directory holds needs no fleet service.
@@ -172,7 +172,7 @@ func TestAnApprovedDeviceConnectsToTheBrokerAndAgainWhenItStartsWithItsStoredCer
 		t.Errorf("the device with a stored certificate sent %d requests to the fleet service", now-asked)
 	}
 	if code := again.Stop(t); code != 0 {
-		t.Fatalf("the QM agent ended on SIGTERM with the exit code %d, want 0", code)
+		t.Fatalf("the app agent ended on SIGTERM with the exit code %d, want 0", code)
 	}
 
 	// The broker is trusted by the stored CA certificates and nothing else:
@@ -198,7 +198,7 @@ func TestADeviceRefusesABrokerWhoseCertificateDoesNotNameItsAddress(t *testing.T
 	c := startCloud(t)
 	d, qm, _ := connectedDevice(t, c)
 	if code := qm.Stop(t); code != 0 {
-		t.Fatalf("the QM agent ended on SIGTERM with the exit code %d, want 0", code)
+		t.Fatalf("the app agent ended on SIGTERM with the exit code %d, want 0", code)
 	}
 
 	// Another broker under the fleet's CA, whose certificate names a host
@@ -263,7 +263,7 @@ func TestADeviceRetriesABrokerThatIsAwayAndConnectsAgainOnceItIsBack(t *testing.
 		}
 	}
 	if !qm.Running() {
-		t.Fatalf("the QM agent ended while the broker was away; its log:\n%s", qm.Log())
+		t.Fatalf("the app agent ended while the broker was away; its log:\n%s", qm.Log())
 	}
 	if said := qm.Events("connected", nil); len(said) != 1 {
 		t.Fatalf("the device logged connected %d times with the broker away, want the once before", len(said))
@@ -296,7 +296,7 @@ func TestADeviceRetriesABrokerThatIsAwayAndConnectsAgainOnceItIsBack(t *testing.
 	c.Broker.Stop(t)
 	qm.WaitCount(t, 5*time.Second, failed+1, "broker-unreachable", nil)
 	if code := qm.Stop(t); code != 0 {
-		t.Errorf("the QM agent ended on SIGTERM with the exit code %d, want 0", code)
+		t.Errorf("the app agent ended on SIGTERM with the exit code %d, want 0", code)
 	}
 }
 
@@ -352,10 +352,10 @@ func TestADeletedDeviceIsDroppedAndRefusedByTheBrokerAndKeepsItsKeyAndCertificat
 		t.Errorf("the refused device changed its key or its certificate")
 	}
 	if !qm.Running() {
-		t.Fatalf("the QM agent ended after the broker refused it; its log:\n%s", qm.Log())
+		t.Fatalf("the app agent ended after the broker refused it; its log:\n%s", qm.Log())
 	}
 	if code := qm.Stop(t); code != 0 {
-		t.Errorf("the QM agent ended on SIGTERM with the exit code %d, want 0", code)
+		t.Errorf("the app agent ended on SIGTERM with the exit code %d, want 0", code)
 	}
 }
 
@@ -364,7 +364,7 @@ func TestADeletedDeviceStartedAgainWithANewTokenEnrollsWithANewKeyAndConnects(t 
 	d, qm, _ := connectedDevice(t, c, "--retry-cap-seconds", "2")
 	deleteDevice(t, c, d, qm)
 	if code := qm.Stop(t); code != 0 {
-		t.Fatalf("the QM agent ended on SIGTERM with the exit code %d, want 0", code)
+		t.Fatalf("the app agent ended on SIGTERM with the exit code %d, want 0", code)
 	}
 	old := privateKey(t, d.State(t, "device.key"))
 
@@ -374,7 +374,7 @@ func TestADeletedDeviceStartedAgainWithANewTokenEnrollsWithANewKeyAndConnects(t 
 	eventually(t, 15*time.Second, func() string {
 		request, found := c.Enrollment(t, d.DID)
 		if !found || request.State != "pending" {
-			return "fleetctl enrollment list shows no pending request of " + d.DID + "; the QM agent's log:\n" + again.Log()
+			return "fleetctl enrollment list shows no pending request of " + d.DID + "; the app agent's log:\n" + again.Log()
 		}
 		return ""
 	})
@@ -436,21 +436,21 @@ func TestAConnectedDeviceHoldsNoSocketButToTheBrokerAndListensOnNone(t *testing.
 	toBroker := 0
 	for _, s := range sockets {
 		if strings.Contains(s.State, "LISTEN") {
-			t.Errorf("the QM agent listens on %s", s.Name)
+			t.Errorf("the app agent listens on %s", s.Name)
 			continue
 		}
 		_, remote, connected := strings.Cut(s.Name, "->")
 		switch {
 		case !connected:
-			t.Errorf("the QM agent holds the socket %s %s, which is no connection", s.Name, s.State)
+			t.Errorf("the app agent holds the socket %s %s, which is no connection", s.Name, s.State)
 		case remote == c.Broker.Addr:
 			toBroker++
 		case remote != fleetService:
-			t.Errorf("the QM agent holds a connection to %s, which is neither the fleet service %s nor the broker %s", remote, fleetService, c.Broker.Addr)
+			t.Errorf("the app agent holds a connection to %s, which is neither the fleet service %s nor the broker %s", remote, fleetService, c.Broker.Addr)
 		}
 	}
 	if toBroker != 1 {
-		t.Errorf("the QM agent holds %d connections to the broker, want one; its sockets: %+v", toBroker, sockets)
+		t.Errorf("the app agent holds %d connections to the broker, want one; its sockets: %+v", toBroker, sockets)
 	}
 }
 

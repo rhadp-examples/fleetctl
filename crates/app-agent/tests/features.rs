@@ -9,13 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use app_agent::approval;
+use app_agent::apps::{self, Observer, Reconciler, Report, Update, UpdateState};
+use app_agent::desired::{self, DesiredState};
+use app_agent::features::{Answer, Asked, Demand, Entry, Fleet, Link, Signals, State};
+use app_agent::host::Reading;
+use app_agent::{inventory, metrics};
 use async_trait::async_trait;
-use qm_agent::approval;
-use qm_agent::apps::{self, Observer, Reconciler, Report, Update, UpdateState};
-use qm_agent::desired::{self, DesiredState};
-use qm_agent::features::{Answer, Asked, Demand, Entry, Fleet, Link, Signals, State};
-use qm_agent::host::Reading;
-use qm_agent::{inventory, metrics};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -192,7 +192,7 @@ fn installs_and_starts_a_feature_without_a_signal_in_either_mode_and_holds_nothi
         );
         let unit = read(&qm.unit("cabin-scent"));
         assert!(
-            unit.starts_with("# Written by the QM agent"),
+            unit.starts_with("# Written by the app agent"),
             "{mode}: {unit}"
         );
         assert!(unit.contains(&format!("Image={scent}\n")), "{mode}: {unit}");

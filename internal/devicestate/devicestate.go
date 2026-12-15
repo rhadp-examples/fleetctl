@@ -1,7 +1,7 @@
 // Package devicestate reads the states a device reports: of an app's or the
 // OS image's update, of a feature, of the metrics collection, and of a
 // change held back in safe mode. A device writes them lowercase, with a
-// hyphen between words (awaiting-approval, rolled-back); a QM agent of
+// hyphen between words (awaiting-approval, rolled-back); a app agent of
 // before then wrote them capitalized (AwaitingApproval, RolledBack), and a
 // device keeps that agent until it runs an OS image with a later one.
 package devicestate

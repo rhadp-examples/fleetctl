@@ -1,7 +1,7 @@
-//! `qm-agent`, the OTA agent in QM.
+//! `app-agent`, the OTA agent in QM.
 //!
 //! ```text
-//! qm-agent [--socket <path>] [--answer-limit-seconds <n>]
+//! app-agent [--socket <path>] [--answer-limit-seconds <n>]
 //!          [--ask-again-seconds <n>] [--poll-interval-seconds <n>]
 //!          [--seed-dir <path>] [--state-dir <path>]
 //!          [--outcome-interval-seconds <n>] [--rejected-interval-seconds <n>]
@@ -26,7 +26,7 @@
 //! With a seed in `--seed-dir` (default `/etc/fleet/seed`) and a device type
 //! in the host agent's status, it enrolls the device with the fleet service
 //! the seed names, and keeps the device's key and certificate in
-//! `--state-dir` (default `/var/lib/qm-agent`): see [`enroll`]. It asks for
+//! `--state-dir` (default `/var/lib/app-agent`): see [`enroll`]. It asks for
 //! the outcome of a pending request every `--outcome-interval-seconds`
 //! (default 10) and of a rejected one every `--rejected-interval-seconds`
 //! (default 300), and tries a fleet service it cannot reach again after 1 s,
@@ -159,7 +159,7 @@ const SEED_DIR: &str = "/etc/fleet/seed";
 
 /// Where the agent keeps its key and certificate unless `--state-dir` says
 /// otherwise.
-const STATE_DIR: &str = "/var/lib/qm-agent";
+const STATE_DIR: &str = "/var/lib/app-agent";
 
 /// The pause between two requests for the outcome of a pending enrollment
 /// request, unless `--outcome-interval-seconds` says otherwise.
@@ -178,7 +178,7 @@ const RETRY_CAP: Duration = Duration::from_secs(300);
 const RENEWAL_LIMIT: Duration = Duration::from_secs(60);
 
 /// How the agent is called.
-pub const USAGE: &str = "usage: qm-agent [--socket <path>] [--answer-limit-seconds <n>] \
+pub const USAGE: &str = "usage: app-agent [--socket <path>] [--answer-limit-seconds <n>] \
 [--ask-again-seconds <n>] [--poll-interval-seconds <n>] [--seed-dir <path>] [--state-dir <path>] \
 [--outcome-interval-seconds <n>] [--rejected-interval-seconds <n>] [--retry-cap-seconds <n>] \
 [--inventory-interval-seconds <n>] [--reconcile-interval-seconds <n>] [--units-dir <path>] \
@@ -529,7 +529,7 @@ mod tests {
             ask_again: Duration::from_secs(ask_again),
             poll_interval: Duration::from_secs(2),
             seed_dir: "/etc/fleet/seed".into(),
-            state_dir: "/var/lib/qm-agent".into(),
+            state_dir: "/var/lib/app-agent".into(),
             outcome_interval: Duration::from_secs(10),
             rejected_interval: Duration::from_secs(300),
             retry_cap: Duration::from_secs(300),

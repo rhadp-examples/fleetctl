@@ -1,5 +1,5 @@
 //! The look at a recording of Performance Co-Pilot that keeps it within its
-//! limits, as the QM agent applies it to QM's recording and `metrics-keeper`
+//! limits, as the app agent applies it to QM's recording and `metrics-keeper`
 //! to the host's: one implementation, so that the limits are the same on
 //! both partitions.
 //!
