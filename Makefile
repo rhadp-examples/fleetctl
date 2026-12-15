@@ -66,6 +66,12 @@ HOST_PROGRAMS        = device-state host-agent metrics-keeper
 # as one built by hand from containers/host-programs/Containerfile.
 PULL                ?= newer
 MANIFEST             = device/manifests/$(if $(filter on,$(HOST_METRICS)),device-host-metrics,device).aib.yml
+# The image builder and the distro of both builds, `make image` and `make
+# device-image`: images of two builder versions can have different boot
+# layouts, and bootc does not switch a device from one to the other. 1.3.8
+# is what caib runs unless told otherwise.
+AIB_IMAGE           ?= quay.io/centos-sig-automotive/automotive-image-builder:1.3.8
+DISTRO              ?= autosd
 # The device's architecture is the machine's: by the image builder's names
 # and by the registry's.
 ARCH                := $(shell uname -m | sed -e 's/^arm64$$/aarch64/' -e 's/^amd64$$/x86_64/')
@@ -89,9 +95,10 @@ device-build:
 
 # `make image DEVICE_TYPE=<type> [HOST_METRICS=on|off]` builds the device
 # image locally, as the bootc container image localhost/fleet-device-<type>,
-# labelled device.type=<type>, and its disk DISK, with the image builder in
-# a privileged container (device/bin/auto-image-builder.sh), which needs
-# rootful Podman and runs nowhere inside a container. It prints the disk's
+# labelled device.type=<type>, and its disk DISK, with the image builder
+# AIB_IMAGE for DISTRO in a privileged container
+# (device/bin/auto-image-builder.sh), which needs rootful Podman and runs
+# nowhere inside a container. It prints the disk's
 # path as the last line of stdout; everything the build prints goes to
 # stderr. A failed build leaves no disk of that device type.
 .PHONY: image
@@ -99,15 +106,16 @@ image: device-build ## Build the device image images/DEVICE_TYPE-<arch>.qcow2 lo
 	@[ "$$(podman info --format '{{.Host.Security.Rootless}}')" = false ] || { echo "Podman is rootless: the image builder needs rootful Podman (podman machine set --rootful)" >&2; exit 1; }
 	@rm -f $(DISK) && mkdir -p images
 	@export AIB_LOCAL_CONTAINER_STORAGE="$$(podman info --format '{{.Store.GraphRoot}}')" && \
-		device/bin/auto-image-builder.sh build-builder --if-needed >&2 && \
-		device/bin/auto-image-builder.sh build --target qemu $(MANIFEST) localhost/fleet-device-$(DEVICE_TYPE):latest $(DISK) >&2 || \
+		device/bin/auto-image-builder.sh -c $(AIB_IMAGE) build-builder --distro $(DISTRO) --if-needed >&2 && \
+		device/bin/auto-image-builder.sh -c $(AIB_IMAGE) build --distro $(DISTRO) --target qemu $(MANIFEST) localhost/fleet-device-$(DEVICE_TYPE):latest $(DISK) >&2 || \
 		{ rm -f $(DISK); exit 1; }
 	@test -f $(DISK) || { echo "the image builder wrote no $(DISK)" >&2; exit 1; }
 	@$(MAKE) --no-print-directory label-image LABEL_IMAGE=localhost/fleet-device-$(DEVICE_TYPE):latest LABELS="device.type=$(DEVICE_TYPE)"
 	@echo $(DISK)
 
 # `make device-image DEVICE_TYPE=<type> [HOST_METRICS=on|off] [TAG=<tag>]`
-# has the cluster's build service build the device image with caib: the OS
+# has the cluster's build service build the device image with caib, with the
+# image builder AIB_IMAGE for DISTRO as `make image` does: the OS
 # image as OS_IMAGE and its disk as DISK_IMAGE, pushed there. caib sets no
 # label, so the OS image is then pulled, labelled with its device type and
 # TAG as its version, which the host agent and a release read, and pushed
@@ -127,7 +135,7 @@ device-image: ## Build the device image of DEVICE_TYPE on the cluster with caib 
 	@podman login --get-login $(AUTH_FLAG) $(REGISTRY) >/dev/null 2>&1 || { echo "Podman holds no login to $(REGISTRY)$(if $(AUTH_FILE), in $(AUTH_FILE)): log in with podman login $(REGISTRY) --authfile ~/.config/containers/auth.json" >&2; exit 1; }
 	@$(MAKE) --no-print-directory device-build
 	@name=$$(printf 'fleet-%s-%s' '$(DEVICE_TYPE)' '$(TAG)' | tr 'A-Z' 'a-z' | sed -e 's/[^a-z0-9-][^a-z0-9-]*/-/g' | cut -c1-48 | sed -e 's/-*$$//')-$$(date -u +%Y%m%d%H%M%S) && \
-		caib image build $(MANIFEST) --name "$$name" --target qemu --arch $(PLATFORM_ARCH) --distro autosd \
+		caib image build $(MANIFEST) --name "$$name" --target qemu --arch $(PLATFORM_ARCH) --distro $(DISTRO) --aib-image $(AIB_IMAGE) \
 			--push $(OS_IMAGE) --disk --format qcow2 --push-disk $(DISK_IMAGE) --follow \
 			$(if $(AUTH_FILE),--registry-auth-file $(AUTH_FILE)) >&2
 	@podman pull $(AUTH_FLAG) $(OS_IMAGE) >&2

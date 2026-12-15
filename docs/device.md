@@ -1572,8 +1572,13 @@ for amd64 and arm64, from `containers/`, and pushes them with `:latest` from
 
 The build needs rootful Podman and nothing else installed: the image is
 built by `automotive-image-builder` in its own privileged container
-(`quay.io/centos-sig-automotive/automotive-image-builder:latest`), through
-`device/bin/auto-image-builder.sh`. On Linux Podman has to be able to run a
+(`AIB_IMAGE`, `quay.io/centos-sig-automotive/automotive-image-builder:1.3.8`
+unless set), for the distro `DISTRO` (`autosd` unless set), through
+`device/bin/auto-image-builder.sh`. `make device-image` has caib build with
+the same two, so that a device of `make image` can take a release's OS
+image: images of two builder versions can have different boot layouts
+(Aboot or not), and bootc does not switch a device from one to the other
+([ADR 33](adr/33-build-every-device-image-with-one-pinned-image-builder.md)). On Linux Podman has to be able to run a
 privileged container; on macOS a rootful Podman machine has to be running
 (`podman machine set --rootful`, `podman machine start`). The builder does
 not run inside a container: in a DevSpace, `make device-image` builds the
