@@ -1,7 +1,9 @@
 # Devices: what runs on a device and how it works
 
 A device is an AutoSD system with two partitions: the host, which owns the
-OS image, and QM, where the apps run. fleetctl puts a few programs on it.
+OS image, and QM, where the apps run. A device built without QM has the
+host alone, which then runs the apps too
+([An image without QM](#an-image-without-qm)). fleetctl puts a few programs on it.
 They enroll the device with the fleet service, keep one connection to the
 cloud, report what the device runs, and bring it to the desired state an
 operator chose: an OS image, apps, features and a metrics setting. The
@@ -45,7 +47,7 @@ troubleshoot one. For the overall picture, read
 |---|---|---|
 | `device-state` | host, `device-state.service` | holds the device's signals, `name=value` pairs the vehicle's own software sets |
 | `host-agent` | host, `host-agent.service` | answers the app agent's questions about the host, and changes the OS image with bootc |
-| `app-agent` | QM, the container `app-agent` | enrolls the device, holds its broker connection, reports the inventory, applies the desired state |
+| `app-agent` | QM, the container `app-agent` (the host's, on an image without QM) | enrolls the device, holds its broker connection, reports the inventory, applies the desired state |
 | `metrics-keeper` | host, only on images built with host metrics | keeps the host's metrics recording within its limits |
 
 The app agent is the only program that talks to the cloud. It cannot change
@@ -702,7 +704,8 @@ fleetctl entitlement revoke <did> clock-ondemand
 
 ### Metrics
 
-The app agent records QM's resource metrics with Performance Co-Pilot (PCP)
+The app agent records QM's resource metrics (the host's, on an image without
+QM) with Performance Co-Pilot (PCP)
 while the desired state's `metrics` is on (for example `fleetctl fleet
 metrics enable <fleet> --interval 5`, [cli.md](cli.md#metrics)) and stops
 when it is off. The recording stays on the device; nothing sends it
@@ -892,6 +895,7 @@ not run inside a container; in a DevSpace, use `make device-image`
 | `HOST_METRICS` | `off` | `on` builds `device/manifests/device-host-metrics.aib.yml` instead of `device/manifests/device.aib.yml` |
 | `HOST_PROGRAMS_IMAGE` | `ghcr.io/rhadp/host-programs:latest` | where the host's programs are copied from |
 | `PULL` | `newer` | `never` uses the `HOST_PROGRAMS_IMAGE` in Podman's storage, such as one built from `containers/host-programs/Containerfile` |
+| `QM` | `on` | `off` builds `device/manifests/device-noqm.aib.yml`, the image without QM ([An image without QM](#an-image-without-qm)) |
 | `SELINUX` | `enforcing` | SELinux's mode on the device; `permissive` logs what the policy would deny and denies nothing |
 | `FLEET_RPMS` | `pull` | `build` builds the repository of the device's own RPMs from this working tree (`containers/fleet-rpms`) instead of taking `FLEET_RPMS_IMAGE` |
 | `FLEET_RPMS_IMAGE` | `ghcr.io/rhadp/fleet-rpms:latest` | the RPM repository in an image that `fleet-selinux` is installed from |
@@ -915,7 +919,7 @@ change one, change both.
 | host | `device-state.service` and `host-agent.service`; `/usr/lib/fleet/device-type` and `/usr/lib/fleet/host-metrics` |
 | host | `fleet-device-id.service`, which prints `fleet-device did=<machine id>` to the console at every boot |
 | host | `fleet-seed.service`, which copies the seed to `/var/lib/fleet/seed` once ([Devices in QEMU](#devices-in-qemu)) |
-| host | `fleet-selinux`, the fleet's SELinux policy module (`device/selinux/fleet.cil`) |
+| host | `fleet-selinux` and `fleet-selinux-qm`, the fleet's SELinux policy modules (`device/selinux/fleet.cil`, `fleet-qm.cil`) |
 | host | `sshd` with root login, and `chronyd` (without the time, the device trusts no certificate) |
 | host, with `HOST_METRICS=on` | PCP, `metrics-keeper.service` and `fleet-pcp2opentelemetry` |
 | QM | the app agent's container `localhost/fleet-app-agent`, run by the quadlet `app-agent.container` |
@@ -941,6 +945,8 @@ policy by the package's install
 | `DEVICE_TYPE` not given | `DEVICE_TYPE is not set: ...` |
 | `DEVICE_TYPE` cannot be part of an image name (over 63 characters, or not `a-z0-9` parts joined by `.`, `_`, `__` or `-`) | `DEVICE_TYPE "<type>" cannot be part of the name of a container image: ...` |
 | `HOST_METRICS` is not `on` or `off` | `HOST_METRICS is "<value>": it is on or off` |
+| `QM` is not `on` or `off` | `QM is "<value>": it is on or off` |
+| `HOST_METRICS=on` with `QM=off` | `HOST_METRICS=on with QM=off: an image without QM has one Performance Co-Pilot, the app agent's` |
 | `SELINUX` is not `enforcing` or `permissive` | `SELINUX is "<value>": it is enforcing or permissive` |
 | `FLEET_RPMS` is not `pull` or `build` | `FLEET_RPMS is "<value>": it is pull or build` |
 | the image of `FLEET_RPMS_IMAGE` (or the one built) holds no `repodata/repomd.xml` | `<image> holds no RPM repository` |
@@ -954,6 +960,53 @@ policy by the package's install
 from
 [github.com/rhadp-examples/autosd-example](https://github.com/rhadp-examples/autosd-example)
 at commit 77bc8fd.
+
+### An image without QM
+
+```sh
+make image DEVICE_TYPE=example-noqm QM=off
+```
+
+`QM=off` builds `device/manifests/device-noqm.aib.yml`: the same host, with
+no QM partition. What QM holds on the other images, the host holds here:
+
+| Where | What |
+|---|---|
+| host | the app agent's container `localhost/fleet-app-agent`, run by the host's Podman from the quadlet `app-agent-host.container`, in the SELinux domain `fleet_app_agent_t` |
+| host | PCP, stopped, which the app agent starts and stops as QM's ([Metrics](#metrics)); its metrics are labelled `partition` `host` |
+| host | `/usr/lib/fleet/qm` with `off`, and `/usr/lib/fleet/host-metrics` with `off` |
+
+Everything else works as on an image with QM. The apps are the host's
+quadlet units and containers; the host agent reports `qm` as `absent` and
+its check after an OS update's reboot leaves QM out
+([ADR 37](adr/37-tell-qm-absent-on-an-image-the-qm-file-says-has-none.md)).
+The app agent's recording is reported where QM's is, as `metrics.qm`; it is
+the only one, and `metrics.host` stays `inactive`. Since there is one PCP,
+`HOST_METRICS=on` is refused with `QM=off`. A no-QM device is a device type
+of its own: its OS images do not mix with those of a type with QM.
+
+Two things the build does differently for it
+([ADR 39](adr/39-build-an-image-without-qm-whose-host-runs-the-app-agent.md)):
+
+- The image builder turns a bootc image's host quadlets into units once,
+  while it builds, and masks Podman's generator. The apps' units the app
+  agent writes would never become services, so `QM=off` passes
+  `--define pregenerate_quadlets=false`: the generator runs at every boot
+  and every `daemon-reload`, as QM's does.
+- The app agent runs in a container domain of the fleet's own,
+  `fleet_app_agent_t` (`device/selinux/fleet.cil`), at level `s0`. It may
+  reach the host agent's socket, the seed, its state in `/var/lib/app-agent`
+  (type `fleet_app_agent_var_t`, which the apps' containers may read: their
+  config files are there), Podman's and systemd's sockets,
+  `/etc/containers/systemd` and the recording's directory, and start, stop
+  and ask about units; the image installs `fleet-selinux` without
+  `fleet-selinux-qm`. The image has no audit daemon: denials are in the
+  journal (`journalctl | grep 'avc:  denied'`), and systemd's own refusals
+  only in the error of the call, such as `Access denied` from `systemctl`.
+
+The host's `/etc` does not keep what the app agent writes there over a
+restart of the device either: the agent puts the apps' units back, as in QM
+([The apps](#the-apps)).
 
 ## The images a release names
 

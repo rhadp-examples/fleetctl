@@ -31,11 +31,12 @@ content:
     # The host agent reads an OS image's device type from the registry
     # before it stages the image.
     - skopeo
-    # The fleet's SELinux policy module: QM's policy keeps the app agent
-    # from the host agent's socket and the seed unless it is there. It comes
-    # from the repository the Makefile gives the image builder, which also
-    # sets SELinux's mode, enforcing unless SELINUX says permissive (ADR 38).
-    - fleet-selinux
+    # The fleet's SELinux policy modules: QM's policy keeps the app agent
+    # from the host agent's socket and the seed unless they are there. They
+    # come from the repository the Makefile gives the image builder, which
+    # also sets SELinux's mode, enforcing unless SELINUX says permissive
+    # (ADR 38). fleet-selinux-qm brings fleet-selinux with it.
+    - fleet-selinux-qm
   make_dirs:
     - path: /usr/lib/fleet
       parents: true
@@ -57,6 +58,9 @@ content:
     # Whether the host records metrics, on or off, as the image was built.
     - path: /usr/lib/fleet/host-metrics
       source_path: ../build/host-metrics
+    # Whether the image has QM: on (ADR 37).
+    - path: /usr/lib/fleet/qm
+      source_path: ../build/qm
     - path: /usr/lib/systemd/system/device-state.service
       source_path: ../units/device-state.service
     - path: /usr/lib/systemd/system/host-agent.service

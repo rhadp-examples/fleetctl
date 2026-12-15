@@ -1,0 +1,160 @@
+# The device image without QM: a minimal AutoSD bootc image with no QM
+# partition. The host runs the device-state service, the host agent and the
+# app agent, and the apps the app agent brings it. It carries no workload
+# of its own.
+#
+# `make image QM=off` builds it locally with the image builder, and `make
+# device-image QM=off` on the cluster with caib. Before either, the Makefile
+# puts under ../build what the manifest takes from there: the host's
+# programs, copied out of the image ghcr.io/rhadp/host-programs, the file
+# that holds the device type the image is built for, the ones that say
+# that the image has no QM and that the host records no metrics of its
+# own, and the repository of the fleet's RPMs. The image of the app agent
+# comes from the registry, ghcr.io/rhadp/app-agent. This manifest names no
+# device type, so one manifest serves them all.
+#
+# It is device.aib.yml without QM: what that one gives QM, the app agent and
+# Performance Co-Pilot, this one gives the host, and Performance Co-Pilot is
+# the app agent's, as QM's is on an image with QM. The Makefile refuses
+# HOST_METRICS=on with QM=off: there is one Performance Co-Pilot. A change of
+# device.aib.yml is made here too where it concerns the host.
+#
+# The image ships no /etc/machine-id: every copy of the disk gets its own at
+# its first boot.
+
+name: fleet-device
+
+content:
+  rpms:
+    - openssh-server
+    # A QEMU device has no clock that keeps the time: without the time of
+    # day it trusts no certificate.
+    - chrony
+    # The host agent reads an OS image's device type from the registry
+    # before it stages the image.
+    - skopeo
+    # The fleet's SELinux policy module: the types of the host agent's
+    # socket, the seed and the app agent's state, and the domain the app
+    # agent runs in. It comes from the repository the Makefile gives the
+    # image builder, which also sets SELinux's mode, enforcing unless
+    # SELINUX says permissive (ADR 38, ADR 39).
+    - fleet-selinux
+    # Performance Co-Pilot, which the app agent starts and stops when the
+    # desired state asks for metrics. Nothing of it runs before that. Its
+    # exporter converts a recording to OpenTelemetry metrics; it imports
+    # requests, which its package does not require.
+    - pcp
+    - pcp-export-pcp2opentelemetry
+    - python3-requests
+  container_images:
+    # Taken from the registry by the image builder, local or the cluster's,
+    # and named in the image as the app agent's unit names it.
+    - source: ghcr.io/rhadp/app-agent
+      tag: latest
+      name: localhost/fleet-app-agent
+  make_dirs:
+    - path: /usr/lib/fleet
+      parents: true
+      exist_ok: true
+    - path: /usr/libexec/fleet
+      parents: true
+      exist_ok: true
+    - path: /etc/containers/systemd
+      parents: true
+      exist_ok: true
+  add_files:
+    - path: /usr/bin/device-state
+      source_path: ../build/device-state
+    - path: /usr/bin/host-agent
+      source_path: ../build/host-agent
+    # What the host agent reports as the booted image's device type.
+    - path: /usr/lib/fleet/device-type
+      source_path: ../build/device-type
+    # Whether the host records metrics of its own: off, as the Makefile
+    # requires with QM=off.
+    - path: /usr/lib/fleet/host-metrics
+      source_path: ../build/host-metrics
+    # Whether the image has QM: off. The host agent then asks nothing of
+    # QM and reports it absent (ADR 37).
+    - path: /usr/lib/fleet/qm
+      source_path: ../build/qm
+    - path: /usr/lib/systemd/system/device-state.service
+      source_path: ../units/device-state.service
+    - path: /usr/lib/systemd/system/host-agent.service
+      source_path: ../units/host-agent.service
+    - path: /usr/lib/systemd/system/fleet-device-id.service
+      source_path: ../units/fleet-device-id.service
+    - path: /usr/lib/systemd/system/fleet-seed.service
+      source_path: ../units/fleet-seed.service
+    - path: /usr/libexec/fleet/copy-seed
+      source_path: ../units/copy-seed.sh
+    # The app agent, run by the host's Podman.
+    - path: /etc/containers/systemd/app-agent.container
+      source_path: ../units/app-agent-host.container
+    # In place of the package's own primary logger: the one that reads
+    # the app agent's configuration and writes to /var/log/pcp/pmlogger/fleet.
+    - path: /etc/pcp/pmlogger/control.d/local
+      source_path: ../units/pcp-pmlogger-control
+    # Its archive directory, there before the app agent's container, which
+    # mounts it, starts.
+    - path: /usr/lib/tmpfiles.d/pcp-fleet-archives.conf
+      source_path: ../units/pcp-fleet-archives.conf
+    # Keeps Performance Co-Pilot's daily processing, which runs from the
+    # timers pmlogger.service binds to, from merging, rewriting or
+    # renaming the archives.
+    - path: /etc/sysconfig/pmlogger_timers
+      source_path: ../units/pcp-pmlogger-timers
+    # The label partition, host, of every metric the logger records: the
+    # recording the app agent keeps is the host's.
+    - path: /etc/pcp/labels/partition.json
+      source_path: ../units/host-pcp-label-partition.json
+    # The command that converts an archive of the recording to
+    # OpenTelemetry metrics: the exporter, on the archive's own samples.
+    - path: /usr/bin/fleet-pcp2opentelemetry
+      source_path: ../units/fleet-pcp2opentelemetry
+  chmod_files:
+    - path: /usr/bin/device-state
+      mode: "0755"
+    - path: /usr/bin/host-agent
+      mode: "0755"
+    - path: /usr/libexec/fleet/copy-seed
+      mode: "0755"
+    - path: /usr/bin/fleet-pcp2opentelemetry
+      mode: "0755"
+  systemd:
+    enabled_services:
+      - sshd.service
+      - chronyd.service
+      - device-state.service
+      - host-agent.service
+      - fleet-device-id.service
+      - fleet-seed.service
+    # The package's presets would have some of its units start at boot: the
+    # app agent starts the collector and the logger, and nothing else of
+    # Performance Co-Pilot runs on its own.
+    disabled_services:
+      - pmcd.service
+      - pmlogger.service
+      - pmlogger_farm.service
+      - pmie.service
+      - pmie_farm.service
+      - pmproxy.service
+      - pmfind.service
+      - pmlogger_check.timer
+      - pmlogger_daily.timer
+      - pmlogger_farm_check.timer
+      - pmie_check.timer
+      - pmie_daily.timer
+      - pmie_farm_check.timer
+      - pmproxy_check.timer
+      - pmproxy_daily.timer
+      - pmsearch_daily.timer
+      - pmfind.timer
+
+auth:
+  # A development image: root logs in on the serial console and over SSH
+  # with the password docs/device.md documents.
+  root_password: $6$xoLqEUz0cGGJRx01$H3H/bFm0myJPULNMtbSsOFd/2BnHqHkMD92Sfxd.EKM9hXTWSmELG8cf205l6dktomuTcgKGGtGDgtvHVXSWU.
+  sshd_config:
+    PasswordAuthentication: true
+    PermitRootLogin: true

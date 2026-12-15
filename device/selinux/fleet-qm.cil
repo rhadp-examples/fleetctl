@@ -1,0 +1,17 @@
+; The fleet's SELinux policy module for an image with QM: what QM's domain,
+; qm_t, is let reach of the host. QM's policy lets a container of QM use a
+; socket or read a file of the host only when it carries QM's own types,
+; which the host agent's socket and the device's seed do not; fleet.cil
+; gives them theirs. The package fleet-selinux-qm installs this module; see
+; ADR 38.
+
+; The app agent in QM connects to the host agent's socket. The host agent
+; runs unconfined: the connection is narrowed to it by the socket file's
+; type alone. A domain of the host agent's own is later work.
+(allow qm_t fleet_hostlink_t (dir (search getattr open read)))
+(allow qm_t fleet_hostlink_t (sock_file (write getattr)))
+(allow qm_t unconfined_service_t (unix_stream_socket (connectto)))
+
+; The app agent in QM reads the seed, which QM is shown read-only.
+(allow qm_t fleet_seed_t (dir (search getattr open read)))
+(allow qm_t fleet_seed_t (file (open read getattr)))

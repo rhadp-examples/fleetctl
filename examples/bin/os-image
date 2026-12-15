@@ -50,7 +50,8 @@ mkdir -p "$dir/files/build" "$dir/files/units" "$dir/files/example"
 # ghcr.io/rhadp/host-programs into device/build/ by the root Makefile.
 make -C "$ROOT" --no-print-directory device-build DEVICE_TYPE="$DEVICE_TYPE" >&2
 cp "$ROOT"/device/build/device-state "$ROOT"/device/build/host-agent \
-    "$ROOT"/device/build/device-type "$ROOT"/device/build/host-metrics "$dir/files/build/"
+    "$ROOT"/device/build/device-type "$ROOT"/device/build/host-metrics "$ROOT"/device/build/qm \
+    "$dir/files/build/"
 cp "$ROOT"/device/units/* "$dir/files/units/"
 cp "$EXAMPLES"/os/units/*.container "$dir/files/example/"
 

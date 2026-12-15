@@ -1,0 +1,59 @@
+# The app agent on an image without QM, run by the host's Podman from the
+# image the device image holds: app-agent.container, which QM runs, as the
+# host runs it. Of the host it is shown the directory of the socket it
+# reaches the host agent on, the device's seed, read-only, a directory of
+# the host's /var for its key and certificate, what it brings the apps to
+# their revisions with: the host's Podman, the host's systemd and the
+# directory of the host's quadlet units, and the directory Performance
+# Co-Pilot's logger writes its archives to.
+#
+# It runs in the fleet's SELinux domain fleet_app_agent_t, a container
+# domain that may reach those and no more (device/selinux/fleet.cil), at the
+# level s0 rather than categories of its own: Podman would give every start
+# other ones, and the agent could not read what it wrote before.
+#
+# The container is removed whenever it stops, and its files with it. The key
+# is the device's identity at the fleet service: it is kept outside the
+# container, as are the config files of the apps, which a unit the agent
+# writes shows an app from /var/lib/app-agent.
+
+[Unit]
+Description=App agent
+# The host's Podman answers on its socket only once the socket is asked for.
+Requires=podman.socket
+After=podman.socket
+
+[Container]
+ContainerName=app-agent
+Image=localhost/fleet-app-agent:latest
+Pull=never
+SecurityLabelType=fleet_app_agent_t
+SecurityLabelLevel=s0
+Volume=/run/hostlink:/run/hostlink
+Volume=/var/lib/fleet/seed:/etc/fleet/seed:ro
+Volume=/var/lib/app-agent:/var/lib/app-agent
+# The directories, not the sockets in them: a socket that is made again
+# would leave the container the old one.
+Volume=/run/podman:/run/podman
+Volume=/run/systemd:/run/systemd
+Volume=/etc/containers/systemd:/etc/containers/systemd
+# The recording of metrics, which the agent looks at and keeps within its
+# limits. The image's tmpfiles.d makes the directory before the container
+# starts: a volume whose source is missing fails the start.
+Volume=/var/log/pcp/pmlogger/fleet:/var/log/pcp/pmlogger/fleet
+Environment=CONTAINER_HOST=unix:///run/podman/podman.sock
+# systemd answers on /run/systemd/private only a caller of its own PID
+# namespace.
+PodmanArgs=--pid=host
+
+[Service]
+# systemd makes /var/lib/app-agent before the container starts, with the
+# type the fleet's policy gives it. Performance Co-Pilot's logger reads the
+# configuration the agent writes under metrics/.
+StateDirectory=app-agent
+StateDirectoryMode=0711
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
