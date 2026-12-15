@@ -101,25 +101,42 @@ sed -e 's|\.\./build/|files/build/|' -e 's|\.\./units/|files/units/|' \
         }' >"$dir/device.aib.yml"
 
 repository=$REGISTRY/$NAMESPACE/$DEVICE_TYPE-os
+
+# label_and_push <image>: labels the bootc image <image> with its device
+# type and version as REGISTRY/NAMESPACE/DEVICE_TYPE-os:<version>, pushes
+# it, and prints the digest the registry reported. bootc reports the label
+# org.opencontainers.image.version as the image's version, which the image
+# builder sets to "unversioned"; the host agent reports it as the booted
+# version. `version` is the label the root Makefile sets.
+label_and_push() {
+    say "labelling $1 as $repository:$version"
+    printf 'FROM %s\n' "$1" |
+        podman build --pull=never --label device.type="$DEVICE_TYPE" --label version="$version" \
+            --label org.opencontainers.image.version="$version" --tag "$repository:$version" - >&2
+    podman push --digestfile "$dir/os-image-digest" "$repository:$version" >&2 ||
+        die "cannot push $repository:$version: log in with podman login $REGISTRY"
+    cat "$dir/os-image-digest"
+}
+
 case $env in
     local)
         make -C "$ROOT" --no-print-directory image DEVICE_TYPE="$DEVICE_TYPE" \
             MANIFEST="$rel/device.aib.yml" DISK="$rel/disk.qcow2" >&2
-        say "labelling localhost/fleet-device-$DEVICE_TYPE:latest as $repository:$version"
-        printf 'FROM %s\n' "localhost/fleet-device-$DEVICE_TYPE:latest" |
-            podman build --pull=never --label device.type="$DEVICE_TYPE" --label version="$version" \
-                --tag "$repository:$version" - >&2
-        podman push --digestfile "$dir/os-image-digest" "$repository:$version" >&2 ||
-            die "cannot push $repository:$version: log in with podman login $REGISTRY"
+        digest=$(label_and_push "localhost/fleet-device-$DEVICE_TYPE:latest")
         jq -n --arg v "$version" --arg t "$DEVICE_TYPE" --arg r "$repository" \
-            --arg d "$(cat "$dir/os-image-digest")" --arg disk "$rel/disk.qcow2" \
+            --arg d "$digest" --arg disk "$rel/disk.qcow2" \
             '{version: $v, device_type: $t, os_image: {repository: $r, digest: $d}, disk: $disk}' >"$dir/os.json"
         ;;
     openshift)
+        # caib builds and pushes the image and its disk; the root Makefile
+        # pulls the image and labels it, and so is it labelled once more
+        # with the version bootc reads.
         make -C "$ROOT" --no-print-directory device-image DEVICE_TYPE="$DEVICE_TYPE" \
             REGISTRY="$REGISTRY" NAMESPACE="$NAMESPACE" TAG="$version" \
             MANIFEST="$rel/device.aib.yml" >"$dir/device-image.json"
-        jq --arg v "$version" '{version: $v} + .' "$dir/device-image.json" >"$dir/os.json"
+        digest=$(label_and_push "$repository:$version")
+        jq --arg v "$version" --arg d "$digest" '{version: $v} + . | .os_image.digest = $d' \
+            "$dir/device-image.json" >"$dir/os.json"
         ;;
 esac
 cat "$dir/os.json"

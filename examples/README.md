@@ -340,6 +340,14 @@ To go back, set the fleet's release to `os-1` again: a release never
 changes, so it names exactly what the devices ran before, and the devices
 switch back to version 1 the same way.
 
+Run this scenario before scenario 3, as here. An app that a release
+installed in QM does not come back after a reboot yet: QM's `/etc`, where
+the QM agent writes the app's unit, is lost when QM stops, and nothing
+writes the unit again ([../docs/device.md](../docs/device.md#the-apps),
+"Limitations today"). After an OS update such an app is reported
+`inactive`, its update still `updated`. The workloads of the OS image,
+`watchdog` and `ticker`, are not affected.
+
 ## Scenario 3: Update a container in QM
 
 **What it shows.** One container in QM gets a new image; the rest of the
@@ -365,12 +373,14 @@ fleetctl fleet set example --release tocker-1 --wait 600
 examples/bin/status          # app tocker independent version 1 active healthy, update updated
 ```
 
-**2. Note the boot and the containers' ages.**
+**2. Note the boot and the containers.** A container that is restarted is
+a new container, with a new id. (Its age says less: the device's clock
+jumps once chrony sets it after the boot.)
 
 ```sh
 examples/bin/device run 1 'cat /proc/sys/kernel/random/boot_id'
-examples/bin/device run 1 "podman ps --format '{{.Names}} {{.RunningFor}}'"
-examples/bin/device run 1 "qmc exec -- podman ps --format '{{.Names}} {{.RunningFor}}'"
+examples/bin/device run 1 "podman ps --format '{{.Names}} {{.ID}}'"
+examples/bin/device run 1 "qmc exec -- podman ps --format '{{.Names}} {{.ID}} {{.Image}}'"
 ```
 
 **3. Update `tocker` to version 2.**
@@ -381,12 +391,14 @@ fleetctl fleet set example --release tocker-2 --wait 600
 examples/bin/status          # tocker version 2, update updated
 ```
 
-**4. Look again.** The boot id is the same; `tocker` has just started, as
-version 2; `watchdog`, `ticker` and the QM agent run as long as before.
+**4. Look again.** The boot id is the same; `tocker` is a new container,
+of the image of version 2; `watchdog`, `ticker` and the QM agent are the
+containers they were.
 
 ```sh
 examples/bin/device run 1 'cat /proc/sys/kernel/random/boot_id'
-examples/bin/device run 1 "qmc exec -- podman ps --format '{{.Names}} {{.RunningFor}}'"
+examples/bin/device run 1 "podman ps --format '{{.Names}} {{.ID}}'"
+examples/bin/device run 1 "qmc exec -- podman ps --format '{{.Names}} {{.ID}} {{.Image}}'"
 examples/bin/device run 1 'qmc exec -- journalctl -u tocker -n 4 -o cat'   # tocker 2: started …
 ```
 
@@ -435,7 +447,7 @@ signal before its signal turns on.
 
 ```sh
 fleetctl feature remove tocker-ondemand --device "$did"
-sleep 60; examples/bin/status        # no feature: its container, unit and image are gone
+sleep 60; examples/bin/status        # no feature: its container and unit are gone
 ```
 
 **4. Optional: a feature that runs on a signal.** The vehicle's own software
@@ -482,6 +494,8 @@ registry.
 |---|---|
 | `images` or `os-image` cannot push | the Podman login to `REGISTRY` and its right to push to `NAMESPACE` |
 | `os-image` fails pulling `watchdog` or `ticker`, or a device cannot pull `tocker` | the package is still private: make it public |
+| a local `os-image` fails in osbuild with `Unknown pipeline '…'` | a failure of the image builder's cache, seen once: run `os-image` again |
+| after an OS update, an app a release installed is `inactive` | QM's units do not survive a reboot yet ([Scenario 2](#scenario-2-update-the-full-os)) |
 | no enrollment request appears | locally the device's console; on OpenShift `examples/bin/device run <n> 'qmc exec -- journalctl -u qm-agent -o cat -n 20'`: `fleet-service-unreachable` means the device does not reach the fleet service's route |
 | an OS update ends `failed`, `pull-failed` | the device reaches the registry and the package is public; `journalctl -u host-agent` on the device |
 | an OS update ends `rolled-back` | `failed_checks` in `fleetctl device show`: `app-unhealthy:ticker` means `ticker` was not healthy after the reboot |
