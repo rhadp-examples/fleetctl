@@ -185,8 +185,9 @@ is killed) or prints anything that is not its status, `os` is
 `{"state":"unknown","reason":"bootc-unavailable"}` and everything else of
 the status is answered as usual. The host agent logs the event
 `bootc-unavailable` (level `warn`, with `bootc` and a `reason`:
-`not-started`, `failed`, `no-answer`, `not-read` or `no-status`) when that
-begins and `bootc-available` when it ends, not with every status.
+`not-started`, `failed`, `no-answer`, `not-read` or `no-status`, and for
+`failed` the end of what bootc wrote to its standard error as `stderr`) when
+that begins and `bootc-available` when it ends, not with every status.
 
 `qm` is `running` when `systemctl` prints `active`, and `stopped` for
 anything else, a `systemctl` that cannot be run included.
@@ -393,6 +394,7 @@ that passed its check tells no update.
 |---|---|---|
 | `refused` | warn | a request was refused; with `operation` and `reason`, and for `type-mismatch` both device types |
 | `staging`, `staged` | info | an image's staging began, and `bootc switch` succeeded |
+| `program-failed` | warn | a `bootc switch`, `bootc rollback` or `systemctl reboot` exited other than 0; with `program`, `args`, `code` (null when a signal ended it) and `stderr`, the last 4096 bytes of what it wrote to its standard error. The line that tells what that means for the update follows it |
 | `stage-retry`, `stage-failed` | warn | an attempt failed, and the last one |
 | `activating`, `rebooting` | info | the state file is written, and the reboot is asked for |
 | `never-booted` | warn | a host agent started with a pending digest in another boot, on an image that is neither that one nor the one booted then; with `booted_digest` |

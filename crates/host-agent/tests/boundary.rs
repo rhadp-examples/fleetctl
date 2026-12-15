@@ -261,30 +261,36 @@ async fn answers_read_status_with_the_image_bootc_prints_on_a_booted_device() {
 async fn answers_read_status_with_an_unknown_os_while_bootc_does_not_tell_its_status() {
     let no_status = json!({"apiVersion": "org.containers.bootc/v1", "kind": "BootcHost"});
     let no_digest = json!({"status": {"booted": {"image": {"image": {"image": "ghcr.io/ns/os"}}}}});
+    // Each with what the line that says so holds as bootc's standard error:
+    // only a bootc that exited other than 0 adds it.
     let cases = [
-        ("no file", None),
+        ("no file", None, json!(null)),
         (
-            "a script that exits 1",
-            Some("#!/bin/sh\nexit 1\n".to_string()),
+            "a script that writes an error and exits 1",
+            Some("#!/bin/sh\necho 'error: Status: not booted' >&2\nexit 1\n".to_string()),
+            json!("error: Status: not booted"),
         ),
-        ("a script that prints x", Some(printing("x"))),
+        ("a script that prints x", Some(printing("x")), json!(null)),
         (
             "a script that prints its status and exits 1",
             Some(format!(
                 "#!/bin/sh\necho '{}'\nexit 1\n",
                 bootc_status(&json!(null), &json!(null), &json!(null))
             )),
+            json!(""),
         ),
         (
             "JSON without a status",
             Some(printing(&no_status.to_string())),
+            json!(null),
         ),
         (
             "an image without its digest",
             Some(printing(&no_digest.to_string())),
+            json!(null),
         ),
     ];
-    for (case, script) in cases {
+    for (case, script, stderr) in cases {
         let host = Device::new();
         host.set_device_type("demo-a");
         match script {
@@ -301,18 +307,18 @@ async fn answers_read_status_with_an_unknown_os_while_bootc_does_not_tell_its_st
             assert_eq!(status.device_type.as_deref(), Some("demo-a"), "{case}");
             assert_eq!(status.qm, Qm::Running, "{case}");
         }
-        let said = |event: &str| {
+        let lines = |event: &str| -> Vec<serde_json::Value> {
             agent
                 .stderr()
                 .iter()
-                .filter(|line| {
-                    serde_json::from_str::<serde_json::Value>(&line.text)
-                        .is_ok_and(|line| line["event"] == event)
-                })
-                .count()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line.text).ok())
+                .filter(|line| line["event"] == event)
+                .collect()
         };
+        let said = |event: &str| lines(event).len();
         // Said when it begins, not with every status.
         assert_eq!(said("bootc-unavailable"), 1, "{case}: {:?}", agent.stderr());
+        assert_eq!(lines("bootc-unavailable")[0]["stderr"], stderr, "{case}");
 
         // And said again only after bootc told its status in between.
         let booted = bootc_slot(BOOTED_IMAGE, BOOTED_DIGEST, BOOTED_VERSION);
