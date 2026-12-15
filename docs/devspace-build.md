@@ -153,6 +153,7 @@ the disk stays built from the image without them.
 | `TAG` | the short commit id | The tag of the OS image and its disk, and the OS image's version: its labels `org.opencontainers.image.version` and `version`. |
 | `HOST_METRICS` | `off` | `on` builds the host with Performance Co-Pilot, from `device/manifests/device-host-metrics.aib.yml`, as `make image HOST_METRICS=on` does. |
 | `HOST_PROGRAMS_IMAGE` | `ghcr.io/rhadp/host-programs:latest` | The image the host's programs are copied out of. |
+| `QM` | `on` | `off` builds the image without QM, from `device/manifests/device-noqm.aib.yml`, as `make image QM=off` does. |
 | `SELINUX` | `enforcing` | SELinux's mode on the device, as for `make image`: `enforcing` or `permissive`. |
 | `FLEET_RPMS_IMAGE` | `ghcr.io/rhadp/fleet-rpms:latest` | The RPM repository in an image that the device's own RPMs, `fleet-selinux`, come from. caib is given it pinned by the digest Podman pulled, as `--extra-repo oci:<image>@<digest>`; the cluster pulls it, so it has to be public. `FLEET_RPMS=build`, which `make image` takes, is refused. |
 | `PULL` | `newer` | `newer` pulls `HOST_PROGRAMS_IMAGE` when the registry has a newer one; `never` uses the one in Podman's storage. |
@@ -213,9 +214,9 @@ default.
 
 ### 1. Copy out the host's programs
 
-The manifest adds the host's programs from `device/build/`, plus two files
-carrying what the manifest cannot take as a variable: the device type and
-whether the host records metrics. `make device-build DEVICE_TYPE=...` does
+The manifest adds the host's programs from `device/build/`, plus three
+files carrying what the manifest cannot take as a variable: the device
+type, whether the host records metrics, and whether the image has QM. `make device-build DEVICE_TYPE=...` does
 this step alone; by hand:
 
 ```sh
@@ -227,13 +228,17 @@ done
 podman rm $id
 echo $DEVICE_TYPE > device/build/device-type
 echo off > device/build/host-metrics
+echo on > device/build/qm
 podman pull ghcr.io/rhadp/fleet-rpms:latest
 RPMS=ghcr.io/rhadp/fleet-rpms:latest@$(podman image inspect --format '{{.Digest}}' ghcr.io/rhadp/fleet-rpms:latest)
 ```
 
 `off` matches `HOST_METRICS=off` and the manifest
 `device/manifests/device.aib.yml`. For `on`, write `on` and use
-`device/manifests/device-host-metrics.aib.yml` in the next step.
+`device/manifests/device-host-metrics.aib.yml` in the next step. For an
+image without QM, write `off` to `device/build/qm` too, and use
+`device/manifests/device-noqm.aib.yml` with `--define
+pregenerate_quadlets=false` in the next step.
 
 ### 2. Build the OS image and its disk
 

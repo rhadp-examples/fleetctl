@@ -1,9 +1,8 @@
-; The fleet's SELinux policy module for the device's policy, automotive:
-; what QM's domain, qm_t, is let reach of the host. On an enforcing image
-; QM's policy lets a container of QM use a socket or read a file of the host
-; only when it carries QM's own types, which the host agent's socket and the
-; device's seed do not. The fleet-selinux package installs this module; see
-; ADR 38.
+; The fleet's SELinux policy module for the device's policy, automotive: the
+; types of what the host shares with the app agent, and the domain the app
+; agent runs in on an image without QM. The rules for QM's domain are in
+; fleet-qm.cil, which only an image with QM installs: qm_t comes with QM.
+; The fleet-selinux packages install both; see ADR 38 and ADR 39.
 
 ; The directory of the host agent's socket, /run/hostlink, and what is in it.
 ; systemd labels the directory when it makes it (RuntimeDirectory=), and
@@ -24,13 +23,90 @@
 (typeattributeset non_auth_file_type (fleet_seed_t))
 (filecon "/var/lib/fleet/seed(/.*)?" any (system_u object_r fleet_seed_t ((s0) (s0))))
 
-; The app agent in QM connects to the host agent's socket. The host agent
-; runs unconfined: the connection is narrowed to it by the socket file's
-; type alone. A domain of the host agent's own is later work.
-(allow qm_t fleet_hostlink_t (dir (search getattr open read)))
-(allow qm_t fleet_hostlink_t (sock_file (write getattr)))
-(allow qm_t unconfined_service_t (unix_stream_socket (connectto)))
+; The app agent on an image without QM: a container of the host's Podman,
+; in a container domain of its own (its unit's SecurityLabelType=), at the
+; level s0 (SecurityLabelLevel=), so that what it writes it reads again
+; after a restart. The attributes are container_t's, which give it what a
+; container is given: its runtime's transition into it, its image's files,
+; the network. The rules on self are container_t's own, less what the
+; booleans add and what it has no use for.
+(type fleet_app_agent_t)
+(roletype system_r fleet_app_agent_t)
+(typeattributeset domain (fleet_app_agent_t))
+(typeattributeset container_domain (fleet_app_agent_t))
+(typeattributeset container_net_domain (fleet_app_agent_t))
+(typeattributeset svirt_sandbox_domain (fleet_app_agent_t))
+(typeattributeset sandbox_net_domain (fleet_app_agent_t))
+(typeattributeset kernel_system_state_reader (fleet_app_agent_t))
+(typeattributeset syslog_client_type (fleet_app_agent_t))
+(allow fleet_app_agent_t self (process (fork getattr getcap getpgid getrlimit getsched getsession setcap setpgid setrlimit setsched sigchld sigkill signal signull sigstop)))
+(allow fleet_app_agent_t self (capability (audit_write chown dac_read_search fowner kill net_bind_service setgid setpcap setuid)))
+(allow fleet_app_agent_t self (dir (getattr ioctl lock open read search)))
+(allow fleet_app_agent_t self (file (append getattr ioctl lock open read write)))
+(allow fleet_app_agent_t self (lnk_file (getattr ioctl lock open read)))
+(allow fleet_app_agent_t self (fifo_file (append create getattr ioctl link lock open read rename setattr unlink write)))
+(allow fleet_app_agent_t self (unix_stream_socket (accept append bind connect connectto create getattr getopt ioctl listen lock map read sendto setattr setopt shutdown write)))
+(allow fleet_app_agent_t self (unix_dgram_socket (accept append bind connect create getattr getopt ioctl lock map read sendto setattr setopt shutdown write)))
+(allow fleet_app_agent_t self (tcp_socket (accept append bind connect create getattr getopt ioctl listen lock map read setattr setopt shutdown write)))
+(allow fleet_app_agent_t self (udp_socket (accept append bind connect create getattr getopt ioctl lock map read setattr setopt shutdown write)))
+(allow fleet_app_agent_t self (netlink_route_socket (accept append bind connect create getattr getopt ioctl lock map nlmsg_read read setattr setopt shutdown write)))
+(allow fleet_app_agent_t self (key (create read setattr view write)))
+(allow fleet_app_agent_t proc_type (file (ioctl lock open read)))
 
-; The app agent in QM reads the seed, which QM is shown read-only.
-(allow qm_t fleet_seed_t (dir (search getattr open read)))
-(allow qm_t fleet_seed_t (file (open read getattr)))
+; It reaches the host agent, as QM's app agent does, and reads the seed.
+(allow fleet_app_agent_t fleet_hostlink_t (dir (search getattr open read)))
+(allow fleet_app_agent_t fleet_hostlink_t (sock_file (write getattr)))
+(allow fleet_app_agent_t unconfined_service_t (unix_stream_socket (connectto)))
+(allow fleet_app_agent_t fleet_seed_t (dir (search getattr open read)))
+(allow fleet_app_agent_t fleet_seed_t (file (open read getattr)))
+
+; Its state, /var/lib/app-agent: its key and certificate, the desired state,
+; the apps' config files, which their containers are shown read-only, and
+; the configuration of the metrics' logger.
+(type fleet_app_agent_var_t)
+(roletype object_r fleet_app_agent_var_t)
+(typeattributeset file_type (fleet_app_agent_var_t))
+(typeattributeset non_security_file_type (fleet_app_agent_var_t))
+(typeattributeset non_auth_file_type (fleet_app_agent_var_t))
+(filecon "/var/lib/app-agent(/.*)?" any (system_u object_r fleet_app_agent_var_t ((s0) (s0))))
+(allow fleet_app_agent_t fleet_app_agent_var_t (dir (add_name create getattr ioctl lock open read remove_name rename reparent rmdir search setattr write)))
+(allow fleet_app_agent_t fleet_app_agent_var_t (file (append create getattr ioctl lock open read rename setattr unlink write)))
+(allow container_domain fleet_app_agent_var_t (dir (getattr open read search)))
+(allow container_domain fleet_app_agent_var_t (file (getattr open read)))
+
+; It brings the apps to their revisions with the host's Podman, through its
+; socket, and the host's systemd, through its private socket. The policy
+; gives Podman's socket directory, which systemd makes for podman.socket,
+; no type of its own: it is container_var_run_t here. systemctl reads
+; /proc/1/root to tell whether it runs in a container.
+(filecon "/run/podman(/.*)?" any (system_u object_r container_var_run_t ((s0) (s0))))
+(allow fleet_app_agent_t container_var_run_t (dir (getattr search)))
+(allow fleet_app_agent_t container_var_run_t (sock_file (getattr write)))
+(allow fleet_app_agent_t container_runtime_t (unix_stream_socket (connectto)))
+(allow fleet_app_agent_t init_var_run_t (dir (getattr search)))
+(allow fleet_app_agent_t init_var_run_t (sock_file (getattr write)))
+(allow fleet_app_agent_t init_t (unix_stream_socket (connectto)))
+(allow fleet_app_agent_t init_t (lnk_file (getattr read)))
+(allow fleet_app_agent_t init_t (system (reload status)))
+; Units of packages are systemd_unit_file_t, and those Podman's generator
+; makes of quadlets systemd_generator_unit_file_t. systemd checks these
+; itself and logs no denial on an image without an audit daemon.
+(allow fleet_app_agent_t systemd_unit_file_t (service (start status stop)))
+(allow fleet_app_agent_t systemd_generator_unit_file_t (service (start status stop)))
+
+; It keeps the recording in /var/log/pcp/pmlogger/fleet within its limits:
+; it lists the archives and deletes old ones. It is shown that one directory
+; of /var/log. The policy does not log a denial of listing it.
+(allow fleet_app_agent_t var_log_t (dir (add_name getattr open read remove_name search write)))
+(allow fleet_app_agent_t var_log_t (file (getattr open read unlink write)))
+
+; It writes the apps' quadlet units into /etc/containers/systemd, the one
+; directory of /etc its container is shown.
+(allow fleet_app_agent_t etc_t (dir (add_name getattr open read remove_name search write)))
+(allow fleet_app_agent_t etc_t (file (create getattr open read rename setattr unlink write)))
+
+; bootc, which the host agent runs for every status, first tries whether it
+; may give a file a label the policy does not know
+; (invalid_bootcinstall_testlabel_t) and goes on when it may not. That
+; denial says nothing, and it would be logged at every call.
+(dontaudit unconfined_service_t self (capability2 (mac_admin)))
