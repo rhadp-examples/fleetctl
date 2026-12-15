@@ -17,35 +17,28 @@ ENV CGO_ENABLED=0 \
     GOARCH=${TARGETARCH} \
     ARCH=${TARGETARCH:-arm64}
 
-ARG FLEETD_LDFLAGS=""
-ARG FLEETCTL_LDFLAGS=""
+RUN VERSION="$(shell git describe --tags --always --dirty)" && \
+	COMMIT="$(git rev-parse --short HEAD)" && \
+	BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# fleetctl is apikit's CLI with the token prefix fleetctl: FLEETCTL_* and
+# ~/.fleetctl hold only in a binary linked with these flags. Tests that build
+# fleetctl use the same ones.
+#RUN FLEETCTL_LDFLAGS = -X github.com/txsvc/apikit/internal/cli.TokenPrefix=fleetctl \
+#	-X github.com/txsvc/apikit/internal/cli.Version=$(VERSION) \
+#	-X github.com/txsvc/apikit/internal/cli.Build=$(COMMIT)
+
+# fleetd reports these on /version.
+#RUN FLEETD_LDFLAGS = -X github.com/txsvc/apikit.Version=$(VERSION) \
+#	-X github.com/txsvc/apikit.Commit=$(COMMIT) \
+#	-X github.com/txsvc/apikit.BuildTime=$(BUILD_TIME)
+    
+RUN echo "VERSION: $(VERSION)"
+RUN echo "COMMIT: $(COMMIT)"
+RUN echo "BUILD_TIME: $(BUILD_TIME)"
 
 COPY go.mod go.sum ./
+RUN go mod download
 
 RUN echo "pwd: $(pwd)"
 RUN echo "ls -la: $(ls -la)"
-
-WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download
-COPY cmd ./cmd
-COPY internal ./internal
-
-ENV CGO_ENABLED=0
-RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "$FLEETD_LDFLAGS" -o /out/fleetd ./cmd/fleetd && \
-    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "$FLEETCTL_LDFLAGS" -o /out/fleetctl ./cmd/fleetctl && \
-    mkdir -p /out/state
-
-FROM registry.access.redhat.com/ubi10/ubi-minimal:latest
-
-COPY --from=build /out/fleetd /out/fleetctl /usr/local/bin/
-COPY --from=build --chown=1001:0 --chmod=0770 /out/state /var/lib/fleetd
-
-ENV FLEETD_ADDR=0.0.0.0:8080 \
-    FLEETD_DB=/var/lib/fleetd/fleetd.db \
-    XDG_CONFIG_HOME=/var/lib/fleetd
-
-USER 1001
-EXPOSE 8080
-ENTRYPOINT ["fleetd"]
-CMD ["serve"]
