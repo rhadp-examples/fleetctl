@@ -28,34 +28,16 @@ build: ## Build bin/fleetd, bin/fleetctl and bin/devkit, and the device programs
 	go build -o bin/devkit ./cmd/devkit
 	cargo build --workspace --release
 
-# The fleet service's image: `make images [NAMESPACE=<namespace>]` builds it
-# with CONTAINER_TOOL for PLATFORM, the platform of the cluster's nodes, tagged
-# as IMAGE and as LATEST_IMAGE, pushes IMAGE and then LATEST_IMAGE, so that
-# latest moves only once the revision is in the registry, and prints IMAGE as
-# the last line of stdout; everything the tool prints goes to stderr. With
-# TAG=latest the two are one, pushed once.
+# Where `make device-images` and `make devspace-image` push: REGISTRY/NAMESPACE,
+# tagged TAG where a target takes it. The fleet service's image is not built
+# here: GitHub Actions builds it from containers/fleetd/Containerfile.
 REGISTRY       ?= ghcr.io
 NAMESPACE      ?= rhadp-examples
 TAG            ?= $(COMMIT)
-CONTAINER_TOOL ?= podman
-PLATFORM       ?= linux/arm64
-IMAGE           = $(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)
-LATEST_IMAGE    = $(REGISTRY)/$(NAMESPACE)/fleetd:latest
-
-.PHONY: images
-images: ## Build the fleet service's image and push it to REGISTRY/NAMESPACE as TAG and latest (default ghcr.io/rhadp-examples)
-	$(if $(strip $(NAMESPACE)),,$(error NAMESPACE is not set: make images NAMESPACE=<namespace> pushes to $(REGISTRY)/<namespace>/fleetd:$(TAG)))
-	$(CONTAINER_TOOL) build --platform $(PLATFORM) -f deploy/Containerfile \
-		--build-arg "FLEETD_LDFLAGS=$(FLEETD_LDFLAGS)" \
-		--build-arg "FLEETCTL_LDFLAGS=$(FLEETCTL_LDFLAGS)" \
-		-t $(IMAGE) -t $(LATEST_IMAGE) . >&2
-	$(CONTAINER_TOOL) push $(IMAGE) >&2
-	$(if $(filter-out $(IMAGE),$(LATEST_IMAGE)),$(CONTAINER_TOOL) push $(LATEST_IMAGE) >&2)
-	@echo $(IMAGE)
 
 # The checks that need a cluster: they apply deploy/openshift/overlays/e2e to
 # the empty namespace FLEETD_E2E_NAMESPACE of the cluster `oc` is logged in
-# to, with the image FLEETD_E2E_IMAGE that `make images` pushed, and delete
+# to, with the fleet service's image FLEETD_E2E_IMAGE, and delete
 # what they applied afterwards. `make check` skips them.
 .PHONY: e2e-openshift
 e2e-openshift: ## Run the OpenShift checks in FLEETD_E2E_NAMESPACE (FLEETD_E2E_IMAGE=... too)
@@ -226,12 +208,12 @@ cloud-down: ## Stop the local fleet service and its TLS proxy, keeping the state
 # loses its files. Then it deletes what the builds and the local runs leave
 # in the working tree, CLEAN_PATHS and the release files of the README's
 # walk-through, and removes from Podman the images whose names match
-# CLEAN_IMAGES: the device image's parts, the images `make device-images`,
-# `make devspace-image` and `make images` tagged for REGISTRY/NAMESPACE, and the image builder's
+# CLEAN_IMAGES: the device image's parts, the images `make device-images` and
+# `make devspace-image` tagged for REGISTRY/NAMESPACE, and the image builder's
 # image. Without a Podman that answers it leaves Podman as it is and says so
 # on stderr. The registry and the cluster keep what was pushed to them.
 CLEAN_PATHS  = .vms $(STATE_DIR) images device/build bin target
-CLEAN_IMAGES = ^localhost/fleet-|^$(subst .,\.,$(REGISTRY)/$(NAMESPACE))/(fleetd|ticker|fleet-[^/:]+|[^/:]+-os):|^quay\.io/centos-sig-automotive/automotive-image-builder:
+CLEAN_IMAGES = ^localhost/fleet-|^$(subst .,\.,$(REGISTRY)/$(NAMESPACE))/(ticker|fleet-[^/:]+|[^/:]+-os):|^quay\.io/centos-sig-automotive/automotive-image-builder:
 
 .PHONY: clean
 clean: ## Stop the local devices and fleet service, delete their state, the builds and the images they made

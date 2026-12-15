@@ -44,7 +44,7 @@ const (
 	// namespaceEnv names an empty namespace of the cluster `oc` is logged
 	// in to, with cert-manager installed.
 	namespaceEnv = "FLEETD_E2E_NAMESPACE"
-	// imageEnv names the fleet service's image that `make images` pushed.
+	// imageEnv names the fleet service's image, such as ghcr.io/rhadp/fleetd:<version>.
 	imageEnv = "FLEETD_E2E_IMAGE"
 	// bootstrapImageEnv names the image of the one-time Job; imageEnv's
 	// unless set.
@@ -1682,7 +1682,7 @@ func clusterValues(t *testing.T, namespace string) map[string]string {
 	t.Helper()
 	image := os.Getenv(imageEnv)
 	if image == "" {
-		t.Fatalf("%s is not set: name the fleet service's image that `make images` pushed", imageEnv)
+		t.Fatalf("%s is not set: name the fleet service's image, such as ghcr.io/rhadp/fleetd:<version>", imageEnv)
 	}
 	host, brokerHost := os.Getenv(routeHostEnv), os.Getenv(brokerRouteHostEnv)
 	if host == "" || brokerHost == "" {

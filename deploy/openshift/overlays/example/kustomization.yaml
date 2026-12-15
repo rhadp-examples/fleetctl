@@ -10,16 +10,18 @@ namespace: fleetctl
 resources:
   - ../../base
 
-# The image `make images NAMESPACE=<namespace>` pushed, as fleetd: the fleet
-# service and the broker run it. An upgrade changes fleetd only. fleetd-bootstrap is the one-time Job's image: set it to
-# the same image at the first apply and leave it as it is afterwards, since a
-# Job cannot change (docs/adr/07-give-the-bootstrap-job-an-image-of-its-own.md).
+# The fleet service's image, ghcr.io/rhadp/fleetd, which GitHub Actions builds
+# from containers/fleetd/Containerfile, as fleetd: the fleet service and the
+# broker run it. An upgrade changes fleetd only. fleetd-bootstrap is the
+# one-time Job's image: set it to the same image at the first apply and leave
+# it as it is afterwards, since a Job cannot change
+# (docs/adr/07-give-the-bootstrap-job-an-image-of-its-own.md).
 images:
   - name: fleetd
-    newName: ghcr.io/rhadp-examples/fleetd
+    newName: ghcr.io/rhadp/fleetd
     newTag: "latest"
   - name: fleetd-bootstrap
-    newName: ghcr.io/rhadp-examples/fleetd
+    newName: ghcr.io/rhadp/fleetd
     newTag: "latest"
 
 # The admin email of the first start.

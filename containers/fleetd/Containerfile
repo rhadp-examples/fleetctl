@@ -1,7 +1,8 @@
-# The fleet service's image, as the GitHub workflow builds it: fleetd and
-# fleetctl built with Red Hat's Go toolset, on a small UBI 10 runtime.
-#
-# Build it from the repository's root, which holds the module:
+# The fleet service's image, ghcr.io/rhadp/fleetd: fleetd and fleetctl built
+# with Red Hat's Go toolset, on a small UBI 10 runtime. GitHub Actions builds
+# it (.github/workflows/main.yaml), for amd64 and arm64; nothing in the
+# Makefile does. To build it by hand, from the repository's root, which holds
+# the module:
 #
 #   podman build -f containers/fleetd/Containerfile \
 #     --build-arg VERSION=... --build-arg COMMIT=... --build-arg BUILD_TIME=... .

@@ -9,6 +9,8 @@
 # The images are named fleetd (the two Deployments') and fleetd-bootstrap (the
 # one-time Job's). An upgrade changes fleetd only: a Job's pod template cannot
 # change once the Job exists (docs/adr/07-give-the-bootstrap-job-an-image-of-its-own.md).
+# Both are the fleet service's image, ghcr.io/rhadp/fleetd, which
+# overlays/example sets them to.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 

@@ -14,33 +14,30 @@ the CA's private key never enters the fleet service.
   controller, which gives the route its certificate, and a storage class that
   gives a `ReadWriteOnce` volume.
 - `oc`, logged in to that cluster, and an existing namespace.
-- A container registry the cluster can pull from (`ghcr.io` by default), and
-  `podman` (or another tool, `CONTAINER_TOOL`) logged in to it.
+- The fleet service's image, `ghcr.io/rhadp/fleetd`, which the cluster can
+  pull, or a copy of it in a registry the cluster can pull from.
 
 ## The image
 
+The fleet service's image is `ghcr.io/rhadp/fleetd`. GitHub Actions builds
+it from `containers/fleetd/Containerfile`; the Makefile does not build it.
+`.github/workflows/main.yaml` runs the reusable `.github/workflows/build.yaml`
+on a push to its branch or by hand. It builds from the repository's root
+with Red Hat's Go toolset on a UBI 10 runtime, natively on an amd64 and an
+arm64 runner, with the same link flags as `make build`, and pushes
+`$(REGISTRY_ORG)/fleetd:<version>-<arch>` and then a manifest
+`$(REGISTRY_ORG)/fleetd:<version>` over both, and `:latest` from `main`.
+`<version>` is `git describe --tags` without a leading `v`, or the short
+commit id; `REGISTRY_ORG` is the organization's Actions variable
+(`ghcr.io/rhadp`), which already holds the registry's host.
+
+To build it by hand, from the repository's root:
+
 ```sh
-make images                          # ghcr.io/rhadp-examples/fleetd:<commit> and :latest
-make images NAMESPACE=<namespace>    # another namespace of the registry
+podman build -f containers/fleetd/Containerfile \
+  --build-arg VERSION=<version> --build-arg COMMIT=<commit> --build-arg BUILD_TIME=<time> \
+  -t <registry>/<namespace>/fleetd:<tag> .
 ```
-
-builds the fleet service's image from `deploy/Containerfile`, tagged
-`$(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)` and
-`$(REGISTRY)/$(NAMESPACE)/fleetd:latest`, and pushes it under `TAG` first
-and then under `latest`, so that `latest` moves only once the revision is in
-the registry; with `TAG=latest` it is pushed once. Everything the container
-tool prints goes to stderr; the last line of stdout is the reference with
-`TAG`. That is the one to give the overlay: `latest` names whatever was
-pushed last, and a Deployment whose image did not change does not roll out
-again.
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `NAMESPACE` | `rhadp-examples` | The registry namespace; set empty (`NAMESPACE=`), `make images` exits non-zero naming `NAMESPACE` and runs nothing. |
-| `REGISTRY` | `ghcr.io` | The registry. |
-| `TAG` | the short commit id | The image's tag; the image is tagged `latest` as well. |
-| `CONTAINER_TOOL` | `podman` | The tool that builds and pushes. |
-| `PLATFORM` | `linux/amd64` | The platform of the cluster's nodes; the binaries are cross-compiled for it. |
 
 The image holds `fleetd` and `fleetctl` in `/usr/local/bin`, runs
 `fleetd serve` as any user id in group 0, and sets
@@ -48,27 +45,16 @@ The image holds `fleetd` and `fleetctl` in `/usr/local/bin`, runs
 `XDG_CONFIG_HOME=/var/lib/fleetd`. `/var/lib/fleetd`, the volume, is its one
 writable path.
 
-GitHub Actions builds the same image a second way, from
-`containers/fleetd/Containerfile`: `.github/workflows/main.yaml` runs the
-reusable `.github/workflows/build.yaml` on a push to its branch or by hand.
-It builds from the repository's root with Red Hat's Go toolset on a UBI 10
-runtime, natively on an amd64 and an arm64 runner, with the same link flags
-as `make images`, and pushes `$(REGISTRY_ORG)/fleetd:<version>-<arch>` and
-then a manifest `$(REGISTRY_ORG)/fleetd:<version>` over both (`:latest` from
-`main`). `<version>` is `git describe --tags` without a leading `v`, or the
-short commit id; `REGISTRY_ORG` is the organization's Actions variable
-(`ghcr.io/rhadp`), which already holds the registry's host.
-
 ## The overlay
 
 `deploy/openshift/base` holds the manifests; an operator copies
 `deploy/openshift/overlays/example` and edits its five values:
 
 - `namespace`: the namespace to run in, which must exist.
-- `images`: the image `make images` pushed, under both names, `fleetd` (the
-  Deployment's) and `fleetd-bootstrap` (the one-time Job's). An upgrade
-  changes `fleetd` only, because a Job cannot change once it exists ([ADR
-  07](adr/07-give-the-bootstrap-job-an-image-of-its-own.md)).
+- `images`: the fleet service's image, `ghcr.io/rhadp/fleetd`, under both
+  names, `fleetd` (the Deployment's) and `fleetd-bootstrap` (the one-time
+  Job's). An upgrade changes `fleetd` only, because a Job cannot change once
+  it exists ([ADR 07](adr/07-give-the-bootstrap-job-an-image-of-its-own.md)).
 - `ADMIN_EMAIL` in the ConfigMap `fleetd-bootstrap`: the admin's email for
   the first start.
 - The route's host, in the patch of the Route `fleetd`; the route's

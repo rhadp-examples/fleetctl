@@ -50,18 +50,15 @@ OpenSSL from source.
 make build   # bin/fleetd, bin/fleetctl and bin/devkit, and the device programs under target/release/
 make check   # gofmt check and go vet ./..., then go test ./... -count=1 at the same time as
              # cargo fmt --all --check, cargo clippy --workspace --all-targets -- -D warnings, cargo test --workspace
-make images                                  # build and push the fleet service's image
 make image DEVICE_TYPE=<device type>         # build the device image images/<device type>-<arch>.qcow2
 make vm-up N=2 DEVICE_TYPE=<device type>     # start two devices in QEMU; make vm-list, make vm-down
 make devspace-image DEVICE_TYPE=<device type>   # in a DevSpace on OpenShift: build the device image on the cluster
 make clean                                   # stop the local setup and delete everything it left
 ```
 
-`make images` pushes to `$(REGISTRY)/$(NAMESPACE)/fleetd:$(TAG)` and then
-to `$(REGISTRY)/$(NAMESPACE)/fleetd:latest` (`REGISTRY` is `ghcr.io`,
-`NAMESPACE` `rhadp-examples` and `TAG` the short commit id unless set) with
-`CONTAINER_TOOL` (`podman` unless set), for `PLATFORM` (`linux/amd64`
-unless set), and prints the reference with `TAG` as the last line of stdout.
+The fleet service's image, `ghcr.io/rhadp/fleetd`, is not built by the
+Makefile: GitHub Actions builds it from `containers/fleetd/Containerfile`
+(see [docs/openshift.md](docs/openshift.md#the-image)).
 
 ## Running the fleet service on OpenShift
 
@@ -263,7 +260,7 @@ make clean
   `target/` (the programs' builds) and the `release-*.json` files of
   step 5;
 - in Podman: the images the builds made (`localhost/fleet-*`), the images
-  `make device-images`, `make devspace-image` and `make images` tagged for
+  `make device-images` and `make devspace-image` tagged for
   `ghcr.io/rhadp-examples` (`NAMESPACE=<namespace>` names another
   namespace, as in step 5), and the image builder's image.
 
