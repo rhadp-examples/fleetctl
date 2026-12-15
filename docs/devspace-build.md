@@ -33,7 +33,7 @@ The repository builds the device image in two ways, for two purposes:
 | Where it builds | Locally, with the image builder in a privileged container | On the cluster, through `caib` |
 | Needs | Rootful Podman, not inside a container | Any Podman that can build and push, `caib` and a cluster login |
 | Result | `localhost/fleet-device-<type>:latest` in Podman's storage, and the disk `images/<type>-<arch>.qcow2` | `<registry>/<namespace>/<type>-os:<tag>` and the disk `<registry>/<namespace>/<type>-os-disk:<tag>`, pushed |
-| Labels | `device.type=<type>` | `device.type=<type>` and `version=<tag>` |
+| Labels | `device.type=<type>` | `device.type=<type>`, `org.opencontainers.image.version=<tag>` and `version=<tag>` |
 
 Both build from the same manifest (`device/manifests/device.aib.yml`, or
 `device-host-metrics.aib.yml` with `HOST_METRICS=on`) and with the same
@@ -132,9 +132,13 @@ and `os_image.digest` is what a release's `os_image_digest` names
 the labelled image, not the one `caib` pushed.
 
 **Why the labels.** `caib` sets no labels, so the Makefile pulls the OS
-image, adds `device.type=<type>` and `version=<tag>`, and pushes it again.
-The host agent checks `device.type` before it stages an update
-([ADR 20](adr/20-update-the-os-image-through-the-host-agents-own-checks-and-state.md)).
+image, adds `device.type=<type>`, `org.opencontainers.image.version=<tag>`
+and `version=<tag>`, and pushes it again. The host agent checks
+`device.type` before it stages an update
+([ADR 20](adr/20-update-the-os-image-through-the-host-agents-own-checks-and-state.md)),
+and reports the booted image's version as bootc does, from
+`org.opencontainers.image.version`, which the image builder sets to
+`unversioned`.
 A disk booted as it is does not need the labels: the device reads its type
 from `/usr/lib/fleet/device-type`. Adding labels changes the image's digest;
 the disk stays built from the image without them.
@@ -146,7 +150,7 @@ the disk stays built from the image without them.
 | `DEVICE_TYPE` | none, required | A device type of the catalog, as for `make image`. |
 | `NAMESPACE` | `rhadp-examples` | The registry namespace to push to. Empty is refused. |
 | `REGISTRY` | `ghcr.io` | The registry to push to. |
-| `TAG` | the short commit id | The tag of the OS image and its disk, and the OS image's `version` label. |
+| `TAG` | the short commit id | The tag of the OS image and its disk, and the OS image's version: its labels `org.opencontainers.image.version` and `version`. |
 | `HOST_METRICS` | `off` | `on` builds the host with Performance Co-Pilot, from `device/manifests/device-host-metrics.aib.yml`, as `make image HOST_METRICS=on` does. |
 | `HOST_PROGRAMS_IMAGE` | `ghcr.io/rhadp/host-programs:latest` | The image the host's programs are copied out of. |
 | `PULL` | `newer` | `newer` pulls `HOST_PROGRAMS_IMAGE` when the registry has a newer one; `never` uses the one in Podman's storage. |
@@ -251,6 +255,7 @@ name must be unique, which the timestamp ensures. Adding
 podman pull --authfile $AUTH $REG/$DEVICE_TYPE-os:$TAG
 printf 'FROM %s\n' $REG/$DEVICE_TYPE-os:$TAG \
   | podman build --pull=never --label device.type=$DEVICE_TYPE --label version=$TAG \
+      --label org.opencontainers.image.version=$TAG \
       --tag $REG/$DEVICE_TYPE-os:$TAG - \
   && podman push --authfile $AUTH --digestfile device/build/os-image-digest $REG/$DEVICE_TYPE-os:$TAG
 cat device/build/os-image-digest

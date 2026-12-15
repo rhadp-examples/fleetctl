@@ -117,9 +117,11 @@ image: device-build ## Build the device image images/DEVICE_TYPE-<arch>.qcow2 lo
 # has the cluster's build service build the device image with caib, with the
 # image builder AIB_IMAGE for DISTRO as `make image` does: the OS
 # image as OS_IMAGE and its disk as DISK_IMAGE, pushed there. caib sets no
-# label, so the OS image is then pulled, labelled with its device type and
-# TAG as its version, which the host agent and a release read, and pushed
-# again. It prints the images as one JSON object, the only thing on stdout.
+# label of its own, so the OS image is then pulled, labelled with its device
+# type and TAG as its version, which the host agent and a release read, and
+# pushed again. The version goes into org.opencontainers.image.version, the
+# label bootc reports as the image's version, which the image builder sets
+# to "unversioned", and into version. It prints the images as one JSON object, the only thing on stdout.
 # It needs a login of caib (`caib login`) and Podman's to REGISTRY, from
 # AUTH_FILE, which caib is given too; see docs/devspace-build.md.
 OS_IMAGE   = $(REGISTRY)/$(NAMESPACE)/$(DEVICE_TYPE)-os:$(TAG)
@@ -139,7 +141,7 @@ device-image: ## Build the device image of DEVICE_TYPE on the cluster with caib 
 			--push $(OS_IMAGE) --disk --format qcow2 --push-disk $(DISK_IMAGE) --follow \
 			$(if $(AUTH_FILE),--registry-auth-file $(AUTH_FILE)) >&2
 	@podman pull $(AUTH_FLAG) $(OS_IMAGE) >&2
-	@$(MAKE) --no-print-directory label-image LABEL_IMAGE=$(OS_IMAGE) LABELS="device.type=$(DEVICE_TYPE) version=$(TAG)"
+	@$(MAKE) --no-print-directory label-image LABEL_IMAGE=$(OS_IMAGE) LABELS="device.type=$(DEVICE_TYPE) version=$(TAG) org.opencontainers.image.version=$(TAG)"
 	@podman push $(AUTH_FLAG) --digestfile device/build/os-image-digest $(OS_IMAGE) >&2
 	@printf '{"device_type": "%s", "os_image": {"repository": "%s", "digest": "%s"}, "disk": "%s"}\n' \
 		'$(DEVICE_TYPE)' '$(REGISTRY)/$(NAMESPACE)/$(DEVICE_TYPE)-os' "$$(cat device/build/os-image-digest)" '$(DISK_IMAGE)'

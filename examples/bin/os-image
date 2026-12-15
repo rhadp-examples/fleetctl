@@ -103,11 +103,12 @@ sed -e 's|\.\./build/|files/build/|' -e 's|\.\./units/|files/units/|' \
 repository=$REGISTRY/$NAMESPACE/$DEVICE_TYPE-os
 
 # label_and_push <image>: labels the bootc image <image> with its device
-# type and version as REGISTRY/NAMESPACE/DEVICE_TYPE-os:<version>, pushes
-# it, and prints the digest the registry reported. bootc reports the label
+# type and version as REGISTRY/NAMESPACE/DEVICE_TYPE-os:<version>, as the
+# root Makefile's `make device-image` labels its images, pushes it, and
+# prints the digest the registry reported. bootc reports the label
 # org.opencontainers.image.version as the image's version, which the image
 # builder sets to "unversioned"; the host agent reports it as the booted
-# version. `version` is the label the root Makefile sets.
+# version.
 label_and_push() {
     say "labelling $1 as $repository:$version"
     printf 'FROM %s\n' "$1" |
@@ -129,14 +130,11 @@ case $env in
         ;;
     openshift)
         # caib builds and pushes the image and its disk; the root Makefile
-        # pulls the image and labels it, and so is it labelled once more
-        # with the version bootc reads.
+        # labels the image and pushes it again.
         make -C "$ROOT" --no-print-directory device-image DEVICE_TYPE="$DEVICE_TYPE" \
             REGISTRY="$REGISTRY" NAMESPACE="$NAMESPACE" TAG="$version" \
             MANIFEST="$rel/device.aib.yml" >"$dir/device-image.json"
-        digest=$(label_and_push "$repository:$version")
-        jq --arg v "$version" --arg d "$digest" '{version: $v} + . | .os_image.digest = $d' \
-            "$dir/device-image.json" >"$dir/os.json"
+        jq --arg v "$version" '{version: $v} + .' "$dir/device-image.json" >"$dir/os.json"
         ;;
 esac
 cat "$dir/os.json"
