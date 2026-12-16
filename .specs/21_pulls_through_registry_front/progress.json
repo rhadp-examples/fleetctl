@@ -3,7 +3,7 @@
   "spec_id": "21",
   "spec_name": "pulls_through_registry_front",
   "schema_version": 3,
-  "updated_at": "2026-12-16T11:11:42Z",
+  "updated_at": "2026-12-16T11:16:50Z",
   "tasks": [
     {
       "id": 1,
@@ -527,7 +527,22 @@
     },
     {
       "id": 6,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "no_red": "the path's steps were implemented by tasks 1 to 5, each with tests seen failing first; this test runs the finished path end to end and passes on its first run",
+          "tests": [
+            {
+              "test": "./test/device:TestADevicePullsItsAppAndStagesItsOSThroughTheRegistryFrontWithACredentialOfItsOwn",
+              "passed": {
+                "at": "2026-12-16T11:16:44Z",
+                "tree": "177e9aa4940fcf28e83fad103bc277a3416b78dd"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
