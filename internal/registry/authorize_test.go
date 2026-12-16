@@ -1,6 +1,7 @@
 package registry_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -122,9 +123,11 @@ func (f *testFront) expectRefused(t *testing.T, r response, status int, code, re
 }
 
 // app is an image of the test registry up: a manifest with a config and two
-// layers in the repository acme/app.
+// layers in the repository acme/app. repo is the repository as the image's
+// reference names it, <upstream host>/<path>, and path the one a device asks
+// the front for.
 type app struct {
-	repo                 string
+	repo, path           string
 	manifest             []byte
 	digest               string
 	config, layer1, lay2 string
@@ -133,7 +136,7 @@ type app struct {
 // addApp stores an image in the repository path of up; seed makes its
 // content different from another's.
 func addApp(up *registrytest.Registry, path, seed string) app {
-	a := app{repo: up.Host + "/" + path}
+	a := app{repo: up.Host + "/" + path, path: path}
 	a.config = up.AddBlob(path, []byte("config of "+seed))
 	a.layer1 = up.AddBlob(path, []byte("first layer of "+seed))
 	a.lay2 = up.AddBlob(path, []byte("second layer of "+seed))
@@ -151,7 +154,7 @@ func TestServesAManifestOfTheDevicesImageSetAndNoLongerOneThatLeftIt(t *testing.
 	f := frontOf(t, up)
 	f.tell(t, map[string][]string{deviceA: {first.image()}})
 
-	r := f.manifest(t, deviceA, first.repo, first.digest)
+	r := f.manifest(t, deviceA, first.path, first.digest)
 	if r.status != http.StatusOK || string(r.body) != string(first.manifest) {
 		t.Fatalf("GET of a manifest of the set: status %d, body %q; want 200 with the upstream's manifest", r.status, r.body)
 	}
@@ -161,7 +164,7 @@ func TestServesAManifestOfTheDevicesImageSetAndNoLongerOneThatLeftIt(t *testing.
 	if got := r.header.Get("Docker-Content-Digest"); got != first.digest {
 		t.Errorf("Docker-Content-Digest %q, want %q", got, first.digest)
 	}
-	head := f.request(t, http.MethodHead, "/v2/"+first.repo+"/manifests/"+first.digest, f.as(deviceA))
+	head := f.request(t, http.MethodHead, "/v2/"+first.path+"/manifests/"+first.digest, f.as(deviceA))
 	if head.status != http.StatusOK || len(head.body) != 0 || head.header.Get("Docker-Content-Digest") != first.digest ||
 		head.header.Get("Content-Length") != r.header.Get("Content-Length") {
 		t.Errorf("HEAD of the manifest: status %d, %d bytes of body, headers %v; want 200 with the headers alone", head.status, len(head.body), head.header)
@@ -172,10 +175,10 @@ func TestServesAManifestOfTheDevicesImageSetAndNoLongerOneThatLeftIt(t *testing.
 	}
 
 	f.tell(t, map[string][]string{deviceA: {second.image()}})
-	if r := f.manifest(t, deviceA, second.repo, second.digest); r.status != http.StatusOK || string(r.body) != string(second.manifest) {
+	if r := f.manifest(t, deviceA, second.path, second.digest); r.status != http.StatusOK || string(r.body) != string(second.manifest) {
 		t.Errorf("GET of the manifest of the new set: status %d, want 200 with it", r.status)
 	}
-	f.expectRefused(t, f.manifest(t, deviceA, first.repo, first.digest), http.StatusForbidden, "DENIED", "not-in-desired-state")
+	f.expectRefused(t, f.manifest(t, deviceA, first.path, first.digest), http.StatusForbidden, "DENIED", "not-in-desired-state")
 }
 
 func TestRefusesAManifestOutsideTheDevicesImageSetWithoutAskingTheUpstreamForIt(t *testing.T) {
@@ -193,22 +196,33 @@ func TestRefusesAManifestOutsideTheDevicesImageSetWithoutAskingTheUpstreamForIt(
 		{"a digest of another device's set, in the repository of its image", func(_ *registrytest.Registry, _, others app) (string, string) {
 			return "", others.digest
 		}, true},
-		{"the digest of its image in another repository", func(up *registrytest.Registry, own, _ app) (string, string) {
-			return up.Host + "/acme/other", own.digest
+		{"the digest of its image under another path", func(*registrytest.Registry, app, app) (string, string) {
+			return "", ""
 		}, false},
-		{"the digest of its image under another host", func(_ *registrytest.Registry, own, _ app) (string, string) {
-			return "ghcr.io/acme/app", own.digest
+		{"a path no set names", func(_ *registrytest.Registry, own, _ app) (string, string) {
+			return "acme/none", own.digest
+		}, false},
+		{"the path of another device's image", func(_ *registrytest.Registry, _, others app) (string, string) {
+			return "acme/theirs", others.digest
+		}, false},
+		// The upstream host is no part of the path the front serves.
+		{"its image with its registry before the path", func(_ *registrytest.Registry, own, _ app) (string, string) {
+			return own.repo, own.digest
 		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			up := registrytest.Start(t, registrytest.Options{})
 			own, others := addApp(up, "acme/app", "own"), addApp(up, "acme/app", "others")
 			up.AddManifest("acme/other", registrytest.ManifestType, own.manifest)
+			up.AddManifest("acme/theirs", registrytest.ManifestType, others.manifest)
 			f := frontOf(t, up)
-			f.tell(t, map[string][]string{deviceA: {own.image()}, deviceB: {others.image()}})
+			f.tell(t, map[string][]string{deviceA: {own.image()}, deviceB: {others.image(), up.Host + "/acme/theirs@" + others.digest}})
 			repo, asked := tc.ask(up, own, others)
-			if repo == "" {
-				repo = own.repo
+			switch {
+			case repo == "" && asked == "":
+				repo, asked = "acme/other", own.digest
+			case repo == "":
+				repo = own.path
 			}
 
 			r := f.manifest(t, deviceA, repo, asked)
@@ -230,10 +244,10 @@ func TestRefusesAManifestByTagWithoutAskingTheUpstream(t *testing.T) {
 	f.tell(t, map[string][]string{deviceA: {own.image()}})
 
 	for _, reference := range []string{"latest", "sha256:abc", "sha512:" + strings.Repeat("a", 128), strings.ToUpper(own.digest)} {
-		r := f.manifest(t, deviceA, own.repo, reference)
+		r := f.manifest(t, deviceA, own.path, reference)
 		f.expectRefused(t, r, http.StatusForbidden, "DENIED", "tag")
-		if line := f.lastRequest(t); line["digest"] != reference || line["repository"] != own.repo {
-			t.Errorf("the request's log line names the repository %v and the digest %v, want %s and %s", line["repository"], line["digest"], own.repo, reference)
+		if line := f.lastRequest(t); line["digest"] != reference || line["repository"] != own.path {
+			t.Errorf("the request's log line names the repository %v and the digest %v, want the path asked for, %s, and %s", line["repository"], line["digest"], own.path, reference)
 		}
 	}
 	if asked := up.Requests(); len(asked) != 0 {
@@ -257,16 +271,16 @@ func TestServesAManifestAnIndexOfTheDevicesImageSetLists(t *testing.T) {
 		f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/os@" + index}})
 
 		for _, listed := range []app{arm64, amd64} {
-			if r := f.manifest(t, deviceA, listed.repo, listed.digest); r.status != http.StatusOK || string(r.body) != string(listed.manifest) {
+			if r := f.manifest(t, deviceA, listed.path, listed.digest); r.status != http.StatusOK || string(r.body) != string(listed.manifest) {
 				t.Errorf("GET of a manifest the index lists: status %d, body %q; want 200 with it", r.status, r.body)
 			}
 		}
-		f.expectRefused(t, f.manifest(t, deviceA, notListed.repo, notListed.digest), http.StatusForbidden, "DENIED", "not-in-desired-state")
+		f.expectRefused(t, f.manifest(t, deviceA, notListed.path, notListed.digest), http.StatusForbidden, "DENIED", "not-in-desired-state")
 		if asked := up.RequestsFor("/manifests/" + notListed.digest); len(asked) != 0 {
 			t.Errorf("the upstream was asked for the manifest the index does not list")
 		}
 		// Another repository of the same upstream gives no right to it.
-		f.expectRefused(t, f.manifest(t, deviceA, up.Host+"/acme/app", arm64.digest), http.StatusForbidden, "DENIED", "not-in-desired-state")
+		f.expectRefused(t, f.manifest(t, deviceA, "acme/app", arm64.digest), http.StatusForbidden, "DENIED", "not-in-desired-state")
 	})
 	t.Run("when the upstream fails for the index", func(t *testing.T) {
 		up := registrytest.Start(t, registrytest.Options{})
@@ -275,7 +289,7 @@ func TestServesAManifestAnIndexOfTheDevicesImageSetLists(t *testing.T) {
 		f := frontOf(t, up)
 		f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/os@" + index}})
 
-		f.expectRefused(t, f.manifest(t, deviceA, arm64.repo, arm64.digest), http.StatusBadGateway, "UPSTREAM", "upstream")
+		f.expectRefused(t, f.manifest(t, deviceA, arm64.path, arm64.digest), http.StatusBadGateway, "UPSTREAM", "upstream")
 		if line := f.lastRequest(t); line["detail"] != "500" {
 			t.Errorf("the request's log line has the detail %v, want 500", line["detail"])
 		}
@@ -287,7 +301,7 @@ func TestServesAManifestAnIndexOfTheDevicesImageSetLists(t *testing.T) {
 		f := frontOf(t, up)
 		f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/os@" + index}})
 
-		f.expectRefused(t, f.manifest(t, deviceA, arm64.repo, arm64.digest), http.StatusTooManyRequests, "TOOMANYREQUESTS", "rate-limited")
+		f.expectRefused(t, f.manifest(t, deviceA, arm64.path, arm64.digest), http.StatusTooManyRequests, "TOOMANYREQUESTS", "rate-limited")
 	})
 	t.Run("when the upstream does not have the index", func(t *testing.T) {
 		up := registrytest.Start(t, registrytest.Options{})
@@ -296,7 +310,7 @@ func TestServesAManifestAnIndexOfTheDevicesImageSetLists(t *testing.T) {
 		f := frontOf(t, up)
 		f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/os@" + index}})
 
-		f.expectRefused(t, f.manifest(t, deviceA, arm64.repo, arm64.digest), http.StatusForbidden, "DENIED", "not-in-desired-state")
+		f.expectRefused(t, f.manifest(t, deviceA, arm64.path, arm64.digest), http.StatusForbidden, "DENIED", "not-in-desired-state")
 	})
 }
 
@@ -306,7 +320,7 @@ func TestAnswersNotReadyForADeviceNoShardNamesYet(t *testing.T) {
 	f := frontOf(t, up)
 	notReady := func(when string) {
 		t.Helper()
-		r := f.manifest(t, deviceA, own.repo, own.digest)
+		r := f.manifest(t, deviceA, own.path, own.digest)
 		f.expectRefused(t, r, http.StatusServiceUnavailable, "UNAVAILABLE", "not-ready")
 		if got := r.header.Get("Retry-After"); got != "10" {
 			t.Errorf("%s: Retry-After %q, want 10", when, got)
@@ -316,14 +330,14 @@ func TestAnswersNotReadyForADeviceNoShardNamesYet(t *testing.T) {
 	f.Deliver("fleet/broker", list(t, "", deviceA))
 	notReady("before any shard")
 	// Not ready comes before the reference is looked at.
-	f.expectRefused(t, f.manifest(t, deviceA, own.repo, "latest"), http.StatusServiceUnavailable, "UNAVAILABLE", "not-ready")
+	f.expectRefused(t, f.manifest(t, deviceA, own.path, "latest"), http.StatusServiceUnavailable, "UNAVAILABLE", "not-ready")
 
 	other := "abc00000000000000000000000000009"
 	f.Deliver("registry/images/abc", shard(t, map[string][]string{other: {}}))
 	notReady("after its shard without it")
 
 	f.Deliver("registry/images/abc", shard(t, map[string][]string{other: {}, deviceA: {own.image()}}))
-	if r := f.manifest(t, deviceA, own.repo, own.digest); r.status != http.StatusOK {
+	if r := f.manifest(t, deviceA, own.path, own.digest); r.status != http.StatusOK {
 		t.Errorf("after its shard names it: status %d, want 200; body %s", r.status, r.body)
 	}
 }
@@ -358,9 +372,9 @@ func TestServesTheConfigAndTheLayersOfAManifestTheDeviceMayFetch(t *testing.T) {
 		f.tell(t, map[string][]string{deviceA: {own.image()}})
 
 		for what, blob := range map[string]string{"the config": own.config, "the first layer": own.layer1, "the second layer": own.lay2} {
-			expectBlob(t, what, f.blob(t, deviceA, own.repo, blob, nil), blob)
+			expectBlob(t, what, f.blob(t, deviceA, own.path, blob, nil), blob)
 		}
-		head := f.request(t, http.MethodHead, "/v2/"+own.repo+"/blobs/"+own.layer1, f.as(deviceA))
+		head := f.request(t, http.MethodHead, "/v2/"+own.path+"/blobs/"+own.layer1, f.as(deviceA))
 		if head.status != http.StatusOK || len(head.body) != 0 || head.header.Get("Content-Length") == "" {
 			t.Errorf("HEAD of a layer: status %d with %d bytes and Content-Length %q, want 200 with the headers alone", head.status, len(head.body), head.header.Get("Content-Length"))
 		}
@@ -371,8 +385,8 @@ func TestServesTheConfigAndTheLayersOfAManifestTheDeviceMayFetch(t *testing.T) {
 		f := frontOf(t, up)
 		f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/os@" + index}})
 
-		expectBlob(t, "a layer of the first image of the index", f.blob(t, deviceA, arm64.repo, arm64.lay2, nil), arm64.lay2)
-		expectBlob(t, "the config of the second image of the index", f.blob(t, deviceA, amd64.repo, amd64.config, nil), amd64.config)
+		expectBlob(t, "a layer of the first image of the index", f.blob(t, deviceA, arm64.path, arm64.lay2, nil), arm64.lay2)
+		expectBlob(t, "the config of the second image of the index", f.blob(t, deviceA, amd64.path, amd64.config, nil), amd64.config)
 	})
 	t.Run("when the upstream fails for its manifest", func(t *testing.T) {
 		up := registrytest.Start(t, registrytest.Options{})
@@ -381,11 +395,117 @@ func TestServesTheConfigAndTheLayersOfAManifestTheDeviceMayFetch(t *testing.T) {
 		f := frontOf(t, up)
 		f.tell(t, map[string][]string{deviceA: {own.image()}})
 
-		f.expectRefused(t, f.blob(t, deviceA, own.repo, own.layer1, nil), http.StatusBadGateway, "UPSTREAM", "upstream")
+		f.expectRefused(t, f.blob(t, deviceA, own.path, own.layer1, nil), http.StatusBadGateway, "UPSTREAM", "upstream")
 		if asked := up.BlobRequests(); len(asked) != 0 {
 			t.Errorf("the upstream was asked for a blob: %+v", asked)
 		}
 	})
+}
+
+// twoRegistries starts two test registries and returns them with the one
+// whose host is first in byte order first.
+func twoRegistries(t *testing.T) (first, second *registrytest.Registry) {
+	t.Helper()
+	first, second = registrytest.Start(t, registrytest.Options{}), registrytest.Start(t, registrytest.Options{})
+	if second.Host < first.Host {
+		first, second = second, first
+	}
+	return first, second
+}
+
+// askedFor is the requests of up whose path ends in /<digest>.
+func askedFor(up *registrytest.Registry, digest string) []registrytest.Request {
+	return up.RequestsFor("/" + digest)
+}
+
+func TestServesAPathTwoRegistriesOfTheDevicesImageSetHoldFromTheRegistryThatNamesTheDigest(t *testing.T) {
+	t.Run("a manifest and its blobs, from the registry whose entry names it", func(t *testing.T) {
+		first, second := twoRegistries(t)
+		onFirst, onSecond := addApp(first, "acme/app", "first"), addApp(second, "acme/app", "second")
+		f := frontOf(t, first, second)
+		f.tell(t, map[string][]string{deviceA: {onFirst.image(), onSecond.image()}})
+
+		for _, tc := range []struct {
+			name      string
+			a         app
+			from, not *registrytest.Registry
+		}{
+			{"the first registry's image", onFirst, first, second},
+			{"the second registry's image", onSecond, second, first},
+		} {
+			if r := f.manifest(t, deviceA, "acme/app", tc.a.digest); r.status != http.StatusOK || !bytes.Equal(r.body, tc.a.manifest) {
+				t.Errorf("%s: status %d, want 200 with its manifest", tc.name, r.status)
+			}
+			for _, b := range []string{tc.a.config, tc.a.layer1, tc.a.lay2} {
+				expectBlob(t, tc.name+": the blob "+b, f.blob(t, deviceA, "acme/app", b, nil), b)
+				if len(askedFor(tc.from, b)) == 0 || len(askedFor(tc.not, b)) != 0 {
+					t.Errorf("%s: the blob %s was asked of the other registry, or not of its own", tc.name, b)
+				}
+			}
+			if len(askedFor(tc.not, tc.a.digest)) != 0 {
+				t.Errorf("%s: the other registry was asked for its manifest", tc.name)
+			}
+		}
+	})
+	t.Run("an image both registries hold, from the first in byte order", func(t *testing.T) {
+		first, second := twoRegistries(t)
+		inFirst, inSecond := addApp(first, "acme/app", "both"), addApp(second, "acme/app", "both")
+		f := frontOf(t, first, second)
+		f.tell(t, map[string][]string{deviceA: {inFirst.image(), inSecond.image()}})
+
+		if r := f.manifest(t, deviceA, "acme/app", inFirst.digest); r.status != http.StatusOK {
+			t.Errorf("status %d, want 200", r.status)
+		}
+		expectBlob(t, "its layer", f.blob(t, deviceA, "acme/app", inFirst.layer1, nil), inFirst.layer1)
+		if asked := second.Requests(); len(asked) != 0 {
+			t.Errorf("the registry second in byte order was asked: %v", asked)
+		}
+		if len(askedFor(first, inFirst.digest)) == 0 || len(askedFor(first, inFirst.layer1)) == 0 {
+			t.Error("the registry first in byte order was not asked")
+		}
+	})
+	t.Run("the failure of the first in byte order, without asking the other", func(t *testing.T) {
+		first, second := twoRegistries(t)
+		inFirst, inSecond := addApp(first, "acme/app", "both"), addApp(second, "acme/app", "both")
+		first.Respond("acme/app", inFirst.digest, registrytest.Status(http.StatusInternalServerError, "broken"))
+		f := frontOf(t, first, second)
+		f.tell(t, map[string][]string{deviceA: {inFirst.image(), inSecond.image()}})
+
+		r := f.manifest(t, deviceA, "acme/app", inFirst.digest)
+
+		f.expectRefused(t, r, http.StatusBadGateway, "UPSTREAM", "upstream")
+		if line := f.lastRequest(t); line["detail"] != "500" {
+			t.Errorf("the request's log line has the detail %v, want 500", line["detail"])
+		}
+		if asked := second.Requests(); len(asked) != 0 {
+			t.Errorf("the other registry was asked: %v", asked)
+		}
+	})
+}
+
+func TestServesEachDeviceAPathFromTheRegistryOfItsOwnImageSet(t *testing.T) {
+	first, second := twoRegistries(t)
+	ofA, ofB := addApp(first, "acme/app", "a"), addApp(second, "acme/app", "b")
+	f := frontOf(t, first, second)
+	f.tell(t, map[string][]string{deviceA: {ofA.image()}, deviceB: {ofB.image()}})
+
+	for _, tc := range []struct {
+		did        string
+		own, other app
+		from       *registrytest.Registry
+	}{
+		{deviceA, ofA, ofB, first},
+		{deviceB, ofB, ofA, second},
+	} {
+		before := len(askedFor(tc.from, tc.own.digest))
+		if r := f.manifest(t, tc.did, "acme/app", tc.own.digest); r.status != http.StatusOK || !bytes.Equal(r.body, tc.own.manifest) {
+			t.Errorf("%s: status %d for its own image, want 200 with its manifest", tc.did, r.status)
+		}
+		if len(askedFor(tc.from, tc.own.digest)) == before {
+			t.Errorf("%s: its image was not asked of the registry of its set", tc.did)
+		}
+		f.expectRefused(t, f.manifest(t, tc.did, "acme/app", tc.other.digest), http.StatusForbidden, "DENIED", "not-in-desired-state")
+	}
 }
 
 func TestRefusesABlobNoManifestOfTheDeviceNamesWithoutFetchingIt(t *testing.T) {
@@ -395,20 +515,23 @@ func TestRefusesABlobNoManifestOfTheDeviceNamesWithoutFetchingIt(t *testing.T) {
 		ask func(up *registrytest.Registry, own, others app) (repo, digest string)
 	}{
 		{"a digest no manifest names", func(up *registrytest.Registry, own, _ app) (string, string) {
-			return own.repo, up.AddBlob("acme/app", []byte("named by nothing"))
+			return own.path, up.AddBlob("acme/app", []byte("named by nothing"))
 		}},
 		{"a layer of another device's image", func(_ *registrytest.Registry, own, others app) (string, string) {
-			return own.repo, others.layer1
+			return own.path, others.layer1
 		}},
-		{"a layer of its image in another repository", func(up *registrytest.Registry, own, _ app) (string, string) {
+		{"a layer of its image under another path", func(up *registrytest.Registry, own, _ app) (string, string) {
 			up.AddBlob("acme/other", []byte("first layer of own"))
-			return up.Host + "/acme/other", own.layer1
+			return "acme/other", own.layer1
+		}},
+		{"a layer of its image with its registry before the path", func(_ *registrytest.Registry, own, _ app) (string, string) {
+			return own.repo, own.layer1
 		}},
 		{"the digest of its manifest", func(_ *registrytest.Registry, own, _ app) (string, string) {
-			return own.repo, own.digest
+			return own.path, own.digest
 		}},
 		{"what is no digest", func(_ *registrytest.Registry, own, _ app) (string, string) {
-			return own.repo, "latest"
+			return own.path, "latest"
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -435,22 +558,24 @@ func TestWritesOneLogLineForEachRequestUnderV2(t *testing.T) {
 	f.tell(t, map[string][]string{deviceA: {own.image()}})
 
 	f.request(t, http.MethodGet, "/v2/", f.as(deviceA))
-	f.manifest(t, deviceA, own.repo, own.digest)
-	f.blob(t, deviceA, own.repo, own.layer1, nil)
-	f.manifest(t, deviceA, own.repo, others.digest)
-	f.request(t, http.MethodGet, "/v2/"+own.repo+"/manifests/"+own.digest, nil)
-	f.request(t, http.MethodGet, "/v2/"+own.repo+"/blobs/"+own.layer1, basic(deviceA, "x"))
-	f.manifest(t, deviceA, own.repo, "latest")
+	f.manifest(t, deviceA, own.path, own.digest)
+	f.blob(t, deviceA, own.path, own.layer1, nil)
+	f.manifest(t, deviceA, own.path, others.digest)
+	f.request(t, http.MethodGet, "/v2/"+own.path+"/manifests/"+own.digest, nil)
+	f.request(t, http.MethodGet, "/v2/"+own.path+"/blobs/"+own.layer1, basic(deviceA, "x"))
+	f.manifest(t, deviceA, own.path, "latest")
 	f.get(t, "/healthz")
 
+	// A request the front served names the upstream repository the path
+	// was found in; one it did not, the path as it was asked for.
 	want := []map[string]any{
 		{"kind": "ping", "status": 200.0, "did": deviceA},
 		{"kind": "manifest", "status": 200.0, "did": deviceA, "repository": own.repo, "digest": own.digest},
 		{"kind": "blob", "status": 200.0, "did": deviceA, "repository": own.repo, "digest": own.layer1},
-		{"kind": "manifest", "status": 403.0, "did": deviceA, "repository": own.repo, "digest": others.digest, "reason": "not-in-desired-state"},
-		{"kind": "manifest", "status": 401.0, "repository": own.repo, "digest": own.digest, "reason": "no-credential"},
-		{"kind": "blob", "status": 401.0, "did": deviceA, "repository": own.repo, "digest": own.layer1, "reason": "bad-credential"},
-		{"kind": "manifest", "status": 403.0, "did": deviceA, "repository": own.repo, "digest": "latest", "reason": "tag"},
+		{"kind": "manifest", "status": 403.0, "did": deviceA, "repository": own.path, "digest": others.digest, "reason": "not-in-desired-state"},
+		{"kind": "manifest", "status": 401.0, "repository": own.path, "digest": own.digest, "reason": "no-credential"},
+		{"kind": "blob", "status": 401.0, "did": deviceA, "repository": own.path, "digest": own.layer1, "reason": "bad-credential"},
+		{"kind": "manifest", "status": 403.0, "did": deviceA, "repository": own.path, "digest": "latest", "reason": "tag"},
 	}
 	lines := f.requestLines(t)
 	if len(lines) != len(want) {

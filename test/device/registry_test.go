@@ -31,6 +31,10 @@ import (
 // no device does.
 const upstreamHost = "ghcr.io"
 
+// osPath is the path of osRepository, by which a device names the OS image
+// at the front.
+const osPath = "ns/os"
+
 var upstreamLogin = registrytest.Credential{Username: "front", Password: "upstream-pass-5512"}
 
 // lockedWriter is a buffer several goroutines write to.
@@ -258,8 +262,10 @@ func TestADevicePullsItsAppAndStagesItsOSThroughTheRegistryFrontWithACredentialO
 	appDigest := c.AddImage("ns/"+app, "the app")
 	osDigest := c.AddImage("ns/os", "the OS")
 	appImage := upstreamHost + "/ns/" + app + "@" + appDigest
-	frontApp := c.Host + "/" + appImage
-	frontOS := c.Host + "/" + osRepository + "@" + osDigest
+	// The device names each image by the front and its path alone, and is
+	// not told the registry it is in.
+	frontApp := c.Host + "/ns/" + app + "@" + appDigest
+	frontOS := c.Host + "/" + osPath + "@" + osDigest
 
 	// A device that runs the release r1, which asks for nothing, in a fleet
 	// in safe mode.
@@ -276,7 +282,7 @@ func TestADevicePullsItsAppAndStagesItsOSThroughTheRegistryFrontWithACredentialO
 	d.slotFile(t, "booted", bootcSlot(bootedImage, bootedDigest, bootedVersion))
 	d.slotFile(t, "rollback", bootcSlot(rollbackImage, rollbackDigest, rollbackVersion))
 	d.slotFile(t, "staged", nil)
-	d.slotFile(t, "incoming", bootcSlot(c.Host+"/"+osRepository, osDigest, "3.0"))
+	d.slotFile(t, "incoming", bootcSlot(c.Host+"/"+osPath, osDigest, "3.0"))
 	d.PullThroughRegistries(t)
 	d.AnswerHostStandIn(t, "skopeo inspect", 0, `{"Labels":{"device.type":"`+deviceType+`"}}`)
 	d.AnswerStandIn(t, inspectCall(frontApp), 0, appDigest+" 1f0e9d2")
@@ -398,7 +404,7 @@ func TestAnAgentStoppedDuringAPullThroughTheRegistryFrontLeavesNoAuthFile(t *tes
 	d.slotFile(t, "booted", bootcSlot(bootedImage, bootedDigest, bootedVersion))
 	d.slotFile(t, "rollback", bootcSlot(rollbackImage, rollbackDigest, rollbackVersion))
 	d.slotFile(t, "staged", nil)
-	d.slotFile(t, "incoming", bootcSlot(c.Host+"/"+osRepository, osDigest, "3.0"))
+	d.slotFile(t, "incoming", bootcSlot(c.Host+"/"+osPath, osDigest, "3.0"))
 	d.PullThroughRegistries(t)
 	d.AnswerHostStandIn(t, "skopeo inspect", 0, `{"Labels":{"device.type":"`+deviceType+`"}}`)
 	takenIn(t, c.cloud, d.DID, reconcileLimit)

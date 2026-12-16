@@ -467,10 +467,12 @@ func TestNamesTheRegistryFrontToTheDeviceAndTheUpstreamToEveryoneElse(t *testing
 	if state.RegistryHost != "reg.example.com" || state.RegistryCredentialURL != frontCredentialURL {
 		t.Errorf("registry_host is %q and registry_credential_url %q, want reg.example.com and %s: %s", state.RegistryHost, state.RegistryCredentialURL, frontCredentialURL, raw)
 	}
-	if state.OSImage == nil || *state.OSImage != "reg.example.com/"+osImage {
-		t.Errorf("the OS image is %v, want reg.example.com/%s", state.OSImage, osImage)
+	// It names each image by the front and its path, without the registry.
+	viaFront := func(reference string) string { return "reg.example.com/" + strings.TrimPrefix(reference, "ghcr.io/") }
+	if state.OSImage == nil || *state.OSImage != viaFront(osImage) {
+		t.Errorf("the OS image is %v, want %s", state.OSImage, viaFront(osImage))
 	}
-	if len(state.Apps) != 2 || state.Apps[0].Image == nil || *state.Apps[0].Image != "reg.example.com/"+gateway || *state.Apps[1].Image != "reg.example.com/"+logger {
+	if len(state.Apps) != 2 || state.Apps[0].Image == nil || *state.Apps[0].Image != viaFront(gateway) || *state.Apps[1].Image != viaFront(logger) {
 		t.Errorf("the apps' images are not the front's: %s", raw)
 	}
 }

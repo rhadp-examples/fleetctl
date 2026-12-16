@@ -403,7 +403,7 @@ func TestExitsZeroInsideTenSecondsOfSIGTERMAndCutsABlobTransferInProgress(t *tes
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	req, err := http.NewRequest(http.MethodGet, "http://"+s.registry+"/v2/"+up.Host+"/acme/app/blobs/"+layer, nil)
+	req, err := http.NewRequest(http.MethodGet, "http://"+s.registry+"/v2/acme/app/blobs/"+layer, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

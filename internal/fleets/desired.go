@@ -181,23 +181,22 @@ func (r Registry) Host() string {
 }
 
 // through returns the image reference as a device pulls it through the
-// front whose host is host: the reference with the host and, for one that
-// names no registry, docker.io before it, as the front reads the first part
-// of a repository as the upstream registry. A reference of a registry with a
-// port has no such form and is returned as it is, as is what is no reference
-// in the grammar of a release's image.
+// front whose host is host: the host, then the reference's repository path
+// without its registry, then its tag and digest. The device is not told the
+// registry; the front finds it in the device's image set. A path of one part
+// names no registry and is Docker Hub's, whose path gains library/. What is
+// no reference in the grammar of a release's image is returned as it is.
 func through(host, reference string) string {
 	upstream, path, _, _, ok := catalog.SplitReference(reference)
-	switch {
-	case !ok || strings.Contains(upstream, ":"):
+	if !ok {
 		return reference
-	case upstream != "":
-		return host + "/" + reference
-	case strings.Contains(path, "/"):
-		return host + "/docker.io/" + reference
-	default:
-		return host + "/docker.io/library/" + reference
 	}
+	rest := strings.TrimPrefix(reference, upstream)
+	rest = strings.TrimPrefix(rest, "/")
+	if upstream == "" && !strings.Contains(path, "/") {
+		rest = "library/" + rest
+	}
+	return host + "/" + rest
 }
 
 // portOf returns whether the image reference names a registry with a port,

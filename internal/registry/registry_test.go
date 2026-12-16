@@ -229,14 +229,14 @@ func TestRefusesWhatIsNoPullWithoutAskingTheUpstream(t *testing.T) {
 	f := frontOf(t, up)
 	f.tell(t, map[string][]string{deviceA: {own.image()}})
 	for _, tc := range []struct{ method, path string }{
-		{http.MethodPost, "/v2/" + own.repo + "/blobs/uploads/"},
-		{http.MethodPut, "/v2/" + own.repo + "/manifests/" + own.digest},
-		{http.MethodPatch, "/v2/" + own.repo + "/blobs/" + own.layer1},
-		{http.MethodDelete, "/v2/" + own.repo + "/blobs/" + own.layer1},
-		{http.MethodDelete, "/v2/" + own.repo + "/manifests/" + own.digest},
-		{http.MethodGet, "/v2/" + own.repo + "/tags/list"},
+		{http.MethodPost, "/v2/" + own.path + "/blobs/uploads/"},
+		{http.MethodPut, "/v2/" + own.path + "/manifests/" + own.digest},
+		{http.MethodPatch, "/v2/" + own.path + "/blobs/" + own.layer1},
+		{http.MethodDelete, "/v2/" + own.path + "/blobs/" + own.layer1},
+		{http.MethodDelete, "/v2/" + own.path + "/manifests/" + own.digest},
+		{http.MethodGet, "/v2/" + own.path + "/tags/list"},
 		{http.MethodGet, "/v2/_catalog"},
-		{http.MethodGet, "/v2/" + own.repo + "/referrers/" + own.digest},
+		{http.MethodGet, "/v2/" + own.path + "/referrers/" + own.digest},
 		{http.MethodPost, "/v2/"},
 	} {
 		r := f.request(t, tc.method, tc.path, f.as(deviceA))
@@ -273,7 +273,7 @@ func TestAnswersBusyPastItsLimitOfRequestsInProgress(t *testing.T) {
 
 	held := make(chan response, 2)
 	for range 2 {
-		go func() { held <- f.blob(t, deviceA, up.Host+"/acme/app", layer, nil) }()
+		go func() { held <- f.blob(t, deviceA, "acme/app", layer, nil) }()
 	}
 	waitUntil(t, "two requests are in progress", func() bool { return len(up.BlobRequests()) == 2 })
 
@@ -306,7 +306,7 @@ func TestKeepsEverySecretOutOfItsAnswersAndItsLog(t *testing.T) {
 	up := registrytest.Start(t, registrytest.Options{Bearer: &registrytest.Bearer{Service: "registry.test", Credential: &held}})
 	// refusing takes another password than the one the front has for it.
 	refusing := registrytest.Start(t, registrytest.Options{Basic: &registrytest.Credential{Username: "front", Password: "another"}})
-	own, others, unreachable := addApp(up, "acme/app", "own"), addApp(up, "acme/app", "others"), addApp(refusing, "acme/app", "refused")
+	own, others, unreachable := addApp(up, "acme/app", "own"), addApp(up, "acme/app", "others"), addApp(refusing, "acme/refused", "refused")
 	f := startFront(t, withUpstreams(t, map[string]registrytest.Credential{up.Host: held, refusing.Host: held}, up, refusing))
 	f.tell(t, map[string][]string{deviceA: {own.image(), unreachable.image()}})
 
@@ -316,7 +316,7 @@ func TestKeepsEverySecretOutOfItsAnswersAndItsLog(t *testing.T) {
 		t.Fatalf("POST /credential: status %d, body %s (%v)", issuing.status, issuing.body, err)
 	}
 	header := basic(issued.Username, issued.Password)
-	path := func(a app, kind, reference string) string { return "/v2/" + a.repo + "/" + kind + "/" + reference }
+	path := func(a app, kind, reference string) string { return "/v2/" + a.path + "/" + kind + "/" + reference }
 	answers := map[string]response{
 		"a ping":                     f.request(t, http.MethodGet, "/v2/", header),
 		"a served manifest":          f.request(t, http.MethodGet, path(own, "manifests", own.digest), header),

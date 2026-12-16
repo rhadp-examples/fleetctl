@@ -3,11 +3,208 @@
   "spec_id": "22",
   "spec_name": "front_image_paths",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-16T21:23:50Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "./internal/fleets:TestADeviceIsGivenEveryImageThroughTheRegistryFrontWhenOneIsSet",
+              "failed": {
+                "at": "2026-12-16T21:17:09Z",
+                "tree": "b8ddadbaca223bb31a627f5b767268ddadf76a3a"
+              },
+              "passed": {
+                "at": "2026-12-16T21:23:44Z",
+                "tree": "7a6e8fbc2d7e4a0d915df3ac034a2e94f44f3bcb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "tests": [
+            {
+              "test": "./internal/fleets:TestADeviceIsGivenEveryImageThroughTheRegistryFrontWhenOneIsSet",
+              "failed": {
+                "at": "2026-12-16T21:17:09Z",
+                "tree": "b8ddadbaca223bb31a627f5b767268ddadf76a3a"
+              },
+              "passed": {
+                "at": "2026-12-16T21:23:44Z",
+                "tree": "7a6e8fbc2d7e4a0d915df3ac034a2e94f44f3bcb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "./internal/fleets:TestADeviceIsGivenEveryImageThroughTheRegistryFrontWhenOneIsSet",
+              "failed": {
+                "at": "2026-12-16T21:17:09Z",
+                "tree": "b8ddadbaca223bb31a627f5b767268ddadf76a3a"
+              },
+              "passed": {
+                "at": "2026-12-16T21:23:44Z",
+                "tree": "7a6e8fbc2d7e4a0d915df3ac034a2e94f44f3bcb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.4",
+          "no_red": "the behaviour without a front is unchanged by this package; the check says the existing test stays as it is and keeps passing",
+          "tests": [
+            {
+              "test": "./internal/fleets:TestADeviceIsGivenTheReleasesOwnReferencesWithoutARegistryFront",
+              "passed": {
+                "at": "2026-12-16T21:23:44Z",
+                "tree": "7a6e8fbc2d7e4a0d915df3ac034a2e94f44f3bcb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "./internal/registry:TestServesAManifestOfTheDevicesImageSetAndNoLongerOneThatLeftIt",
+              "failed": {
+                "at": "2026-12-16T21:17:09Z",
+                "tree": "b8ddadbaca223bb31a627f5b767268ddadf76a3a"
+              },
+              "passed": {
+                "at": "2026-12-16T21:23:44Z",
+                "tree": "7a6e8fbc2d7e4a0d915df3ac034a2e94f44f3bcb"
+              }
+            },
+            {
+              "test": "./internal/registry:TestServesAManifestAnIndexOfTheDevicesImageSetLists",
+              "failed": {
+                "at": "2026-12-16T21:17:09Z",
+                "tree": "b8ddadbaca223bb31a627f5b767268ddadf76a3a"
+              },
+              "passed": {
+                "at": "2026-12-16T21:23:44Z",
+                "tree": "7a6e8fbc2d7e4a0d915df3ac034a2e94f44f3bcb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "./internal/registry:TestServesTheConfigAndTheLayersOfAManifestTheDeviceMayFetch",
+              "failed": {
+                "at": "2026-12-16T21:17:09Z",
+                "tree": "b8ddadbaca223bb31a627f5b767268ddadf76a3a"
+              },
+              "passed": {
+                "at": "2026-12-16T21:23:44Z",
+                "tree": "7a6e8fbc2d7e4a0d915df3ac034a2e94f44f3bcb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "./internal/registry:TestRefusesAManifestOutsideTheDevicesImageSetWithoutAskingTheUpstreamForIt",
+              "failed": {
+                "at": "2026-12-16T21:17:09Z",
+                "tree": "b8ddadbaca223bb31a627f5b767268ddadf76a3a"
+              },
+              "passed": {
+                "at": "2026-12-16T21:23:44Z",
+                "tree": "7a6e8fbc2d7e4a0d915df3ac034a2e94f44f3bcb"
+              }
+            },
+            {
+              "test": "./internal/registry:TestRefusesABlobNoManifestOfTheDeviceNamesWithoutFetchingIt",
+              "failed": {
+                "at": "2026-12-16T21:17:09Z",
+                "tree": "b8ddadbaca223bb31a627f5b767268ddadf76a3a"
+              },
+              "passed": {
+                "at": "2026-12-16T21:23:44Z",
+                "tree": "7a6e8fbc2d7e4a0d915df3ac034a2e94f44f3bcb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.4",
+          "tests": [
+            {
+              "test": "./internal/registry:TestServesAPathTwoRegistriesOfTheDevicesImageSetHoldFromTheRegistryThatNamesTheDigest",
+              "failed": {
+                "at": "2026-12-16T21:17:09Z",
+                "tree": "b8ddadbaca223bb31a627f5b767268ddadf76a3a"
+              },
+              "passed": {
+                "at": "2026-12-16T21:23:44Z",
+                "tree": "7a6e8fbc2d7e4a0d915df3ac034a2e94f44f3bcb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.5",
+          "tests": [
+            {
+              "test": "./internal/registry:TestServesEachDeviceAPathFromTheRegistryOfItsOwnImageSet",
+              "failed": {
+                "at": "2026-12-16T21:17:09Z",
+                "tree": "b8ddadbaca223bb31a627f5b767268ddadf76a3a"
+              },
+              "passed": {
+                "at": "2026-12-16T21:23:44Z",
+                "tree": "7a6e8fbc2d7e4a0d915df3ac034a2e94f44f3bcb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "./internal/registry:TestWritesOneLogLineForEachRequestUnderV2",
+              "failed": {
+                "at": "2026-12-16T21:17:09Z",
+                "tree": "b8ddadbaca223bb31a627f5b767268ddadf76a3a"
+              },
+              "passed": {
+                "at": "2026-12-16T21:23:44Z",
+                "tree": "7a6e8fbc2d7e4a0d915df3ac034a2e94f44f3bcb"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "tests": [
+            {
+              "test": "./internal/registry:TestWritesOneLogLineForEachRequestUnderV2",
+              "failed": {
+                "at": "2026-12-16T21:17:09Z",
+                "tree": "b8ddadbaca223bb31a627f5b767268ddadf76a3a"
+              },
+              "passed": {
+                "at": "2026-12-16T21:23:44Z",
+                "tree": "7a6e8fbc2d7e4a0d915df3ac034a2e94f44f3bcb"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,

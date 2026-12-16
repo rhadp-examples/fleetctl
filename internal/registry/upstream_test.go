@@ -51,7 +51,7 @@ func TestFetchesAManifestWithTheCredentialTheUpstreamAsksFor(t *testing.T) {
 			f := startFront(t, withUpstreams(t, map[string]registrytest.Credential{up.Host: upstreamCredential}, up))
 			f.tell(t, map[string][]string{deviceA: {first.image(), second.image()}})
 
-			r := f.manifest(t, deviceA, first.repo, first.digest)
+			r := f.manifest(t, deviceA, first.path, first.digest)
 
 			if r.status != http.StatusOK || !bytes.Equal(r.body, first.manifest) {
 				t.Fatalf("status %d with the body %q, want 200 with the upstream's bytes; log: %s", r.status, r.body, f.log)
@@ -91,7 +91,7 @@ func TestFetchesAManifestWithTheCredentialTheUpstreamAsksFor(t *testing.T) {
 			}
 
 			// A second manifest of the repository needs no second token.
-			if r := f.manifest(t, deviceA, second.repo, second.digest); r.status != http.StatusOK || !bytes.Equal(r.body, second.manifest) {
+			if r := f.manifest(t, deviceA, second.path, second.digest); r.status != http.StatusOK || !bytes.Equal(r.body, second.manifest) {
 				t.Errorf("a second manifest of the repository: status %d, want 200 with it", r.status)
 			}
 			if again := up.TokenRequests(); len(again) != len(tokens) {
@@ -110,7 +110,7 @@ func TestFetchesAManifestWithTheCredentialTheUpstreamAsksFor(t *testing.T) {
 		own := addApp(up, "acme/app", "one")
 		f := frontOf(t, up)
 		f.tell(t, map[string][]string{deviceA: {own.image()}})
-		if r := f.manifest(t, deviceA, own.repo, own.digest); r.status != http.StatusOK {
+		if r := f.manifest(t, deviceA, own.path, own.digest); r.status != http.StatusOK {
 			t.Fatalf("status %d, want 200; log: %s", r.status, f.log)
 		}
 		if tokens := up.TokenRequests(); len(tokens) != 1 || tokens[0].Authorization != "" {
@@ -127,7 +127,7 @@ func TestSendsNothingOfAManifestThatIsNotWhatWasAskedForOrTooLarge(t *testing.T)
 		f := frontOf(t, up)
 		f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/app@" + asked}})
 
-		r := f.manifest(t, deviceA, up.Host+"/acme/app", asked)
+		r := f.manifest(t, deviceA, "acme/app", asked)
 
 		f.expectRefused(t, r, http.StatusBadGateway, "UPSTREAM", "digest-mismatch")
 		if bytes.Contains(r.body, []byte("what was asked for")) || !bytes.Contains(r.body, []byte("digest-mismatch")) {
@@ -141,7 +141,7 @@ func TestSendsNothingOfAManifestThatIsNotWhatWasAskedForOrTooLarge(t *testing.T)
 		f := frontOf(t, up)
 		f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/app@" + asked}})
 
-		r := f.manifest(t, deviceA, up.Host+"/acme/app", asked)
+		r := f.manifest(t, deviceA, "acme/app", asked)
 
 		f.expectRefused(t, r, http.StatusBadGateway, "UPSTREAM", "manifest-too-large")
 		if len(r.body) > 1024 || !bytes.Contains(r.body, []byte("manifest-too-large")) {
@@ -155,7 +155,7 @@ func TestSendsNothingOfAManifestThatIsNotWhatWasAskedForOrTooLarge(t *testing.T)
 		asked := up.AddManifest("acme/app", registrytest.ManifestType, whole)
 		f := frontOf(t, up)
 		f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/app@" + asked}})
-		if r := f.manifest(t, deviceA, up.Host+"/acme/app", asked); r.status != http.StatusOK || len(r.body) != 4<<20 {
+		if r := f.manifest(t, deviceA, "acme/app", asked); r.status != http.StatusOK || len(r.body) != 4<<20 {
 			t.Errorf("status %d with %d bytes, want 200 with %d", r.status, len(r.body), 4<<20)
 		}
 	})
@@ -229,7 +229,7 @@ func TestAnswersThatTheUpstreamFailed(t *testing.T) {
 			})
 			f.tell(t, map[string][]string{deviceA: {repo + "@" + own.digest}})
 
-			r := f.manifest(t, deviceA, repo, own.digest)
+			r := f.manifest(t, deviceA, own.path, own.digest)
 
 			f.expectRefused(t, r, http.StatusBadGateway, "UPSTREAM", "upstream")
 			if line := f.lastRequest(t); line["detail"] != tc.detail {
@@ -252,7 +252,7 @@ func TestAnswersThatTheUpstreamFailed(t *testing.T) {
 		up.Respond("acme/app", own.digest, redirects(5, registrytest.ManifestType, own.manifest))
 		f := frontOf(t, up)
 		f.tell(t, map[string][]string{deviceA: {own.image()}})
-		if r := f.manifest(t, deviceA, own.repo, own.digest); r.status != http.StatusOK || !bytes.Equal(r.body, own.manifest) {
+		if r := f.manifest(t, deviceA, own.path, own.digest); r.status != http.StatusOK || !bytes.Equal(r.body, own.manifest) {
 			t.Errorf("status %d, want 200 with the manifest; log: %s", r.status, f.log)
 		}
 	})
@@ -293,7 +293,7 @@ func TestLogsARequestThatEndedWhileAnUpstreamWasAskedAsEndedNotAsTheUpstreamsFai
 
 				ctx, hangUp := context.WithCancel(context.Background())
 				defer hangUp()
-				req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+f.RegistryAddr()+"/v2/"+own.repo+path, nil)
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+f.RegistryAddr()+"/v2/"+own.path+path, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -349,7 +349,7 @@ func TestPassesTheUpstreamsRateLimitOn(t *testing.T) {
 	f := frontOf(t, up)
 	f.tell(t, map[string][]string{deviceA: {own.image()}})
 
-	r := f.manifest(t, deviceA, own.repo, own.digest)
+	r := f.manifest(t, deviceA, own.path, own.digest)
 
 	f.expectRefused(t, r, http.StatusTooManyRequests, "TOOMANYREQUESTS", "rate-limited")
 	if got := r.header.Get("Retry-After"); got != "7" {
@@ -361,7 +361,7 @@ func TestPassesTheUpstreamsRateLimitOn(t *testing.T) {
 
 	// Without a Retry-After of the upstream the answer has none.
 	up.Respond("acme/app", own.digest, registrytest.Status(http.StatusTooManyRequests, ""))
-	if r := f.manifest(t, deviceA, own.repo, own.digest); r.status != http.StatusTooManyRequests || r.header.Get("Retry-After") != "" {
+	if r := f.manifest(t, deviceA, own.path, own.digest); r.status != http.StatusTooManyRequests || r.header.Get("Retry-After") != "" {
 		t.Errorf("status %d with Retry-After %q, want 429 without one", r.status, r.header.Get("Retry-After"))
 	}
 }
@@ -379,7 +379,7 @@ func TestStreamsABlobFollowingTheUpstreamsRedirectsItself(t *testing.T) {
 	f := startFront(t, withUpstreams(t, map[string]registrytest.Credential{up.Host: upstreamCredential}, up, store))
 	f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/app@" + image}})
 
-	r := f.blob(t, deviceA, up.Host+"/acme/app", layer, nil)
+	r := f.blob(t, deviceA, "acme/app", layer, nil)
 	expectBlob(t, "a blob the upstream redirects", r, layer)
 	if got := r.header.Get("Content-Length"); got != strconv.Itoa(len(content)) {
 		t.Errorf("Content-Length %q, want %d", got, len(content))
@@ -397,7 +397,7 @@ func TestStreamsABlobFollowingTheUpstreamsRedirectsItself(t *testing.T) {
 		}
 	}
 
-	partial := f.blob(t, deviceA, up.Host+"/acme/app", layer, http.Header{"Range": {"bytes=10-19"}})
+	partial := f.blob(t, deviceA, "acme/app", layer, http.Header{"Range": {"bytes=10-19"}})
 	if partial.status != http.StatusPartialContent || !bytes.Equal(partial.body, content[10:20]) {
 		t.Errorf("with a Range: status %d with the body %q, want 206 with %q", partial.status, partial.body, content[10:20])
 	}
@@ -408,7 +408,7 @@ func TestStreamsABlobFollowingTheUpstreamsRedirectsItself(t *testing.T) {
 		t.Errorf("the log line of the partial answer is %v, want status 206 without a reason", line)
 	}
 
-	beyond := f.blob(t, deviceA, up.Host+"/acme/app", layer, http.Header{"Range": {"bytes=5000-"}})
+	beyond := f.blob(t, deviceA, "acme/app", layer, http.Header{"Range": {"bytes=5000-"}})
 	f.expectRefused(t, beyond, http.StatusRequestedRangeNotSatisfiable, "RANGE_INVALID", "range")
 }
 
@@ -428,7 +428,7 @@ func TestStreamsALargeBlobWithoutHoldingIt(t *testing.T) {
 	f := frontOf(t, up)
 	f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/app@" + image}})
 
-	req, err := http.NewRequest(http.MethodGet, "http://"+f.RegistryAddr()+"/v2/"+up.Host+"/acme/app/blobs/"+layer, nil)
+	req, err := http.NewRequest(http.MethodGet, "http://"+f.RegistryAddr()+"/v2/acme/app/blobs/"+layer, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -481,8 +481,8 @@ func TestPassesOnThatTheUpstreamDoesNotHaveIt(t *testing.T) {
 	image := up.AddManifest("acme/app", registrytest.ManifestType, registrytest.Manifest(own.config, lost))
 	f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/app@" + missing, up.Host + "/acme/app@" + image}})
 
-	f.expectRefused(t, f.manifest(t, deviceA, own.repo, missing), http.StatusNotFound, "MANIFEST_UNKNOWN", "not-found")
-	f.expectRefused(t, f.blob(t, deviceA, own.repo, lost, nil), http.StatusNotFound, "BLOB_UNKNOWN", "not-found")
+	f.expectRefused(t, f.manifest(t, deviceA, own.path, missing), http.StatusNotFound, "MANIFEST_UNKNOWN", "not-found")
+	f.expectRefused(t, f.blob(t, deviceA, own.path, lost, nil), http.StatusNotFound, "BLOB_UNKNOWN", "not-found")
 }
 
 func TestEndsABlobTransferTheUpstreamStallsOrBreaks(t *testing.T) {
@@ -508,7 +508,7 @@ func TestEndsABlobTransferTheUpstreamStallsOrBreaks(t *testing.T) {
 			f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/app@" + image}})
 
 			started := time.Now()
-			r := f.blob(t, deviceA, own.repo, layer, nil)
+			r := f.blob(t, deviceA, own.path, layer, nil)
 
 			if r.status != http.StatusOK || r.header.Get("Content-Length") != strconv.Itoa(len(content)) {
 				t.Fatalf("status %d announcing %q bytes, want 200 announcing %d", r.status, r.header.Get("Content-Length"), len(content))
@@ -529,7 +529,7 @@ func TestEndsABlobTransferTheUpstreamStallsOrBreaks(t *testing.T) {
 
 			// The rest is served to a request that asks for it.
 			up.Respond("acme/app", layer, nil)
-			rest := f.blob(t, deviceA, own.repo, layer, http.Header{"Range": {fmt.Sprintf("bytes=%d-", len(r.body))}})
+			rest := f.blob(t, deviceA, own.path, layer, http.Header{"Range": {fmt.Sprintf("bytes=%d-", len(r.body))}})
 			if rest.status != http.StatusPartialContent || !bytes.Equal(rest.body, content[len(r.body):]) {
 				t.Errorf("a request for the rest: status %d with %d bytes, want 206 with the %d that were missing", rest.status, len(rest.body), len(content)-len(r.body))
 			}
@@ -571,7 +571,7 @@ func TestEndsABlobTransferTheDeviceDoesNotRead(t *testing.T) {
 			}
 			defer conn.Close()
 			if _, err := fmt.Fprintf(conn, "GET /v2/%s/blobs/%s HTTP/1.1\r\nHost: front\r\nAuthorization: %s\r\n\r\n",
-				own.repo, layer, f.as(deviceA).Get("Authorization")); err != nil {
+				own.path, layer, f.as(deviceA).Get("Authorization")); err != nil {
 				t.Fatal(err)
 			}
 			waitUntil(t, "the transfer reaches the upstream", func() bool { return len(up.BlobRequests()) == 1 })
@@ -608,7 +608,7 @@ func TestFollowsNoRedirectToAServerWithoutTLS(t *testing.T) {
 	f := frontOf(t, up)
 	f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/app@" + image}})
 
-	r := f.blob(t, deviceA, own.repo, layer, nil)
+	r := f.blob(t, deviceA, own.path, layer, nil)
 
 	f.expectRefused(t, r, http.StatusBadGateway, "UPSTREAM", "upstream")
 	if line := f.lastRequest(t); line["detail"] != "redirects" {
@@ -634,7 +634,7 @@ func TestAsksTheUpstreamOnlyForManifestsAnIndexNamesByASHA256Digest(t *testing.T
 
 	// A layer the front finds only by reading every manifest the index
 	// lists.
-	expectBlob(t, "a layer of the manifest the index lists", f.blob(t, deviceA, arm64.repo, arm64.lay2, nil), arm64.lay2)
+	expectBlob(t, "a layer of the manifest the index lists", f.blob(t, deviceA, arm64.path, arm64.lay2, nil), arm64.lay2)
 	for _, req := range up.Requests() {
 		for _, part := range []string{"sha512", "latest", "other"} {
 			if strings.Contains(req.Path, part) {
@@ -642,7 +642,7 @@ func TestAsksTheUpstreamOnlyForManifestsAnIndexNamesByASHA256Digest(t *testing.T
 			}
 		}
 	}
-	if r := f.manifest(t, deviceA, arm64.repo, odd[0]); r.status != http.StatusForbidden {
+	if r := f.manifest(t, deviceA, arm64.path, odd[0]); r.status != http.StatusForbidden {
 		t.Errorf("the manifest of the index's other digest: status %d, want 403", r.status)
 	}
 }
@@ -676,7 +676,7 @@ func TestKeepsAnUpstreamsTokenForItsLifetimeLessTenSeconds(t *testing.T) {
 				passed = after
 				mu.Unlock()
 				header := basic(deviceA, passwordOf(f.signingKey, deviceA, time.Now().Add(time.Hour)))
-				if r := f.request(t, http.MethodGet, "/v2/"+a.repo+"/manifests/"+a.digest, header); r.status != http.StatusOK {
+				if r := f.request(t, http.MethodGet, "/v2/"+a.path+"/manifests/"+a.digest, header); r.status != http.StatusOK {
 					t.Fatalf("the manifest after %s: status %d; log: %s", after, r.status, f.log)
 				}
 			}
@@ -704,7 +704,7 @@ func TestFetchesAnImageOfDockerIOFromItsRegistryHost(t *testing.T) {
 	})
 	f.tell(t, map[string][]string{deviceA: {"docker.io/library/app@" + image}})
 
-	r := f.manifest(t, deviceA, "docker.io/library/app", image)
+	r := f.manifest(t, deviceA, "library/app", image)
 
 	if r.status != http.StatusOK || !bytes.Equal(r.body, body) {
 		t.Errorf("status %d with %d bytes, want 200 with the manifest; log: %s", r.status, len(r.body), f.log)
@@ -725,7 +725,7 @@ func TestKeepsNoMoreThan64MiBOfManifestsInMemory(t *testing.T) {
 	f.tell(t, map[string][]string{deviceA: images})
 	fetch := func(digest string) {
 		t.Helper()
-		if r := f.manifest(t, deviceA, up.Host+"/acme/app", digest); r.status != http.StatusOK || registrytest.Digest(r.body) != digest {
+		if r := f.manifest(t, deviceA, "acme/app", digest); r.status != http.StatusOK || registrytest.Digest(r.body) != digest {
 			t.Fatalf("the manifest %s: status %d with %d bytes, want 200 with the manifest", digest, r.status, len(r.body))
 		}
 	}
