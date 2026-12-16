@@ -702,3 +702,62 @@ func TestServeRefusesToStartWithAnOverlapLengthThatIsNoDuration(t *testing.T) {
 		})
 	}
 }
+
+func TestServeRefusesToStartWithRegistrySettingsItCannotUse(t *testing.T) {
+	const public, credential = "FLEETD_REGISTRY_PUBLIC_URL", "FLEETD_REGISTRY_CREDENTIAL_URL"
+	for _, tc := range []struct {
+		name               string
+		public, credential string
+		// names is the variable at fault.
+		names string
+	}{
+		{"the registry endpoint alone", "https://reg.example.com", "", credential},
+		{"the credential endpoint alone", "", "https://cred.example.com", public},
+		{"a registry endpoint without TLS", "http://reg.example.com", "https://cred.example.com", public},
+		{"a registry endpoint with a path", "https://reg.example.com/path", "https://cred.example.com", public},
+		{"a credential endpoint that is no URL", "https://reg.example.com", "cred.example.com", credential},
+		{"a credential endpoint with a user", "https://reg.example.com", "https://u@cred.example.com", credential},
+		{"a credential endpoint with a query", "https://reg.example.com", "https://cred.example.com?x=1", credential},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("XDG_CONFIG_HOME", dir)
+			t.Setenv("FLEETD_DB", "")
+			t.Setenv("FLEETD_ADDR", "")
+			db := filepath.Join(dir, "fleetd.db")
+			if _, err := fleetd.Bootstrap(fleetd.Options{DBPath: db, AdminEmail: "admin@example.invalid"}); err != nil {
+				t.Fatalf("first start: %v", err)
+			}
+			t.Setenv(public, tc.public)
+			t.Setenv(credential, tc.credential)
+
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("find a free port: %v", err)
+			}
+			addr := ln.Addr().String()
+			ln.Close()
+
+			r := startCommand("serve", "--addr", addr, "--db", db)
+			var exit int
+			select {
+			case exit = <-r.exit:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("fleetd serve is still running after 5s; listening on %s: %v; stderr: %s", addr, listensOn(addr), r.stderr)
+			}
+			stderr := r.stderr.String()
+			if exit != 1 {
+				t.Errorf("exit code = %d, want 1; stderr: %s", exit, stderr)
+			}
+			if !strings.HasPrefix(stderr, "fleetd serve: ") || !strings.Contains(stderr, tc.names) {
+				t.Errorf("stderr %q does not name the command and %s", stderr, tc.names)
+			}
+			if strings.Count(stderr, "\n") != 1 || !strings.HasSuffix(stderr, "\n") {
+				t.Errorf("stderr %q is not one line", stderr)
+			}
+			if listensOn(addr) {
+				t.Errorf("something listens on %s", addr)
+			}
+		})
+	}
+}

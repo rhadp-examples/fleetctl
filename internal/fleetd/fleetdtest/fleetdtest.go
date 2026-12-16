@@ -176,6 +176,10 @@ type Config struct {
 	// FLEETD_SERVER_CERTIFICATES names, else the two of the manifests, when
 	// nil.
 	ServerCertificates []string
+	// RegistryPublicURL and RegistryCredentialURL are the two addresses of
+	// the registry front devices pull through; no front when both are "".
+	RegistryPublicURL     string
+	RegistryCredentialURL string
 }
 
 // StartWith starts the fleet service as cfg says on a free loopback port: on
@@ -196,6 +200,7 @@ func StartWith(t testing.TB, cfg Config) *Service {
 		EntitlementPassInterval: cfg.EntitlementPassInterval, RenewalSignTimeout: cfg.RenewalSignTimeout,
 		CAOverlap: cfg.CAOverlap, CAPollInterval: cfg.CAPollInterval,
 		Kube: cfg.Kube, ServerCertificates: cfg.ServerCertificates,
+		RegistryPublicURL: cfg.RegistryPublicURL, RegistryCredentialURL: cfg.RegistryCredentialURL,
 	}
 	if b := cfg.Broker; b != nil {
 		opts.BrokerURL = b.URL

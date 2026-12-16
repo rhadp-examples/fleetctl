@@ -3,11 +3,128 @@
   "spec_id": "21",
   "spec_name": "pulls_through_registry_front",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-16T10:36:47Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "./internal/fleets:TestADeviceIsGivenEveryImageThroughTheRegistryFrontWhenOneIsSet",
+              "failed": {
+                "at": "2026-12-16T10:27:15Z",
+                "tree": "d4136857e33b352f4c684e2c4f1a4001959fea22"
+              },
+              "passed": {
+                "at": "2026-12-16T10:36:39Z",
+                "tree": "79a66088e682fd2cdeef739ee3751a5cc9ef13a2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "no_red": "a desired state without a front is what the code delivered before this package; the test pins it and passes before and after",
+          "tests": [
+            {
+              "test": "./internal/fleets:TestADeviceIsGivenTheReleasesOwnReferencesWithoutARegistryFront",
+              "passed": {
+                "at": "2026-12-16T10:36:39Z",
+                "tree": "79a66088e682fd2cdeef739ee3751a5cc9ef13a2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "./cmd/fleetd:TestServeRefusesToStartWithRegistrySettingsItCannotUse",
+              "failed": {
+                "at": "2026-12-16T10:27:15Z",
+                "tree": "d4136857e33b352f4c684e2c4f1a4001959fea22"
+              },
+              "passed": {
+                "at": "2026-12-16T10:36:39Z",
+                "tree": "79a66088e682fd2cdeef739ee3751a5cc9ef13a2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.4",
+          "tests": [
+            {
+              "test": "./internal/fleets:TestAStartWithOtherRegistrySettingsGivesEveryDeviceOneNewChangeNumber",
+              "failed": {
+                "at": "2026-12-16T10:27:15Z",
+                "tree": "d4136857e33b352f4c684e2c4f1a4001959fea22"
+              },
+              "passed": {
+                "at": "2026-12-16T10:36:39Z",
+                "tree": "79a66088e682fd2cdeef739ee3751a5cc9ef13a2"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestAStartWithOtherRegistrySettingsNudgesEveryDeviceToFetchItsDesiredStateAnew",
+              "failed": {
+                "at": "2026-12-16T10:27:15Z",
+                "tree": "d4136857e33b352f4c684e2c4f1a4001959fea22"
+              },
+              "passed": {
+                "at": "2026-12-16T10:36:39Z",
+                "tree": "79a66088e682fd2cdeef739ee3751a5cc9ef13a2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.5",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestNamesTheRegistryFrontToTheDeviceAndTheUpstreamToEveryoneElse",
+              "failed": {
+                "at": "2026-12-16T10:27:15Z",
+                "tree": "d4136857e33b352f4c684e2c4f1a4001959fea22"
+              },
+              "passed": {
+                "at": "2026-12-16T10:36:39Z",
+                "tree": "79a66088e682fd2cdeef739ee3751a5cc9ef13a2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.6",
+          "tests": [
+            {
+              "test": "./internal/fleets:TestWorkOutKeepsThePreviousDesiredStateForAnImageOfARegistryWithAPortBehindAFront",
+              "failed": {
+                "at": "2026-12-16T10:27:15Z",
+                "tree": "d4136857e33b352f4c684e2c4f1a4001959fea22"
+              },
+              "passed": {
+                "at": "2026-12-16T10:36:39Z",
+                "tree": "79a66088e682fd2cdeef739ee3751a5cc9ef13a2"
+              }
+            },
+            {
+              "test": "./internal/fleets:TestADeviceKeepsItsDesiredStateWhenAChangeNamesAnOSImageOfARegistryWithAPortBehindAFront",
+              "failed": {
+                "at": "2026-12-16T10:27:15Z",
+                "tree": "d4136857e33b352f4c684e2c4f1a4001959fea22"
+              },
+              "passed": {
+                "at": "2026-12-16T10:36:39Z",
+                "tree": "79a66088e682fd2cdeef739ee3751a5cc9ef13a2"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,

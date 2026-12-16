@@ -251,6 +251,10 @@ type brokerClient struct {
 	// that connection is subscribed to what the devices send.
 	connected  atomic.Bool
 	subscribed atomic.Bool
+	// nudgeAll says that every device is to be nudged once, when the first
+	// list was published: the fleet service started with another registry
+	// front, and every desired state it gives is new.
+	nudgeAll atomic.Bool
 	// routes are the messages the fleet service takes.
 	routes map[uplinkRoute]uplinkHandler
 	// lost is why the connection that was up went down, for the log; nil
@@ -472,7 +476,12 @@ func (c *brokerClient) run(ctx context.Context, conn *autopaho.ConnectionManager
 			switch {
 			case err == nil:
 				listDue = false
-				c.log(eventBrokerListPublished).WithField("devices", devices).Info("published the devices to the broker")
+				c.log(eventBrokerListPublished).WithField("devices", len(devices)).Info("published the devices to the broker")
+				if !c.cfg.noNudges && c.reachesDevices() && c.nudgeAll.CompareAndSwap(true, false) {
+					for _, did := range devices {
+						c.nudge(did, nudgeTTL, false)
+					}
+				}
 				// A device that was added or deleted, or deleted and enrolled
 				// again since the last list, shows in what its shard says.
 				select {
@@ -708,10 +717,10 @@ func (c *brokerClient) subscribe(ctx context.Context, conn *autopaho.ConnectionM
 // (enrollment.Store.AdmittedCAs), and publishes them
 // retained with QoS 1 as {"devices": [...], "cas": <PEM>}: the broker admits
 // a listed device with a certificate under any of these CAs, so that during
-// an overlap it admits the old CA and the new one. It returns how many
-// devices there are. CA certificates that cannot be read are an error, and
+// an overlap it admits the old CA and the new one. It returns the DIDs it
+// published. CA certificates that cannot be read are an error, and
 // nothing is published: the list the broker has stays, with its CAs.
-func (c *brokerClient) publish(ctx context.Context, conn *autopaho.ConnectionManager) (int, error) {
+func (c *brokerClient) publish(ctx context.Context, conn *autopaho.ConnectionManager) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, brokerPublishTimeout)
 	defer cancel()
 
@@ -719,7 +728,7 @@ func (c *brokerClient) publish(ctx context.Context, conn *autopaho.ConnectionMan
 	for after := ""; ; {
 		page, err := c.fleets.ListDIDs(ctx, fleets.DeviceFilter{}, after, brokerListPage)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		dids = append(dids, page...)
 		if len(page) < brokerListPage {
@@ -729,19 +738,19 @@ func (c *brokerClient) publish(ctx context.Context, conn *autopaho.ConnectionMan
 	}
 	trusted, err := c.cfg.admitted()
 	if err != nil {
-		return 0, fmt.Errorf("reading the CA certificates: %w", err)
+		return nil, fmt.Errorf("reading the CA certificates: %w", err)
 	}
 	payload, err := json.Marshal(struct {
 		Devices []string `json:"devices"`
 		CAs     string   `json:"cas"`
 	}{dids, string(pki.EncodeCertificates(trusted))})
 	if err != nil {
-		return 0, fmt.Errorf("encoding the devices: %w", err)
+		return nil, fmt.Errorf("encoding the devices: %w", err)
 	}
 	if _, err := conn.Publish(ctx, &paho.Publish{QoS: 1, Retain: true, Topic: broker.ListTopic, Payload: payload}); err != nil {
-		return 0, err
+		return nil, err
 	}
-	return len(dids), nil
+	return dids, nil
 }
 
 // log is a line of the fleet service's log about the broker, with event as

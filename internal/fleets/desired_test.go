@@ -653,7 +653,7 @@ func TestADeviceIsGivenItsDesiredStateWithTheOSImageAsOneReferenceAndEachAppsRev
 	app := configApp("a", "/etc/a.conf", "level=1\n")
 	desired := fleets.Desired{Release: &release, UpdateMode: fleets.UpdateModeSafe, Apps: []catalog.App{app}, Change: 7}
 
-	got := fleets.Deliver(desired, "ghcr.io/ns/os", digest)
+	got := fleets.Deliver(desired, "ghcr.io/ns/os", digest, fleets.Registry{})
 	revision, configured := fleets.AppRevision(app)
 	if got.Change != 7 || got.Release == nil || *got.Release != "r1" || got.UpdateMode != fleets.UpdateModeSafe {
 		t.Errorf("delivered %+v, want the change 7, the release r1 and the update mode safe", got)
@@ -666,7 +666,7 @@ func TestADeviceIsGivenItsDesiredStateWithTheOSImageAsOneReferenceAndEachAppsRev
 	}
 
 	// Without a release there is no OS image to name, and no app.
-	none := fleets.Deliver(fleets.Desired{UpdateMode: fleets.UpdateModeAutomatic, Apps: []catalog.App{}, Change: 3}, "ghcr.io/ns/os", "")
+	none := fleets.Deliver(fleets.Desired{UpdateMode: fleets.UpdateModeAutomatic, Apps: []catalog.App{}, Change: 3}, "ghcr.io/ns/os", "", fleets.Registry{})
 	raw, err := json.Marshal(none)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
@@ -726,7 +726,7 @@ func TestWorkOutGivesADeviceTheFeaturesAddedToItOrItsFleetOrGrantedAndNamesTheRe
 
 	// A feature is written with its signal, null for none, and what the
 	// desired state adds to it; an app of another class has no such key.
-	raw, err := json.Marshal(fleets.Deliver(got.Desired, "ghcr.io/ns/os", digest))
+	raw, err := json.Marshal(fleets.Deliver(got.Desired, "ghcr.io/ns/os", digest, fleets.Registry{}))
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -871,6 +871,154 @@ func TestWorkOutGivesADeviceTheMetricsOfItsOverrideElseOfItsFleetElseOffAtTenSec
 			var back fleets.Desired
 			if err := json.Unmarshal(raw, &back); err != nil || !reflect.DeepEqual(back, got.Desired) {
 				t.Errorf("the desired state reads back as %+v (%v), want %+v", back, err, got.Desired)
+			}
+		})
+	}
+}
+
+// front is the registry front the tests' fleet service is told of.
+var front = fleets.Registry{PublicURL: "https://reg.example.com", CredentialURL: "https://cred.example.com"}
+
+func imageApp(name, image string) catalog.App {
+	return catalog.App{Name: name, Class: catalog.ClassIndependent, Image: &image, Activation: catalog.ActivationRestart}
+}
+
+func TestADeviceIsGivenEveryImageThroughTheRegistryFrontWhenOneIsSet(t *testing.T) {
+	t.Parallel()
+	release := "r1"
+	feature := imageApp("lane", "quay.io/acme/lane:1.2@"+digest)
+	feature.Class = catalog.ClassFeatureOnDemand
+	featureRevision, featureConfig := fleets.AppRevision(feature)
+	desired := fleets.Desired{
+		Release: &release, UpdateMode: fleets.UpdateModeSafe, Change: 7,
+		Apps: []catalog.App{
+			imageApp("app", "quay.io/acme/app@"+digest),
+			{Name: "files", Class: catalog.ClassIndependent, Activation: catalog.ActivationNone, ConfigFiles: []catalog.ConfigFile{{Path: "/etc/a.conf", Content: "level=1\n"}}},
+			imageApp("hub", "acme/app@"+digest),
+			imageApp("one", "nginx@"+digest),
+			imageApp("port", "localhost:5000/app@"+digest),
+		},
+		Features: []fleets.Feature{{App: feature, Revision: featureRevision, ConfigDigest: featureConfig}},
+	}
+
+	got := fleets.Deliver(desired, "ghcr.io/acme/os", digest, front)
+	plain := fleets.Deliver(desired, "ghcr.io/acme/os", digest, fleets.Registry{})
+
+	if got.OSImage == nil || *got.OSImage != "reg.example.com/ghcr.io/acme/os@"+digest {
+		t.Errorf("the OS image is %v, want it under the front", deref(got.OSImage))
+	}
+	for i, want := range []string{
+		"reg.example.com/quay.io/acme/app@" + digest,
+		"",
+		"reg.example.com/docker.io/acme/app@" + digest,
+		"reg.example.com/docker.io/library/nginx@" + digest,
+		// A registry with a port has no place in the front's form.
+		"localhost:5000/app@" + digest,
+	} {
+		if image := got.Apps[i].Image; (want == "") != (image == nil) || (image != nil && *image != want) {
+			t.Errorf("the image of %s is %q, want %q", got.Apps[i].Name, deref(image), want)
+		}
+		if got.Apps[i].Revision != plain.Apps[i].Revision || got.Apps[i].ConfigDigest != plain.Apps[i].ConfigDigest || got.Apps[i].Revision == "" {
+			t.Errorf("the revision of %s is %s over %s, want those without a front, %s over %s",
+				got.Apps[i].Name, got.Apps[i].Revision, got.Apps[i].ConfigDigest, plain.Apps[i].Revision, plain.Apps[i].ConfigDigest)
+		}
+	}
+	if f := got.Features[0]; deref(f.Image) != "reg.example.com/quay.io/acme/lane:1.2@"+digest || f.Revision != featureRevision || f.ConfigDigest != featureConfig {
+		t.Errorf("the feature is given with the image %q and the revision %s, want it under the front, tag kept, with the revision %s", deref(f.Image), f.Revision, featureRevision)
+	}
+	if got.RegistryHost != "reg.example.com" || got.RegistryCredentialURL != "https://cred.example.com" {
+		t.Errorf("registry_host is %q and registry_credential_url %q, want reg.example.com and https://cred.example.com", got.RegistryHost, got.RegistryCredentialURL)
+	}
+	// What is stored is not what was rewritten.
+	if *desired.Apps[0].Image != "quay.io/acme/app@"+digest || *desired.Features[0].Image != "quay.io/acme/lane:1.2@"+digest {
+		t.Errorf("delivering changed the stored references: %q, %q", *desired.Apps[0].Image, *desired.Features[0].Image)
+	}
+
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"registry_host":"reg.example.com"`) || !strings.Contains(string(raw), `"registry_credential_url":"https://cred.example.com"`) {
+		t.Errorf("the desired state is written without the front's two fields: %s", raw)
+	}
+
+	// A front on a port of its own is named with it, and an OS image
+	// repository that is no reference is left as it is.
+	ported := fleets.Deliver(desired, "ghcr.io/acme/os", digest, fleets.Registry{PublicURL: "https://reg.example.com:8443", CredentialURL: "https://cred.example.com"})
+	if deref(ported.OSImage) != "reg.example.com:8443/ghcr.io/acme/os@"+digest || ported.RegistryHost != "reg.example.com:8443" {
+		t.Errorf("with a front on port 8443 the OS image is %q and registry_host %q", deref(ported.OSImage), ported.RegistryHost)
+	}
+	if odd := fleets.Deliver(desired, "Not A Repository", digest, front); deref(odd.OSImage) != "Not A Repository@"+digest {
+		t.Errorf("an OS image repository that is no reference is given as %q, want as it is", deref(odd.OSImage))
+	}
+}
+
+func TestADeviceIsGivenTheReleasesOwnReferencesWithoutARegistryFront(t *testing.T) {
+	t.Parallel()
+	release := "r1"
+	desired := fleets.Desired{Release: &release, UpdateMode: fleets.UpdateModeSafe, Change: 7, Apps: []catalog.App{imageApp("app", "quay.io/acme/app@"+digest)}}
+
+	raw, err := json.Marshal(fleets.Deliver(desired, "ghcr.io/acme/os", digest, fleets.Registry{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"registry_host", "registry_credential_url"} {
+		if strings.Contains(string(raw), key) {
+			t.Errorf("the desired state names %s without a front: %s", key, raw)
+		}
+	}
+	for _, want := range []string{`"os_image":"ghcr.io/acme/os@` + digest + `"`, `"image":"quay.io/acme/app@` + digest + `"`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("the desired state does not hold %s: %s", want, raw)
+		}
+	}
+	// One of the two addresses alone is no front.
+	if half := fleets.Deliver(desired, "ghcr.io/acme/os", digest, fleets.Registry{PublicURL: "https://reg.example.com"}); deref(half.OSImage) != "ghcr.io/acme/os@"+digest || half.RegistryHost != "" {
+		t.Errorf("with one address alone the OS image is %q and registry_host %q, want as without a front", deref(half.OSImage), half.RegistryHost)
+	}
+}
+
+func TestWorkOutKeepsThePreviousDesiredStateForAnImageOfARegistryWithAPortBehindAFront(t *testing.T) {
+	t.Parallel()
+	feature := imageApp("lane", "registry.example:5000/lane@"+digest)
+	feature.Class = catalog.ClassFeatureOnDemand
+	for _, tc := range []struct {
+		name       string
+		repository string
+		apps       []catalog.App
+		adds       []fleets.FeatureAdd
+		image      string
+	}{
+		{"an app's image", "ghcr.io/ns/os", []catalog.App{imageApp("app", "localhost:5000/app@"+digest)}, nil, "localhost:5000/app@" + digest},
+		{"the device type's OS image repository", "registry.example:5000/os", nil, nil, "registry.example:5000/os@" + digest},
+		{"a feature's image", "ghcr.io/ns/os", []catalog.App{feature}, []fleets.FeatureAdd{{DID: "d1", Feature: "lane"}}, "registry.example:5000/lane@" + digest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			before, after := "r0", "r1"
+			in := fleets.Inputs{
+				DeviceTypes: []catalog.DeviceType{{Name: "demo-a", OSImageRepository: tc.repository, DefaultRelease: &after}},
+				Releases:    []catalog.Release{{Name: "r1", DeviceType: "demo-a", OSImageDigest: digest, Apps: tc.apps}},
+				FeatureAdds: tc.adds,
+				Registry:    front,
+			}
+			d := fleets.Device{DID: "d1", DeviceType: "demo-a", Desired: fleets.Desired{Release: &before, UpdateMode: fleets.UpdateModeAutomatic, Change: 4}}
+
+			got := fleets.WorkOut(d, in, 9)
+
+			if !reflect.DeepEqual(got.Desired, d.Desired) {
+				t.Errorf("the desired state is %+v, want the previous one, %+v", got.Desired, d.Desired)
+			}
+			held := conditionsOf(got, fleets.ConditionUpstreamPort)
+			if len(held) != 1 || !strings.Contains(held[0].Message, tc.image) || !strings.Contains(held[0].Message, "the previous desired state stays in force") {
+				t.Fatalf("the conditions are %+v, want one of the type upstream-port that names %s and says the previous desired state stays", got.Conditions, tc.image)
+			}
+
+			// Without a front the same change is taken.
+			in.Registry = fleets.Registry{}
+			taken := fleets.WorkOut(d, in, 9)
+			if releaseOf(taken) != "r1" || taken.Desired.Change != 9 || len(conditionsOf(taken, fleets.ConditionUpstreamPort)) != 0 {
+				t.Errorf("without a front the device is on %q under change %d with the conditions %+v, want r1 under 9 and none", releaseOf(taken), taken.Desired.Change, taken.Conditions)
 			}
 		})
 	}
