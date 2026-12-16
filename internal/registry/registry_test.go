@@ -107,10 +107,7 @@ func write(t *testing.T, dir, name string, content []byte) string {
 func frontOptions(t *testing.T) (registry.Options, *pki.KeyPair, []byte, *logLines) {
 	t.Helper()
 	now := time.Now()
-	ca, err := pki.NewCA(now)
-	if err != nil {
-		t.Fatalf("make the CA: %v", err)
-	}
+	ca := newCA(t)
 	server, err := pki.NewServerCert(ca, now, nil, []net.IP{net.ParseIP("127.0.0.1")})
 	if err != nil {
 		t.Fatalf("make the credential endpoint's certificate: %v", err)

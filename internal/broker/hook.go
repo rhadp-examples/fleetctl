@@ -139,7 +139,7 @@ func distrustUnder(cl *mqtt.Client, roots *x509.CertPool) string {
 	if !ok {
 		return reasonNoCertificate
 	}
-	_, reason := verifyClient(conn.ConnectionState(), roots, time.Now())
+	_, reason := VerifyClient(conn.ConnectionState(), roots, time.Now())
 	return reason
 }
 

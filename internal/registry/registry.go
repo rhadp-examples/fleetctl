@@ -26,6 +26,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -346,6 +347,7 @@ type registryError struct {
 const (
 	codeUnauthorized = "UNAUTHORIZED"
 	codeUnavailable  = "UNAVAILABLE"
+	codeUnsupported  = "UNSUPPORTED"
 )
 
 // writeError answers a request of the registry endpoint with status and one
@@ -355,7 +357,7 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 		Errors []registryError `json:"errors"`
 	}{[]registryError{{code, message}}})
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+	w.Header().Set("Content-Length", itoa(len(body)))
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 }
@@ -378,20 +380,5 @@ func (f *Front) serveRegistry(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// serveV2 answers a request under /v2/.
-func (f *Front) serveV2(w http.ResponseWriter, _ *http.Request) {
-	if !f.data.ready() {
-		w.Header().Set("Retry-After", retryAfter)
-		writeError(w, http.StatusServiceUnavailable, codeUnavailable, "the list of enrolled devices was not read yet")
-		return
-	}
-	w.Header().Set("WWW-Authenticate", `Basic realm="fleetreg"`)
-	writeError(w, http.StatusUnauthorized, codeUnauthorized, "a pull credential is needed")
-}
-
-// serveCredential answers the credential endpoint.
-func (f *Front) serveCredential(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusNotFound)
-	_, _ = io.WriteString(w, `{"error":"unsupported"}`+"\n")
-}
+// itoa is n in decimal.
+func itoa(n int) string { return strconv.Itoa(n) }

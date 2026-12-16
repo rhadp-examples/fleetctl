@@ -3,7 +3,7 @@
   "spec_id": "20",
   "spec_name": "registry_front_service",
   "schema_version": 3,
-  "updated_at": "2026-12-16T09:22:03Z",
+  "updated_at": "2026-12-16T09:28:31Z",
   "tasks": [
     {
       "id": 1,
@@ -217,7 +217,118 @@
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "./internal/registry:TestGivesAnEnrolledDeviceACredentialOfItsCertificateThatOpensTheRegistryEndpoint",
+              "failed": {
+                "at": "2026-12-16T09:23:45Z",
+                "tree": "1361dfa372b5bda4c54f7d915f55f4b175e1c480"
+              },
+              "passed": {
+                "at": "2026-12-16T09:28:28Z",
+                "tree": "d49f19cbfa294d8b257395a3893ba2b7b23e2b36"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "./internal/registry:TestRefusesACredentialForACertificateItCannotAdmit",
+              "failed": {
+                "at": "2026-12-16T09:23:45Z",
+                "tree": "1361dfa372b5bda4c54f7d915f55f4b175e1c480"
+              },
+              "passed": {
+                "at": "2026-12-16T09:28:28Z",
+                "tree": "d49f19cbfa294d8b257395a3893ba2b7b23e2b36"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "./internal/registry:TestAnswersThatItIsNotReadyBeforeItHasReadTheList",
+              "failed": {
+                "at": "2026-12-16T09:23:45Z",
+                "tree": "1361dfa372b5bda4c54f7d915f55f4b175e1c480"
+              },
+              "passed": {
+                "at": "2026-12-16T09:28:28Z",
+                "tree": "d49f19cbfa294d8b257395a3893ba2b7b23e2b36"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.4",
+          "no_red": "the task before this one already answers every request under /v2/ with 401, the Basic challenge and UNAUTHORIZED once the list was read, as its step 2.4 asks; this test is the first to assert it",
+          "tests": [
+            {
+              "test": "./internal/registry:TestAsksARegistryRequestWithoutACredentialForOne",
+              "passed": {
+                "at": "2026-12-16T09:28:28Z",
+                "tree": "d49f19cbfa294d8b257395a3893ba2b7b23e2b36"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.5",
+          "tests": [
+            {
+              "test": "./internal/registry:TestRefusesARegistryRequestWhoseCredentialDoesNotHold",
+              "failed": {
+                "at": "2026-12-16T09:23:45Z",
+                "tree": "1361dfa372b5bda4c54f7d915f55f4b175e1c480"
+              },
+              "passed": {
+                "at": "2026-12-16T09:28:28Z",
+                "tree": "d49f19cbfa294d8b257395a3893ba2b7b23e2b36"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.6",
+          "tests": [
+            {
+              "test": "./internal/registry:TestAcceptsACredentialInEveryFrontWithTheSameSigningKeyAndInNoOther",
+              "failed": {
+                "at": "2026-12-16T09:23:45Z",
+                "tree": "1361dfa372b5bda4c54f7d915f55f4b175e1c480"
+              },
+              "passed": {
+                "at": "2026-12-16T09:28:28Z",
+                "tree": "d49f19cbfa294d8b257395a3893ba2b7b23e2b36"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.8",
+          "tests": [
+            {
+              "test": "./internal/registry:TestAdmitsADeviceCertificateUnderACAOfTheListBesideTheCAsOfItsFile",
+              "failed": {
+                "at": "2026-12-16T09:23:45Z",
+                "tree": "1361dfa372b5bda4c54f7d915f55f4b175e1c480"
+              },
+              "passed": {
+                "at": "2026-12-16T09:28:28Z",
+                "tree": "d49f19cbfa294d8b257395a3893ba2b7b23e2b36"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,

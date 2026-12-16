@@ -294,10 +294,10 @@ const (
 	reasonNoDeviceList  = "no-device-list"
 )
 
-// verifyClient checks the certificate a client presented against roots at
+// VerifyClient checks the certificate a client presented against roots at
 // the time now. It returns the certificate's common name, and why the
 // client is refused, "" when it is not.
-func verifyClient(cs tls.ConnectionState, roots *x509.CertPool, now time.Time) (commonName, reason string) {
+func VerifyClient(cs tls.ConnectionState, roots *x509.CertPool, now time.Time) (commonName, reason string) {
 	if len(cs.PeerCertificates) == 0 {
 		return "", reasonNoCertificate
 	}
