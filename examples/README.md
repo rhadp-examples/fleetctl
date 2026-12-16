@@ -1,6 +1,6 @@
 # Examples
 
-Four scenarios that show what fleetctl does with a small fleet of example
+Five scenarios that show what fleetctl does with a small fleet of example
 devices: from an empty fleet service to devices that update their whole OS,
 one container in QM, or take on a new container on demand. Each scenario
 says what it shows, how it works, how to run it step by step, and what to
@@ -36,6 +36,8 @@ repository's own pieces: the device image of `device/manifests/`, the root
   a new image of one app, restarted without a reboot.
 - [Scenario 4: Feature on demand](#scenario-4-feature-on-demand): a new
   container in QM for the devices that ask for it.
+- [Scenario 5: A fleet without QM](#scenario-5-a-fleet-without-qm):
+  scenario 1 with devices that have no QM partition.
 - [Tearing down](#tearing-down)
 - [When something does not work](#when-something-does-not-work)
 - [Developing the workloads](#developing-the-workloads)
@@ -84,7 +86,9 @@ The scenarios use two versions of everything, `1` and `2`:
 
 `REGISTRY`, `NAMESPACE`, `DEVICE_TYPE` and `FLEET` come from
 [config.env](config.env): `ghcr.io`, `rhadp-examples`, `example` and
-`example` unless you set them in the environment.
+`example` unless you set them in the environment. With `QM=off` they are
+`example-noqm` and `example-noqm`, for the devices without QM of
+[scenario 5](#scenario-5-a-fleet-without-qm).
 
 ## Before you start
 
@@ -99,8 +103,9 @@ podman login ghcr.io --authfile ~/.config/containers/auth.json   # a classic PAT
 The devices and the image builder pull the images without credentials, so
 the packages have to be **public**. A new package on ghcr.io starts
 private: after the first push of each (`ticker`, `tocker`, `watchdog`,
-`<device type>-os` and, on OpenShift, `<device type>-os-disk`), make it
-public in its package settings on GitHub. To use a namespace of your own,
+`<device type>-os` and, on OpenShift, `<device type>-os-disk`; scenario 5
+adds `example-noqm-os` and `example-noqm-os-disk`), make it public in its
+package settings on GitHub. To use a namespace of your own,
 set `NAMESPACE` for every command, for example in your shell's
 environment.
 
@@ -141,9 +146,9 @@ pushed images, the OS images and their disks, the devices' seeds and leases.
 |---|---|
 | `bin/connect local` / `bin/connect openshift <namespace>` | points the examples at a fleet service and writes `build/fleet.env`; `. examples/build/fleet.env` gives your shell `fleetctl` and its credentials |
 | `bin/images <version>` | builds the three workload images at a version, pushes them, and records them pinned by digest in `build/images/<version>.json` |
-| `bin/os-image <version>` | builds the OS image at a version, with `watchdog` and `ticker` of that version: locally with the image builder, then labels and pushes it; on OpenShift with `caib`. Records it in `build/os/<version>/os.json` |
+| `bin/os-image <version>` | builds the OS image at a version, with `watchdog` and `ticker` of that version: locally with the image builder, then labels and pushes it; on OpenShift with `caib`. Records it in `build/os/<version>/os.json`. With `QM=off`, the image without QM and without workloads, in `build/os-noqm/<version>/` |
 | `bin/release <name> [--os <v>] [--app <app>=<v>] [--signal <app>=<name>=<value>] [--remove <app>]` | creates a release from the one the fleet runs now, changing only what the options name |
-| `bin/device start <n>` | starts example device `<n>`: locally boots it in QEMU in the foreground; on OpenShift leases, flashes, powers on and seeds a Jumpstarter device |
+| `bin/device start <n>` | starts example device `<n>`: locally boots it in QEMU in the foreground; on OpenShift leases, flashes, powers on and seeds a Jumpstarter device. With `QM=off`, the device `<n>` without QM: VM `example-noqm-<n>`, SSH on port 2231+`<n>` |
 | `bin/device run <n> <command>` | runs a command as root on the device's host: over SSH locally, on the serial console on OpenShift. `qmc exec -- <command>` runs one in QM |
 | `bin/device did <n>` | prints the device's DID |
 | `bin/device console <n>` / `bin/device stop <n>` | on OpenShift: a shell of the device's lease (`j console start` shows its console), and the end of the lease |
@@ -459,6 +464,98 @@ sleep 30; examples/bin/status
 fleetctl entitlement revoke "$did" tocker-ondemand
 ```
 
+## Scenario 5: A fleet without QM
+
+**What it shows.** Scenario 1 with devices that have no QM partition: the
+same enrollment, fleet and first release, for a device type whose host
+runs everything. The fleet service does not care: the devices report `qm`
+as `absent`, and everything else works as with QM.
+
+**How it works.** The OS image is the repository's image without QM
+(`device/manifests/device-noqm.aib.yml`, `make image QM=off`): the host
+runs the host agent, the device-state service and the app agent, the
+last as a container of the host's Podman in an SELinux domain of its own;
+the apps a release installs are the host's containers. It carries no
+workload: no `watchdog`, no `ticker`. A device type is built with QM or
+without it, so these devices are a device type of their own,
+`example-noqm`, in a fleet of their own, `example-noqm`
+([../docs/device.md](../docs/device.md#an-image-without-qm)).
+
+Every script takes `QM=off` from the environment and then works on the
+devices without QM: their device type, fleet, OS images and disks
+(`build/os-noqm/`), and devices (`build/devices-noqm/`, VMs
+`example-noqm-<n>` with SSH on ports 2232 and up), apart from those with
+QM. Both kinds can run at once. In the shell you run this scenario in:
+
+```sh
+export QM=off
+```
+
+**1. Start the fleet service and connect**, as in scenario 1, if it does
+not run yet.
+
+**2. Build the OS image of version 1.** It needs no workload image.
+
+```sh
+examples/bin/os-image 1
+```
+
+Make the package `example-noqm-os` public (and on OpenShift
+`example-noqm-os-disk`).
+
+**3. Create the device type.**
+
+```sh
+jq --arg arch "$(uname -m | sed 's/arm64/aarch64/')" \
+  '{name: .device_type, os_image_repository: .os_image.repository, architecture: $arch}' \
+  examples/build/os-noqm/1/os.json | fleetctl device-type create -
+```
+
+**4. Start two devices**, each in a terminal of its own locally (with
+`QM=off` set there too):
+
+```sh
+examples/bin/device start 1     # SSH on port 2232
+examples/bin/device start 2     # SSH on port 2233
+```
+
+**5. Approve the devices, put them in a fleet and roll out version 1.**
+
+```sh
+for did in $(fleetctl enrollment list --state pending | jq -r '.items[] | select(.device_type == "example-noqm") | .did'); do
+  fleetctl enrollment approve "$did" --label site=lab-noqm
+done
+
+echo '{"name": "example-noqm", "device_type": "example-noqm", "selector": {"site": "lab-noqm"}}' \
+  | fleetctl fleet create -
+
+examples/bin/release noqm-1 --os 1
+fleetctl fleet set example-noqm --release noqm-1 --wait 1800
+```
+
+**6. Look at the fleet and a device.**
+
+```sh
+examples/bin/status
+```
+
+```
+9c41…07  online  release noqm-1  change 3/3
+  os        version 1  update updated  qm absent
+  app       app-agent platform-bound version … (baked)  active none
+…
+```
+
+```sh
+examples/bin/device run 1 'podman ps'                          # the host's containers: app-agent
+examples/bin/device run 1 'ps -eZ | grep app-agent'            # its domain: fleet_app_agent_t
+examples/bin/device run 1 'journalctl -u app-agent -n 5 -o cat'
+```
+
+From here, a release can install `tocker` on them as in scenario 3
+(`examples/bin/release noqm-2 --app tocker=1`, with `bin/images 1` built):
+it runs as a container of the host.
+
 ## Tearing down
 
 Locally: end each device with Ctrl-A X in its terminal, then `make
@@ -490,6 +587,7 @@ registry.
 | no enrollment request appears | locally the device's console; on OpenShift `examples/bin/device run <n> 'qmc exec -- journalctl -u app-agent -o cat -n 20'`: `fleet-service-unreachable` means the device does not reach the fleet service's route |
 | an OS update ends `failed`, `pull-failed` | the device reaches the registry and the package is public; `journalctl -u host-agent` on the device |
 | an OS update ends `rolled-back` | `failed_checks` in `fleetctl device show`: `app-unhealthy:ticker` means `ticker` was not healthy after the reboot |
+| an app does not start on a device without QM | `examples/bin/device run <n> 'journalctl -u app-agent -o cat'`: `Access denied` from `systemctl`, or `Permission denied`, is SELinux; its other denials are in `journalctl \| grep 'avc:  denied'` (the device has no audit daemon) |
 | an app ends `rolled-back` or `failed`, `health-check-failed` | `qmc exec -- journalctl -u <app>` on the device |
 | `device run` on OpenShift hangs | another session holds the device's console: end `j console start` |
 

@@ -10,6 +10,10 @@
 #   BUILD     examples/build, where everything the examples make is kept
 #   ARCH      the device's architecture by the image builder's names
 #             (aarch64, x86_64), PLATFORM_ARCH by the registry's (arm64, amd64)
+#   KIND      what tells the devices without QM apart (QM=off): "-noqm",
+#             else empty. OS images are kept in $BUILD/os$KIND, devices in
+#             $BUILD/devices$KIND; a local device is VM example$KIND-<n>,
+#             with SSH on port SSH_BASE+<n>.
 #
 # Everything a script prints for a person goes to stderr; stdout carries
 # only what a script is asked for, so that it can be piped.
@@ -26,6 +30,12 @@ if [ -f "$BUILD/fleet.env" ]; then
     # shellcheck source=/dev/null
     . "$BUILD/fleet.env"
 fi
+
+case $QM in
+    on) KIND= SSH_BASE=2221 ;;
+    off) KIND=-noqm SSH_BASE=2231 ;;
+    *) printf 'QM is "%s": it is on or off\n' "$QM" >&2; exit 1 ;;
+esac
 
 ARCH=$(uname -m | sed -e 's/^arm64$/aarch64/' -e 's/^amd64$/x86_64/')
 case $ARCH in
@@ -73,7 +83,7 @@ image_ref() {
 # os_json <version>: what examples/bin/os-image recorded of the OS image of
 # that version.
 os_json() {
-    local file=$BUILD/os/$1/os.json
+    local file=$BUILD/os$KIND/$1/os.json
     [ -f "$file" ] || die "there is no OS image of version $1: build it with examples/bin/os-image $1"
     cat "$file"
 }
