@@ -66,6 +66,8 @@ const (
 	reasonRateLimited    = "rate-limited"
 	reasonRange          = "range"
 	reasonUpstream       = "upstream"
+	reasonDeviceGone     = "device-gone"
+	reasonStopping       = "stopping"
 
 	detailTimeout   = "timeout"
 	detailConnect   = "connect"
@@ -73,6 +75,10 @@ const (
 	detailBroken    = "broken"
 	detailStalled   = "stalled"
 )
+
+// statusDeviceGone is the status in the log line of a request whose device
+// closed its connection before the answer; no device sees it.
+const statusDeviceGone = 499
 
 // errRedirects ends a request whose upstream redirects once more than the
 // front follows.
@@ -89,6 +95,9 @@ type failure struct {
 	// retryAfter is the Retry-After of an upstream's 429, "" when it sent
 	// none.
 	retryAfter string
+	// unanswered is set when nobody is there to read an answer: the request
+	// is logged and its connection closed.
+	unanswered bool
 }
 
 // upstreamFailed is the failure of an upstream that did not answer as the
@@ -99,15 +108,42 @@ func upstreamFailed(detail string) *failure {
 		message: "the upstream registry did not serve the request (upstream: " + detail + ")"}
 }
 
+// ended is the failure of a request that ended while an upstream was asked
+// through no fault of the upstream: its device left the list or closed its
+// connection, or the front is stopping. It is nil for a request that is
+// still its device's.
+func ended(ctx context.Context) *failure {
+	switch cause := context.Cause(ctx); {
+	case cause == nil:
+		return nil
+	case errors.Is(cause, errLeft):
+		return notEnrolled()
+	case errors.Is(cause, errClosing):
+		return &failure{status: http.StatusServiceUnavailable, code: codeUnavailable, reason: reasonStopping,
+			message: "the front is stopping", unanswered: true}
+	default:
+		return &failure{status: statusDeviceGone, reason: reasonDeviceGone, unanswered: true}
+	}
+}
+
+// readFailed is the failure of an upstream's answer that could not be read
+// to its end.
+func readFailed(ctx context.Context) *failure {
+	if failed := ended(ctx); failed != nil {
+		return failed
+	}
+	return upstreamFailed(detailBroken)
+}
+
 // transportFailed is the failure of a request to an upstream that got no
 // response.
 func transportFailed(ctx context.Context, err error) *failure {
 	var dial *net.OpError
 	var timeout net.Error
+	if failed := ended(ctx); failed != nil {
+		return failed
+	}
 	switch {
-	case errors.Is(context.Cause(ctx), errLeft):
-		// The front ended the request itself, for a device that left.
-		return notEnrolled()
 	case errors.Is(err, errRedirects):
 		return upstreamFailed(detailRedirects)
 	case errors.As(err, &dial) && dial.Op == "dial":
@@ -356,7 +392,7 @@ func (u *upstream) askRealm(ctx context.Context, path, key string, params map[st
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenAnswer))
 	if err != nil {
-		return "", upstreamFailed(detailBroken)
+		return "", readFailed(ctx)
 	}
 	if json.Unmarshal(body, &answer) != nil {
 		return "", upstreamFailed(strconv.Itoa(resp.StatusCode))
@@ -481,7 +517,7 @@ func (u *upstream) fetchManifest(ctx context.Context, host, path, digest string)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxManifest+1))
 	if err != nil {
-		return nil, upstreamFailed(detailBroken)
+		return nil, readFailed(ctx)
 	}
 	if len(body) > MaxManifest {
 		return nil, tooLarge

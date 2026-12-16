@@ -217,7 +217,8 @@ type answer struct {
 // credential.
 func (f *Front) logRequest(req v2Request, a answer) {
 	level := levelInfo
-	if a.status >= 400 {
+	// A device that hangs up is not something to look into.
+	if a.status >= 400 && a.reason != reasonDeviceGone {
 		level = levelWarn
 	}
 	f.log.write(entry{Level: level, Event: "request", Kind: req.kind, Status: a.status, DID: a.did,
@@ -227,6 +228,10 @@ func (f *Front) logRequest(req v2Request, a answer) {
 // fail answers a request under /v2/ of the device did with the failure, and
 // logs it.
 func (f *Front) fail(w http.ResponseWriter, req v2Request, did string, failed *failure) {
+	if failed.unanswered {
+		f.logRequest(req, answer{status: failed.status, did: did, reason: failed.reason})
+		panic(http.ErrAbortHandler)
+	}
 	switch failed.status {
 	case http.StatusUnauthorized:
 		w.Header().Set("WWW-Authenticate", challenge)

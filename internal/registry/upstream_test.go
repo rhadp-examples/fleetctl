@@ -2,6 +2,7 @@ package registry_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -255,6 +256,86 @@ func TestAnswersThatTheUpstreamFailed(t *testing.T) {
 			t.Errorf("status %d, want 200 with the manifest; log: %s", r.status, f.log)
 		}
 	})
+}
+
+func TestLogsARequestThatEndedWhileAnUpstreamWasAskedAsEndedNotAsTheUpstreamsFailure(t *testing.T) {
+	// waits is an upstream that does not answer while it is asked.
+	waits := func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		// end ends the request: hangUp is how its device closes the
+		// connection.
+		end           func(f *testFront, hangUp func())
+		status        int
+		reason, level string
+	}{
+		{name: "the device closes its connection", end: func(_ *testFront, hangUp func()) { hangUp() },
+			status: 499, reason: "device-gone", level: "info"},
+		{name: "the front stops", end: func(f *testFront, _ func()) { _ = f.Close() },
+			status: http.StatusServiceUnavailable, reason: "stopping", level: "warn"},
+	} {
+		for _, kind := range []string{"manifest", "blob"} {
+			t.Run(tc.name+" during a "+kind+" request", func(t *testing.T) {
+				up := registrytest.Start(t, registrytest.Options{})
+				own := addApp(up, "acme/app", "own")
+				path, asked := "/manifests/"+own.digest, own.digest
+				if kind == "blob" {
+					path, asked = "/blobs/"+own.layer1, own.layer1
+				}
+				up.Respond("acme/app", asked, waits)
+				f := frontOf(t, up)
+				f.tell(t, map[string][]string{deviceA: {own.image()}})
+
+				ctx, hangUp := context.WithCancel(context.Background())
+				defer hangUp()
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+f.RegistryAddr()+"/v2/"+own.repo+path, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header = f.as(deviceA)
+				answered := make(chan string, 1)
+				go func() {
+					resp, err := (&http.Client{}).Do(req)
+					if err != nil {
+						answered <- ""
+						return
+					}
+					defer resp.Body.Close()
+					body, _ := io.ReadAll(resp.Body)
+					answered <- fmt.Sprintf("%d %s", resp.StatusCode, body)
+				}()
+				waitUntil(t, "the request reaches the upstream", func() bool { return len(up.RequestsFor(path)) == 1 })
+
+				tc.end(f, hangUp)
+
+				var line map[string]any
+				waitUntil(t, "the request is logged", func() bool {
+					lines := f.log.with(t, map[string]any{"event": "request", "kind": kind})
+					if len(lines) == 0 {
+						return false
+					}
+					line = lines[len(lines)-1]
+					return true
+				})
+				if line["reason"] != tc.reason || line["status"] != float64(tc.status) || line["level"] != tc.level || line["detail"] != nil || line["did"] != deviceA {
+					t.Errorf("the request's log line is %v, want the reason %s, the status %d, the level %s, no detail and the device", line, tc.reason, tc.status, tc.level)
+				}
+				select {
+				case got := <-answered:
+					if got != "" {
+						t.Errorf("the request was answered %q, want its connection closed without an answer", got)
+					}
+				case <-time.After(5 * time.Second):
+					t.Error("the device's request is still open 5 s after it ended")
+				}
+			})
+		}
+	}
 }
 
 func TestPassesTheUpstreamsRateLimitOn(t *testing.T) {
