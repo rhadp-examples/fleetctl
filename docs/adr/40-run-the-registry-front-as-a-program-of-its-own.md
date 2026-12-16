@@ -77,6 +77,12 @@ credential goes to that upstream and nowhere else. In a manifest, only a
 SHA-256 digest names something: nothing else an upstream wrote there becomes
 part of a request.
 
+**The manifests kept in memory are bounded by their bytes as well as their
+number.** The front keeps the 1000 manifests it used last, and a manifest
+may be 4 MiB: by number alone that is up to 4 GiB in a pod limited to 512Mi.
+It keeps 64 MiB of them at most, which is every manifest of ordinary size
+and 16 of the largest.
+
 **A transfer nobody moves is ended, from either side.** An upstream that
 sends nothing for 30 s and a device that takes nothing for 30 s both end the
 transfer, and so does the device's deletion, also while the front waits for

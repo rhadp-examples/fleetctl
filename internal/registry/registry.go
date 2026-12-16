@@ -226,7 +226,7 @@ func Start(opts Options) (*Front, error) {
 		}
 	}
 	f.upstream = newUpstream(opts, f.upstreamCAs, f.credentials, f.now)
-	f.manifests = newManifestCache(maxManifests)
+	f.manifests = newManifestCache(maxManifests, maxManifestBytes)
 	var brokerURL = opts.BrokerURL
 	if brokerURL != "" {
 		if _, err := parseBrokerURL(brokerURL); err != nil {
