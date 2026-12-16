@@ -9,8 +9,6 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-# The auth file of a stage with a credential holds it as base64.
-base64.workspace = true
 device-state = { path = "../device-state" }
 hostlink = { path = "../hostlink" }
 serde.workspace = true
@@ -22,4 +20,7 @@ up-rust.workspace = true
 up-transport-zenoh.workspace = true
 
 [dev-dependencies]
+# The tests read the auth file of a stage, which holds the credential as
+# base64.
+base64.workspace = true
 testkit = { path = "../testkit" }

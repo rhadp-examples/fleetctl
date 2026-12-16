@@ -1,10 +1,8 @@
 package approvals
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -12,18 +10,14 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
 
+	"github.com/rhadp/fleetctl/internal/apierr"
 	"github.com/rhadp/fleetctl/internal/audit"
 	"github.com/rhadp/fleetctl/internal/catalog"
 )
 
 // The error types of the refusals this package answers.
 const (
-	errorTypeInvalidRequest = "invalid-request"
-	errorTypeUnknownDevice  = "unknown-device"
-	errorTypeUnknownChange  = "unknown-change"
-	errorTypeWrongState     = "wrong-state"
-	errorTypeUnavailable    = "unavailable"
-	errorTypeInternal       = "internal"
+	errorTypeUnknownChange = "unknown-change"
 )
 
 // approvalList names the list of held changes. A cursor carries the name of
@@ -71,7 +65,7 @@ func (h *handlers) list(c echo.Context) error {
 	params := c.QueryParams()
 	q, err := catalog.ParseListQuery(params, approvalList)
 	if err != nil {
-		return invalidRequest(c, err)
+		return catalog.InvalidRequest(c, err)
 	}
 	// A cursor names the change the page before ended with, <did>/<id>;
 	// neither part holds a slash.
@@ -79,12 +73,12 @@ func (h *handlers) list(c echo.Context) error {
 	if q.After != "" {
 		var ok bool
 		if afterDID, afterID, ok = strings.Cut(q.After, "/"); !ok || afterDID == "" || afterID == "" {
-			return invalidRequest(c, errors.New("invalid cursor: not a cursor the fleet service issued for this list"))
+			return catalog.InvalidRequest(c, errors.New("invalid cursor: not a cursor the fleet service issued for this list"))
 		}
 	}
 	entries, err := h.store.List(c.Request().Context(), params.Get("did"), afterDID, afterID, q.Limit+1)
 	if err != nil {
-		return failed(c, http.StatusInternalServerError, errorTypeInternal, "held changes read failed", err)
+		return catalog.ReadFailed(c, "held changes read failed", err)
 	}
 	p := catalog.NewPage(approvalList, q, entries, func(e Entry) string { return e.DID + "/" + e.ID })
 	return c.JSON(http.StatusOK, page{Approvals: p.Items, NextCursor: p.NextCursor})
@@ -102,8 +96,8 @@ func (h *handlers) decide(decision, action string) echo.HandlerFunc {
 		if err := apikit.RequirePermission(c, "approvals", "write"); err != nil {
 			return err
 		}
-		if err := noBody(c); err != nil {
-			return invalidRequest(c, err)
+		if err := catalog.DecodeOptionalBody(c.Request().Body, &struct{}{}); err != nil {
+			return catalog.InvalidRequest(c, err)
 		}
 		did, change := c.Param("did"), c.Param("change")
 		by := adminTokenUser
@@ -113,17 +107,16 @@ func (h *handlers) decide(decision, action string) echo.HandlerFunc {
 		entry, err := h.store.Decide(c.Request().Context(), did, change, decision, by)
 		switch {
 		case errors.Is(err, ErrUnknownDevice):
-			return apikit.WriteAPIErrorWithType(c, http.StatusNotFound,
-				fmt.Sprintf("unknown device %q", did), errorTypeUnknownDevice)
+			return catalog.UnknownDevice(c, did)
 		case errors.Is(err, ErrUnknownChange):
 			return apikit.WriteAPIErrorWithType(c, http.StatusNotFound,
 				fmt.Sprintf("unknown change %q: the device %s never listed a change of this id", change, did), errorTypeUnknownChange)
 		case errors.Is(err, ErrNotPending):
 			return apikit.WriteAPIErrorWithType(c, http.StatusConflict,
 				fmt.Sprintf("the change %s of the device %s is over: the device's last report no longer lists it", change, did),
-				errorTypeWrongState)
+				apierr.TypeWrongState)
 		case err != nil:
-			return failed(c, http.StatusServiceUnavailable, errorTypeUnavailable, "decision not stored", err)
+			return notStored(c, err)
 		}
 		audit.Name(c, action, approvalList+"/"+entry.DID+"/"+entry.ID)
 		if h.nudge != nil {
@@ -133,34 +126,13 @@ func (h *handlers) decide(decision, action string) echo.HandlerFunc {
 	}
 }
 
-// noBody reads the body of a decision, which is empty or an empty JSON
-// object. Its error names what it cannot use.
-func noBody(c echo.Context) error {
-	raw, err := io.ReadAll(c.Request().Body)
-	if err != nil {
-		return fmt.Errorf("invalid body: %w", err)
-	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil
-	}
-	return catalog.DecodeBody(bytes.NewReader(raw), &struct{}{})
-}
-
-// invalidRequest answers 400 invalid-request with err's message.
-func invalidRequest(c echo.Context, err error) error {
-	return apikit.WriteAPIErrorWithType(c, http.StatusBadRequest, err.Error(), errorTypeInvalidRequest)
-}
-
-// failed logs err under message and answers status with errorType, without
-// the error's text.
-func failed(c echo.Context, status int, errorType, message string, err error) error {
+// notStored logs err, a decision the database did not take, and answers 503
+// unavailable without the error's text.
+func notStored(c echo.Context, err error) error {
 	logrus.WithFields(logrus.Fields{
 		"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
 		"error":      err.Error(),
-	}).Error(message)
-	text := "internal server error"
-	if status == http.StatusServiceUnavailable {
-		text = "the decision could not be stored; try again later"
-	}
-	return apikit.WriteAPIErrorWithType(c, status, text, errorType)
+	}).Error("decision not stored")
+	return apikit.WriteAPIErrorWithType(c, http.StatusServiceUnavailable,
+		"the decision could not be stored; try again later", apierr.TypeUnavailable)
 }

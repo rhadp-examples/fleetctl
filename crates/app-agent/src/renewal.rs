@@ -104,10 +104,6 @@ pub(crate) struct Config {
     pub limit: Duration,
     /// The longest wait before a renewal that failed is tried again.
     pub retry_cap: Duration,
-    /// The pause between two looks at when the certificate expires.
-    pub check_every: Duration,
-    /// How long before its end a certificate is replaced.
-    pub ahead: Duration,
     pub clock: Clock,
 }
 
@@ -117,8 +113,6 @@ impl Config {
         Config {
             limit: options.renewal_limit,
             retry_cap: options.retry_cap,
-            check_every: CHECK_EVERY,
-            ahead: AHEAD,
             clock: Arc::new(|| OffsetDateTime::now_utc().unix_timestamp()),
         }
     }
@@ -417,7 +411,7 @@ impl<F: Fleet, L: Link> Renewal<'_, F, L> {
         match expiry(&stored) {
             Ok(not_after) => {
                 self.unreadable = false;
-                due(not_after, (self.config.clock)(), self.config.ahead)
+                due(not_after, (self.config.clock)(), AHEAD)
             }
             Err(reason) => {
                 if !self.unreadable {
@@ -488,11 +482,11 @@ fn named(time: i64) -> String {
 
 /// Renews the certificate of the device `did` for as long as the agent
 /// runs: asks `fleet` for a new one when a connection listens, and every
-/// `config.check_every` after, while less than `config.ahead` is left of the
+/// [`CHECK_EVERY`] after, while less than [`AHEAD`] is left of the
 /// stored one, and whenever `told` says the fleet service asked for it; has
 /// `link` connect with what it is answered; and asks again, with a back-off,
 /// after whatever did not work. After a renewal the stored certificate is
-/// looked at next `config.check_every` later, whatever connects meanwhile.
+/// looked at next [`CHECK_EVERY`] later, whatever connects meanwhile.
 pub(crate) async fn run<F: Fleet, L: Link>(
     did: &str,
     state_dir: &Path,
@@ -528,7 +522,7 @@ pub(crate) async fn run<F: Fleet, L: Link>(
                 if renewed {
                     Event::Look(again.is_none() && owed)
                 } else {
-                    look = Some(Instant::now() + config.check_every);
+                    look = Some(Instant::now() + CHECK_EVERY);
                     Event::Look(again.is_none() && (owed || renewal.expiring()))
                 }
             }
@@ -539,7 +533,7 @@ pub(crate) async fn run<F: Fleet, L: Link>(
             () = at(again) => Event::Look(true),
             () = at(look) => {
                 renewed = false;
-                look = Some(Instant::now() + config.check_every);
+                look = Some(Instant::now() + CHECK_EVERY);
                 Event::Look(again.is_none() && renewal.expiring())
             }
             switched = link.taken_up() => Event::TakenUp(switched),
@@ -556,7 +550,7 @@ pub(crate) async fn run<F: Fleet, L: Link>(
             Outcome::Renewed(not_after) => {
                 owed = false;
                 renewed = true;
-                look = Some(Instant::now() + config.check_every);
+                look = Some(Instant::now() + CHECK_EVERY);
                 back_off.reset();
                 hostlink::log(
                     "info",
@@ -1145,8 +1139,6 @@ mod tests {
         Config {
             limit: Duration::from_secs(60),
             retry_cap: Duration::from_secs(4),
-            check_every: CHECK_EVERY,
-            ahead: AHEAD,
             clock: clock.clone(),
         }
     }

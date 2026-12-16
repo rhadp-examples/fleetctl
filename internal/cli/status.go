@@ -4,7 +4,6 @@ import (
 	"net/http"
 
 	"github.com/spf13/cobra"
-	"github.com/txsvc/apikit"
 )
 
 // newStatusCmd returns `status`: GET /status, which says whether the fleet
@@ -20,15 +19,7 @@ func newStatusCmd() *cobra.Command {
 			"path":   "/status",
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			client, err := ClientFromCmd(cmd)
-			if err != nil {
-				return apikit.CLIHandleError(cmd, err)
-			}
-			result, err := client.Do(cmd.Context(), http.MethodGet, "/status", nil, nil)
-			if err != nil {
-				return apikit.CLIHandleError(cmd, err)
-			}
-			return apikit.CLIPrintResult(cmd, result)
+			return runRequest(cmd, http.MethodGet, "/status", nil, nil)
 		},
 	}
 }

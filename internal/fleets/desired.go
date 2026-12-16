@@ -647,7 +647,7 @@ func Deliver(d Desired, repository, osImageDigest string, front Registry) Delive
 func (s *Store) Delivered(ctx context.Context, did string) (Delivered, error) {
 	var out Delivered
 	err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
-		d, err := scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE did = ?`, did), s.now())
+		d, err := scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumnsWithoutReport+` FROM devices WHERE did = ?`, did), s.now())
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrUnknownDevice
 		}

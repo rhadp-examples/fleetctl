@@ -400,6 +400,23 @@ pub fn held(state_dir: &Path) -> inventory::Desired {
     kept(state_dir).map_or_else(inventory::Desired::default, |state| state.named())
 }
 
+/// A request that went unanswered because of `err`.
+fn unavailable(err: &dyn std::fmt::Display) -> Unanswered {
+    Unanswered::Unavailable(err.to_string())
+}
+
+/// The status and the payload of the response `message`: a response
+/// without a status is one that went well, and one without a payload has
+/// an empty one.
+fn answered(message: UMessage) -> (UCode, Vec<u8>) {
+    let status = message.commstatus().unwrap_or(UCode::OK);
+    let payload = message
+        .payload
+        .map(|payload| payload.to_vec())
+        .unwrap_or_default();
+    (status, payload)
+}
+
 /// What the fleet service answered a request for a feature with, when the
 /// response did not fail: granted, for the payload `{"state": "granted"}`.
 fn granted(payload: &[u8]) -> Result<features::Answer, Unanswered> {
@@ -531,7 +548,6 @@ impl<W: Way> renewal::Fleet for Renewer<W> {
     }
 
     async fn request(&self, csr: &str, limit: Duration) -> Result<(UCode, Vec<u8>), Unanswered> {
-        let unavailable = |err: &dyn std::fmt::Display| Unanswered::Unavailable(err.to_string());
         let reply_to = broker::device_uri(&self.did, REPLIES).map_err(|err| unavailable(&err))?;
         // The request lives as long as the device waits for its answer.
         let lives = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
@@ -596,13 +612,8 @@ impl Beside {
                     return Some(message);
                 }
             };
-            let status = message.commstatus().unwrap_or(UCode::OK);
-            let payload = message
-                .payload
-                .map(|payload| payload.to_vec())
-                .unwrap_or_default();
             // Whoever asked may have given up a moment ago.
-            let _ = answer.send((status, payload));
+            let _ = answer.send(answered(message));
             return None;
         }
         let renew = broker::fleet_uri(renewal::RENEW);
@@ -885,7 +896,6 @@ impl<'a, W: Way> Reconciler<'a, W> {
     /// Registers the listener for everything the fleet service sends this
     /// device, on the connection of now.
     async fn listen(&self) -> Result<(), Unanswered> {
-        let unavailable = |err: &dyn std::fmt::Display| Unanswered::Unavailable(err.to_string());
         let from = UUri::try_from_parts(broker::FLEET_AUTHORITY, 0xFFFF_FFFF, 0xFF, 0xFFFF)
             .map_err(|err| unavailable(&err))?;
         let to = UUri::try_from_parts(self.did, 0xFFFF_FFFF, 0xFF, 0xFFFF)
@@ -1023,7 +1033,6 @@ impl<'a, W: Way> Reconciler<'a, W> {
         payload: Option<String>,
         nudged: &mut bool,
     ) -> Result<(UCode, Vec<u8>), Unanswered> {
-        let unavailable = |err: &dyn std::fmt::Display| Unanswered::Unavailable(err.to_string());
         let reply_to = broker::device_uri(self.did, REPLIES).map_err(|err| unavailable(&err))?;
         let limit = u32::try_from(ANSWER_LIMIT.as_millis()).unwrap_or(u32::MAX);
         let mut builder = UMessageBuilder::request(broker::fleet_uri(method), reply_to, limit);
@@ -1047,12 +1056,7 @@ impl<'a, W: Way> Reconciler<'a, W> {
                 Err(_) => return Err(Unanswered::Unavailable("no-answer".into())),
             };
             if message.is_response() && message.request_id() == id.as_ref() {
-                let status = message.commstatus().unwrap_or(UCode::OK);
-                let payload = message
-                    .payload
-                    .map(|payload| payload.to_vec())
-                    .unwrap_or_default();
-                return Ok((status, payload));
+                return Ok(answered(message));
             }
             *nudged |= self.nudged(message);
         }

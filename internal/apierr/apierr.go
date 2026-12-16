@@ -9,30 +9,51 @@ import (
 	"strconv"
 )
 
+// The error_type values that more than one part of the fleet service answers
+// with. A value only one package answers with is declared there.
+const (
+	TypeInvalidRequest    = "invalid-request"
+	TypeUnauthenticated   = "unauthenticated"
+	TypeForbidden         = "forbidden"
+	TypeNotFound          = "not-found"
+	TypeConflict          = "conflict"
+	TypeTooLarge          = "too-large"
+	TypeRateLimited       = "rate-limited"
+	TypeUnavailable       = "unavailable"
+	TypeInternal          = "internal"
+	TypeAlreadyExists     = "already-exists"
+	TypeTypeMismatch      = "type-mismatch"
+	TypeWrongState        = "wrong-state"
+	TypeUnknownDevice     = "unknown-device"
+	TypeUnknownDeviceType = "unknown-device-type"
+	TypeUnknownFleet      = "unknown-fleet"
+	TypeUnknownRelease    = "unknown-release"
+)
+
 // TypeFor is the error_type an error answer without one gets from its status.
 func TypeFor(status int) string {
 	switch status {
 	case http.StatusBadRequest:
-		return "invalid-request"
+		return TypeInvalidRequest
 	case http.StatusUnauthorized:
-		return "unauthenticated"
+		return TypeUnauthenticated
 	case http.StatusForbidden:
-		return "forbidden"
+		return TypeForbidden
 	case http.StatusNotFound:
-		return "not-found"
+		return TypeNotFound
 	case http.StatusConflict:
-		return "conflict"
+		return TypeConflict
 	case http.StatusRequestEntityTooLarge:
-		return "too-large"
+		return TypeTooLarge
 	case http.StatusTooManyRequests:
-		return "rate-limited"
+		return TypeRateLimited
 	case http.StatusServiceUnavailable:
-		return "unavailable"
+		return TypeUnavailable
 	}
 	if status >= 500 {
-		return "internal"
+		return TypeInternal
 	}
-	return "invalid-request"
+	return TypeInvalidRequest
 }
 
 // Write answers status with the error envelope {"error": {code, message,

@@ -1,13 +1,13 @@
 package fleetd
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -84,7 +84,7 @@ func (r *auditRecorder) record(c echo.Context, info *apikit.AuthInfo) {
 func requestEntry(c echo.Context, info *apikit.AuthInfo) audit.Entry {
 	entry := audit.Entry{
 		User:       info.UserID,
-		Credential: audit.Credential{Kind: info.CredentialType, ID: firstOf(info.KeyID, info.TokenID)},
+		Credential: audit.Credential{Kind: info.CredentialType, ID: cmp.Or(info.KeyID, info.TokenID)},
 		RequestID:  c.Response().Header().Get(echo.HeaderXRequestID),
 	}
 	if entry.User == "" {
@@ -212,48 +212,19 @@ func auditFilter(c echo.Context) (audit.Filter, error) {
 // purger removes the entries past the retention when it starts and every
 // interval after, until it is stopped.
 type purger struct {
-	store    *audit.Store
-	interval time.Duration
-	stop     chan struct{}
-	done     chan struct{}
-	start    sync.Once
-	end      sync.Once
+	store *audit.Store
+	periodic
 }
 
 // newPurger returns a purger of store that repeats the removal every interval;
 // the fleet service runs it with purgeInterval.
 func newPurger(store *audit.Store, interval time.Duration) *purger {
-	return &purger{store: store, interval: interval, stop: make(chan struct{}), done: make(chan struct{})}
+	return &purger{store: store, periodic: newPeriodic(interval)}
 }
 
 // run starts the removal in the background; only its first call does.
 func (p *purger) run() {
-	p.start.Do(func() {
-		go func() {
-			defer close(p.done)
-			ticker := time.NewTicker(p.interval)
-			defer ticker.Stop()
-			for {
-				p.purge()
-				select {
-				case <-p.stop:
-					return
-				case <-ticker.C:
-				}
-			}
-		}()
-	})
-}
-
-// halt stops the removal and waits until it has stopped. It returns at once
-// when run was never called, and may be called more than once.
-func (p *purger) halt() {
-	p.end.Do(func() {
-		close(p.stop)
-		// A run after halt starts nothing.
-		p.start.Do(func() { close(p.done) })
-	})
-	<-p.done
+	p.every(p.purge)
 }
 
 // purge removes the entries past the retention once, and logs what it did.

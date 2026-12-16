@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -847,9 +846,6 @@ func stateAt(lastSeen *time.Time, now time.Time) string {
 // device to be Online at now.
 func onlineSince(now time.Time) time.Time { return now.Add(-OnlineFor) }
 
-// didPattern is what a DID is: 32 lowercase hexadecimal characters.
-var didPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
-
 // Device is one device of the fleet: its DID, its device type and labels, its
 // state, the fleet it belongs to (nil for none), its override of release and
 // update mode (nil for none), its own metrics setting, which holds in place of
@@ -934,9 +930,6 @@ func (e *invalidDeviceError) Is(target error) bool { return target == ErrInvalid
 // invalidDevice returns err as an error of ErrInvalidDevice.
 func invalidDevice(err error) error { return &invalidDeviceError{err: err} }
 
-// validDID reports whether did is a DID, 32 lowercase hexadecimal characters.
-func validDID(did string) bool { return didPattern.MatchString(did) }
-
 // AddDevice adds the device d.DID of the device type d.DeviceType with the
 // labels d.Labels (nil for none), under a new change number, works out its
 // fleet, conditions and desired state by that change, and returns it as
@@ -969,7 +962,7 @@ func (s *Store) AddDevice(ctx context.Context, d Device) (Device, error) {
 // AddDevice; on one, the caller rolls tx back. Once tx is committed, the
 // caller calls DevicesChanged.
 func (s *Store) AddDeviceIn(ctx context.Context, tx *sql.Tx, d Device) (Device, error) {
-	if !validDID(d.DID) {
+	if !catalog.ValidDID(d.DID) {
 		return Device{}, invalidDevice(fmt.Errorf("invalid did: %q is not 32 lowercase hexadecimal characters", d.DID))
 	}
 	labels := maps.Clone(d.Labels)

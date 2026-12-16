@@ -170,8 +170,8 @@
 //! (`is-active`, `healthcheck run`, `image inspect`, `image exists`),
 //! [`CHANGE_LIMIT`] for one that changes something (`daemon-reload`,
 //! `restart`, `start`, `stop`, `kill`, `rmi`, `volume rm`) and
-//! [`PULL_LIMIT`] for a
-//! `pull`, unless the [`Config`] says otherwise.
+//! [`PULL_LIMIT`] for a `pull`; the [`Config`] may say otherwise of the
+//! first two.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -194,7 +194,7 @@ use crate::desired::{App, DesiredState, Feature, UpdateMode};
 use crate::features::{self, Demand, Plan, Signals, Switch};
 use crate::host::Reading;
 use crate::inventory::{at, changed};
-use crate::registry::{self, Credentials, Front, Refusal};
+use crate::registry::{Credentials, Front};
 use crate::state::{self, State};
 
 /// How long an activated revision has to be running and healthy, unless
@@ -438,8 +438,6 @@ pub struct Config {
     pub question_limit: Duration,
     /// How long a call that changes something in QM has, a pull apart.
     pub change_limit: Duration,
-    /// How long one pull of an image has.
-    pub pull_limit: Duration,
     /// The pause before a feature is started or stopped again by its signal
     /// after a start or a stop that failed.
     pub switch_retry: Duration,
@@ -463,7 +461,6 @@ impl Config {
             pull_retry: PULL_RETRY,
             question_limit: QUESTION_LIMIT,
             change_limit: CHANGE_LIMIT,
-            pull_limit: PULL_LIMIT,
             switch_retry: SWITCH_RETRY,
             credentials: None,
             runtime_dir: RUNTIME_DIR.into(),
@@ -2469,7 +2466,22 @@ impl Reconciler {
         });
         kept.activating = Some(wanted.revision.clone());
         self.keep(&app.name, kept);
-        if let Err(reason) = self.place(&app.name, &wanted, &unit) {
+        let placed = self.place(&app.name, &wanted, &unit).and_then(|()| {
+            if !(manner.stopped && unit_changes) {
+                return Ok(());
+            }
+            // Nothing of it runs, and nothing is to: systemd learns of the
+            // unit, and whoever starts the feature finds it in place.
+            // A unit systemd did not read cannot be started: the revision
+            // is not in place, as when its files could not be written.
+            let ran = self.config.systemctl(&call::daemon_reload());
+            if ran.succeeded() {
+                Ok(())
+            } else {
+                Err(ran.reason)
+            }
+        });
+        if let Err(reason) = placed {
             refused("app-not-activated", reason);
             if !interrupted {
                 // Nothing of the revision was put in place, forced or not.
@@ -2480,22 +2492,6 @@ impl Reconciler {
             return failed("activation-failed");
         }
         if manner.stopped {
-            // Nothing of it runs, and nothing is to: systemd learns of the
-            // unit, and whoever starts the feature finds it in place.
-            // A unit systemd did not read cannot be started: the revision
-            // is not in place, as when its files could not be written.
-            let unread = unit_changes
-                .then(|| self.config.systemctl(&call::daemon_reload()))
-                .filter(|ran| !ran.succeeded());
-            if let Some(ran) = unread {
-                refused("app-not-activated", ran.reason);
-                if !interrupted {
-                    kept.forced = None;
-                    self.keep(&app.name, kept);
-                }
-                self.put_back(&app.name, class, kept, interrupted);
-                return failed("activation-failed");
-            }
             kept.stopped = true;
             self.settle(&app.name, kept);
             return Update::of(UpdateState::Updated, &app.revision);
@@ -2577,7 +2573,7 @@ impl Reconciler {
         } else {
             // A unit that cannot be removed is written again with the next
             // revision the app is brought to.
-            let _ = self.leave(name, class);
+            self.leave(name, class);
             let gone = [
                 kept.staged.take(),
                 kept.running.take(),
@@ -2642,11 +2638,7 @@ impl Reconciler {
     /// feature, is stopped and its unit removed. Only a unit or a drop-in
     /// the agent wrote is touched: an independent app without one is not
     /// stopped, as a unit of its name is somebody else's.
-    ///
-    /// # Errors
-    ///
-    /// Why the unit or the drop-in of the agent's is still there.
-    fn leave(&self, name: &str, class: Class) -> Result<(), String> {
+    fn leave(&self, name: &str, class: Class) {
         let unit = self.unit_path(name, class);
         match class {
             Class::PlatformBound => {
@@ -2665,10 +2657,6 @@ impl Reconciler {
                 }
             }
         }
-        if ours(&unit) {
-            return Err(format!("{}: not removed", unit.display()));
-        }
-        Ok(())
     }
 
     /// Takes the drop-in and the config files of the agent's from the app
@@ -2844,7 +2832,7 @@ impl Reconciler {
                 }
             }
             Class::Independent | Class::FeatureOnDemand => {
-                let _ = self.leave(name, class);
+                self.leave(name, class);
                 for image in kept.images() {
                     self.config.podman(&call::remove_image(&image));
                 }
@@ -2935,16 +2923,19 @@ impl Reconciler {
         for attempt in 1..=PULLS {
             let pulled = match login {
                 None => self.pull_once(image, None),
-                Some((front, credentials)) => match credentials.get(&front.credential_url) {
+                Some((front, credentials)) => match credentials
+                    .get(&front.credential_url)
+                    .map_err(|refusal| refusal.failure())
+                {
                     Ok(credential) => {
-                        let pulled = self.pull_once(image, Some((front, &credential)));
+                        let pulled = self.pull_once(image, Some((front, &credential.into())));
                         if !pulled {
                             credentials.forget();
                         }
                         pulled
                     }
-                    Err(Refusal::Refused(reason)) => return Err(format!("registry-{reason}")),
-                    Err(Refusal::Unavailable) => false,
+                    Err(Some(reason)) => return Err(reason),
+                    Err(None) => false,
                 },
             };
             if pulled {
@@ -2963,14 +2954,14 @@ impl Reconciler {
     /// the file `REGISTRY_AUTH_FILE` names, which is there for this call
     /// alone: [`AUTH_FILE`] in the runtime directory, which nobody else
     /// reads.
-    fn pull_once(&self, image: &str, login: Option<(&Front, &registry::Credential)>) -> bool {
+    fn pull_once(&self, image: &str, login: Option<(&Front, &hostlink::Credential)>) -> bool {
         let podman = &self.config.programs.podman;
-        let limit = self.config.pull_limit;
+        let limit = PULL_LIMIT;
         let Some((front, credential)) = login else {
             return execute(podman, &call::pull(image), limit).succeeded();
         };
         let file = self.config.runtime_dir.join(AUTH_FILE);
-        let content = registry::auth_file(&front.host, credential);
+        let content = credential.auth_file(&front.host);
         if let Err(reason) = state::write_whole(&file, content.as_bytes(), 0o600, 0o700) {
             hostlink::log(
                 "warn",

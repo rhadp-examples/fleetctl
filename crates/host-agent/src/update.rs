@@ -63,7 +63,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use base64::Engine;
 use hostlink::Dropped;
 use hostlink::{
     pinned, Credential, Os, OsUpdate, OsUpdateState, Qm, APP_AGENT_NOT_CONNECTED, APP_UNHEALTHY,
@@ -1187,9 +1186,7 @@ impl AuthFile {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let host = image.split('/').next().unwrap_or_default();
-        let login = format!("{}:{}", credential.username, credential.password);
-        let auth = base64::engine::general_purpose::STANDARD.encode(login);
-        let content = json!({"auths": {host: {"auth": auth}}}).to_string();
+        let content = credential.auth_file(host);
         if let Some(dir) = path.parent() {
             std::fs::DirBuilder::new()
                 .recursive(true)

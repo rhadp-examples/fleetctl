@@ -22,7 +22,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use base64::Engine;
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -97,6 +96,16 @@ pub struct Credential {
     pub expires_at: i64,
 }
 
+impl From<Credential> for hostlink::Credential {
+    /// The user name and the password of it: what logs in.
+    fn from(credential: Credential) -> hostlink::Credential {
+        hostlink::Credential {
+            username: credential.username,
+            password: credential.password,
+        }
+    }
+}
+
 impl fmt::Debug for Credential {
     /// Names the type and nothing a credential holds.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -116,6 +125,18 @@ pub enum Refusal {
     /// something that is neither a credential nor a refusal. A later try
     /// may find one.
     Unavailable,
+}
+
+impl Refusal {
+    /// The reason an update fails with when the front refused the device,
+    /// `registry-<reason>`; none when a later try may find a credential.
+    #[must_use]
+    pub fn failure(&self) -> Option<String> {
+        match self {
+            Refusal::Refused(reason) => Some(format!("registry-{reason}")),
+            Refusal::Unavailable => None,
+        }
+    }
 }
 
 /// The credential the agent holds, and where it gets one. A copy shares
@@ -275,26 +296,14 @@ impl Credentials {
 /// Reads a credential from the endpoint's answer: a user name and a
 /// password that fit an auth file, and the time it expires at.
 fn credential(body: &Value) -> Option<Credential> {
-    let username = body["username"].as_str()?;
-    let password = body["password"].as_str()?;
+    let login = hostlink::Credential {
+        username: body["username"].as_str()?.into(),
+        password: body["password"].as_str()?.into(),
+    };
     let expires = OffsetDateTime::parse(body["expires_at"].as_str()?, &Rfc3339).ok()?;
-    let fits = |text: &str| !text.is_empty() && !text.contains(['\n', '\r']);
-    if !fits(username) || !fits(password) || username.contains(':') {
-        return None;
-    }
-    Some(Credential {
-        username: username.into(),
-        password: password.into(),
+    login.fits().then(|| Credential {
+        username: login.username,
+        password: login.password,
         expires_at: expires.unix_timestamp(),
     })
-}
-
-/// The auth file that logs `credential` in at the registry `host`, as
-/// `podman` reads the one `REGISTRY_AUTH_FILE` names:
-/// `{"auths": {"<host>": {"auth": "<base64 of username:password>"}}}`.
-#[must_use]
-pub fn auth_file(host: &str, credential: &Credential) -> String {
-    let login = format!("{}:{}", credential.username, credential.password);
-    let auth = base64::engine::general_purpose::STANDARD.encode(login);
-    json!({"auths": {host: {"auth": auth}}}).to_string()
 }

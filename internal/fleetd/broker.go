@@ -1,6 +1,7 @@
 package fleetd
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -115,7 +116,7 @@ type brokerConfig struct {
 // tls://host:port, and a client certificate or key that is not set or cannot
 // be used, is an error naming the setting.
 func newBrokerConfig(opts Options) (*brokerConfig, error) {
-	raw := firstOf(opts.BrokerURL, os.Getenv(BrokerURLEnv))
+	raw := cmp.Or(opts.BrokerURL, os.Getenv(BrokerURLEnv))
 	if raw == "" {
 		return nil, nil
 	}
@@ -126,8 +127,8 @@ func newBrokerConfig(opts Options) (*brokerConfig, error) {
 	}
 	cfg := &brokerConfig{
 		url:      u,
-		certFile: firstOf(opts.BrokerClientCertFile, os.Getenv(BrokerClientCertFileEnv)),
-		keyFile:  firstOf(opts.BrokerClientKeyFile, os.Getenv(BrokerClientKeyFileEnv)),
+		certFile: cmp.Or(opts.BrokerClientCertFile, os.Getenv(BrokerClientCertFileEnv)),
+		keyFile:  cmp.Or(opts.BrokerClientKeyFile, os.Getenv(BrokerClientKeyFileEnv)),
 		retryCap: opts.BrokerRetryCap,
 		noNudges: opts.NoNudges,
 
@@ -300,10 +301,7 @@ func newBrokerClient(cfg *brokerConfig, fl *fleets.Store, appr *approvals.Store,
 // already covers the change, since the devices are read when it is
 // published.
 func (c *brokerClient) devicesChanged() {
-	select {
-	case c.changed <- struct{}{}:
-	default:
-	}
+	signal(c.changed)
 }
 
 // start begins connecting to the broker and returns at once.
@@ -333,14 +331,8 @@ func (c *brokerClient) start() error {
 			c.log(eventBrokerConnected).Info("connected to the broker")
 			// The connection starts clean, so the subscription of the one
 			// before is gone.
-			select {
-			case c.up <- struct{}{}:
-			default:
-			}
-			select {
-			case c.imagesUp <- struct{}{}:
-			default:
-			}
+			signal(c.up)
+			signal(c.imagesUp)
 			// The broker keeps no list over a restart, and a change made
 			// while the connection was down was not published.
 			c.devicesChanged()
@@ -483,10 +475,7 @@ func (c *brokerClient) run(ctx context.Context, conn *autopaho.ConnectionManager
 				listed = append([]string{}, devices...)
 				// A device that was added or deleted, or deleted and enrolled
 				// again since the last list, shows in what its shard says.
-				select {
-				case c.listed <- struct{}{}:
-				default:
-				}
+				signal(c.listed)
 			case ctx.Err() != nil:
 				return
 			case errors.Is(err, autopaho.ConnectionDownError):
@@ -611,10 +600,7 @@ func (c *brokerClient) imagesChanged(dids []string) {
 		c.imagesDue[broker.ImagesShard(did)] = struct{}{}
 	}
 	c.imagesMu.Unlock()
-	select {
-	case c.images <- struct{}{}:
-	default:
-	}
+	signal(c.images)
 }
 
 // firstShards returns at most limit of the shards, in ascending order.

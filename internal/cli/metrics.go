@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rhadp/fleetctl/internal/devicestate"
 	"github.com/spf13/cobra"
 	"github.com/txsvc/apikit"
 )
@@ -163,7 +164,7 @@ func addWaitFlag(cmd *cobra.Command) {
 // for the fleet or the device (noun) name, and prints the answer. With
 // --wait, checked before the request, it then reads the devices the change
 // concerns, the fleet's members or the one device, once a second until each
-// is done (listedDevice.metricsWaited) and prints {noun: answer, "devices":
+// is done (devicestate.Listed.MetricsWaited) and prints {noun: answer, "devices":
 // [...]}, or, when the seconds run out first, the timeout envelope with the
 // devices of the last whole pass and exit code 1; the change stays accepted.
 func runMetricsChange(cmd *cobra.Command, noun, name, method, path string, body any) error {
@@ -190,9 +191,9 @@ func runMetricsChange(cmd *cobra.Command, noun, name, method, path string, body 
 	if err != nil {
 		return apikit.CLIHandleError(cmd, err)
 	}
-	read := func(ctx context.Context) ([]listedDevice, error) { return readDevice(ctx, client, name) }
+	read := func(ctx context.Context) ([]devicestate.Listed, error) { return readDevice(ctx, client, name) }
 	if noun == "fleet" {
-		read = func(ctx context.Context) ([]listedDevice, error) {
+		read = func(ctx context.Context) ([]devicestate.Listed, error) {
 			return listDevices(ctx, client, url.Values{"fleet": {name}})
 		}
 	}

@@ -161,25 +161,6 @@ pub fn archives(dir: &Path) -> Result<Vec<Archive>, Unreadable> {
     Ok(archives)
 }
 
-/// Why archives were deleted, as the event `metrics-pruned` names it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Why {
-    /// They were last written longer ago than the age limit.
-    Age,
-    /// The archives took more than the size limit less [`ROOM_BYTES`]
-    /// together.
-    Size,
-}
-
-impl Why {
-    fn name(self) -> &'static str {
-        match self {
-            Why::Age => "age",
-            Why::Size => "size",
-        }
-    }
-}
-
 /// Deletes the files of `archive`, each of them; a file already gone counts
 /// as deleted. Each file that cannot be deleted is logged as
 /// `metrics-prune-failed`, with the error, and left for the next look.
@@ -214,13 +195,15 @@ fn delete(archive: Archive) -> Archive {
 }
 
 /// Logs that the archives of the names `deleted` were deleted, for `why`,
-/// when any were.
-fn pruned(deleted: &[String], why: Why) {
+/// when any were: `age` when they were last written longer ago than the age
+/// limit, `size` when the archives took more than the size limit less
+/// [`ROOM_BYTES`] together.
+fn pruned(deleted: &[String], why: &str) {
     if !deleted.is_empty() {
         logline::log(
             "info",
             "metrics-pruned",
-            json!({"archives": deleted, "why": why.name()}),
+            json!({"archives": deleted, "why": why}),
         );
     }
 }
@@ -271,7 +254,7 @@ pub fn prune_until(
             left.push(rest);
         }
     }
-    pruned(&deleted, Why::Age);
+    pruned(&deleted, "age");
 
     let mark = max_bytes.saturating_sub(ROOM_BYTES);
     let mut total: u64 = left.iter().map(|archive| archive.bytes).sum();
@@ -295,7 +278,7 @@ pub fn prune_until(
             kept.push(rest);
         }
     }
-    pruned(&deleted, Why::Size);
+    pruned(&deleted, "size");
     kept
 }
 

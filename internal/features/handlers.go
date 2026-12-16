@@ -1,17 +1,14 @@
 package features
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/labstack/echo/v4"
-	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
 
 	"github.com/rhadp/fleetctl/internal/audit"
@@ -21,13 +18,8 @@ import (
 
 // The error types of the refusals this package answers.
 const (
-	errorTypeInvalidRequest     = "invalid-request"
 	errorTypeUnknownFeature     = "unknown-feature"
-	errorTypeUnknownFleet       = "unknown-fleet"
-	errorTypeUnknownDevice      = "unknown-device"
 	errorTypeUnknownEntitlement = "unknown-entitlement"
-	errorTypeUnavailable        = "unavailable"
-	errorTypeInternal           = "internal"
 )
 
 // entitlementList names the list of entitlements. A cursor carries the name
@@ -123,7 +115,7 @@ var aFleet = place{
 		return f.Release, err
 	},
 	whom:       func(name string) string { return fmt.Sprintf("the fleet %q", name) },
-	unknownErr: fleets.ErrUnknownFleet, unknown: unknownFleet,
+	unknownErr: fleets.ErrUnknownFleet, unknown: catalog.UnknownFleet,
 	readFailed: "fleet read failed",
 	resource:   fleetResource,
 }
@@ -137,7 +129,7 @@ var aDevice = place{
 		return d.Desired.Release, err
 	},
 	whom:       func(did string) string { return "the device " + did },
-	unknownErr: fleets.ErrUnknownDevice, unknown: unknownDevice,
+	unknownErr: fleets.ErrUnknownDevice, unknown: catalog.UnknownDevice,
 	readFailed: "device read failed",
 	resource:   func(did, feature string) string { return deviceResource(did, "features", feature) },
 }
@@ -158,7 +150,7 @@ func (h *handlers) add(p place) echo.HandlerFunc {
 		}
 		prestage, err := readAdd(c)
 		if err != nil {
-			return invalidRequest(c, err)
+			return catalog.InvalidRequest(c, err)
 		}
 		name, feature := c.Param(p.param), c.Param("feature")
 		release, err := p.release(h, c, name)
@@ -166,7 +158,7 @@ func (h *handlers) add(p place) echo.HandlerFunc {
 		case errors.Is(err, p.unknownErr):
 			return p.unknown(c, name)
 		case err != nil:
-			return failed(c, http.StatusInternalServerError, p.readFailed, err)
+			return catalog.ReadFailed(c, p.readFailed, err)
 		}
 		if refusal, err := h.unlisted(c, feature, release, p.whom(name)); refusal || err != nil {
 			return err
@@ -179,7 +171,7 @@ func (h *handlers) add(p place) echo.HandlerFunc {
 		case errors.Is(err, p.unknownErr):
 			return p.unknown(c, name)
 		case err != nil:
-			return failed(c, http.StatusServiceUnavailable, "feature add not stored", err)
+			return catalog.WriteFailed(c, "feature add not stored", err)
 		}
 		audit.Name(c, "feature.add", p.resource(name, feature))
 		return c.JSON(http.StatusOK, added{Feature: feature, Prestage: prestage})
@@ -205,7 +197,7 @@ func (h *handlers) remove(p place) echo.HandlerFunc {
 		case errors.Is(err, p.unknownErr):
 			return p.unknown(c, name)
 		case err != nil:
-			return failed(c, http.StatusServiceUnavailable, "feature remove not stored", err)
+			return catalog.WriteFailed(c, "feature remove not stored", err)
 		}
 		if was {
 			audit.Name(c, "feature.remove", p.resource(name, feature))
@@ -227,16 +219,16 @@ func (h *handlers) grant(c echo.Context) error {
 	var body struct {
 		Until json.RawMessage `json:"until"`
 	}
-	if err := decodeOptional(c, &body); err != nil {
-		return invalidRequest(c, err)
+	if err := catalog.DecodeOptionalBody(c.Request().Body, &body); err != nil {
+		return catalog.InvalidRequest(c, err)
 	}
 	until, err := parseUntil(body.Until, h.store.now())
 	if err != nil {
-		return invalidRequest(c, err)
+		return catalog.InvalidRequest(c, err)
 	}
 	did, feature := c.Param("did"), c.Param("feature")
 	if err := catalog.ValidateName("feature", feature); err != nil {
-		return invalidRequest(c, err)
+		return catalog.InvalidRequest(c, err)
 	}
 	by := adminTokenUser
 	if info := apikit.GetAuthInfo(c); info != nil && info.UserID != "" {
@@ -245,9 +237,9 @@ func (h *handlers) grant(c echo.Context) error {
 	e, err := h.store.Grant(c.Request().Context(), did, feature, until, by)
 	switch {
 	case errors.Is(err, fleets.ErrUnknownDevice):
-		return unknownDevice(c, did)
+		return catalog.UnknownDevice(c, did)
 	case err != nil:
-		return failed(c, http.StatusServiceUnavailable, "entitlement not stored", err)
+		return catalog.WriteFailed(c, "entitlement not stored", err)
 	}
 	audit.Name(c, "entitlement.grant", deviceResource(did, entitlementList, feature))
 	return c.JSON(http.StatusOK, e)
@@ -269,7 +261,7 @@ func (h *handlers) revoke(c echo.Context) error {
 		return apikit.WriteAPIErrorWithType(c, http.StatusNotFound,
 			fmt.Sprintf("unknown entitlement: the device %q holds none for the feature %q", did, feature), errorTypeUnknownEntitlement)
 	case err != nil:
-		return failed(c, http.StatusServiceUnavailable, "entitlement revoke not stored", err)
+		return catalog.WriteFailed(c, "entitlement revoke not stored", err)
 	}
 	audit.Name(c, "entitlement.revoke", deviceResource(did, entitlementList, feature))
 	return c.JSON(http.StatusOK, revoked{DID: did, Feature: feature})
@@ -286,7 +278,7 @@ func (h *handlers) list(c echo.Context) error {
 	params := c.QueryParams()
 	q, err := catalog.ParseListQuery(params, entitlementList)
 	if err != nil {
-		return invalidRequest(c, err)
+		return catalog.InvalidRequest(c, err)
 	}
 	// A cursor names the entitlement the page before ended with,
 	// <did>/<feature>; neither part holds a slash.
@@ -294,12 +286,12 @@ func (h *handlers) list(c echo.Context) error {
 	if q.After != "" {
 		var ok bool
 		if afterDID, afterFeature, ok = strings.Cut(q.After, "/"); !ok || afterDID == "" || afterFeature == "" {
-			return invalidRequest(c, errors.New("invalid cursor: not a cursor the fleet service issued for this list"))
+			return catalog.InvalidRequest(c, errors.New("invalid cursor: not a cursor the fleet service issued for this list"))
 		}
 	}
 	entries, err := h.store.List(c.Request().Context(), params.Get("did"), afterDID, afterFeature, q.Limit+1)
 	if err != nil {
-		return failed(c, http.StatusInternalServerError, "entitlements read failed", err)
+		return catalog.ReadFailed(c, "entitlements read failed", err)
 	}
 	p := catalog.NewPage(entitlementList, q, entries, func(e Entitlement) string { return e.DID + "/" + e.Feature })
 	return c.JSON(http.StatusOK, page{Entitlements: p.Items, NextCursor: p.NextCursor})
@@ -316,7 +308,7 @@ func (h *handlers) unlisted(c echo.Context, feature string, release *string, who
 	}
 	r, err := h.catalog.Release(c.Request().Context(), *release)
 	if err != nil && !errors.Is(err, catalog.ErrUnknownRelease) {
-		return true, failed(c, http.StatusInternalServerError, "release read failed", err)
+		return true, catalog.ReadFailed(c, "release read failed", err)
 	}
 	for _, app := range r.Apps {
 		if app.Name == feature && app.Class == catalog.ClassFeatureOnDemand {
@@ -333,23 +325,10 @@ func (h *handlers) unlisted(c echo.Context, feature string, release *string, who
 // pre-staged. Its error names what it cannot use.
 func readAdd(c echo.Context) (prestage bool, err error) {
 	var body addBody
-	if err := decodeOptional(c, &body); err != nil {
+	if err := catalog.DecodeOptionalBody(c.Request().Body, &body); err != nil {
 		return false, err
 	}
 	return body.Prestage != nil && *body.Prestage, nil
-}
-
-// decodeOptional reads the body of c into v as catalog.DecodeBody does; no
-// body at all leaves v as it is.
-func decodeOptional(c echo.Context, v any) error {
-	raw, err := io.ReadAll(c.Request().Body)
-	if err != nil {
-		return fmt.Errorf("invalid body: %w", err)
-	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil
-	}
-	return catalog.DecodeBody(bytes.NewReader(raw), v)
 }
 
 // parseUntil returns the end raw names, the field until of a grant: nil for
@@ -393,33 +372,4 @@ func fleetResource(name, feature string) string {
 // among its kind, features or entitlements.
 func deviceResource(did, kind, feature string) string {
 	return "devices/" + did + "/" + kind + "/" + feature
-}
-
-// invalidRequest answers 400 invalid-request with err's message.
-func invalidRequest(c echo.Context, err error) error {
-	return apikit.WriteAPIErrorWithType(c, http.StatusBadRequest, err.Error(), errorTypeInvalidRequest)
-}
-
-// unknownFleet answers 404 unknown-fleet naming name.
-func unknownFleet(c echo.Context, name string) error {
-	return apikit.WriteAPIErrorWithType(c, http.StatusNotFound, fmt.Sprintf("unknown fleet %q", name), errorTypeUnknownFleet)
-}
-
-// unknownDevice answers 404 unknown-device naming did.
-func unknownDevice(c echo.Context, did string) error {
-	return apikit.WriteAPIErrorWithType(c, http.StatusNotFound, fmt.Sprintf("unknown device %q", did), errorTypeUnknownDevice)
-}
-
-// failed logs err under message and answers status, 503 for a change the
-// database did not take and 500 for a read that failed, without the error's
-// text.
-func failed(c echo.Context, status int, message string, err error) error {
-	logrus.WithFields(logrus.Fields{
-		"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
-		"error":      err.Error(),
-	}).Error(message)
-	if status == http.StatusServiceUnavailable {
-		return apikit.WriteAPIErrorWithType(c, status, "the change could not be written to the database; try again later", errorTypeUnavailable)
-	}
-	return apikit.WriteAPIErrorWithType(c, status, "internal server error", errorTypeInternal)
 }

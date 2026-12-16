@@ -6,15 +6,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-)
 
-// isDigest says whether reference is sha256: and 64 lowercase hexadecimal
-// characters. Everything else a manifest can be asked by is a tag to the
-// front, which serves none.
-func isDigest(reference string) bool {
-	hash, ok := strings.CutPrefix(reference, "sha256:")
-	return ok && len(hash) == 64 && isHex(hash)
-}
+	"github.com/rhadp/fleetctl/internal/catalog"
+)
 
 // denied is the refusal of what the device's desired state does not name.
 func denied() *failure {
@@ -127,7 +121,7 @@ func (f *Front) serveManifest(w http.ResponseWriter, r *http.Request, req v2Requ
 		if !known {
 			return notReady()
 		}
-		if !isDigest(req.reference) {
+		if !catalog.ValidDigest(req.reference) {
 			return &failure{status: http.StatusForbidden, code: codeDenied, reason: reasonTag,
 				message: "the front serves manifests by digest alone"}
 		}
@@ -146,7 +140,7 @@ func (f *Front) serveManifest(w http.ResponseWriter, r *http.Request, req v2Requ
 		w.Header().Set("Content-Type", m.mediaType)
 	}
 	w.Header().Set("Docker-Content-Digest", req.reference)
-	w.Header().Set("Content-Length", itoa(len(m.body)))
+	w.Header().Set("Content-Length", strconv.Itoa(len(m.body)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(m.body)
@@ -208,7 +202,7 @@ func (f *Front) serveBlob(w http.ResponseWriter, r *http.Request, req v2Request,
 		if !known {
 			return notReady()
 		}
-		if !isDigest(req.reference) {
+		if !catalog.ValidDigest(req.reference) {
 			return denied()
 		}
 		if failed := f.mayFetchBlob(ctx, set, req.name, req.reference); failed != nil {

@@ -50,7 +50,7 @@ use up_rust::communication::ServiceInvocationError;
 
 use crate::approval::{self, Approvals, Change, Device};
 use crate::desired::{DesiredState, UpdateMode};
-use crate::registry::{Credentials, Refusal};
+use crate::registry::Credentials;
 use crate::state::State;
 
 /// Where the OS update stands, as the inventory says it: the states the
@@ -293,18 +293,14 @@ impl Driver {
         // agent's other work, not in its way.
         let url = front.credential_url;
         let asked = tokio::task::spawn_blocking(move || credentials.get(&url)).await;
-        match asked {
+        match asked.map(|given| given.map_err(|refusal| refusal.failure())) {
             Ok(Ok(credential)) => {
                 self.not_given = None;
                 self.logged_in = Some(digest.into());
-                Ok(Some(hostlink::Credential {
-                    username: credential.username,
-                    password: credential.password,
-                }))
+                Ok(Some(credential.into()))
             }
-            Ok(Err(Refusal::Refused(reason))) => {
+            Ok(Err(Some(reason))) => {
                 self.not_given = None;
-                let reason = format!("registry-{reason}");
                 hostlink::log(
                     "warn",
                     "os-stage-refused",
@@ -317,7 +313,7 @@ impl Driver {
                 });
                 Err(update)
             }
-            Ok(Err(Refusal::Unavailable)) | Err(_) => {
+            Ok(Err(None)) | Err(_) => {
                 self.not_given = Some(Instant::now());
                 Err(staging())
             }

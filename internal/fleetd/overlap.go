@@ -1,6 +1,7 @@
 package fleetd
 
 import (
+	"cmp"
 	"context"
 	"crypto/x509"
 	"errors"
@@ -163,7 +164,7 @@ func serverCertificatesOf(opts Options) []string {
 // service's certificate as the broker's client from opts and the environment:
 // DefaultBrokerClientCertificate when neither names one.
 func brokerClientCertificateOf(opts Options) string {
-	return firstOf(strings.TrimSpace(opts.BrokerClientCertificate), strings.TrimSpace(os.Getenv(BrokerClientCertificateEnv)), DefaultBrokerClientCertificate)
+	return cmp.Or(strings.TrimSpace(opts.BrokerClientCertificate), strings.TrimSpace(os.Getenv(BrokerClientCertificateEnv)), DefaultBrokerClientCertificate)
 }
 
 // certManagerOf returns the Kubernetes API the fleet service asks
@@ -218,12 +219,8 @@ type overlapPass struct {
 	// at yet.
 	refused chan struct{}
 	// length is how long an overlap that starts lasts.
-	length   time.Duration
-	interval time.Duration
-	stop     chan struct{}
-	done     chan struct{}
-	start    sync.Once
-	end      sync.Once
+	length time.Duration
+	periodic
 
 	// passing holds one pass at a time: the ticker's, and the one a
 	// certificate asks for that tells of a CA not seen yet.
@@ -264,10 +261,9 @@ func newOverlapPass(enroll *enrollment.Store, fl *fleets.Store, broker *brokerCl
 		interval = DefaultCAPollInterval
 	}
 	return &overlapPass{
-		enrollment: enroll, fleets: fl, broker: broker, now: now, length: length, interval: interval,
+		enrollment: enroll, fleets: fl, broker: broker, now: now, length: length, periodic: newPeriodic(interval),
 		kube: api, certificates: certificates, clientCertificate: clientCertificate,
-		refused: make(chan struct{}, 1),
-		stop:    make(chan struct{}), done: make(chan struct{}), told: map[string]time.Time{},
+		refused: make(chan struct{}, 1), told: map[string]time.Time{},
 	}
 }
 
@@ -300,18 +296,6 @@ func (p *overlapPass) run() {
 			}
 		}()
 	})
-}
-
-// halt stops the passes and waits until the one under way has ended. It
-// returns at once when run was never called, and may be called more than
-// once.
-func (p *overlapPass) halt() {
-	p.end.Do(func() {
-		close(p.stop)
-		// A run after halt starts nothing.
-		p.start.Do(func() { close(p.done) })
-	})
-	<-p.done
 }
 
 // log is a line of the fleet service's log about its CA, with event as its
@@ -504,10 +488,7 @@ func (p *overlapPass) reissue() {
 // Not authorized. It never blocks; the passes' own routine looks at it
 // (reissueClient).
 func (p *overlapPass) brokerRefused() {
-	select {
-	case p.refused <- struct{}{}:
-	default:
-	}
+	signal(p.refused)
 }
 
 // reissueClient has cert-manager issue the fleet service's certificate as

@@ -37,14 +37,6 @@ type data struct {
 	shards map[string]map[string][]string
 }
 
-// validDID says whether did is 32 lowercase hexadecimal characters.
-func validDID(did string) bool {
-	if len(did) != 32 {
-		return false
-	}
-	return isHex(did)
-}
-
 // isHex says whether s is lowercase hexadecimal characters alone.
 func isHex(s string) bool {
 	for _, c := range s {
@@ -95,7 +87,7 @@ func (d *data) setList(payload []byte) (left []string, err error) {
 		return nil, err
 	}
 	for did := range devices {
-		if !validDID(did) {
+		if !catalog.ValidDID(did) {
 			return nil, errors.New("a device is listed under a name that is no DID")
 		}
 	}
@@ -134,7 +126,7 @@ func (d *data) setShard(shard string, payload []byte) error {
 	}
 	devices := make(map[string][]string, len(read.Devices))
 	for did, set := range read.Devices {
-		if !validDID(did) || !strings.HasPrefix(did, shard) {
+		if !catalog.ValidDID(did) || !strings.HasPrefix(did, shard) {
 			return errors.New("a device is named that is no DID of the shard")
 		}
 		if set == nil {

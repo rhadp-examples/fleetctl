@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -27,12 +26,8 @@ const DefaultEntitlementPassInterval = 60 * time.Second
 // state of the devices that held one out again, and the store tells whoever
 // nudges them.
 type entitlementPass struct {
-	store    *features.Store
-	interval time.Duration
-	stop     chan struct{}
-	done     chan struct{}
-	start    sync.Once
-	end      sync.Once
+	store *features.Store
+	periodic
 }
 
 // newEntitlementPass returns a pass over store that repeats every interval,
@@ -41,38 +36,12 @@ func newEntitlementPass(store *features.Store, interval time.Duration) *entitlem
 	if interval <= 0 {
 		interval = DefaultEntitlementPassInterval
 	}
-	return &entitlementPass{store: store, interval: interval, stop: make(chan struct{}), done: make(chan struct{})}
+	return &entitlementPass{store: store, periodic: newPeriodic(interval)}
 }
 
 // run starts the passes in the background; only its first call does.
 func (p *entitlementPass) run() {
-	p.start.Do(func() {
-		go func() {
-			defer close(p.done)
-			ticker := time.NewTicker(p.interval)
-			defer ticker.Stop()
-			for {
-				p.pass()
-				select {
-				case <-p.stop:
-					return
-				case <-ticker.C:
-				}
-			}
-		}()
-	})
-}
-
-// halt stops the passes and waits until the one under way has ended. It
-// returns at once when run was never called, and may be called more than
-// once.
-func (p *entitlementPass) halt() {
-	p.end.Do(func() {
-		close(p.stop)
-		// A run after halt starts nothing.
-		p.start.Do(func() { close(p.done) })
-	})
-	<-p.done
+	p.every(p.pass)
 }
 
 // pass ends the entitlements whose time has come once, and logs what it did.

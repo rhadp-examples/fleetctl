@@ -27,7 +27,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -137,10 +136,7 @@ type Front struct {
 	now  func() time.Time
 	data *data
 
-	signingKey  []byte
-	credentials map[string]upstreamCredential
-	// upstreamCAs are the CA certificates of the upstream CA file.
-	upstreamCAs []*x509.Certificate
+	signingKey []byte
 
 	// upstream fetches from the upstream registries, and manifests keeps
 	// the manifests it verified.
@@ -217,15 +213,18 @@ func Start(opts Options) (*Front, error) {
 		return nil, &FileError{Field: "SigningKeyFile", Path: opts.SigningKeyFile,
 			Err: fmt.Errorf("the signing key holds %d bytes, fewer than %d", len(f.signingKey), MinSigningKey)}
 	}
-	if f.credentials, err = readUpstreamCredentials(opts.UpstreamCredentialsFile); err != nil {
+	credentials, err := readUpstreamCredentials(opts.UpstreamCredentialsFile)
+	if err != nil {
 		return nil, &FileError{Field: "UpstreamCredentialsFile", Path: opts.UpstreamCredentialsFile, Err: err}
 	}
+	// upstreamCAs are the CA certificates of the upstream CA file.
+	var upstreamCAs []*x509.Certificate
 	if opts.UpstreamCAFile != "" {
-		if f.upstreamCAs, err = pki.ReadCertificates(opts.UpstreamCAFile); err != nil {
+		if upstreamCAs, err = pki.ReadCertificates(opts.UpstreamCAFile); err != nil {
 			return nil, &FileError{Field: "UpstreamCAFile", Path: opts.UpstreamCAFile, Err: err}
 		}
 	}
-	f.upstream = newUpstream(opts, f.upstreamCAs, f.credentials, f.now)
+	f.upstream = newUpstream(opts, upstreamCAs, credentials, f.now)
 	f.manifests = newManifestCache(maxManifests, maxManifestBytes)
 	var brokerURL = opts.BrokerURL
 	if brokerURL != "" {
@@ -472,13 +471,9 @@ const (
 // writeError answers a request of the registry endpoint with status and one
 // error.
 func writeError(w http.ResponseWriter, status int, code, message string) {
-	body, _ := json.Marshal(struct {
+	writeJSON(w, status, struct {
 		Errors []registryError `json:"errors"`
 	}{[]registryError{{code, message}}})
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Content-Length", itoa(len(body)))
-	w.WriteHeader(status)
-	_, _ = w.Write(body)
 }
 
 // serveRegistry answers the registry endpoint.
@@ -498,6 +493,3 @@ func (f *Front) serveRegistry(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	}
 }
-
-// itoa is n in decimal.
-func itoa(n int) string { return strconv.Itoa(n) }

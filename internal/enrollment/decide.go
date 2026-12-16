@@ -1,13 +1,12 @@
 package enrollment
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 
 	"github.com/labstack/echo/v4"
+	"github.com/rhadp/fleetctl/internal/apierr"
 	"github.com/rhadp/fleetctl/internal/audit"
 	"github.com/rhadp/fleetctl/internal/catalog"
 	"github.com/rhadp/fleetctl/internal/fleets"
@@ -18,7 +17,6 @@ import (
 // The error types of an operator's decisions.
 const (
 	errorTypeUnknownEnrollment = "unknown-enrollment"
-	errorTypeUnknownDeviceType = "unknown-device-type"
 )
 
 // requestList is the name of the list of enrollment requests, which its
@@ -59,15 +57,15 @@ func (h *handlers) listRequests(c echo.Context) error {
 	}
 	q, err := catalog.ParseListQuery(c.QueryParams(), requestList)
 	if err != nil {
-		return invalidRequest(c, err)
+		return catalog.InvalidRequest(c, err)
 	}
 	state := c.QueryParam("state")
 	if c.QueryParams().Has("state") && state != StatePending && state != StateApproved && state != StateRejected {
-		return invalidRequest(c, fmt.Errorf("invalid state: %q is not %s, %s or %s", state, StatePending, StateApproved, StateRejected))
+		return catalog.InvalidRequest(c, fmt.Errorf("invalid state: %q is not %s, %s or %s", state, StatePending, StateApproved, StateRejected))
 	}
 	requests, err := h.store.ListRequests(c.Request().Context(), state, q.After, q.Limit+1)
 	if errors.Is(err, ErrInvalidCursor) {
-		return invalidRequest(c, err)
+		return catalog.InvalidRequest(c, err)
 	}
 	if err != nil {
 		return readFailed(c, err)
@@ -84,18 +82,18 @@ func (h *handlers) approve(c echo.Context) error {
 		return err
 	}
 	var body approveBody
-	if err := decodeOptionalBody(c, &body); err != nil {
-		return invalidRequest(c, err)
+	if err := catalog.DecodeOptionalBody(c.Request().Body, &body); err != nil {
+		return catalog.InvalidRequest(c, err)
 	}
 	did := c.Param("did")
 	r, err := h.store.Approve(c.Request().Context(), did, body.Labels)
 	switch {
 	case errors.Is(err, fleets.ErrInvalidDevice):
-		return invalidRequest(c, err)
+		return catalog.InvalidRequest(c, err)
 	case errors.Is(err, catalog.ErrUnknownDeviceType):
 		return apikit.WriteAPIErrorWithType(c, http.StatusNotFound,
 			fmt.Sprintf("unknown device type %q: create it, then approve the enrollment request of %s again", h.requestType(c, did), did),
-			errorTypeUnknownDeviceType)
+			apierr.TypeUnknownDeviceType)
 	case errors.Is(err, ErrSignerUnavailable):
 		return signerUnavailable(c, err)
 	case errors.Is(err, fleets.ErrDeviceExists):
@@ -116,13 +114,13 @@ func (h *handlers) deny(c echo.Context) error {
 		return err
 	}
 	var body denyBody
-	if err := decodeOptionalBody(c, &body); err != nil {
-		return invalidRequest(c, err)
+	if err := catalog.DecodeOptionalBody(c.Request().Body, &body); err != nil {
+		return catalog.InvalidRequest(c, err)
 	}
 	did := c.Param("did")
 	r, err := h.store.Deny(c.Request().Context(), did, body.Reason)
 	if errors.Is(err, ErrInvalidReason) {
-		return invalidRequest(c, err)
+		return catalog.InvalidRequest(c, err)
 	}
 	if err != nil {
 		return decisionFailed(c, did, "denied", StatePending, err)
@@ -165,20 +163,6 @@ func (h *handlers) requestType(c echo.Context, did string) string {
 	return r.DeviceType
 }
 
-// decodeOptionalBody decodes the request's body into v as catalog.DecodeBody
-// does, and leaves v as it is when the body is empty. Its error names the
-// field it cannot use.
-func decodeOptionalBody(c echo.Context, v any) error {
-	raw, err := io.ReadAll(c.Request().Body)
-	if err != nil {
-		return fmt.Errorf("invalid body: %w", err)
-	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil
-	}
-	return catalog.DecodeBody(bytes.NewReader(raw), v)
-}
-
 // decisionFailed answers the error err of a decision on the request of did,
 // which a request in state want can take: 404 unknown-enrollment for a DID
 // with no request, 409 wrong-state naming the state the request is in, and
@@ -192,7 +176,7 @@ func decisionFailed(c echo.Context, did, verb, want string, err error) error {
 	case errors.As(err, &wrong):
 		return apikit.WriteAPIErrorWithType(c, http.StatusConflict,
 			fmt.Sprintf("the enrollment request of %s is %s; only a %s request can be %s", did, wrong.State, want, verb),
-			errorTypeWrongState)
+			apierr.TypeWrongState)
 	}
 	return writeFailed(c, err)
 }
@@ -211,5 +195,5 @@ func signerUnavailable(c echo.Context, err error) error {
 	}
 	return apikit.WriteAPIErrorWithType(c, http.StatusServiceUnavailable,
 		"the device certificate could not be issued: "+why+"; the request stays pending, try again later",
-		errorTypeUnavailable)
+		apierr.TypeUnavailable)
 }

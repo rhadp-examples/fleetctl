@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -14,23 +15,16 @@ import (
 	"strings"
 
 	"github.com/labstack/echo/v4"
+	"github.com/rhadp/fleetctl/internal/apierr"
 	"github.com/rhadp/fleetctl/internal/audit"
-	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
 )
 
 // The error types the catalog's handlers name themselves; the fleet service
 // gives every other refusal one from its status.
 const (
-	errorTypeInvalidRequest    = "invalid-request"
-	errorTypeAlreadyExists     = "already-exists"
-	errorTypeUnknownDeviceType = "unknown-device-type"
-	errorTypeUnknownRelease    = "unknown-release"
-	errorTypeNotPinned         = "not-pinned"
-	errorTypeTypeMismatch      = "type-mismatch"
-	errorTypeInUse             = "in-use"
-	errorTypeUnavailable       = "unavailable"
-	errorTypeInternal          = "internal"
+	errorTypeNotPinned = "not-pinned"
+	errorTypeInUse     = "in-use"
 )
 
 // The architectures a device type may have.
@@ -88,17 +82,17 @@ func (h *handlers) createDeviceType(c echo.Context) error {
 	}
 	var body deviceTypeBody
 	if err := DecodeBody(c.Request().Body, &body); err != nil {
-		return invalidRequest(c, err)
+		return InvalidRequest(c, err)
 	}
 	dt, err := body.deviceType()
 	if err != nil {
-		return invalidRequest(c, err)
+		return InvalidRequest(c, err)
 	}
 
 	created, err := h.store.CreateDeviceType(c.Request().Context(), dt)
 	if errors.Is(err, ErrDeviceTypeExists) {
 		return apikit.WriteAPIErrorWithType(c, http.StatusConflict,
-			fmt.Sprintf("device type %q exists already", dt.Name), errorTypeAlreadyExists)
+			fmt.Sprintf("device type %q exists already", dt.Name), apierr.TypeAlreadyExists)
 	}
 	if err != nil {
 		return writeFailed(c, err)
@@ -116,7 +110,7 @@ func (h *handlers) listDeviceTypes(c echo.Context) error {
 	}
 	q, err := ParseListQuery(c.QueryParams(), deviceTypeList)
 	if err != nil {
-		return invalidRequest(c, err)
+		return InvalidRequest(c, err)
 	}
 	dts, err := h.store.ListDeviceTypes(c.Request().Context(), q.After, q.Limit+1)
 	if err != nil {
@@ -152,11 +146,11 @@ func (h *handlers) setDeviceType(c echo.Context) error {
 	}
 	var body deviceTypeChange
 	if err := DecodeBody(c.Request().Body, &body); err != nil {
-		return invalidRequest(c, err)
+		return InvalidRequest(c, err)
 	}
 	release, err := body.defaultRelease()
 	if err != nil {
-		return invalidRequest(c, err)
+		return InvalidRequest(c, err)
 	}
 
 	name := c.Param("name")
@@ -166,10 +160,10 @@ func (h *handlers) setDeviceType(c echo.Context) error {
 	case errors.Is(err, ErrUnknownDeviceType):
 		return unknownDeviceType(c, name)
 	case errors.Is(err, ErrUnknownRelease):
-		return unknownRelease(c, *release)
+		return UnknownRelease(c, *release)
 	case errors.As(err, &mismatch):
 		return apikit.WriteAPIErrorWithType(c, http.StatusConflict,
-			"invalid default_release: "+mismatch.Error(), errorTypeTypeMismatch)
+			"invalid default_release: "+mismatch.Error(), apierr.TypeTypeMismatch)
 	case err != nil:
 		return writeFailed(c, err)
 	}
@@ -339,6 +333,20 @@ func DecodeBody(r io.Reader, v any) error {
 	return nil
 }
 
+// DecodeOptionalBody decodes r into v as DecodeBody does, and leaves v as it
+// is when r holds nothing but white space: a request without a body asks for
+// the defaults.
+func DecodeOptionalBody(r io.Reader, v any) error {
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return fmt.Errorf("invalid body: %w", err)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	return DecodeBody(bytes.NewReader(raw), v)
+}
+
 // jsonKind names the JSON type a value of Go type t is decoded from.
 func jsonKind(t reflect.Type) string {
 	for t.Kind() == reflect.Pointer {
@@ -360,34 +368,20 @@ func jsonKind(t reflect.Type) string {
 // deviceTypeResource is the resource the audit log names a device type by.
 func deviceTypeResource(name string) string { return "device-types/" + name }
 
-// invalidRequest answers 400 invalid-request with err's message.
-func invalidRequest(c echo.Context, err error) error {
-	return apikit.WriteAPIErrorWithType(c, http.StatusBadRequest, err.Error(), errorTypeInvalidRequest)
-}
-
 // unknownDeviceType answers 404 unknown-device-type naming name.
 func unknownDeviceType(c echo.Context, name string) error {
 	return apikit.WriteAPIErrorWithType(c, http.StatusNotFound,
-		fmt.Sprintf("unknown device type %q", name), errorTypeUnknownDeviceType)
+		fmt.Sprintf("unknown device type %q", name), apierr.TypeUnknownDeviceType)
 }
 
 // writeFailed logs err, a change the database did not take, and answers 503
 // unavailable.
 func writeFailed(c echo.Context, err error) error {
-	logrus.WithFields(logrus.Fields{
-		"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
-		"error":      err.Error(),
-	}).Error("catalog change not written")
-	return apikit.WriteAPIErrorWithType(c, http.StatusServiceUnavailable,
-		"the change could not be written to the database; try again later", errorTypeUnavailable)
+	return WriteFailed(c, "catalog change not written", err)
 }
 
 // readFailed logs err, a read of the database that failed, and answers 500
 // internal.
 func readFailed(c echo.Context, err error) error {
-	logrus.WithFields(logrus.Fields{
-		"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
-		"error":      err.Error(),
-	}).Error("catalog read failed")
-	return apikit.WriteAPIErrorWithType(c, http.StatusInternalServerError, "internal server error", errorTypeInternal)
+	return ReadFailed(c, "catalog read failed", err)
 }

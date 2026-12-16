@@ -18,6 +18,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
 
+	"github.com/rhadp/fleetctl/internal/apierr"
 	"github.com/rhadp/fleetctl/internal/pki"
 )
 
@@ -158,7 +159,7 @@ func (h *deviceHandlers) outcome(c echo.Context) error {
 				"error":      err.Error(),
 			}).Error("CA certificates not read")
 			return apikit.WriteAPIErrorWithType(c, http.StatusServiceUnavailable,
-				"the CA certificates cannot be read; try again later", errorTypeUnavailable)
+				"the CA certificates cannot be read; try again later", apierr.TypeUnavailable)
 		}
 		answer.Certificate = req.Certificate
 		answer.CACertificates = string(pki.EncodeCertificates(trusted))
@@ -183,5 +184,5 @@ func csrKey(text string) (*ecdsa.PublicKey, error) {
 // unauthenticated answers 401 unauthenticated with the one body of every
 // refusal of a request for the outcome.
 func unauthenticated(c echo.Context) error {
-	return apikit.WriteAPIErrorWithType(c, http.StatusUnauthorized, unauthenticatedMessage, errorTypeUnauthenticated)
+	return apikit.WriteAPIErrorWithType(c, http.StatusUnauthorized, unauthenticatedMessage, apierr.TypeUnauthenticated)
 }
