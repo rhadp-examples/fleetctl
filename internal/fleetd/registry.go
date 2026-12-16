@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 
 	"github.com/rhadp/fleetctl/internal/fleets"
 )
@@ -43,7 +44,8 @@ func registryOf(opts Options) (fleets.Registry, error) {
 		{RegistryCredentialURLEnv, r.CredentialURL},
 	} {
 		u, err := url.Parse(s.value)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Opaque != "" ||
+		// A colon without a port is no port: the host would end in it.
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") || u.User != nil || u.Opaque != "" ||
 			u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 			return fleets.Registry{}, fmt.Errorf("%s: %q is not https://host or https://host:port", s.env, s.value)
 		}

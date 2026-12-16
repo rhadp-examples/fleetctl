@@ -246,9 +246,9 @@ reads the label with `skopeo inspect --authfile <file> docker://<image>`
 and runs `bootc switch <image>` as without a credential: bootc reads that
 file by itself. The file is deleted when the stage ends, however it ends,
 and the credential is kept in memory for that stage alone, its retries
-included. An auth file the agent finds when it starts, left by an agent
-that was stopped during a stage, is deleted before the socket answers
-(`auth-file-removed`). A request without a credential writes no file and
+included. An agent that is stopped during a stage deletes the file as it
+stops, and an auth file the agent finds when it starts, left by one that
+was killed, is deleted before the socket answers (`auth-file-removed`). A request without a credential writes no file and
 passes no `--authfile`.
 
 That bootc reads the file was read in bootc's source, at the tag `v1.17.5`:
@@ -715,7 +715,7 @@ same time share one request.
 |---|---|---|
 | answers with a credential | goes on | goes on |
 | refuses the device (401 with `error`) | `failed`, `registry-<error>`: `registry-not-enrolled`, `registry-expired`, `registry-untrusted`, `registry-no-certificate`; nothing is pulled | the same reason; no stage is asked for |
-| gives none (unreachable, 503, any other answer) | a failed pull attempt: 3 attempts, then `failed`, `pull-failed` | stays `staging`; asked again at most every 10 s |
+| gives none (unreachable, 503, any other answer) | a failed pull attempt: 3 attempts, then `failed`, `pull-failed` | stays `staging`, also for an image whose earlier stage failed; asked again at most every 10 s |
 
 The agent logs `registry-credential-not-given` (warn) with `reason` when it
 is given none. No log line holds a credential.
@@ -727,8 +727,8 @@ to `auth.json` in its runtime directory, mode 0600, and runs `podman pull
 of a pull without a credential. The file is deleted when the pull ends. A
 pull that fails makes the agent forget the credential, so that the next
 attempt is preceded by a new request; one that succeeds leaves it kept. The
-agent removes an auth file it finds in the runtime directory when it
-starts.
+agent removes the auth file when it is stopped during a pull, and one it
+finds in the runtime directory when it starts.
 
 ### Features
 

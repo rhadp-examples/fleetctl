@@ -282,6 +282,7 @@ impl Driver {
             .filter(|front| front.serves(image))
             .zip(self.credentials.clone())
         else {
+            self.not_given = None;
             return Ok(None);
         };
         let staging = || Update::of(UpdateState::Staging, digest);
@@ -595,8 +596,9 @@ impl Driver {
                 };
             }
             // The host agent gave the image up: it is asked again only for
-            // a desired state that was taken in since.
-            Some(OsUpdateState::Failed) if anew => {}
+            // a desired state that was taken in since, and then for as long
+            // as the front's credential endpoint gives none to ask with.
+            Some(OsUpdateState::Failed) if anew || self.not_given.is_some() => {}
             Some(_) => return shown(),
             None => {}
         }

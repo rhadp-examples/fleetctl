@@ -352,6 +352,14 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     })
 }
 
+/// Removes the auth file of a pull from the runtime directory, and one whose
+/// writing was cut short: what an agent that ends during a pull would leave
+/// there.
+pub fn forget_login(runtime_dir: &Path) {
+    let _ = std::fs::remove_file(runtime_dir.join(apps::AUTH_FILE));
+    let _ = std::fs::remove_file(runtime_dir.join(format!(".{}.new", apps::AUTH_FILE)));
+}
+
 /// Makes the runtime directory, for the agent alone to read, and removes
 /// the auth file an agent that was stopped during a pull left there. A
 /// directory that cannot be made is logged: a pull that needs it fails
@@ -372,7 +380,7 @@ fn make_private(runtime_dir: &Path) {
             serde_json::json!({"dir": runtime_dir.display().to_string(), "reason": err.to_string()}),
         );
     }
-    let _ = std::fs::remove_file(runtime_dir.join(apps::AUTH_FILE));
+    forget_login(runtime_dir);
 }
 
 /// The agent's three jobs side by side, each of which ends only with the
@@ -619,9 +627,13 @@ mod tests {
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755))
             .expect("the mode");
         std::fs::write(runtime.join(apps::AUTH_FILE), "{}").expect("a file");
+        // And one whose writing was cut short.
+        let unfinished = runtime.join(format!(".{}.new", apps::AUTH_FILE));
+        std::fs::write(&unfinished, "{}").expect("a file");
         make_private(&runtime);
         assert_eq!(mode(&runtime), 0o700);
         assert!(!runtime.join(apps::AUTH_FILE).exists());
+        assert!(!unfinished.exists());
     }
 
     #[test]

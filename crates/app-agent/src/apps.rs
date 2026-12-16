@@ -2979,10 +2979,16 @@ impl Reconciler {
             );
             return false;
         }
+        // The file is gone when the pull ends, however it ends.
+        struct Removed<'a>(&'a Path);
+        impl Drop for Removed<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+        let _removed = Removed(&file);
         let env = [("REGISTRY_AUTH_FILE", file.as_os_str())];
-        let pulled = execute_with(podman, &call::pull(image), limit, &env).succeeded();
-        let _ = std::fs::remove_file(&file);
-        pulled
+        execute_with(podman, &call::pull(image), limit, &env).succeeded()
     }
 
     /// The directory of a revision's config files.

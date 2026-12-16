@@ -165,7 +165,7 @@ func TestTheExamplesRefuseAValueOfPrivateThatIsNeitherOnNorOff(t *testing.T) {
 		if run.exit != 1 {
 			t.Errorf("%s: exit code = %d, want 1; stderr: %s", script, run.exit, run.stderr)
 		}
-		for _, want := range []string{"PRIVATE", "on", "off", "yes"} {
+		for _, want := range []string{"PRIVATE", "on or off", "yes"} {
 			if !strings.Contains(run.stderr, want) {
 				t.Errorf("%s: stderr does not name %s: %s", script, want, run.stderr)
 			}

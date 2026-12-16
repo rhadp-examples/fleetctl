@@ -350,7 +350,7 @@ async fn main() -> ExitCode {
             post_boot,
             state_dir: state_dir.clone(),
             boot_id_file: PathBuf::from(call.boot_id_file.as_deref().unwrap_or(BOOT_ID_FILE)),
-            auth_file,
+            auth_file: auth_file.clone(),
         },
     );
     // Before the first request is answered: what the host agent was about
@@ -364,7 +364,7 @@ async fn main() -> ExitCode {
         updates,
         state_dir,
     };
-    match serve(&socket, device).await {
+    match serve(&socket, device, &auth_file).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("host-agent: {err}");
@@ -374,8 +374,9 @@ async fn main() -> ExitCode {
 }
 
 /// Listens on the shared socket and answers requests until SIGTERM or
-/// SIGINT, then removes the socket.
-async fn serve(socket: &Path, device: Device) -> Result<(), String> {
+/// SIGINT, then removes the socket and the auth file of a stage that this
+/// cuts short.
+async fn serve(socket: &Path, device: Device, auth_file: &Path) -> Result<(), String> {
     let mut terminate =
         signal(SignalKind::terminate()).map_err(|e| format!("cannot wait for SIGTERM: {e}"))?;
     let mut interrupt =
@@ -419,6 +420,9 @@ async fn serve(socket: &Path, device: Device) -> Result<(), String> {
         _ = interrupt.recv() => {}
     }
     remove_socket(socket);
+    // The process ends below without unwinding: a stage under way would
+    // leave its credential where bootc reads it.
+    let _ = std::fs::remove_file(auth_file);
     hostlink::log("info", "stopped", json!({"socket": socket}));
     // The session's own shutdown can take longer than a service manager
     // waits; nothing is left to flush.

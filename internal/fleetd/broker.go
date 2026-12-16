@@ -430,6 +430,9 @@ func (c *brokerClient) run(ctx context.Context, conn *autopaho.ConnectionManager
 	failures := 0
 	var retry <-chan time.Time
 	subscribeDue, listDue := false, false
+	// listed are the devices of the last list published, nil before the
+	// first.
+	var listed []string
 	for {
 		select {
 		case <-ctx.Done():
@@ -477,11 +480,7 @@ func (c *brokerClient) run(ctx context.Context, conn *autopaho.ConnectionManager
 			case err == nil:
 				listDue = false
 				c.log(eventBrokerListPublished).WithField("devices", len(devices)).Info("published the devices to the broker")
-				if !c.cfg.noNudges && c.reachesDevices() && c.nudgeAll.CompareAndSwap(true, false) {
-					for _, did := range devices {
-						c.nudge(did, nudgeTTL, false)
-					}
-				}
+				listed = append([]string{}, devices...)
 				// A device that was added or deleted, or deleted and enrolled
 				// again since the last list, shows in what its shard says.
 				select {
@@ -496,6 +495,14 @@ func (c *brokerClient) run(ctx context.Context, conn *autopaho.ConnectionManager
 			default:
 				failed = true
 				c.log(eventBrokerListFailed).WithField("error", err.Error()).Warn("the devices were not published to the broker")
+			}
+		}
+		// Every device is nudged once after a change that concerns them all:
+		// when the list is out and the devices' answers are subscribed to,
+		// whichever of the two came last.
+		if listed != nil && !listDue && !c.cfg.noNudges && c.reachesDevices() && c.nudgeAll.CompareAndSwap(true, false) {
+			for _, did := range listed {
+				c.nudge(did, nudgeTTL, false)
 			}
 		}
 		if failed {

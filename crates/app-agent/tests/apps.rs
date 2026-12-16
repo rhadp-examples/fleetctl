@@ -2185,6 +2185,48 @@ fn a_revision_named_with_another_image_reference_is_the_one_the_agent_holds() {
 }
 
 #[test]
+fn a_lost_unit_is_put_back_without_a_credential_when_the_desired_state_names_the_front() {
+    let pki = Pki::new();
+    let server = CredentialServer::start(&pki);
+    let mut qm = Qm::enrolled(&pki);
+    let extra = image("ticker-extra", 'a');
+    qm.reconcile(&automatic(&[app(
+        "ticker-extra",
+        Some(&extra),
+        "one\n",
+        '1',
+    )]));
+    let unit = read(&qm.unit("ticker-extra"));
+
+    // The fleet service is given a front, whose credential endpoint gives
+    // nothing, and the device restarts and loses the unit.
+    server.answer(503, &json!({"error": "not-ready"}));
+    let moved = [app(
+        "ticker-extra",
+        Some(&through_the_front(&extra)),
+        "one\n",
+        '1',
+    )];
+    std::fs::remove_file(qm.unit("ticker-extra")).expect("the unit removed");
+    qm.restart();
+    qm.stand_ins.forget_calls();
+
+    let back = qm.reconcile(&behind(&server.url, &moved));
+
+    assert_eq!(entry(&back, "ticker-extra").update, updated('1'));
+    assert_eq!(read(&qm.unit("ticker-extra")), unit);
+    assert_eq!(qm.calls("podman pull"), [""; 0]);
+    assert_eq!(server.asked(), []);
+    assert_eq!(
+        qm.state_files()
+            .iter()
+            .filter(|(path, _)| path.ends_with("auth.json"))
+            .count(),
+        0
+    );
+}
+
+#[test]
 fn a_staged_or_previous_revision_named_with_another_image_reference_is_not_pulled_again() {
     let mut qm = Qm::quick();
     let (first_image, second_image) = (image("ticker-extra", 'a'), image("ticker-extra", 'b'));

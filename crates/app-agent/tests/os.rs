@@ -1269,12 +1269,18 @@ async fn asks_to_stage_an_image_of_the_registry_front_with_the_credential_it_ask
     assert_eq!(shown(&first), update("staging", &digest('b')));
     assert_eq!(host.asked(), [staged_with(&fronted('b'), "S3cr3t-marker")]);
     assert_eq!(server.asked().len(), 1);
-    // The password is in no file the agent keeps.
-    for entry in std::fs::read_dir(dir.path()).expect("the state directory") {
-        let path = entry.expect("an entry").path();
-        let content = std::fs::read(&path).unwrap_or_default();
+    // The password is in no file the agent keeps, as it is or as an auth
+    // file holds it.
+    let kept = common::files_under(dir.path());
+    assert!(!kept.is_empty(), "the agent keeps its certificate");
+    let encoded = common::auth_for(FRONT, common::DID, "S3cr3t-marker")["auths"][FRONT]["auth"]
+        .as_str()
+        .expect("the auth file's form")
+        .to_string();
+    for (path, content) in kept {
+        let content = String::from_utf8_lossy(&content);
         assert!(
-            !String::from_utf8_lossy(&content).contains("S3cr3t-marker"),
+            !content.contains("S3cr3t-marker") && !content.contains(&encoded),
             "{}",
             path.display()
         );
@@ -1359,6 +1365,45 @@ async fn waits_as_staging_for_a_credential_endpoint_that_gives_none_and_asks_it_
         tokio::time::sleep(POLL).await;
     }
     assert_eq!(host.asked(), [staged_with(&fronted('b'), "issued-late")]);
+    assert_eq!(server.asked().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_stage_is_asked_for_again_once_an_endpoint_that_gave_no_credential_gives_one() {
+    let pki = Pki::new();
+    let server = CredentialServer::start(&pki);
+    server.answer_next(200, &issued("first", now() + DAY));
+    server.answer(503, &json!({"error": "not-ready"}));
+    let host = RecordingHost::start().await;
+    let link = host.link().await;
+    let (mut driver, _dir) = enrolled_driver(&pki);
+    let wanted = behind(1, &server.url, &fronted('b'));
+
+    // The stage fails to pull, and the device takes its desired state in
+    // again while the endpoint gives no credential.
+    round(&mut driver, &link, Some(&wanted)).await;
+    host.tell_update(Some(OsUpdate::failed(&digest('b'), "pull-failed")));
+    round(&mut driver, &link, Some(&wanted)).await;
+    driver.taken_in();
+
+    // The update is on its way for as long as that lasts, not only at the
+    // look that asked.
+    for _ in 0..3 {
+        let report = round(&mut driver, &link, Some(&wanted)).await;
+        assert_eq!(shown(&report), update("staging", &digest('b')));
+    }
+    assert_eq!(host.asked().len(), 1);
+    assert_eq!(server.asked().len(), 2);
+
+    // Once the endpoint gives one, the stage is asked for again.
+    server.answer(200, &issued("second", now() + DAY));
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while host.asked().len() < 2 {
+        assert!(Instant::now() < deadline, "no second stage request in 12 s");
+        round(&mut driver, &link, Some(&wanted)).await;
+        tokio::time::sleep(POLL).await;
+    }
+    assert_eq!(host.asked()[1], staged_with(&fronted('b'), "second"));
     assert_eq!(server.asked().len(), 3);
 }
 

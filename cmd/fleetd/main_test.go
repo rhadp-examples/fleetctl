@@ -715,6 +715,8 @@ func TestServeRefusesToStartWithRegistrySettingsItCannotUse(t *testing.T) {
 		{"the credential endpoint alone", "", "https://cred.example.com", public},
 		{"a registry endpoint without TLS", "http://reg.example.com", "https://cred.example.com", public},
 		{"a registry endpoint with a path", "https://reg.example.com/path", "https://cred.example.com", public},
+		{"a registry endpoint with a colon and no port", "https://reg.example.com:", "https://cred.example.com", public},
+		{"a credential endpoint with a colon and no port", "https://reg.example.com", "https://cred.example.com:", credential},
 		{"a credential endpoint that is no URL", "https://reg.example.com", "cred.example.com", credential},
 		{"a credential endpoint with a user", "https://reg.example.com", "https://u@cred.example.com", credential},
 		{"a credential endpoint with a query", "https://reg.example.com", "https://cred.example.com?x=1", credential},

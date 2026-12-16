@@ -159,7 +159,9 @@ func (c *frontedCloud) AddImage(repo, content string) string {
 // for the image's manifest, over plain HTTP, with the credential the auth
 // file holds for that registry, and notes the credential in the file
 // `.logins` beside the stand-in. It fails unless the answer is 200, as a
-// pull of an image the registry does not serve this credential does.
+// pull of an image the registry does not serve this credential does. A pull
+// that was served goes on for as long as the file `.hold` is beside the
+// stand-in, as a pull of many layers does.
 const fetchThroughFront = `
 fetch() {
     host=${1%%/*}
@@ -170,7 +172,8 @@ fetch() {
         -H "Authorization: Basic $auth" \
         -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
         "http://$host/v2/${rest%@*}/manifests/${rest##*@}")
-    [ "$status" = 200 ]
+    [ "$status" = 200 ] || return 1
+    while [ -e "$(dirname "$0")/.hold" ]; do sleep 0.1; done
 }
 `
 
@@ -378,5 +381,55 @@ func TestADevicePullsItsAppAndStagesItsOSThroughTheRegistryFrontWithACredentialO
 	// No credential stays on the device.
 	if left := d.authFilesLeft(t); len(left) != 0 {
 		t.Errorf("auth files are left on the device: %v", left)
+	}
+}
+
+func TestAnAgentStoppedDuringAPullThroughTheRegistryFrontLeavesNoAuthFile(t *testing.T) {
+	const app = "gateway"
+	c := startFrontedCloud(t)
+	appDigest := c.AddImage("ns/"+app, "the app")
+	osDigest := c.AddImage("ns/os", "the OS")
+	appImage := upstreamHost + "/ns/" + app + "@" + appDigest
+
+	c.create(t, "release", map[string]any{"name": "r1", "device_type": deviceType, "os_image_digest": bootedDigest, "apps": []map[string]any{}})
+	c.CreateFleet(t, "r1")
+	d, qm, _ := connectedDevice(t, c.cloud, "--ask-again-seconds", "1")
+	host := d.HostAgent
+	d.slotFile(t, "booted", bootcSlot(bootedImage, bootedDigest, bootedVersion))
+	d.slotFile(t, "rollback", bootcSlot(rollbackImage, rollbackDigest, rollbackVersion))
+	d.slotFile(t, "staged", nil)
+	d.slotFile(t, "incoming", bootcSlot(c.Host+"/"+osRepository, osDigest, "3.0"))
+	d.PullThroughRegistries(t)
+	d.AnswerHostStandIn(t, "skopeo inspect", 0, `{"Labels":{"device.type":"`+deviceType+`"}}`)
+	takenIn(t, c.cloud, d.DID, reconcileLimit)
+
+	// Both pulls are served and then go on: podman's of the app image, and
+	// skopeo's look at the OS image, each with its auth file in place.
+	holds := []string{filepath.Join(d.StandIns, ".hold"), filepath.Join(d.HostStandIns, ".hold")}
+	release := func() {
+		for _, hold := range holds {
+			_ = os.Remove(hold)
+		}
+	}
+	for _, hold := range holds {
+		d.write(t, hold, "", 0o644)
+	}
+	t.Cleanup(release)
+	c.create(t, "release", map[string]any{"name": "r2", "device_type": deviceType, "os_image_digest": osDigest,
+		"apps": []map[string]any{independentApp(app, appImage, "message = \"one\"\n")}})
+	c.Fleetctl(t, "fleet", "set", fleetName, "--release", "r2")
+	eventually(t, 30*time.Second, func() string {
+		if left := d.authFilesLeft(t); len(left) != 2 {
+			return fmt.Sprintf("the auth files in place are %v, want the app agent's and the host agent's; the app agent's log:\n%s\nthe host agent's log:\n%s", left, qm.Log(), host.Log())
+		}
+		return ""
+	})
+
+	// Each agent is told to stop, as its service is stopped, and takes its
+	// credential with it.
+	qm.Stop(t)
+	host.Stop(t)
+	if left := d.authFilesLeft(t); len(left) != 0 {
+		t.Errorf("auth files are left on the device after both agents stopped: %v", left)
 	}
 }

@@ -9,6 +9,7 @@
 //! change what it prints by itself: after a call that changes the host's
 //! slots, the test says what `bootc status` names from then on.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use hostlink::{
@@ -2014,10 +2015,17 @@ fn assert_kept_nowhere(host: &Device, agent: &Program, marker: &str) {
     for line in agent.stderr() {
         assert!(!line.text.contains(marker), "logged: {}", line.text);
     }
-    if let Ok(entries) = std::fs::read_dir(host.host_state_dir()) {
+    fn walk(dir: &Path, marker: &str) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries {
             let path = entry.expect("an entry").path();
-            let content = std::fs::read(&path).unwrap_or_default();
+            if path.is_dir() {
+                walk(&path, marker);
+                continue;
+            }
+            let content = std::fs::read(&path).expect("a file of the state directory");
             assert!(
                 !String::from_utf8_lossy(&content).contains(marker),
                 "kept in {}",
@@ -2025,6 +2033,7 @@ fn assert_kept_nowhere(host: &Device, agent: &Program, marker: &str) {
             );
         }
     }
+    walk(&host.host_state_dir(), marker);
     for call in host.host_stand_ins().calls() {
         assert!(!call.contains(marker), "an argument of {call:?}");
     }

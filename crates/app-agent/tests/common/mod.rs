@@ -176,20 +176,7 @@ exec "$bin/podman" "$@"
 
     /// Every file under the agent's state directory with its content.
     pub fn state_files(&self) -> Vec<(PathBuf, Vec<u8>)> {
-        fn walk(dir: &Path, found: &mut Vec<(PathBuf, Vec<u8>)>) {
-            for entry in std::fs::read_dir(dir).expect("a directory") {
-                let path = entry.expect("an entry").path();
-                if path.is_dir() {
-                    walk(&path, found);
-                } else {
-                    let content = std::fs::read(&path).expect("a file");
-                    found.push((path, content));
-                }
-            }
-        }
-        let mut found = Vec::new();
-        walk(&self.config.state_dir, &mut found);
-        found
+        files_under(&self.config.state_dir)
     }
 
     /// A QM whose failed pulls cost a test no time.
@@ -332,6 +319,24 @@ pub fn auth_for(host: &str, username: &str, password: &str) -> Value {
     use base64::Engine;
     let auth = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
     json!({"auths": {host: {"auth": auth}}})
+}
+
+/// Every file under `dir`, however deep, with its content.
+pub fn files_under(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn walk(dir: &Path, found: &mut Vec<(PathBuf, Vec<u8>)>) {
+        for entry in std::fs::read_dir(dir).expect("a directory") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else {
+                let content = std::fs::read(&path).expect("a file");
+                found.push((path, content));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(dir, &mut found);
+    found
 }
 
 /// The device the tests enroll.
