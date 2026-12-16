@@ -81,6 +81,15 @@ scripts and AI agents can drive it as well as people. AI agents can also
 connect to the MCP server directly. Both go through the same REST handlers,
 with the same permissions and the same audit log.
 
+Beside the fleet service runs the registry front, `fleetreg`, a program and
+an image of its own. It is a registry that holds the credentials of the
+registries the images are in, and serves a device the images of its own
+desired state for a pull credential the device gets with its certificate.
+It learns who is enrolled and what each device may pull from the broker,
+where the fleet service publishes both. No device is pointed at it yet: the
+desired state still names the images where they are.
+[registry.md](registry.md) describes it.
+
 **On the device** run three programs, written in Rust. An AutoSD device is
 split into the host, which owns the OS image, and the QM partition, which
 runs the workloads in isolation from the host:
@@ -149,6 +158,10 @@ fleet service holds (or cert-manager holds for it on OpenShift).
   connection within seconds. A device may publish only on its own topic and
   subscribe only to its own topic, so it can neither read nor impersonate
   another device.
+- **The registry front** gives a device a pull credential, valid for 24
+  hours, only for its device certificate, and serves it only the images of
+  its desired state. A deleted device's credential is refused within seconds,
+  before it expires.
 - **Inside the device**, the app agent cannot touch the host. It can only ask
   the host agent for the fixed set of operations above, and the host agent
   installs only OS images that are pinned by digest and labelled for the
@@ -341,6 +354,7 @@ The full list of decisions is in [adr/](adr/).
 | | Locally | On OpenShift |
 |---|---|---|
 | Fleet service | `make cloud-up`: `fleetd serve` on port 8080 behind a TLS proxy on 8443, and the broker on 8883 | the manifests in `deploy/openshift`, applied with `oc apply -k` |
+| Registry front | not started; run `bin/fleetreg` by hand | two pods of the same manifests, with two Secrets the operator creates |
 | CA and certificates | created by `fleetd local up` under `.fleetd/` | cert-manager |
 | First start | on the first `make cloud-up`, with `ADMIN_EMAIL` | a `fleetd bootstrap` Job |
 | Devices | QEMU virtual machines: `make image`, then `make vm-run` | real hardware, or the same QEMU images |

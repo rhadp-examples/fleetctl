@@ -49,7 +49,7 @@ together, see [architecture.md](architecture.md).
    manifests; `deploy/openshift/overlays/example` is the overlay you copy
    and edit. Keep the copy's `resources` pointing at the base.
 
-2. **Set its five values:**
+2. **Set its values:**
 
    | Value | Where in the overlay | What to put there |
    |---|---|---|
@@ -58,21 +58,29 @@ together, see [architecture.md](architecture.md).
    | Admin email | `ADMIN_EMAIL` in the ConfigMap `fleetd-bootstrap` | The email of the first admin. |
    | Fleet service host | The patch of the Route `fleetd` | The host `fleetctl` and the REST API are reached on. Its certificate is issued for this name. |
    | Broker host | The patch of the Route `fleetd-broker` | Another name under the cluster's apps domain. Devices connect to it on port 443. |
+   | Registry front image | `images`, the name `fleetreg` | The registry front's image, `ghcr.io/rhadp/fleetreg`. |
+   | Registry front hosts | The patches of the Routes `fleetreg` and `fleetreg-credential` | Two more names under the cluster's apps domain: the registry devices pull through, and where a device asks for its pull credential. |
 
    Keep the overlay's `replacements` block: it copies the broker's host into
    the broker's certificate and into the address the fleet service gives to
-   approved devices. It must live in the overlay, not in the base, because
+   approved devices, and the host of the front's credential route into the
+   front's certificate. It must live in the overlay, not in the base, because
    kustomize runs the base's replacements before the overlay's patches. If
-   you copied the overlay before the broker existed, add the broker's patch
-   and this block.
+   you copied the overlay before the broker or the registry front existed,
+   add their patches, the image `fleetreg` and these replacements.
 
-3. **Apply it:**
+3. **Create the registry front's two Secrets**, `fleetreg-upstream` and
+   `fleetreg-signing-key`, as [registry.md](registry.md#on-openshift) shows.
+   No manifest holds them, and the front's pods do not start without them;
+   the fleet service and the broker do.
+
+4. **Apply it:**
 
    ```sh
    oc apply -k <copy of the overlay>
    ```
 
-4. **Wait for the pods.** cert-manager creates the CA and the broker's
+5. **Wait for the pods.** cert-manager creates the CA and the broker's
    certificates, the Job `fleetd-bootstrap` creates the admin token, and the
    fleet service's pod starts once all of their Secrets exist
    ([The first start](#the-first-start-fleetd-bootstrap) shows the order).
@@ -84,7 +92,7 @@ together, see [architecture.md](architecture.md).
    The fleet service is ready when `GET /readyz` answers 200, which is when
    its database can be written.
 
-5. **Fetch the admin token and the CA certificate, and talk to the fleet
+6. **Fetch the admin token and the CA certificate, and talk to the fleet
    service** as [Reaching the fleet service](#reaching-the-fleet-service)
    shows.
 
@@ -111,23 +119,28 @@ because it mounts Secrets that only cert-manager creates.
 | `Deployment` | `fleetd-broker` | One pod running `fleetd broker` from the same image, port 8883, strategy `Recreate`, no service account token. |
 | `Service` | `fleetd-broker` | `ClusterIP`, port 8883: how the fleet service reaches the broker. |
 | `Route` | `fleetd-broker` | Passthrough TLS: how devices reach the broker, on port 443. |
+| `Deployment`, `Service` | `fleetreg` | The registry front: two pods running `fleetreg` from its own image, ports 8884 and 8885, strategy `RollingUpdate`, no service account token. |
+| `Route` | `fleetreg`, `fleetreg-credential` | Edge TLS to the front's registry endpoint, and passthrough TLS to its credential endpoint. |
+| `Certificate`, `Secret` | `fleetreg-credential`, `fleetreg-credential-tls` | The server certificate of the front's credential endpoint, for that route's host. |
+| `Certificate`, `Secret` | `fleetreg-broker-client` | The front's client certificate for the broker, common name `fleet-registry`. |
 | `ServiceAccount`, `Role`, `RoleBinding` | `fleetd`, `fleetd-bootstrap` | See [Rights](#rights). |
 
 The fleet service and the broker each run as exactly one pod. The broker
 keeps the list of enrolled devices in memory, as the fleet service last
 published it, so a second broker would admit no device. The fleet service's
 volume is `ReadWriteOnce`, so the old pod must release it before the new one
-starts; that is why both use `Recreate`.
+starts; that is why both use `Recreate`. The registry front keeps nothing
+and runs as two pods; [registry.md](registry.md) describes it.
 
-All three pods run under `restricted-v2`: any user id, `runAsNonRoot`, every
+All the pods run under `restricted-v2`: any user id, `runAsNonRoot`, every
 capability dropped, no privilege escalation, `seccompProfile:
 RuntimeDefault`, a read-only root filesystem, and resource requests and
 limits. The fleet service's pod and the Job's pod write only to the volume
-(`TMPDIR` points at it); the broker writes nothing.
+(`TMPDIR` points at it); the broker and the registry front write nothing.
 
 ### Traffic and TLS
 
-There are two ways into the namespace, and they end TLS in different
+There are four ways into the namespace, and they end TLS in different
 places:
 
 - **The fleet service's route** (`fleetctl`, the REST API, the MCP server,
@@ -140,7 +153,13 @@ places:
   the broker by the server name the device asks for and passes the TLS
   connection through, so the broker itself sees the device's client
   certificate. The fleet service connects to the broker inside the cluster
-  at `tls://fleetd-broker:8883` with its own client certificate.
+  at `tls://fleetd-broker:8883` with its own client certificate, and so
+  does the registry front.
+- **The registry front's two routes** (devices, pulling images): `fleetreg`
+  uses edge termination with the router's own certificate, which the
+  manifests neither set nor ask cert-manager for, and `fleetreg-credential`
+  uses passthrough, so that the front reads the device's certificate
+  ([registry.md](registry.md#how-a-pull-goes)).
 
 The fleet service's pod mounts only the `ca.crt` key of the Secret
 `fleetd-ca`, never the CA's key. The approved device is told
@@ -436,7 +455,13 @@ It builds `bin/fleetctl` and runs `go test ./test/e2e/`. Without
 | `FLEETD_E2E_ROUTE_HOST` | `fleetd-<namespace>.<apps domain>` | The fleet service's route host. |
 | `FLEETD_E2E_BROKER_ROUTE_HOST` | `fleetd-broker-<namespace>.<apps domain>` | The broker's route host. |
 | `FLEETD_E2E_ADMIN_EMAIL` | `fleetd-e2e@example.com` | The admin email of the first start. |
+| `FLEETD_E2E_REGISTRY_IMAGE` | `ghcr.io/rhadp/fleetreg:latest` | The registry front's image. |
+| `FLEETD_E2E_REGISTRY_ROUTE_HOST` | `fleetreg-<namespace>.<apps domain>` | The host of the front's registry route. |
+| `FLEETD_E2E_REGISTRY_CREDENTIAL_ROUTE_HOST` | `fleetreg-credential-<namespace>.<apps domain>` | The host of the front's credential route. |
 | `FLEETD_E2E_NO_CERT_MANAGER_KUBECONFIG` | | A second cluster without cert-manager, for the check of that case. |
+
+The checks create the registry front's two Secrets themselves, with no
+upstream credentials and a random signing key, and delete them afterwards.
 
 The check of a CA replacement sets `FLEETD_CA_OVERLAP=2m` on the fleet
 service, replaces the CA by deleting the Secret `fleetd-ca`, and expects the

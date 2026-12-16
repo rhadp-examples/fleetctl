@@ -53,6 +53,9 @@ what you want to do.
   OpenShift, with cert-manager for the certificates.
 - [broker.md](broker.md): the MQTT broker. Who it admits, the topics, and
   what to check when a device does not connect.
+- [registry.md](registry.md): the registry front, `fleetreg`. How devices
+  pull private images through it without holding a registry's credentials,
+  its settings, its answers and its log.
 - [enrollment.md](enrollment.md): how devices join the fleet with a token
   and an operator's approval, how certificates are renewed, and how to
   replace the CA.
