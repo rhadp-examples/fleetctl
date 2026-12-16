@@ -9,7 +9,8 @@ desired state and no others.
 The front is a program and an image of its own, beside the fleet service. It
 writes nothing to disk. A blob is streamed from the upstream while the
 device reads it; of manifests, which are small, it keeps the 1000 it used
-last in memory, each checked against its digest.
+last in memory, and no more than 64 MiB of them, each checked against its
+digest.
 
 Nothing points a device at the front yet. The fleet service publishes what
 each device may pull, and the front serves it to whoever asks with a valid
@@ -202,6 +203,7 @@ Its limits:
 |---|---|
 | Requests under `/v2/` in progress | 1000; one more is answered 503 |
 | A manifest | 4 MiB; a larger one is answered 502 |
+| Manifests kept in memory | the 1000 used last, and 64 MiB at most |
 | Waiting for an upstream's connection, and for its answer to begin | 30 s each |
 | An upstream sending nothing of a blob | 30 s, then the transfer is ended |
 | A device taking nothing of a blob | 30 s, then the transfer is ended |

@@ -32,6 +32,9 @@ const (
 	// maxManifests is how many verified manifests the front keeps in
 	// memory.
 	maxManifests = 1000
+	// maxManifestBytes is how many bytes of manifests it keeps at most,
+	// whatever their number.
+	maxManifestBytes = 64 << 20
 	// maxTokenAnswer bounds the answer of a token realm, in bytes.
 	maxTokenAnswer = 1 << 20
 	// defaultTokenLifetime is how long a token counts whose realm named no
@@ -491,13 +494,17 @@ func (u *upstream) fetchManifest(ctx context.Context, host, path, digest string)
 }
 
 // manifestCache keeps verified manifests by upstream host, path and digest,
-// the least recently used first out. A manifest is the same for every
+// the least recently used first out: at most max of them, and at most
+// maxBytes of their bodies together, so that manifests near their largest
+// size do not fill the front's memory. A manifest is the same for every
 // device: whether a device may have it is decided for each request.
 type manifestCache struct {
-	mu    sync.Mutex
-	max   int
-	order *list.List
-	held  map[string]*list.Element
+	mu       sync.Mutex
+	max      int
+	maxBytes int
+	bytes    int
+	order    *list.List
+	held     map[string]*list.Element
 }
 
 type cached struct {
@@ -505,8 +512,8 @@ type cached struct {
 	manifest *manifest
 }
 
-func newManifestCache(max int) *manifestCache {
-	return &manifestCache{max: max, order: list.New(), held: map[string]*list.Element{}}
+func newManifestCache(max, maxBytes int) *manifestCache {
+	return &manifestCache{max: max, maxBytes: maxBytes, order: list.New(), held: map[string]*list.Element{}}
 }
 
 // get returns the manifest held under key.
@@ -521,20 +528,24 @@ func (c *manifestCache) get(key string) (*manifest, bool) {
 	return element.Value.(*cached).manifest, true
 }
 
-// put keeps m under key.
+// put keeps m under key, and lets go of the manifests used longest ago
+// until what is kept is within both limits.
 func (c *manifestCache) put(key string, m *manifest) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if element, ok := c.held[key]; ok {
+		c.bytes += len(m.body) - len(element.Value.(*cached).manifest.body)
 		element.Value.(*cached).manifest = m
 		c.order.MoveToFront(element)
-		return
+	} else {
+		c.held[key] = c.order.PushFront(&cached{key, m})
+		c.bytes += len(m.body)
 	}
-	c.held[key] = c.order.PushFront(&cached{key, m})
-	for c.order.Len() > c.max {
+	for c.order.Len() > c.max || (c.bytes > c.maxBytes && c.order.Len() > 0) {
 		last := c.order.Back()
 		c.order.Remove(last)
 		delete(c.held, last.Value.(*cached).key)
+		c.bytes -= len(last.Value.(*cached).manifest.body)
 	}
 }
 

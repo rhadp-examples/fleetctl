@@ -629,3 +629,37 @@ func TestFetchesAnImageOfDockerIOFromItsRegistryHost(t *testing.T) {
 		t.Errorf("status %d with %d bytes, want 200 with the manifest; log: %s", r.status, len(r.body), f.log)
 	}
 }
+
+func TestKeepsNoMoreThan64MiBOfManifestsInMemory(t *testing.T) {
+	up := registrytest.Start(t, registrytest.Options{})
+	// 24 manifests of 3 MiB each, 72 MiB together: more than the front
+	// keeps, in far fewer manifests than it keeps by their number.
+	var digests, images []string
+	for i := range 24 {
+		body := bytes.Repeat([]byte{byte('a' + i)}, 3<<20)
+		digests = append(digests, up.AddManifest("acme/app", registrytest.ManifestType, body))
+		images = append(images, up.Host+"/acme/app@"+digests[i])
+	}
+	f := frontOf(t, up)
+	f.tell(t, map[string][]string{deviceA: images})
+	fetch := func(digest string) {
+		t.Helper()
+		if r := f.manifest(t, deviceA, up.Host+"/acme/app", digest); r.status != http.StatusOK || registrytest.Digest(r.body) != digest {
+			t.Fatalf("the manifest %s: status %d with %d bytes, want 200 with the manifest", digest, r.status, len(r.body))
+		}
+	}
+	asked := func(digest string) int { return len(up.RequestsFor("/manifests/" + digest)) }
+
+	for _, digest := range digests {
+		fetch(digest)
+	}
+	last := digests[len(digests)-1]
+	fetch(last)
+	if got := asked(last); got != 1 {
+		t.Errorf("the upstream was asked %d times for the manifest used last, want once: it is kept", got)
+	}
+	fetch(digests[0])
+	if got := asked(digests[0]); got != 2 {
+		t.Errorf("the upstream was asked %d times for the manifest used longest ago, want twice: 72 MiB of manifests are not all kept", got)
+	}
+}
