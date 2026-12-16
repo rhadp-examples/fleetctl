@@ -52,6 +52,31 @@ var (
 			`(@sha256:[0-9a-f]{64})?$`)
 )
 
+// SplitReference reads an image reference in the grammar of a release's
+// image: the registry host with its port, "" for a reference that names
+// none, the path of the repository, the tag without its colon, "" for none,
+// and the digest as sha256:<hex>, "" for a reference that is not pinned. ok
+// is false for what is no such reference. The first part of a reference is
+// its registry host only when it holds a dot or a colon or is localhost, as
+// the tools that pull read it: acme/app is the repository acme/app of no
+// named registry.
+func SplitReference(reference string) (host, path, tag, digest string, ok bool) {
+	if !referencePattern.MatchString(reference) {
+		return "", "", "", "", false
+	}
+	rest := reference
+	if at := strings.LastIndex(rest, "@"); at >= 0 {
+		rest, digest = rest[:at], rest[at+1:]
+	}
+	if first, after, found := strings.Cut(rest, "/"); found && (strings.ContainsAny(first, ".:") || first == "localhost") {
+		host, rest = first, after
+	}
+	if colon := strings.LastIndex(rest, ":"); colon > strings.LastIndex(rest, "/") {
+		rest, tag = rest[:colon], rest[colon+1:]
+	}
+	return host, rest, tag, digest, true
+}
+
 // releaseBody is the body of POST /releases; a field that is nil was not
 // given.
 type releaseBody struct {

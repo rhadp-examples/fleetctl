@@ -250,6 +250,9 @@ func (c *brokerClient) answerDesired(ctx context.Context, m uplink.Message) (str
 // the broker it sends nothing, and nothing later: a device asks for its
 // desired state when it connects.
 func (c *brokerClient) desiredChanged(dids []string) {
+	// What the devices may pull is told the registry front whether or not
+	// they are nudged.
+	c.imagesChanged(dids)
 	if c.cfg.noNudges {
 		return
 	}

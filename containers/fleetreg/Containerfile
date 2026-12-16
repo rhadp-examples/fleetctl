@@ -1,0 +1,42 @@
+# The registry front's image, ghcr.io/rhadp/fleetreg: fleetreg alone, built
+# with Red Hat's Go toolset, on the same small UBI 10 runtime as the fleet
+# service's image. GitHub Actions builds it (.github/workflows/main.yaml),
+# for amd64 and arm64; nothing in the Makefile does. To build it by hand,
+# from the repository's root, which holds the module:
+#
+#   podman build -f containers/fleetreg/Containerfile --build-arg VERSION=... .
+#
+# VERSION goes into the same link flag as the Makefile's: fleetreg names it
+# in the log line of its start. COMMIT and BUILD_TIME are taken, as the
+# workflow gives them to every image, and not used.
+#
+# The image runs `fleetreg` as any user id in group 0, as OpenShift assigns
+# one. It has no writable path: the front keeps everything in memory, and
+# its settings are variables of the environment that name mounted files
+# (docs/registry.md).
+
+FROM registry.redhat.io/ubi10/go-toolset:latest AS build
+
+ARG TARGETOS=linux
+ARG TARGETARCH
+ARG VERSION=dev
+ARG COMMIT=dev
+ARG BUILD_TIME=unknown
+
+# The toolset runs as user 1001 in /opt/app-root/src.
+COPY --chown=1001:0 go.mod go.sum ./
+RUN go mod download
+COPY --chown=1001:0 cmd ./cmd
+COPY --chown=1001:0 internal ./internal
+
+ENV CGO_ENABLED=0
+RUN export GOOS="$TARGETOS" GOARCH="${TARGETARCH:-$(go env GOARCH)}" && \
+    go build -trimpath -o out/fleetreg -ldflags "-X main.version=$VERSION" ./cmd/fleetreg
+
+FROM registry.access.redhat.com/ubi10/ubi-minimal:latest
+
+COPY --from=build /opt/app-root/src/out/fleetreg /usr/local/bin/
+
+USER 1001
+EXPOSE 8884 8885
+ENTRYPOINT ["fleetreg"]

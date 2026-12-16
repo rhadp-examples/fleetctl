@@ -53,6 +53,20 @@ const FleetService = "fleet-service"
 // either from the next connection on. A list without cas names none.
 const ListTopic = "fleet/broker"
 
+// FleetRegistry is the common name of the registry front's certificate. A
+// client under it is admitted whether or not the list names it, and may read
+// the list and the images of the devices, and publish nothing.
+const FleetRegistry = "fleet-registry"
+
+// ImagesTopicPrefix is where the fleet service publishes what each device may
+// pull, retained: on ImagesTopicPrefix and a shard, the first three
+// characters of a DID (ImagesShard), the JSON object {"devices": {"<did>":
+// ["<host>/<path>@sha256:<hex>", ...]}} with every device of that shard, and
+// an empty payload for a shard without devices. 4096 shards and the list are
+// fewer retained messages than the library sends a new subscriber, which a
+// message for each device would not be.
+const ImagesTopicPrefix = "registry/images/"
+
 // DefaultAddr is where the broker listens unless Options.Addr says otherwise.
 const DefaultAddr = ":8883"
 
@@ -280,10 +294,10 @@ const (
 	reasonNoDeviceList  = "no-device-list"
 )
 
-// verifyClient checks the certificate a client presented against roots at
+// VerifyClient checks the certificate a client presented against roots at
 // the time now. It returns the certificate's common name, and why the
 // client is refused, "" when it is not.
-func verifyClient(cs tls.ConnectionState, roots *x509.CertPool, now time.Time) (commonName, reason string) {
+func VerifyClient(cs tls.ConnectionState, roots *x509.CertPool, now time.Time) (commonName, reason string) {
 	if len(cs.PeerCertificates) == 0 {
 		return "", reasonNoCertificate
 	}
@@ -312,4 +326,37 @@ func verifyClient(cs tls.ConnectionState, roots *x509.CertPool, now time.Time) (
 		}
 	}
 	return leaf.Subject.CommonName, reasonUntrusted
+}
+
+// VerifyServer checks that the certificate the broker showed a client is for
+// host and under one of the CA certificates trusted gives, as they are at
+// this connection. It is what a client of the broker sets as its TLS
+// configuration's VerifyConnection, in place of roots that are fixed when
+// the configuration is made.
+func VerifyServer(cs tls.ConnectionState, host string, trusted func() ([]*x509.Certificate, error)) error {
+	if len(cs.PeerCertificates) == 0 {
+		return errors.New("the broker showed no certificate")
+	}
+	if trusted == nil {
+		return errors.New("the CA certificates the broker is verified under are not set")
+	}
+	cas, err := trusted()
+	if err != nil {
+		return err
+	}
+	roots := x509.NewCertPool()
+	for _, ca := range cas {
+		roots.AddCert(ca)
+	}
+	intermediates := x509.NewCertPool()
+	for _, cert := range cs.PeerCertificates[1:] {
+		intermediates.AddCert(cert)
+	}
+	_, err = cs.PeerCertificates[0].Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: intermediates,
+		DNSName:       host,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	})
+	return err
 }

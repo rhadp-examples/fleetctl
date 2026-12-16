@@ -1,6 +1,8 @@
 # The overlay an operator copies and edits: the namespace, the images, the
-# admin email and the hosts of the two routes. `oc apply -k` on the copy
-# brings the fleet service and its broker up.
+# admin email and the hosts of the four routes. `oc apply -k` on the copy
+# brings the fleet service, its broker and the registry front up. The front
+# starts once the operator has created its two Secrets, fleetreg-upstream
+# and fleetreg-signing-key (docs/registry.md).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
@@ -23,6 +25,11 @@ images:
   - name: fleetd-bootstrap
     newName: ghcr.io/rhadp/fleetd
     newTag: "latest"
+  # The registry front's image, ghcr.io/rhadp/fleetreg, which GitHub Actions
+  # builds from containers/fleetreg/Containerfile.
+  - name: fleetreg
+    newName: ghcr.io/rhadp/fleetreg
+    newTag: "latest"
 
 # The admin email of the first start.
 configMapGenerator:
@@ -33,7 +40,9 @@ configMapGenerator:
 
 # The route's host; the server certificate is issued for it. And the host of
 # the broker's route, which devices connect to on port 443: another name
-# under the cluster's apps domain.
+# under the cluster's apps domain. And the hosts of the registry front's two
+# routes: the first is the registry in the image references devices are
+# given, the second where a device asks for its pull credential.
 patches:
   - target:
       kind: Route
@@ -49,6 +58,20 @@ patches:
       - op: replace
         path: /spec/host
         value: fleetd-broker.apps.cluster.example.com
+  - target:
+      kind: Route
+      name: fleetreg
+    patch: |-
+      - op: replace
+        path: /spec/host
+        value: fleetreg.apps.cluster.example.com
+  - target:
+      kind: Route
+      name: fleetreg-credential
+    patch: |-
+      - op: replace
+        path: /spec/host
+        value: fleetreg-credential.apps.cluster.example.com
 
 # The broker's certificate and the address the fleet service tells the
 # devices follow the host of the broker's route, set above.
@@ -68,3 +91,15 @@ replacements:
           name: fleetd
         fieldPaths:
           - spec.template.spec.containers.[name=fleetd].env.[name=BROKER_ROUTE_HOST].value
+  # The certificate of the registry front's credential endpoint follows the
+  # host of its route, set above.
+  - source:
+      kind: Route
+      name: fleetreg-credential
+      fieldPath: spec.host
+    targets:
+      - select:
+          kind: Certificate
+          name: fleetreg-credential
+        fieldPaths:
+          - spec.dnsNames.0

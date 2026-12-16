@@ -1,0 +1,240 @@
+# The registry front: two pods running `fleetreg` from an image of its own,
+# the one registry devices pull every image through (docs/registry.md). It
+# holds the credentials of the upstream registries; a device shows it a pull
+# credential, which it is given for its device certificate.
+#
+# The front has two endpoints, and a route to each. Registry requests come
+# through the edge route fleetreg: TLS ends at the router, with the router's
+# own certificate, which devices trust without the fleet's CA, as they trust
+# any registry. Credential requests come through the passthrough route
+# fleetreg-credential: the front ends that TLS itself, with a server
+# certificate under the fleet's CA, because who asks is what the client
+# certificate says.
+#
+# The pod mounts five Secrets, so it starts only after all of them. Three
+# cert-manager makes (certificates.yaml): fleetreg-credential-tls,
+# fleetreg-broker-client, and fleetd-ca, of which the pod mounts the CA's
+# certificate and never its key. Two are the operator's to create before the
+# first apply, and no manifest holds them:
+#
+#   fleetreg-upstream     key credentials.json: the credentials of the
+#                         upstream registries
+#   fleetreg-signing-key  key key: 32 random bytes or more, which pull
+#                         credentials are signed with
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fleetreg
+  labels:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: registry
+spec:
+  # The front keeps nothing a second one lacks: each reads the list of
+  # enrolled devices and their images from the broker, and every one accepts
+  # the credentials any of them issued, since all have the signing key.
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fleetd
+      app.kubernetes.io/component: registry
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fleetd
+        app.kubernetes.io/component: registry
+    spec:
+      # The front asks nothing of the cluster's API.
+      automountServiceAccountToken: false
+      # The Services would otherwise put FLEETREG_PORT and the like into the
+      # environment, where the front's own settings are.
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: fleetreg
+          image: fleetreg
+          env:
+            - name: FLEETREG_REGISTRY_ADDR
+              value: ":8884"
+            - name: FLEETREG_CREDENTIAL_ADDR
+              value: ":8885"
+            - name: FLEETREG_TLS_CERT_FILE
+              value: /etc/fleetreg/tls/tls.crt
+            - name: FLEETREG_TLS_KEY_FILE
+              value: /etc/fleetreg/tls/tls.key
+            - name: FLEETREG_CA_FILE
+              value: /etc/fleetreg/ca/ca.crt
+            - name: FLEETREG_SIGNING_KEY_FILE
+              value: /etc/fleetreg/signing-key/key
+            - name: FLEETREG_UPSTREAM_CREDENTIALS_FILE
+              value: /etc/fleetreg/upstream/credentials.json
+            # The broker through its Service, under a name of its
+            # certificate.
+            - name: FLEETREG_BROKER_URL
+              value: tls://fleetd-broker:8883
+            - name: FLEETREG_BROKER_CLIENT_CERT_FILE
+              value: /etc/fleetreg/broker-client/tls.crt
+            - name: FLEETREG_BROKER_CLIENT_KEY_FILE
+              value: /etc/fleetreg/broker-client/tls.key
+          ports:
+            - name: registry
+              containerPort: 8884
+              protocol: TCP
+            - name: credential
+              containerPort: 8885
+              protocol: TCP
+          # Ready once the front has read the list of enrolled devices from
+          # the broker: before that it answers every request 503.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: registry
+            periodSeconds: 5
+            failureThreshold: 3
+          # Alive while it listens. Not /healthz: a front that waits for the
+          # broker is to wait, not to be started again.
+          livenessProbe:
+            tcpSocket:
+              port: registry
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/fleetreg/tls
+              readOnly: true
+            - name: ca
+              mountPath: /etc/fleetreg/ca
+              readOnly: true
+            - name: broker-client
+              mountPath: /etc/fleetreg/broker-client
+              readOnly: true
+            - name: signing-key
+              mountPath: /etc/fleetreg/signing-key
+              readOnly: true
+            - name: upstream
+              mountPath: /etc/fleetreg/upstream
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: fleetreg-credential-tls
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: ca
+          secret:
+            secretName: fleetd-ca
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: broker-client
+          secret:
+            secretName: fleetreg-broker-client
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: signing-key
+          secret:
+            secretName: fleetreg-signing-key
+            items:
+              - key: key
+                path: key
+        - name: upstream
+          secret:
+            secretName: fleetreg-upstream
+            items:
+              - key: credentials.json
+                path: credentials.json
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fleetreg
+  labels:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: registry
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: registry
+  ports:
+    - name: registry
+      port: 8884
+      targetPort: registry
+      protocol: TCP
+    - name: credential
+      port: 8885
+      targetPort: credential
+      protocol: TCP
+---
+# The devices' way to the registry endpoint: this host is the registry in
+# every image reference a device is given. TLS ends at the router with the
+# router's certificate; the route sets none and asks cert-manager for none,
+# so that a device needs no CA of the fleet to pull. A blob may take long:
+# the router waits an hour for the next byte, not its default of 30 s. The
+# overlay sets the host.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: fleetreg
+  annotations:
+    haproxy.router.openshift.io/timeout: 1h
+  labels:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: registry
+spec:
+  host: fleetreg.apps.example.com
+  to:
+    kind: Service
+    name: fleetreg
+    weight: 100
+  port:
+    targetPort: registry
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: None
+---
+# The devices' way to the credential endpoint: the router passes TLS
+# through, so that the front itself reads the device's certificate. A device
+# connects to this host on port 443. The overlay sets the host, and the
+# front's certificate follows it there.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: fleetreg-credential
+  labels:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: registry
+spec:
+  host: fleetreg-credential.apps.example.com
+  to:
+    kind: Service
+    name: fleetreg
+    weight: 100
+  port:
+    targetPort: credential
+  tls:
+    termination: passthrough
+    insecureEdgeTerminationPolicy: None

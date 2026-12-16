@@ -21,11 +21,15 @@ import (
 type manifest struct {
 	Kind     string `yaml:"kind"`
 	Metadata struct {
-		Name string `yaml:"name"`
+		Name        string            `yaml:"name"`
+		Annotations map[string]string `yaml:"annotations"`
 	} `yaml:"metadata"`
 	Spec struct {
 		// A Deployment's and a Job's.
 		Replicas *int `yaml:"replicas"`
+		Strategy struct {
+			Type string `yaml:"type"`
+		} `yaml:"strategy"`
 		Selector struct {
 			MatchLabels map[string]string `yaml:"matchLabels"`
 		} `yaml:"selector"`
@@ -71,6 +75,8 @@ type manifest struct {
 		TLS struct {
 			Termination                   string `yaml:"termination"`
 			InsecureEdgeTerminationPolicy string `yaml:"insecureEdgeTerminationPolicy"`
+			Certificate                   string `yaml:"certificate"`
+			Key                           string `yaml:"key"`
 		} `yaml:"tls"`
 	} `yaml:"spec"`
 
@@ -79,7 +85,8 @@ type manifest struct {
 }
 
 type manifestPod struct {
-	SecurityContext struct {
+	AutomountServiceAccountToken *bool `yaml:"automountServiceAccountToken"`
+	SecurityContext              struct {
 		RunAsNonRoot   *bool  `yaml:"runAsNonRoot"`
 		RunAsUser      *int64 `yaml:"runAsUser"`
 		SeccompProfile struct {
@@ -91,6 +98,7 @@ type manifestPod struct {
 		Name   string `yaml:"name"`
 		Secret *struct {
 			SecretName string `yaml:"secretName"`
+			Optional   *bool  `yaml:"optional"`
 			Items      []struct {
 				Key  string `yaml:"key"`
 				Path string `yaml:"path"`
@@ -112,8 +120,19 @@ type manifestContainer struct {
 		Name          string `yaml:"name"`
 		ContainerPort int    `yaml:"containerPort"`
 	} `yaml:"ports"`
+	ReadinessProbe struct {
+		HTTPGet struct {
+			Path string `yaml:"path"`
+			Port string `yaml:"port"`
+		} `yaml:"httpGet"`
+	} `yaml:"readinessProbe"`
+	Resources struct {
+		Requests map[string]string `yaml:"requests"`
+		Limits   map[string]string `yaml:"limits"`
+	} `yaml:"resources"`
 	SecurityContext struct {
 		AllowPrivilegeEscalation *bool  `yaml:"allowPrivilegeEscalation"`
+		ReadOnlyRootFilesystem   *bool  `yaml:"readOnlyRootFilesystem"`
 		Privileged               *bool  `yaml:"privileged"`
 		RunAsUser                *int64 `yaml:"runAsUser"`
 		Capabilities             struct {
@@ -423,6 +442,251 @@ func TestTheBaseManifestsDeployTheBrokerBesideTheFleetService(t *testing.T) {
 	for _, e := range onlyContainer(t, "the Job", job.Spec.Template.Spec).Env {
 		if strings.HasPrefix(e.Name, "FLEETD_BROKER_") {
 			t.Errorf("the Job fleetd-bootstrap is given %s", e.Name)
+		}
+	}
+}
+
+// The names of the registry front's objects, and its two ports.
+const (
+	frontName           = "fleetreg"
+	frontCredentialName = "fleetreg-credential"
+	frontRegistryPort   = 8884
+	frontCredentialPort = 8885
+)
+
+// front is the registry front's Deployment in the base, with its pod and
+// its one container.
+type front struct {
+	objs       []manifest
+	deployment manifest
+	pod        manifestPod
+	container  manifestContainer
+}
+
+func frontOf(t *testing.T) front {
+	t.Helper()
+	objs := baseManifests(t)
+	d := manifestOf(t, objs, "Deployment", frontName)
+	return front{objs, d, d.Spec.Template.Spec, onlyContainer(t, "the Deployment fleetreg", d.Spec.Template.Spec)}
+}
+
+// portName is the name of the container's port number, and "" without one.
+func (f front) portName(number int) string {
+	for _, p := range f.container.Ports {
+		if p.ContainerPort == number {
+			return p.Name
+		}
+	}
+	return ""
+}
+
+func TestTheBaseManifestsRunTheRegistryFrontAsTwoRestrictedReplicas(t *testing.T) {
+	f := frontOf(t)
+	if f.container.Image != frontName {
+		t.Errorf("the front runs the image %q, want the one named fleetreg, which an overlay sets", f.container.Image)
+	}
+	if len(f.container.Command) > 0 || len(f.container.Args) > 0 {
+		t.Errorf("the front runs command %v args %v, want the image's fleetreg alone", f.container.Command, f.container.Args)
+	}
+	if f.deployment.Spec.Replicas == nil || *f.deployment.Spec.Replicas != 2 {
+		t.Errorf("the front's replicas = %v, want 2", f.deployment.Spec.Replicas)
+	}
+	if got := f.deployment.Spec.Strategy.Type; got != "RollingUpdate" {
+		t.Errorf("the front's strategy is %q, want RollingUpdate", got)
+	}
+	if !subsetOf(f.deployment.Spec.Selector.MatchLabels, f.deployment.Spec.Template.Metadata.Labels) {
+		t.Errorf("the front's selector %v does not select its pod (%v)", f.deployment.Spec.Selector.MatchLabels, f.deployment.Spec.Template.Metadata.Labels)
+	}
+	for _, other := range []string{"fleetd", "fleetd-broker"} {
+		if subsetOf(f.deployment.Spec.Selector.MatchLabels, manifestOf(t, f.objs, "Deployment", other).Spec.Template.Metadata.Labels) {
+			t.Errorf("the front's selector %v takes the pod of the Deployment %s", f.deployment.Spec.Selector.MatchLabels, other)
+		}
+	}
+
+	// The restrictions the broker's pod has.
+	if sc := f.pod.SecurityContext; sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot || sc.RunAsUser != nil || sc.SeccompProfile.Type != "RuntimeDefault" {
+		t.Errorf("the front's pod securityContext is %+v, want runAsNonRoot, no user id and seccomp RuntimeDefault", sc)
+	}
+	sc := f.container.SecurityContext
+	if sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation || (sc.Privileged != nil && *sc.Privileged) || sc.RunAsUser != nil ||
+		!slices.Contains(sc.Capabilities.Drop, "ALL") || len(sc.Capabilities.Add) > 0 {
+		t.Errorf("the front's container securityContext is %+v, want no privilege escalation, no user id and every capability dropped", sc)
+	}
+	if sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
+		t.Error("the front's root filesystem is not read-only")
+	}
+	if a := f.pod.AutomountServiceAccountToken; a == nil || *a {
+		t.Error("the front's pod mounts a service account token: it asks nothing of the cluster's API")
+	}
+	for _, kind := range []string{"cpu", "memory"} {
+		if f.container.Resources.Requests[kind] == "" || f.container.Resources.Limits[kind] == "" {
+			t.Errorf("the front has no %s request and limit", kind)
+		}
+	}
+	for _, m := range f.container.VolumeMounts {
+		if !m.ReadOnly {
+			t.Errorf("the front mounts %s writable at %s: it writes nothing", m.Name, m.MountPath)
+		}
+	}
+
+	// Ready is what /healthz of the registry port says: the list was read.
+	registry := f.portName(frontRegistryPort)
+	if registry == "" || f.portName(frontCredentialPort) == "" {
+		t.Fatalf("the front's container declares no named ports %d and %d: %+v", frontRegistryPort, frontCredentialPort, f.container.Ports)
+	}
+	if probe := f.container.ReadinessProbe.HTTPGet; probe.Path != "/healthz" || (probe.Port != registry && probe.Port != "8884") {
+		t.Errorf("the front's readiness probe is GET %s of the port %s, want /healthz of the registry port", probe.Path, probe.Port)
+	}
+	for name, want := range map[string]string{"FLEETREG_REGISTRY_ADDR": ":8884", "FLEETREG_CREDENTIAL_ADDR": ":8885"} {
+		if got := setting(f.container, name); got != "" && got != want && got != "0.0.0.0"+want {
+			t.Errorf("%s = %q, want port %s of every interface", name, got, want[1:])
+		}
+	}
+	if got, want := setting(f.container, "FLEETREG_BROKER_URL"), "tls://"+manifestOf(t, f.objs, "Service", "fleetd-broker").Metadata.Name+":8883"; got != want {
+		t.Errorf("FLEETREG_BROKER_URL = %q, want %q", got, want)
+	}
+}
+
+func TestTheBaseManifestsPublishTheRegistryFrontThroughAnEdgeAndAPassthroughRoute(t *testing.T) {
+	f := frontOf(t)
+	service := manifestOf(t, f.objs, "Service", frontName)
+	if !subsetOf(service.serviceSelector, f.deployment.Spec.Template.Metadata.Labels) {
+		t.Errorf("the Service selects %v, which the front's pod (%v) does not carry", service.serviceSelector, f.deployment.Spec.Template.Metadata.Labels)
+	}
+	for _, other := range []string{"fleetd", "fleetd-broker"} {
+		if subsetOf(service.serviceSelector, manifestOf(t, f.objs, "Deployment", other).Spec.Template.Metadata.Labels) ||
+			subsetOf(manifestOf(t, f.objs, "Service", other).serviceSelector, f.deployment.Spec.Template.Metadata.Labels) {
+			t.Errorf("the front's Service and the one of %s select each other's pods", other)
+		}
+	}
+	// The Service's ports by their number, each leading to the container's.
+	target := map[int]string{}
+	for _, p := range service.Spec.Ports {
+		target[p.Port] = p.TargetPort
+	}
+	if len(target) != 2 || target[frontRegistryPort] != f.portName(frontRegistryPort) || target[frontCredentialPort] != f.portName(frontCredentialPort) {
+		t.Fatalf("the Service's ports are %+v, want 8884 and 8885, each leading to the front's port of that number", service.Spec.Ports)
+	}
+
+	// Registry requests: TLS ends at the router, with the router's own
+	// certificate, and a blob may take as long as an hour.
+	edge := manifestOf(t, f.objs, "Route", frontName)
+	if edge.Spec.To.Kind != "Service" || edge.Spec.To.Name != frontName || edge.Spec.Port.TargetPort != target[frontRegistryPort] {
+		t.Errorf("the Route fleetreg leads to %s %s port %s, want the Service fleetreg's registry port", edge.Spec.To.Kind, edge.Spec.To.Name, edge.Spec.Port.TargetPort)
+	}
+	if edge.Spec.TLS.Termination != "edge" || edge.Spec.TLS.InsecureEdgeTerminationPolicy != "None" {
+		t.Errorf("the Route fleetreg's TLS is %+v, want edge with insecure traffic refused", edge.Spec.TLS)
+	}
+	if edge.Spec.TLS.Certificate != "" || edge.Spec.TLS.Key != "" {
+		t.Error("the Route fleetreg holds a certificate: it is served with the router's")
+	}
+	for name := range edge.Metadata.Annotations {
+		if strings.HasPrefix(name, "cert-manager.io/") {
+			t.Errorf("the Route fleetreg asks cert-manager for a certificate (%s): devices must trust it without the fleet's CA", name)
+		}
+	}
+	if got := edge.Metadata.Annotations["haproxy.router.openshift.io/timeout"]; got != "1h" {
+		t.Errorf("the Route fleetreg's timeout annotation is %q, want 1h", got)
+	}
+
+	// Credential requests: TLS passes through, so that the front reads the
+	// device's certificate.
+	through := manifestOf(t, f.objs, "Route", frontCredentialName)
+	if through.Spec.To.Kind != "Service" || through.Spec.To.Name != frontName || through.Spec.Port.TargetPort != target[frontCredentialPort] {
+		t.Errorf("the Route fleetreg-credential leads to %s %s port %s, want the Service fleetreg's credential port", through.Spec.To.Kind, through.Spec.To.Name, through.Spec.Port.TargetPort)
+	}
+	if through.Spec.TLS.Termination != "passthrough" {
+		t.Errorf("the Route fleetreg-credential's TLS termination is %q, want passthrough", through.Spec.TLS.Termination)
+	}
+	if p := through.Spec.TLS.InsecureEdgeTerminationPolicy; p != "" && p != "None" {
+		t.Errorf("the Route fleetreg-credential's insecureEdgeTerminationPolicy is %q, want none", p)
+	}
+	hosts := map[string]bool{}
+	for _, o := range f.objs {
+		if o.Kind == "Route" {
+			if o.Spec.Host == "" || hosts[o.Spec.Host] {
+				t.Errorf("the Route %s has the host %q, want one of its own", o.Metadata.Name, o.Spec.Host)
+			}
+			hosts[o.Spec.Host] = true
+		}
+	}
+}
+
+func TestTheBaseManifestsGiveTheRegistryFrontItsCertificatesUnderTheFleetsCA(t *testing.T) {
+	f := frontOf(t)
+	issuer := manifestOf(t, f.objs, "Issuer", "fleetd-ca")
+	if issuer.Spec.CA == nil {
+		t.Fatal("the Issuer fleetd-ca is no CA issuer")
+	}
+	server := manifestOf(t, f.objs, "Certificate", frontCredentialName)
+	client := manifestOf(t, f.objs, "Certificate", "fleetreg-broker-client")
+	for _, c := range []manifest{server, client} {
+		if c.Spec.IsCA || c.Spec.IssuerRef.Kind != "Issuer" || c.Spec.IssuerRef.Name != issuer.Metadata.Name {
+			t.Errorf("the Certificate %s: isCA %v, issuerRef %+v; want a leaf under the Issuer fleetd-ca", c.Metadata.Name, c.Spec.IsCA, c.Spec.IssuerRef)
+		}
+	}
+	if host := manifestOf(t, f.objs, "Route", frontCredentialName).Spec.Host; !slices.Equal(server.Spec.DNSNames, []string{host}) {
+		t.Errorf("the credential endpoint's certificate names %v, want the host of its Route, %s, alone", server.Spec.DNSNames, host)
+	}
+	if !slices.Contains(server.Spec.Usages, "server auth") || slices.Contains(server.Spec.Usages, "client auth") {
+		t.Errorf("the credential endpoint's certificate has the usages %v, want server auth and not client auth", server.Spec.Usages)
+	}
+	if client.Spec.CommonName != "fleet-registry" {
+		t.Errorf("the front's broker client certificate has the common name %q, want fleet-registry", client.Spec.CommonName)
+	}
+	if !slices.Contains(client.Spec.Usages, "client auth") || slices.Contains(client.Spec.Usages, "server auth") {
+		t.Errorf("the front's broker client certificate has the usages %v, want client auth and not server auth", client.Spec.Usages)
+	}
+	secrets := map[string]bool{}
+	for _, o := range f.objs {
+		if o.Kind == "Certificate" {
+			if secrets[o.Spec.SecretName] {
+				t.Errorf("two Certificates write the Secret %s", o.Spec.SecretName)
+			}
+			secrets[o.Spec.SecretName] = true
+		}
+	}
+
+	// The pod reads each from the Secret cert-manager writes it to, and of
+	// the CA its certificate alone.
+	for name, want := range map[string]struct{ secret, key string }{
+		"FLEETREG_TLS_CERT_FILE":           {server.Spec.SecretName, "tls.crt"},
+		"FLEETREG_TLS_KEY_FILE":            {server.Spec.SecretName, "tls.key"},
+		"FLEETREG_BROKER_CLIENT_CERT_FILE": {client.Spec.SecretName, "tls.crt"},
+		"FLEETREG_BROKER_CLIENT_KEY_FILE":  {client.Spec.SecretName, "tls.key"},
+		"FLEETREG_CA_FILE":                 {issuer.Spec.CA.SecretName, "ca.crt"},
+	} {
+		secret, key := secretFile(t, "the front", f.pod, f.container, setting(f.container, name))
+		if secret != want.secret || key != want.key {
+			t.Errorf("%s is %s of the Secret %s, want %s of %s", name, key, secret, want.key, want.secret)
+		}
+	}
+	for _, v := range f.pod.Volumes {
+		if v.Secret != nil && v.Secret.SecretName == issuer.Spec.CA.SecretName && (len(v.Secret.Items) != 1 || v.Secret.Items[0].Key != "ca.crt") {
+			t.Errorf("the front mounts %+v of the CA's Secret, want its ca.crt alone: never the CA's key", v.Secret.Items)
+		}
+	}
+}
+
+func TestTheBaseManifestsMountTheOperatorsTwoSecretsInTheRegistryFrontAndCreateNeither(t *testing.T) {
+	f := frontOf(t)
+	for name, want := range map[string]struct{ secret, key string }{
+		"FLEETREG_UPSTREAM_CREDENTIALS_FILE": {"fleetreg-upstream", "credentials.json"},
+		"FLEETREG_SIGNING_KEY_FILE":          {"fleetreg-signing-key", "key"},
+	} {
+		secret, key := secretFile(t, "the front", f.pod, f.container, setting(f.container, name))
+		if secret != want.secret || key != want.key {
+			t.Errorf("%s is %s of the Secret %s, want %s of %s", name, key, secret, want.key, want.secret)
+		}
+		for _, o := range f.objs {
+			if o.Kind == "Secret" && o.Metadata.Name == want.secret {
+				t.Errorf("the base holds the Secret %s: it is the operator's to create", want.secret)
+			}
+		}
+		for _, v := range f.pod.Volumes {
+			if v.Secret != nil && v.Secret.SecretName == want.secret && v.Secret.Optional != nil && *v.Secret.Optional {
+				t.Errorf("the front mounts the Secret %s as optional: it must not start without it", want.secret)
+			}
 		}
 	}
 }

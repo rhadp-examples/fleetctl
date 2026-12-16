@@ -22,6 +22,7 @@ import (
 	"github.com/mochi-mqtt/server/v2/packets"
 
 	"github.com/rhadp/fleetctl/internal/broker"
+	"github.com/rhadp/fleetctl/internal/catalog"
 	"github.com/rhadp/fleetctl/internal/fleetd"
 	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/rhadp/fleetctl/internal/pki"
@@ -187,6 +188,13 @@ func (r *refusals) refuseSubscriptions(refuse bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.subscriptions = refuse
+}
+
+// allowPublications ends what refusePublications began for topic.
+func (r *refusals) allowPublications(topic string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.publications, topic)
 }
 
 // refusePublications has the broker refuse every publication on topic from
@@ -432,4 +440,309 @@ func TestStopsWithinTheShutdownWhileItStillTriesToReachTheBroker(t *testing.T) {
 	if after := len(log.With(map[string]any{"event": "broker-unreachable"})); after != lines {
 		t.Errorf("the fleet service still tried to reach the broker after it stopped: %d lines, then %d", lines, after)
 	}
+}
+
+// The DIDs of the devices whose images are followed, each in a shard of its
+// own, and a shard no device is in.
+const (
+	inShardABC = "abc00000000000000000000000000001"
+	inShardABD = "abd00000000000000000000000000002"
+	inShardAAA = "aaa00000000000000000000000000003"
+	emptyShard = "abe"
+)
+
+// imagesWatch is a client with the registry front's name that follows what
+// the fleet service publishes of the devices' images: for each shard the
+// retained payload it last received, none for a shard whose payload is empty.
+type imagesWatch struct {
+	mu     sync.Mutex
+	shards map[string]string
+}
+
+// watchImages connects to the running broker at addr as the registry front
+// and subscribes to every shard with QoS 1.
+func watchImages(t *testing.T, b *fleetdtest.Broker) *imagesWatch {
+	t.Helper()
+	w := &imagesWatch{shards: map[string]string{}}
+	var client *paho.Client
+	deadline := time.Now().Add(listPatience)
+	for {
+		var err error
+		client, _, err = fleetdtest.ConnectMQTT(b.Addr, b.ClientTLS(b.ClientCert(t, broker.FleetRegistry)), listPatience,
+			&paho.Connect{ClientID: "images-watch-" + t.Name(), KeepAlive: 30, CleanStart: true},
+			paho.ClientConfig{
+				OnPublishReceived: []func(paho.PublishReceived) (bool, error){
+					func(r paho.PublishReceived) (bool, error) {
+						shard, ok := strings.CutPrefix(r.Packet.Topic, broker.ImagesTopicPrefix)
+						if !ok {
+							return true, nil
+						}
+						w.mu.Lock()
+						defer w.mu.Unlock()
+						if len(r.Packet.Payload) == 0 {
+							delete(w.shards, shard)
+						} else {
+							w.shards[shard] = string(r.Packet.Payload)
+						}
+						return true, nil
+					},
+				},
+			})
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("connect to the broker as %s: %v", broker.FleetRegistry, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Cleanup(func() { _ = client.Disconnect(&paho.Disconnect{}) })
+	ctx, cancel := context.WithTimeout(context.Background(), listPatience)
+	defer cancel()
+	if _, err := client.Subscribe(ctx, &paho.Subscribe{Subscriptions: []paho.SubscribeOptions{
+		{Topic: broker.ImagesTopicPrefix + "#", QoS: 1},
+	}}); err != nil {
+		t.Fatalf("subscribe to %s#: %v", broker.ImagesTopicPrefix, err)
+	}
+	return w
+}
+
+// images returns what the shard of did says the device may pull, and whether
+// the shard names the device at all.
+func (w *imagesWatch) images(t *testing.T, did string) ([]string, bool) {
+	t.Helper()
+	w.mu.Lock()
+	payload, ok := w.shards[did[:3]]
+	w.mu.Unlock()
+	if !ok {
+		return nil, false
+	}
+	var shard struct {
+		Devices map[string][]string `json:"devices"`
+	}
+	if err := json.Unmarshal([]byte(payload), &shard); err != nil || shard.Devices == nil {
+		t.Fatalf("the shard %s holds %q, want a JSON object of devices", did[:3], payload)
+	}
+	for listed := range shard.Devices {
+		if !strings.HasPrefix(listed, did[:3]) {
+			t.Fatalf("the shard %s names the device %s of another shard: %s", did[:3], listed, payload)
+		}
+	}
+	set, ok := shard.Devices[did]
+	return set, ok
+}
+
+// retained says whether the watch holds a payload for shard.
+func (w *imagesWatch) retained(shard string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, ok := w.shards[shard]
+	return ok
+}
+
+// expect fails the test unless the shard of did names the device with
+// exactly the images want, in this order, within listPatience.
+func (w *imagesWatch) expect(t *testing.T, did string, want ...string) {
+	t.Helper()
+	if want == nil {
+		want = []string{}
+	}
+	var got []string
+	var named bool
+	deadline := time.Now().Add(listPatience)
+	for {
+		if got, named = w.images(t, did); named && got != nil && slices.Equal(got, want) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the shard %s says of the device %s: %v (named %v), want %v", did[:3], did, got, named, want)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// expectGone fails the test unless nothing is retained on shard within
+// listPatience.
+func (w *imagesWatch) expectGone(t *testing.T, shard string) {
+	t.Helper()
+	deadline := time.Now().Add(listPatience)
+	for w.retained(shard) {
+		if time.Now().After(deadline) {
+			t.Fatalf("a message is retained on the shard %s, want none", shard)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// The images of the release imagesRelease creates.
+var (
+	imageGateway = "ghcr.io/ns/gateway@" + imageDigest("1")
+	imageLane    = "ghcr.io/ns/lane@" + imageDigest("3")
+)
+
+// imageDigest is a digest of an image.
+func imageDigest(of string) string { return "sha256:" + strings.Repeat(of, 64) }
+
+// imagesRelease creates the release name of demo-a with the OS image of
+// digest, the app gateway with the image gateway and the feature lane.
+func imagesRelease(t *testing.T, svc *fleetdtest.Service, name, digest, gateway string) {
+	t.Helper()
+	lane := imageLane
+	_, err := svc.Server.Catalog().CreateRelease(context.Background(), catalog.Release{
+		Name: name, DeviceType: "demo-a", OSImageDigest: digest,
+		Apps: []catalog.App{
+			{Name: "gateway", Class: catalog.ClassIndependent, Image: &gateway, Activation: catalog.ActivationRestart},
+			{Name: "lane", Class: catalog.ClassFeatureOnDemand, Image: &lane, Activation: catalog.ActivationNone},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create the release %s: %v", name, err)
+	}
+}
+
+// startWithImages starts a fleet service that nudges nobody at the broker b,
+// with the device inShardABC in the fleet all, whose release r1 has an OS
+// image, the app gateway and the feature lane, which the fleet stages ahead,
+// and the device inShardABD of the type demo-b in no fleet.
+func startWithImages(t *testing.T, b *fleetdtest.Broker) *fleetdtest.Service {
+	t.Helper()
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, NoNudges: true, BrokerRetryCap: 2 * time.Second})
+	createDeviceType(t, svc)
+	mustDo(t, svc, http.MethodPost, "/api/v1/device-types", map[string]any{
+		"name": "demo-b", "os_image_repository": "Not A Repository", "architecture": "aarch64",
+	}, http.StatusCreated)
+	imagesRelease(t, svc, "r1", imageDigest("a"), imageGateway)
+	mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{"name": "all", "device_type": "demo-a", "release": "r1"}, http.StatusCreated)
+	mustDo(t, svc, http.MethodPut, "/api/v1/fleets/all/features/lane", map[string]any{"prestage": true}, http.StatusOK)
+	approve(t, svc, inShardABC)
+	svc.RequestEnrollment(t, inShardABD, "demo-b")
+	mustDo(t, svc, http.MethodPost, "/api/v1/enrollments/"+inShardABD+"/approve", nil, http.StatusOK)
+	return svc
+}
+
+// imagesOfR1 are the images of a device of the fleet all at the release r1,
+// in ascending order.
+func imagesOfR1() []string {
+	return []string{imageGateway, imageLane, "ghcr.io/ns/os@" + imageDigest("a")}
+}
+
+func TestPublishesEachDevicesImagesInItsShardOnEveryConnectionWhileItNudgesNobody(t *testing.T) {
+	b := fleetdtest.StartBroker(t)
+	log := fleetdtest.CaptureLog(t)
+	svc := startWithImages(t, b)
+
+	images := watchImages(t, b)
+	images.expect(t, inShardABC, imagesOfR1()...)
+	images.expect(t, inShardABD)
+	if images.retained(emptyShard) {
+		t.Errorf("a message is retained on the shard %s, which no device is in", emptyShard)
+	}
+
+	t.Run("a broker that was started again is told again", func(t *testing.T) {
+		b.Stop(t)
+		log.Wait(t, listPatience, map[string]any{"event": "broker-unreachable"})
+		b.Start(t)
+		again := watchImages(t, b)
+		again.expect(t, inShardABC, imagesOfR1()...)
+		again.expect(t, inShardABD)
+	})
+
+	t.Run("a tag is left out, a reference without a host is Docker Hub's, and one outside the grammar is not published", func(t *testing.T) {
+		tagged, bare := "ghcr.io/a/b:1.0@"+imageDigest("d"), "nginx@"+imageDigest("e")
+		_, err := svc.Server.Catalog().CreateRelease(context.Background(), catalog.Release{
+			Name: "r-b", DeviceType: "demo-b", OSImageDigest: imageDigest("b"),
+			Apps: []catalog.App{
+				{Name: "tagged", Class: catalog.ClassIndependent, Image: &tagged, Activation: catalog.ActivationNone},
+				{Name: "bare", Class: catalog.ClassIndependent, Image: &bare, Activation: catalog.ActivationNone},
+			},
+		})
+		if err != nil {
+			t.Fatalf("create the release r-b: %v", err)
+		}
+		mustDo(t, svc, http.MethodPost, "/api/v1/fleets", map[string]any{"name": "b", "device_type": "demo-b", "release": "r-b"}, http.StatusCreated)
+		watchImages(t, b).expect(t, inShardABD, "docker.io/library/nginx@"+imageDigest("e"), "ghcr.io/a/b@"+imageDigest("d"))
+		line := log.Wait(t, listPatience, map[string]any{"event": "unpublishable-image", "did": inShardABD})
+		if want := "Not A Repository@" + imageDigest("b"); line["image"] != want {
+			t.Errorf("the line %v names the image %v, want %s", line, line["image"], want)
+		}
+	})
+}
+
+func TestPublishesADevicesShardAnewWhenItsDesiredStateChangesOrItIsAdded(t *testing.T) {
+	b := fleetdtest.StartBroker(t)
+	svc := startWithImages(t, b)
+	images := watchImages(t, b)
+	images.expect(t, inShardABC, imagesOfR1()...)
+
+	other := "ghcr.io/ns/gateway@" + imageDigest("9")
+	imagesRelease(t, svc, "r2", imageDigest("a"), other)
+	mustDo(t, svc, http.MethodPatch, "/api/v1/fleets/all", map[string]any{"release": "r2"}, http.StatusOK)
+	images.expect(t, inShardABC, other, imageLane, "ghcr.io/ns/os@"+imageDigest("a"))
+
+	approve(t, svc, inShardAAA)
+	images.expect(t, inShardAAA, other, imageLane, "ghcr.io/ns/os@"+imageDigest("a"))
+
+	// The same DID enrolled again as a device of another type is in no
+	// fleet: its shard says so, though the DID was published before on this
+	// connection.
+	mustDo(t, svc, http.MethodDelete, "/api/v1/devices/"+inShardAAA, nil, http.StatusNoContent)
+	svc.RequestEnrollment(t, inShardAAA, "demo-b")
+	mustDo(t, svc, http.MethodPost, "/api/v1/enrollments/"+inShardAAA+"/approve", nil, http.StatusOK)
+	images.expect(t, inShardAAA)
+}
+
+func TestPublishesTheShardOfADeviceThatWasDeletedAndEnrolledAgainBetweenTwoLists(t *testing.T) {
+	r := startRefusingBroker(t)
+	svc := startWithImages(t, r.Broker)
+	images := watchImages(t, r.Broker)
+	approve(t, svc, inShardAAA)
+	images.expect(t, inShardAAA, imagesOfR1()...)
+
+	// No list is published while the device is deleted and enrolled again:
+	// the one list that follows names the same devices as the last.
+	r.refusePublications(broker.ListTopic)
+	mustDo(t, svc, http.MethodDelete, "/api/v1/devices/"+inShardAAA, nil, http.StatusNoContent)
+	svc.RequestEnrollment(t, inShardAAA, "demo-b")
+	mustDo(t, svc, http.MethodPost, "/api/v1/enrollments/"+inShardAAA+"/approve", nil, http.StatusOK)
+	r.allowPublications(broker.ListTopic)
+
+	images.expect(t, inShardAAA)
+}
+
+func TestPublishesADeletedDevicesShardWithoutItAndClearsAShardWhoseDevicesItDoesNotHold(t *testing.T) {
+	b := fleetdtest.StartBroker(t)
+	// A shard the broker kept from before: its device was deleted while the
+	// fleet service could not tell the broker.
+	stale := b.Connect(t, broker.FleetService)
+	stale.Publish(t, &paho.Publish{
+		Topic: broker.ImagesTopicPrefix + "abf", QoS: 1, Retain: true,
+		Payload: []byte(`{"devices":{"abf00000000000000000000000000009":[]}}`),
+	})
+	svc := startWithImages(t, b)
+	images := watchImages(t, b)
+	images.expect(t, inShardABC, imagesOfR1()...)
+	images.expect(t, inShardABD)
+	images.expectGone(t, "abf")
+
+	mustDo(t, svc, http.MethodDelete, "/api/v1/devices/"+inShardABC, nil, http.StatusNoContent)
+	images.expectGone(t, "abc")
+	// The list is published before the shards.
+	watchList(t, b).expect(t, inShardABD)
+
+	fresh := watchImages(t, b)
+	fresh.expect(t, inShardABD)
+	if fresh.retained("abc") {
+		t.Errorf("a client that subscribes after the deletion still receives the shard abc")
+	}
+}
+
+func TestPublishesTheImagesOfAChangeMadeWhileTheBrokerCouldNotBeReached(t *testing.T) {
+	b := fleetdtest.NewBroker(t)
+	svc := startWithImages(t, b)
+	other := "ghcr.io/ns/gateway@" + imageDigest("9")
+	imagesRelease(t, svc, "r2", imageDigest("a"), other)
+	mustDo(t, svc, http.MethodPatch, "/api/v1/fleets/all", map[string]any{"release": "r2"}, http.StatusOK)
+
+	b.Start(t)
+	watchImages(t, b).expect(t, inShardABC, other, imageLane, "ghcr.io/ns/os@"+imageDigest("a"))
 }

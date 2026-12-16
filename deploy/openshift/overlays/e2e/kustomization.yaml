@@ -1,8 +1,10 @@
 # The overlay of `make e2e-openshift`. The cluster checks in
 # test/e2e/openshift_test.go copy deploy/openshift, fill each placeholder
 # below with the environment variable of its name (FLEETD_E2E_NAMESPACE,
-# FLEETD_E2E_IMAGE and the defaults the checks give the others) and apply the
-# copy. Otherwise it is the example overlay.
+# FLEETD_E2E_IMAGE and the defaults the checks give the others, the registry
+# front's FLEETD_E2E_REGISTRY_IMAGE, FLEETD_E2E_REGISTRY_ROUTE_HOST and
+# FLEETD_E2E_REGISTRY_CREDENTIAL_ROUTE_HOST among them) and apply the copy.
+# Otherwise it is the example overlay.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
@@ -16,6 +18,8 @@ images:
     newName: ${FLEETD_E2E_IMAGE}
   - name: fleetd-bootstrap
     newName: ${FLEETD_E2E_BOOTSTRAP_IMAGE}
+  - name: fleetreg
+    newName: ${FLEETD_E2E_REGISTRY_IMAGE}
 
 configMapGenerator:
   - name: fleetd-bootstrap
@@ -38,6 +42,20 @@ patches:
       - op: replace
         path: /spec/host
         value: ${FLEETD_E2E_BROKER_ROUTE_HOST}
+  - target:
+      kind: Route
+      name: fleetreg
+    patch: |-
+      - op: replace
+        path: /spec/host
+        value: ${FLEETD_E2E_REGISTRY_ROUTE_HOST}
+  - target:
+      kind: Route
+      name: fleetreg-credential
+    patch: |-
+      - op: replace
+        path: /spec/host
+        value: ${FLEETD_E2E_REGISTRY_CREDENTIAL_ROUTE_HOST}
 
 # The broker's certificate and the address the fleet service tells the
 # devices follow the host of the broker's route, set above.
@@ -57,3 +75,15 @@ replacements:
           name: fleetd
         fieldPaths:
           - spec.template.spec.containers.[name=fleetd].env.[name=BROKER_ROUTE_HOST].value
+  # The certificate of the registry front's credential endpoint follows the
+  # host of its route, set above.
+  - source:
+      kind: Route
+      name: fleetreg-credential
+      fieldPath: spec.host
+    targets:
+      - select:
+          kind: Certificate
+          name: fleetreg-credential
+        fieldPaths:
+          - spec.dnsNames.0

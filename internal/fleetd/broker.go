@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,6 +54,11 @@ const (
 	eventBrokerListPublished = "broker-list-published"
 	eventBrokerListFailed    = "broker-list-not-published"
 	eventBrokerNotSubscribed = "broker-not-subscribed"
+	// eventBrokerImagesFailed is a shard of the devices' images that was not
+	// published, and eventUnpublishableImage an image of a device's desired
+	// state that is left out of what is published.
+	eventBrokerImagesFailed = "broker-images-not-published"
+	eventUnpublishableImage = "unpublishable-image"
 )
 
 const (
@@ -69,6 +75,10 @@ const (
 	brokerKeepAlive = 30
 	// brokerListPage is how many devices are read from the store at a time.
 	brokerListPage = 500
+	// brokerShardsPerTurn is how many shards of the devices' images are
+	// published before the connection's subscription and the list are looked
+	// at again.
+	brokerShardsPerTurn = 64
 )
 
 // connackNotAuthorized is the reason code of the CONNACK the broker refuses a
@@ -182,41 +192,9 @@ func (cfg *brokerConfig) tlsConfig() *tls.Config {
 		// and its name in its place, against the trusted CAs as they are now.
 		InsecureSkipVerify: true,
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			return verifyBroker(cs, host, cfg.trusted)
+			return broker.VerifyServer(cs, host, cfg.trusted)
 		},
 	}
-}
-
-// verifyBroker checks that the certificate the broker showed is for host and
-// under one of the CA certificates trusted gives, which are those the fleet
-// service trusts: the certificates of the file FLEETD_CA_CERT_FILE names
-// unless the fleet service was started with another.
-func verifyBroker(cs tls.ConnectionState, host string, trusted func() ([]*x509.Certificate, error)) error {
-	if len(cs.PeerCertificates) == 0 {
-		return errors.New("the broker showed no certificate")
-	}
-	if trusted == nil {
-		return errors.New("the CA certificates the broker is verified under are not set")
-	}
-	cas, err := trusted()
-	if err != nil {
-		return err
-	}
-	roots := x509.NewCertPool()
-	for _, ca := range cas {
-		roots.AddCert(ca)
-	}
-	intermediates := x509.NewCertPool()
-	for _, cert := range cs.PeerCertificates[1:] {
-		intermediates.AddCert(cert)
-	}
-	_, err = cs.PeerCertificates[0].Verify(x509.VerifyOptions{
-		Roots:         roots,
-		Intermediates: intermediates,
-		DNSName:       host,
-		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	})
-	return err
 }
 
 // brokerBackoff is the wait before each attempt to connect: none before the
@@ -282,19 +260,33 @@ type brokerClient struct {
 	outbox *outbox
 	// nudges are the nudges whose responses may still come.
 	nudges nudges
+	// images holds one token while imagesDue names a shard the loop has not
+	// taken yet: the shards of the devices whose desired state changed.
+	images chan struct{}
+	// imagesUp holds one token while a connection came up whose shards are
+	// all due, and listed one while a list was published since the shards
+	// were last compared with what was published.
+	imagesUp  chan struct{}
+	listed    chan struct{}
+	imagesMu  sync.Mutex
+	imagesDue map[string]struct{}
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
 	conn   *autopaho.ConnectionManager
-	// done is closed when run has ended, and sent when sendWaiting has.
+	// done is closed when run has ended, sent when sendWaiting has, and
+	// told when runImages has.
 	done chan struct{}
 	sent chan struct{}
+	told chan struct{}
 }
 
 func newBrokerClient(cfg *brokerConfig, fl *fleets.Store, appr *approvals.Store, recorder *auditRecorder, enroll *enrollment.Store) *brokerClient {
 	c := &brokerClient{
 		cfg: cfg, fleets: fl, approvals: appr, audit: recorder, enrollment: enroll, renewals: newRenewals(),
 		changed: make(chan struct{}, 1), up: make(chan struct{}, 1), outbox: newOutbox(),
+		images: make(chan struct{}, 1), imagesDue: map[string]struct{}{},
+		imagesUp: make(chan struct{}, 1), listed: make(chan struct{}, 1),
 	}
 	c.routes = c.uplinkRoutes()
 	return c
@@ -339,6 +331,10 @@ func (c *brokerClient) start() error {
 			// before is gone.
 			select {
 			case c.up <- struct{}{}:
+			default:
+			}
+			select {
+			case c.imagesUp <- struct{}{}:
 			default:
 			}
 			// The broker keeps no list over a restart, and a change made
@@ -387,9 +383,10 @@ func (c *brokerClient) start() error {
 		cancel()
 		return fmt.Errorf("connecting to the broker: %w", err)
 	}
-	c.cancel, c.conn, c.done, c.sent = cancel, conn, make(chan struct{}), make(chan struct{})
+	c.cancel, c.conn, c.done, c.sent, c.told = cancel, conn, make(chan struct{}), make(chan struct{}), make(chan struct{})
 	c.renewals.start()
 	go c.run(ctx, conn, c.done)
+	go c.runImages(ctx, conn, c.told)
 	go c.sendWaiting(ctx, conn, c.sent)
 	return nil
 }
@@ -398,8 +395,8 @@ func (c *brokerClient) start() error {
 // nothing when the client was not started or is stopped already.
 func (c *brokerClient) stop() {
 	c.mu.Lock()
-	cancel, conn, done, sent := c.cancel, c.conn, c.done, c.sent
-	c.cancel, c.conn, c.done, c.sent = nil, nil, nil, nil
+	cancel, conn, done, sent, told := c.cancel, c.conn, c.done, c.sent, c.told
+	c.cancel, c.conn, c.done, c.sent, c.told = nil, nil, nil, nil, nil
 	c.mu.Unlock()
 	if cancel == nil {
 		return
@@ -411,6 +408,7 @@ func (c *brokerClient) stop() {
 	// connection is given a moment to say goodbye.
 	c.renewals.stop()
 	<-done
+	<-told
 	<-sent
 	select {
 	case <-conn.Done():
@@ -475,6 +473,12 @@ func (c *brokerClient) run(ctx context.Context, conn *autopaho.ConnectionManager
 			case err == nil:
 				listDue = false
 				c.log(eventBrokerListPublished).WithField("devices", devices).Info("published the devices to the broker")
+				// A device that was added or deleted, or deleted and enrolled
+				// again since the last list, shows in what its shard says.
+				select {
+				case c.listed <- struct{}{}:
+				default:
+				}
 			case ctx.Err() != nil:
 				return
 			case errors.Is(err, autopaho.ConnectionDownError):
@@ -492,6 +496,194 @@ func (c *brokerClient) run(ctx context.Context, conn *autopaho.ConnectionManager
 			failures = 0
 		}
 	}
+}
+
+// runImages publishes the shards of the devices' images that are due, until
+// ctx is done: every shard on each connection that came up, the shards of
+// the devices whose desired state changed, and after each list the shards
+// that would be published as something else than they last were. It runs
+// beside run, so that a list is never kept waiting by the 4096 shards of a
+// new connection: the broker admits a device by the list.
+func (c *brokerClient) runImages(ctx context.Context, conn *autopaho.ConnectionManager, done chan<- struct{}) {
+	defer close(done)
+	backoff := brokerBackoff(c.cfg.retryCap)
+	failures := 0
+	var retry <-chan time.Time
+	// shards are the shards that are due, and published what each shard was
+	// last published as on this connection.
+	shards, published := map[string]struct{}{}, map[string]string{}
+	listed := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.imagesUp:
+			// The broker keeps nothing over a restart, and a shard it kept
+			// may name a device that was deleted since: every shard is told
+			// anew.
+			published = map[string]string{}
+			for i := 0; i < 1<<12; i++ {
+				shards[fmt.Sprintf("%03x", i)] = struct{}{}
+			}
+		case <-c.listed:
+			listed = true
+		case <-c.images:
+		case <-retry:
+		}
+		retry = nil
+		c.imagesMu.Lock()
+		for shard := range c.imagesDue {
+			shards[shard] = struct{}{}
+		}
+		clear(c.imagesDue)
+		c.imagesMu.Unlock()
+
+		failed, down := false, false
+		if listed {
+			if err := c.changedShards(ctx, published, shards); err == nil {
+				listed = false
+			} else if ctx.Err() != nil {
+				return
+			} else {
+				failed = true
+				c.log(eventBrokerImagesFailed).WithField("error", err.Error()).Warn("the devices' images were not read")
+			}
+		}
+		if !failed && c.connected.Load() {
+			for _, shard := range firstShards(shards, brokerShardsPerTurn) {
+				payload, err := c.publishShard(ctx, conn, shard)
+				if err == nil {
+					delete(shards, shard)
+					published[shard] = payload
+					continue
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				if errors.Is(err, autopaho.ConnectionDownError) {
+					// The next connection publishes every shard.
+					down = true
+				} else {
+					failed = true
+					c.log(eventBrokerImagesFailed).WithFields(logrus.Fields{"shard": shard, "error": err.Error()}).Warn("the devices' images were not published to the broker")
+				}
+				break
+			}
+		}
+		switch {
+		case failed:
+			failures++
+			retry = time.After(backoff(failures))
+		case len(shards) > 0 && !down && c.connected.Load():
+			failures = 0
+			// The rest in the next turn, after what else has become due.
+			retry = time.After(0)
+		default:
+			failures = 0
+		}
+	}
+}
+
+// imagesChanged makes the shards of the devices dids due, whose desired
+// state changed. It never blocks.
+func (c *brokerClient) imagesChanged(dids []string) {
+	if len(dids) == 0 {
+		return
+	}
+	c.imagesMu.Lock()
+	for _, did := range dids {
+		c.imagesDue[broker.ImagesShard(did)] = struct{}{}
+	}
+	c.imagesMu.Unlock()
+	select {
+	case c.images <- struct{}{}:
+	default:
+	}
+}
+
+// firstShards returns at most limit of the shards, in ascending order.
+func firstShards(shards map[string]struct{}, limit int) []string {
+	first := make([]string, 0, len(shards))
+	for shard := range shards {
+		first = append(first, shard)
+	}
+	slices.Sort(first)
+	return first[:min(limit, len(first))]
+}
+
+// shardPayload is what a shard is published as: the JSON object {"devices":
+// {"<did>": [...]}} of its devices, and nothing for a shard without devices.
+func shardPayload(sets map[string][]string) (string, error) {
+	if len(sets) == 0 {
+		return "", nil
+	}
+	payload, err := json.Marshal(struct {
+		Devices map[string][]string `json:"devices"`
+	}{sets})
+	if err != nil {
+		return "", fmt.Errorf("encoding the devices' images: %w", err)
+	}
+	return string(payload), nil
+}
+
+// changedShards reads the images of every device and adds to due each shard
+// that would be published as something other than published says it last
+// was on this connection.
+func (c *brokerClient) changedShards(ctx context.Context, published map[string]string, due map[string]struct{}) error {
+	ctx, cancel := context.WithTimeout(ctx, brokerPublishTimeout)
+	defer cancel()
+	sets, _, err := c.fleets.ImageSets(ctx, "")
+	if err != nil {
+		return err
+	}
+	byShard := map[string]map[string][]string{}
+	for did, set := range sets {
+		shard := broker.ImagesShard(did)
+		if byShard[shard] == nil {
+			byShard[shard] = map[string][]string{}
+		}
+		byShard[shard][did] = set
+	}
+	for shard, devices := range byShard {
+		payload, err := shardPayload(devices)
+		if err != nil {
+			return err
+		}
+		if last, told := published[shard]; !told || last != payload {
+			due[shard] = struct{}{}
+		}
+	}
+	for shard, last := range published {
+		if last != "" && byShard[shard] == nil {
+			due[shard] = struct{}{}
+		}
+	}
+	return nil
+}
+
+// publishShard reads the images of the devices of shard and publishes them
+// retained with QoS 1 on the shard's topic, an empty payload for a shard
+// without devices, which removes what the broker retained there. It returns
+// what it published. It logs each image it left out.
+func (c *brokerClient) publishShard(ctx context.Context, conn *autopaho.ConnectionManager, shard string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, brokerPublishTimeout)
+	defer cancel()
+	sets, leftOut, err := c.fleets.ImageSets(ctx, shard)
+	if err != nil {
+		return "", err
+	}
+	payload, err := shardPayload(sets)
+	if err != nil {
+		return "", err
+	}
+	if _, err := conn.Publish(ctx, &paho.Publish{QoS: 1, Retain: true, Topic: broker.ImagesTopicPrefix + shard, Payload: []byte(payload)}); err != nil {
+		return "", err
+	}
+	for _, image := range leftOut {
+		c.log(eventUnpublishableImage).WithFields(logrus.Fields{"did": image.DID, "image": image.Image}).
+			Warn("an image of the device's desired state is no image reference and was not published")
+	}
+	return payload, nil
 }
 
 // reachesDevices says whether the fleet service can send a device a message

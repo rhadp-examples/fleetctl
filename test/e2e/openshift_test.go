@@ -55,6 +55,16 @@ const (
 	// brokerRouteHostEnv is the host of the broker's route;
 	// fleetd-broker-<namespace> under the cluster's apps domain unless set.
 	brokerRouteHostEnv = "FLEETD_E2E_BROKER_ROUTE_HOST"
+	// registryImageEnv names the registry front's image;
+	// ghcr.io/rhadp/fleetreg:latest unless set.
+	registryImageEnv = "FLEETD_E2E_REGISTRY_IMAGE"
+	// registryRouteHostEnv is the host of the front's registry route;
+	// fleetreg-<namespace> under the cluster's apps domain unless set.
+	registryRouteHostEnv = "FLEETD_E2E_REGISTRY_ROUTE_HOST"
+	// registryCredentialRouteHostEnv is the host of the front's credential
+	// route; fleetreg-credential-<namespace> under the cluster's apps domain
+	// unless set.
+	registryCredentialRouteHostEnv = "FLEETD_E2E_REGISTRY_CREDENTIAL_ROUTE_HOST"
 	// adminEmailEnv is the admin email of the first start.
 	adminEmailEnv = "FLEETD_E2E_ADMIN_EMAIL"
 	// fleetctlEnv names a fleetctl binary built with the Makefile's
@@ -67,6 +77,10 @@ const (
 
 // defaultAdminEmail is the admin email when FLEETD_E2E_ADMIN_EMAIL is not set.
 const defaultAdminEmail = "fleetd-e2e@example.com"
+
+// defaultRegistryImage is the front's image when FLEETD_E2E_REGISTRY_IMAGE is
+// not set.
+const defaultRegistryImage = "ghcr.io/rhadp/fleetreg:latest"
 
 const (
 	// readyWithin bounds the wait for the fleet service after an apply or a
@@ -118,7 +132,21 @@ const (
 	// makes for a Certificate, and names it.
 	certificateNameAnnotation = "cert-manager.io/certificate-name"
 	serverPodSelector         = "app.kubernetes.io/name=fleetd,app.kubernetes.io/component=server"
-	fleetdPodSelector         = "app.kubernetes.io/name=fleetd"
+	// The registry front's Deployment, Service, container and registry
+	// Route have one name; its credential Route and that Route's
+	// Certificate another.
+	registryName           = "fleetreg"
+	registryCredentialName = "fleetreg-credential"
+	// registryUpstreamSecret and registrySigningKeySecret are the two
+	// Secrets of the front that the operator creates.
+	registryUpstreamSecret   = "fleetreg-upstream"
+	registrySigningKeySecret = "fleetreg-signing-key"
+	// registryServerSecret and registryClientSecret are where cert-manager
+	// keeps the certificate of the front's credential endpoint and the
+	// front's client certificate for the broker.
+	registryServerSecret = "fleetreg-credential-tls"
+	registryClientSecret = "fleetreg-broker-client"
+	fleetdPodSelector    = "app.kubernetes.io/name=fleetd"
 )
 
 // renderValues are the values the offline checks fill the e2e overlay with.
@@ -129,6 +157,10 @@ var renderValues = map[string]string{
 	routeHostEnv:       "fleetd.apps.render.example.com",
 	brokerRouteHostEnv: "fleetd-broker.apps.render.example.com",
 	adminEmailEnv:      "render@example.com",
+
+	registryImageEnv:               "ghcr.io/render/fleetreg:render",
+	registryRouteHostEnv:           "fleetreg.apps.render.example.com",
+	registryCredentialRouteHostEnv: "fleetreg-credential.apps.render.example.com",
 }
 
 // ---------------------------------------------------------------------------
@@ -138,8 +170,17 @@ var renderValues = map[string]string{
 func TestEveryPodRunsUnderTheRestrictedSecurityContext(t *testing.T) {
 	forEachOverlay(t, func(t *testing.T, objs []object) {
 		templates := podTemplates(t, objs)
-		if len(templates) != 3 {
-			t.Fatalf("the manifests hold %d pod templates, want 3 (the fleet service's, the broker's and the Job's)", len(templates))
+		if len(templates) != 4 {
+			t.Fatalf("the manifests hold %d pod templates, want 4 (the fleet service's, the broker's, the registry front's and the Job's)", len(templates))
+		}
+		front := false
+		for _, pod := range templates {
+			for _, c := range pod.Spec.Containers {
+				front = front || c.Name == registryName
+			}
+		}
+		if !front {
+			t.Error("no pod template is the registry front's")
 		}
 		for owner, pod := range templates {
 			sc := pod.Spec.SecurityContext
@@ -566,9 +607,13 @@ func TestAnotherImageChangesTheDeploymentAndLeavesTheBootstrapJobAsItWas(t *test
 			continue
 		}
 		changed := !bytes.Equal(o.raw, o2.raw)
-		if (o.Kind == "Deployment") != changed {
-			t.Errorf("%s/%s changed = %v with another image; want only the two Deployments changed", o.Kind, o.Metadata.Name, changed)
+		runsFleetd := o.Kind == "Deployment" && (o.Metadata.Name == deploymentName || o.Metadata.Name == brokerName)
+		if runsFleetd != changed {
+			t.Errorf("%s/%s changed = %v with another image; want only the two Deployments that run it changed", o.Kind, o.Metadata.Name, changed)
 		}
+	}
+	if find(before, "Deployment", registryName) == nil {
+		t.Errorf("the manifests hold no Deployment %s, which another image of the fleet service leaves as it was", registryName)
 	}
 	for _, name := range []string{deploymentName, brokerName} {
 		if got := fleetdContainer(t, spec[deploymentSpec](t, named(t, after, "Deployment", name)).Template.Spec).Image; got != upgraded[imageEnv] {
@@ -661,6 +706,28 @@ func assertOverlayValues(t *testing.T, objs []object, want map[string]string) {
 	}
 	if got, want := expandedEnv(deployment, "FLEETD_BROKER_PUBLIC_URL"), "tls://"+brokerRoute.Host+":443"; got != want {
 		t.Errorf("FLEETD_BROKER_PUBLIC_URL = %q, want %q", got, want)
+	}
+
+	// The registry front: its image, the hosts of its two routes, and the
+	// certificate of the credential route, which follows that route's host.
+	front := containerNamed(t, spec[deploymentSpec](t, named(t, objs, "Deployment", registryName)).Template.Spec, registryName)
+	if !strings.Contains(front.Image, "/") {
+		t.Errorf("the registry front's image is %q: the overlay names no image in a registry", front.Image)
+	}
+	check("the registry front's image", front.Image, registryImageEnv)
+	registryRoute := spec[routeSpec](t, named(t, objs, "Route", registryName))
+	credentialRoute := spec[routeSpec](t, named(t, objs, "Route", registryCredentialName))
+	check("the host of the registry front's route", registryRoute.Host, registryRouteHostEnv)
+	check("the host of the registry front's credential route", credentialRoute.Host, registryCredentialRouteHostEnv)
+	hosts := []string{route.Host, brokerRoute.Host, registryRoute.Host, credentialRoute.Host}
+	if slices.Sort(hosts); len(slices.Compact(hosts)) != 4 {
+		t.Errorf("the four routes do not have four hosts: %v", hosts)
+	}
+	if names := spec[certificateSpec](t, named(t, objs, "Certificate", registryCredentialName)).DNSNames; !slices.Equal(names, []string{credentialRoute.Host}) {
+		t.Errorf("the certificate of the front's credential endpoint names %v, want the host of its route, %s", names, credentialRoute.Host)
+	}
+	if got, want := env(front, "FLEETREG_BROKER_URL"), "tls://"+brokerName+":8883"; got != want {
+		t.Errorf("FLEETREG_BROKER_URL = %q, want %q", got, want)
 	}
 }
 
@@ -1336,6 +1403,10 @@ func TestWithoutCertManagerTheApplyFailsAndTheFleetServiceDoesNotStart(t *testin
 		routeHostEnv:       envOr(routeHostEnv, "fleetd.example.invalid"),
 		brokerRouteHostEnv: envOr(brokerRouteHostEnv, "fleetd-broker.example.invalid"),
 		adminEmailEnv:      envOr(adminEmailEnv, defaultAdminEmail),
+
+		registryImageEnv:               envOr(registryImageEnv, defaultRegistryImage),
+		registryRouteHostEnv:           envOr(registryRouteHostEnv, "fleetreg.example.invalid"),
+		registryCredentialRouteHostEnv: envOr(registryCredentialRouteHostEnv, "fleetreg-credential.example.invalid"),
 	}
 	overlay := writeE2EOverlay(t, t.TempDir(), values)
 	t.Cleanup(func() {
@@ -1401,20 +1472,39 @@ func assertPublishedOnlyThroughAnEdgeRoute(t *testing.T, objs []object) {
 		t.Fatalf("Services %v lead to the fleet service, want exactly one", toFleetd)
 	}
 
+	// Four Routes and no other: the fleet service's and the registry front's
+	// end TLS at the router, the broker's and the front's credential
+	// endpoint's pass it through.
+	passthrough := map[string]string{brokerName: brokerName, registryCredentialName: registryName}
+	seen := map[string]bool{}
 	var routes []routeSpec
 	for _, o := range ofKind(objs, "Route") {
 		r := spec[routeSpec](t, o)
+		seen[o.Metadata.Name] = true
 		if r.To.Kind == "Service" && r.To.Name == toFleetd[0] {
 			routes = append(routes, r)
 			continue
 		}
-		if o.Metadata.Name != brokerName || r.To.Name != brokerName {
-			t.Errorf("the namespace holds the Route %s to %s %s, want only the fleet service's and the broker's", o.Metadata.Name, r.To.Kind, r.To.Name)
+		if o.Metadata.Name == registryName && r.To.Kind == "Service" && r.To.Name == registryName {
+			if r.TLS == nil || r.TLS.Termination != "edge" {
+				t.Errorf("the Route %s's TLS is %+v, want edge termination", o.Metadata.Name, r.TLS)
+			} else if p := r.TLS.InsecureEdgeTerminationPolicy; p != "" && p != "None" {
+				t.Errorf("the Route %s's insecureEdgeTerminationPolicy is %q, want none", o.Metadata.Name, p)
+			}
+			continue
+		}
+		if service, ok := passthrough[o.Metadata.Name]; !ok || r.To.Kind != "Service" || r.To.Name != service {
+			t.Errorf("the namespace holds the Route %s to %s %s, want only the fleet service's, the broker's and the registry front's two", o.Metadata.Name, r.To.Kind, r.To.Name)
 		}
 		if r.TLS == nil || r.TLS.Termination != "passthrough" {
 			t.Errorf("the Route %s's TLS is %+v, want passthrough", o.Metadata.Name, r.TLS)
 		} else if p := r.TLS.InsecureEdgeTerminationPolicy; p != "" && p != "None" {
 			t.Errorf("the Route %s's insecureEdgeTerminationPolicy is %q, want none", o.Metadata.Name, p)
+		}
+	}
+	for _, name := range []string{brokerName, registryName, registryCredentialName} {
+		if !seen[name] {
+			t.Errorf("the namespace holds no Route %s", name)
 		}
 	}
 	if len(routes) != 1 {
@@ -1658,7 +1748,8 @@ func (d *deployment) deploy(t *testing.T) {
 	d.Host = d.Values[routeHostEnv]
 
 	if left := d.oc(t, "get", "deployment/"+deploymentName, "job/"+jobName, "secret/"+adminTokenSecret,
-		"secret/"+caSecret, "--ignore-not-found", "-o", "name"); strings.TrimSpace(left) != "" {
+		"secret/"+caSecret, "secret/"+registryUpstreamSecret, "secret/"+registrySigningKeySecret,
+		"--ignore-not-found", "-o", "name"); strings.TrimSpace(left) != "" {
 		t.Fatalf("the namespace %s is not empty: %s", d.Namespace, left)
 	}
 	if d.Fleetctl = os.Getenv(fleetctlEnv); d.Fleetctl == "" {
@@ -1667,6 +1758,8 @@ func (d *deployment) deploy(t *testing.T) {
 		}
 	}
 
+	// The front starts only with its two Secrets, which no manifest holds.
+	d.createRegistrySecrets(t)
 	d.AppliedAt = time.Now()
 	d.apply(t, d.Values)
 	d.ReadyAfter = d.waitReady(t, d.AppliedAt, firstStartLimit)
@@ -1677,7 +1770,10 @@ func (d *deployment) deploy(t *testing.T) {
 // clusterValues are the e2e overlay's values from the environment, with their
 // defaults; the route's host is fleetd-<namespace> under the cluster's apps
 // domain unless FLEETD_E2E_ROUTE_HOST is set, and the host of the broker's
-// route fleetd-broker-<namespace> unless FLEETD_E2E_BROKER_ROUTE_HOST is.
+// route fleetd-broker-<namespace> unless FLEETD_E2E_BROKER_ROUTE_HOST is. The
+// hosts of the registry front's two routes are fleetreg-<namespace> and
+// fleetreg-credential-<namespace> there, unless FLEETD_E2E_REGISTRY_ROUTE_HOST
+// and FLEETD_E2E_REGISTRY_CREDENTIAL_ROUTE_HOST are set.
 func clusterValues(t *testing.T, namespace string) map[string]string {
 	t.Helper()
 	image := os.Getenv(imageEnv)
@@ -1685,16 +1781,24 @@ func clusterValues(t *testing.T, namespace string) map[string]string {
 		t.Fatalf("%s is not set: name the fleet service's image, such as ghcr.io/rhadp/fleetd:<version>", imageEnv)
 	}
 	host, brokerHost := os.Getenv(routeHostEnv), os.Getenv(brokerRouteHostEnv)
-	if host == "" || brokerHost == "" {
+	registryHost, credentialHost := os.Getenv(registryRouteHostEnv), os.Getenv(registryCredentialRouteHostEnv)
+	if host == "" || brokerHost == "" || registryHost == "" || credentialHost == "" {
 		out, stderr, exit := ocRun(t, "", nil, "get", "ingresses.config.openshift.io", "cluster", "-o", "jsonpath={.spec.domain}")
 		if exit != 0 || strings.TrimSpace(out) == "" {
-			t.Fatalf("%s or %s is not set and the cluster's apps domain cannot be read: exit %d: %s", routeHostEnv, brokerRouteHostEnv, exit, stderr)
+			t.Fatalf("%s, %s, %s or %s is not set and the cluster's apps domain cannot be read: exit %d: %s",
+				routeHostEnv, brokerRouteHostEnv, registryRouteHostEnv, registryCredentialRouteHostEnv, exit, stderr)
 		}
 		if host == "" {
 			host = "fleetd-" + namespace + "." + strings.TrimSpace(out)
 		}
 		if brokerHost == "" {
 			brokerHost = "fleetd-broker-" + namespace + "." + strings.TrimSpace(out)
+		}
+		if registryHost == "" {
+			registryHost = "fleetreg-" + namespace + "." + strings.TrimSpace(out)
+		}
+		if credentialHost == "" {
+			credentialHost = "fleetreg-credential-" + namespace + "." + strings.TrimSpace(out)
 		}
 	}
 	return map[string]string{
@@ -1704,7 +1808,30 @@ func clusterValues(t *testing.T, namespace string) map[string]string {
 		routeHostEnv:       host,
 		brokerRouteHostEnv: brokerHost,
 		adminEmailEnv:      envOr(adminEmailEnv, defaultAdminEmail),
+
+		registryImageEnv:               envOr(registryImageEnv, defaultRegistryImage),
+		registryRouteHostEnv:           registryHost,
+		registryCredentialRouteHostEnv: credentialHost,
 	}
+}
+
+// createRegistrySecrets creates the two Secrets of the registry front that
+// are the operator's to create: the upstream credentials, none here, and a
+// signing key of 32 random bytes.
+func (d *deployment) createRegistrySecrets(t *testing.T) {
+	t.Helper()
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	upstream, signingKey := filepath.Join(d.dir, "credentials.json"), filepath.Join(d.dir, "signing.key")
+	for file, content := range map[string][]byte{upstream: []byte(`{"registries": {}}`), signingKey: key} {
+		if err := os.WriteFile(file, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.oc(t, "create", "secret", "generic", registryUpstreamSecret, "--from-file=credentials.json="+upstream)
+	d.oc(t, "create", "secret", "generic", registrySigningKeySecret, "--from-file=key="+signingKey)
 }
 
 // apply fills the e2e overlay with values, runs `oc apply -k` on it and
@@ -1776,7 +1903,8 @@ func (d *deployment) teardown() error {
 		}
 	}
 	run("delete", "-k", d.overlay, "--ignore-not-found", "--wait=true", "--timeout=5m")
-	run("delete", "secret", adminTokenSecret, caSecret, serverSecret, brokerServerSecret, brokerClientSecret, "-n", d.Namespace, "--ignore-not-found")
+	run("delete", "secret", adminTokenSecret, caSecret, serverSecret, brokerServerSecret, brokerClientSecret,
+		registryUpstreamSecret, registrySigningKeySecret, registryServerSecret, registryClientSecret, "-n", d.Namespace, "--ignore-not-found")
 	run("delete", "certificaterequests.cert-manager.io", "--all", "-n", d.Namespace, "--ignore-not-found")
 	return errors.Join(errs...)
 }
@@ -2625,12 +2753,18 @@ func caSecretName(t *testing.T, objs []object) string {
 // fleetdContainer returns the pod's container named fleetd.
 func fleetdContainer(t *testing.T, pod podSpec) container {
 	t.Helper()
+	return containerNamed(t, pod, "fleetd")
+}
+
+// containerNamed returns the pod's container of the name.
+func containerNamed(t *testing.T, pod podSpec, name string) container {
+	t.Helper()
 	for _, c := range pod.Containers {
-		if c.Name == "fleetd" {
+		if c.Name == name {
 			return c
 		}
 	}
-	t.Fatalf("the pod has no container fleetd: %d containers", len(pod.Containers))
+	t.Fatalf("the pod has no container %s: %d containers", name, len(pod.Containers))
 	return container{}
 }
 
@@ -2820,4 +2954,5 @@ func envOr(name, fallback string) string {
 var makeSettings = []string{
 	"MAKEFLAGS", "MAKELEVEL", "MFLAGS", "MAKEOVERRIDES",
 	namespaceEnv, imageEnv, bootstrapImageEnv, routeHostEnv, brokerRouteHostEnv, adminEmailEnv, fleetctlEnv,
+	registryImageEnv, registryRouteHostEnv, registryCredentialRouteHostEnv,
 }

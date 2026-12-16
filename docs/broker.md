@@ -24,6 +24,8 @@ devices through a passthrough route ([openshift.md](openshift.md)).
 - [Limits](#limits): packet size, sessions and clients.
 - [The list of enrolled devices](#the-list-of-enrolled-devices): how the
   fleet service tells the broker whom to admit.
+- [The registry front and the devices' images](#the-registry-front-and-the-devices-images):
+  the second client the broker always admits, and what it is told.
 - [The fleet service's side](#the-fleet-services-side): its connection,
   settings and log.
 - [The device's side](#the-devices-side): what the app agent sends and
@@ -203,6 +205,51 @@ then has its client certificate issued anew and is admitted with it
 ([openshift.md](openshift.md#replacing-the-ca),
 [ADR 24](adr/24-issue-the-fleet-services-client-certificate-anew-when-the-broker-refuses-it-in-an-overlap.md));
 without cert-manager nobody replaces the CA.
+
+## The registry front and the devices' images
+
+A second client is admitted beside the fleet service whatever the list says:
+the registry front, whose certificate has the common name `fleet-registry`.
+It is not counted against the limit on clients, no list closes its connection,
+and any number of fronts are connected at once, each with a client id of its
+own. It publishes nothing, a will included, and may subscribe to three
+filters only: `fleet/broker`, `registry/images/#` and
+`registry/images/<shard>`. A device may subscribe to none of them. A refusal
+is logged as `refused` with the reason `not-your-topic`.
+
+The fleet service tells the front what each device may pull on 4096 retained
+topics, `registry/images/000` to `registry/images/fff`. A device's shard is
+the first three characters of its DID, and a shard's payload names every
+device of it:
+
+```json
+{"devices": {"abc0…": ["ghcr.io/acme/app@sha256:…", "ghcr.io/acme/os@sha256:…"]}}
+```
+
+- The images are those of the device's desired state: its OS image, the image
+  of each app and of each feature, each as `<host>/<path>@sha256:<hex>`,
+  without duplicates, in ascending order, and `[]` for a device whose desired
+  state names none.
+- A tag a release names beside the digest is left out. A reference without a
+  registry host is written with `docker.io/`, and one of a single part with
+  `docker.io/library/`.
+- An image that is no reference in the grammar of a release's image (a device
+  type's OS image repository is not checked when it is created) is left out,
+  and logged by the fleet service as `unpublishable-image` with the device and
+  the image.
+- A shard without devices is published with an empty payload, which removes
+  what the broker retained there.
+
+There are shards instead of one message for each device because the broker
+sends a new subscriber at most 8192 retained messages.
+
+The fleet service publishes every shard on each connection, the shard of a
+device whose desired state changed, and after each list the shards that would
+now say something else than they last did. That is how a deleted device leaves
+its shard, also one deleted while the broker could not be reached. The shards
+are published beside the list, not before it, and whether or not devices are
+nudged. A shard that could not be published is logged as
+`broker-images-not-published` and tried again.
 
 ## The fleet service's side
 

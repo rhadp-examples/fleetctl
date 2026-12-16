@@ -3,35 +3,840 @@
   "spec_id": "20",
   "spec_name": "registry_front_service",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-16T09:56:53Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestPublishesEachDevicesImagesInItsShardOnEveryConnectionWhileItNudgesNobody",
+              "failed": {
+                "at": "2026-12-16T09:01:29Z",
+                "tree": "44cbee4c6c281e5f272d45ad4e62dd7b4cb00682"
+              },
+              "passed": {
+                "at": "2026-12-16T09:15:02Z",
+                "tree": "16a3cbab9c840d7bfb027659b4bfb8560168e98e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestPublishesADevicesShardAnewWhenItsDesiredStateChangesOrItIsAdded",
+              "failed": {
+                "at": "2026-12-16T09:01:29Z",
+                "tree": "44cbee4c6c281e5f272d45ad4e62dd7b4cb00682"
+              },
+              "passed": {
+                "at": "2026-12-16T09:15:02Z",
+                "tree": "16a3cbab9c840d7bfb027659b4bfb8560168e98e"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestPublishesTheShardOfADeviceThatWasDeletedAndEnrolledAgainBetweenTwoLists",
+              "failed": {
+                "at": "2026-12-16T09:01:29Z",
+                "tree": "44cbee4c6c281e5f272d45ad4e62dd7b4cb00682"
+              },
+              "passed": {
+                "at": "2026-12-16T09:15:02Z",
+                "tree": "16a3cbab9c840d7bfb027659b4bfb8560168e98e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestPublishesADeletedDevicesShardWithoutItAndClearsAShardWhoseDevicesItDoesNotHold",
+              "failed": {
+                "at": "2026-12-16T09:01:29Z",
+                "tree": "44cbee4c6c281e5f272d45ad4e62dd7b4cb00682"
+              },
+              "passed": {
+                "at": "2026-12-16T09:15:02Z",
+                "tree": "16a3cbab9c840d7bfb027659b4bfb8560168e98e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestPublishesTheImagesOfAChangeMadeWhileTheBrokerCouldNotBeReached",
+              "failed": {
+                "at": "2026-12-16T09:01:29Z",
+                "tree": "44cbee4c6c281e5f272d45ad4e62dd7b4cb00682"
+              },
+              "passed": {
+                "at": "2026-12-16T09:15:02Z",
+                "tree": "16a3cbab9c840d7bfb027659b4bfb8560168e98e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.5",
+          "tests": [
+            {
+              "test": "./internal/broker:TestAdmitsTheRegistryFrontBeyondTheListAndTheLimitAndSendsItEveryShardAndTheList",
+              "failed": {
+                "at": "2026-12-16T09:01:29Z",
+                "tree": "44cbee4c6c281e5f272d45ad4e62dd7b4cb00682"
+              },
+              "passed": {
+                "at": "2026-12-16T09:15:02Z",
+                "tree": "16a3cbab9c840d7bfb027659b4bfb8560168e98e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.6",
+          "tests": [
+            {
+              "test": "./internal/broker:TestRefusesTheRegistryFrontsPublicationsAndWhatItMayNotReadAndKeepsADeviceFromTheImages",
+              "failed": {
+                "at": "2026-12-16T09:01:29Z",
+                "tree": "44cbee4c6c281e5f272d45ad4e62dd7b4cb00682"
+              },
+              "passed": {
+                "at": "2026-12-16T09:15:02Z",
+                "tree": "16a3cbab9c840d7bfb027659b4bfb8560168e98e"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "./cmd/fleetreg:TestServesBothEndpointsReadsTheListFromTheBrokerAndShowsTheCertificateOfItsFiles",
+              "failed": {
+                "at": "2026-12-16T09:17:33Z",
+                "tree": "9ca6d7802f8586b7ef9d963921810b2e33e1b358"
+              },
+              "passed": {
+                "at": "2026-12-16T09:22:01Z",
+                "tree": "8fa35eb95cb1824d848db8f90d26e7719a61241c"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "tests": [
+            {
+              "test": "./cmd/fleetreg:TestRefusesToStartOnSettingsItCannotUse",
+              "failed": {
+                "at": "2026-12-16T09:17:33Z",
+                "tree": "9ca6d7802f8586b7ef9d963921810b2e33e1b358"
+              },
+              "passed": {
+                "at": "2026-12-16T09:22:01Z",
+                "tree": "8fa35eb95cb1824d848db8f90d26e7719a61241c"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "./cmd/fleetreg:TestExitsTwoOnAFlagAnArgumentOrAnUnsetSettingAndPrintsItsUsageForHelp",
+              "failed": {
+                "at": "2026-12-16T09:17:33Z",
+                "tree": "9ca6d7802f8586b7ef9d963921810b2e33e1b358"
+              },
+              "passed": {
+                "at": "2026-12-16T09:22:01Z",
+                "tree": "8fa35eb95cb1824d848db8f90d26e7719a61241c"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.8",
+          "tests": [
+            {
+              "test": "./internal/registry:TestSaysOnHealthzWhetherItHasReadTheListOfEnrolledDevices",
+              "failed": {
+                "at": "2026-12-16T09:17:33Z",
+                "tree": "9ca6d7802f8586b7ef9d963921810b2e33e1b358"
+              },
+              "passed": {
+                "at": "2026-12-16T09:22:01Z",
+                "tree": "8fa35eb95cb1824d848db8f90d26e7719a61241c"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.7",
+          "tests": [
+            {
+              "test": "./internal/registry:TestIgnoresAPayloadOfTheBrokerItCannotReadAndKeepsWhatItHad",
+              "failed": {
+                "at": "2026-12-16T09:17:33Z",
+                "tree": "9ca6d7802f8586b7ef9d963921810b2e33e1b358"
+              },
+              "passed": {
+                "at": "2026-12-16T09:22:01Z",
+                "tree": "8fa35eb95cb1824d848db8f90d26e7719a61241c"
+              }
+            },
+            {
+              "test": "./internal/registry:TestKeepsAShardThatArrivesBeforeItsListAndForgetsOneThatIsPublishedEmpty",
+              "failed": {
+                "at": "2026-12-16T09:17:33Z",
+                "tree": "9ca6d7802f8586b7ef9d963921810b2e33e1b358"
+              },
+              "passed": {
+                "at": "2026-12-16T09:22:01Z",
+                "tree": "8fa35eb95cb1824d848db8f90d26e7719a61241c"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "./internal/registry:TestGivesAnEnrolledDeviceACredentialOfItsCertificateThatOpensTheRegistryEndpoint",
+              "failed": {
+                "at": "2026-12-16T09:23:45Z",
+                "tree": "1361dfa372b5bda4c54f7d915f55f4b175e1c480"
+              },
+              "passed": {
+                "at": "2026-12-16T09:28:28Z",
+                "tree": "d49f19cbfa294d8b257395a3893ba2b7b23e2b36"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "./internal/registry:TestRefusesACredentialForACertificateItCannotAdmit",
+              "failed": {
+                "at": "2026-12-16T09:23:45Z",
+                "tree": "1361dfa372b5bda4c54f7d915f55f4b175e1c480"
+              },
+              "passed": {
+                "at": "2026-12-16T09:28:28Z",
+                "tree": "d49f19cbfa294d8b257395a3893ba2b7b23e2b36"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "tests": [
+            {
+              "test": "./internal/registry:TestAnswersThatItIsNotReadyBeforeItHasReadTheList",
+              "failed": {
+                "at": "2026-12-16T09:23:45Z",
+                "tree": "1361dfa372b5bda4c54f7d915f55f4b175e1c480"
+              },
+              "passed": {
+                "at": "2026-12-16T09:28:28Z",
+                "tree": "d49f19cbfa294d8b257395a3893ba2b7b23e2b36"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.4",
+          "no_red": "the task before this one already answers every request under /v2/ with 401, the Basic challenge and UNAUTHORIZED once the list was read, as its step 2.4 asks; this test is the first to assert it",
+          "tests": [
+            {
+              "test": "./internal/registry:TestAsksARegistryRequestWithoutACredentialForOne",
+              "passed": {
+                "at": "2026-12-16T09:28:28Z",
+                "tree": "d49f19cbfa294d8b257395a3893ba2b7b23e2b36"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.5",
+          "tests": [
+            {
+              "test": "./internal/registry:TestRefusesARegistryRequestWhoseCredentialDoesNotHold",
+              "failed": {
+                "at": "2026-12-16T09:23:45Z",
+                "tree": "1361dfa372b5bda4c54f7d915f55f4b175e1c480"
+              },
+              "passed": {
+                "at": "2026-12-16T09:28:28Z",
+                "tree": "d49f19cbfa294d8b257395a3893ba2b7b23e2b36"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.6",
+          "tests": [
+            {
+              "test": "./internal/registry:TestAcceptsACredentialInEveryFrontWithTheSameSigningKeyAndInNoOther",
+              "failed": {
+                "at": "2026-12-16T09:23:45Z",
+                "tree": "1361dfa372b5bda4c54f7d915f55f4b175e1c480"
+              },
+              "passed": {
+                "at": "2026-12-16T09:28:28Z",
+                "tree": "d49f19cbfa294d8b257395a3893ba2b7b23e2b36"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.8",
+          "tests": [
+            {
+              "test": "./internal/registry:TestAdmitsADeviceCertificateUnderACAOfTheListBesideTheCAsOfItsFile",
+              "failed": {
+                "at": "2026-12-16T09:23:45Z",
+                "tree": "1361dfa372b5bda4c54f7d915f55f4b175e1c480"
+              },
+              "passed": {
+                "at": "2026-12-16T09:28:28Z",
+                "tree": "d49f19cbfa294d8b257395a3893ba2b7b23e2b36"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.5",
+          "tests": [
+            {
+              "test": "./internal/registry:TestRefusesWhatIsNoPullWithoutAskingTheUpstream",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.8",
+          "tests": [
+            {
+              "test": "./internal/registry:TestServesFromWhatItLastReceivedWhileTheBrokerIsGoneAndReadsItAgainWhenItIsBack",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "./internal/registry:TestServesAManifestOfTheDevicesImageSetAndNoLongerOneThatLeftIt",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "tests": [
+            {
+              "test": "./internal/registry:TestRefusesAManifestOutsideTheDevicesImageSetWithoutAskingTheUpstreamForIt",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.3",
+          "tests": [
+            {
+              "test": "./internal/registry:TestRefusesAManifestByTagWithoutAskingTheUpstream",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.4",
+          "tests": [
+            {
+              "test": "./internal/registry:TestServesAManifestAnIndexOfTheDevicesImageSetLists",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.7",
+          "tests": [
+            {
+              "test": "./internal/registry:TestAnswersNotReadyForADeviceNoShardNamesYet",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.1",
+          "tests": [
+            {
+              "test": "./internal/registry:TestFetchesAManifestWithTheCredentialTheUpstreamAsksFor",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.2",
+          "tests": [
+            {
+              "test": "./internal/registry:TestSendsNothingOfAManifestThatIsNotWhatWasAskedForOrTooLarge",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.5",
+          "tests": [
+            {
+              "test": "./internal/registry:TestAnswersThatTheUpstreamFailed",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.7",
+          "tests": [
+            {
+              "test": "./internal/registry:TestPassesTheUpstreamsRateLimitOn",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.4",
+          "tests": [
+            {
+              "test": "./cmd/fleetreg:TestExitsZeroInsideTenSecondsOfSIGTERMAndCutsABlobTransferInProgress",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.6",
+          "tests": [
+            {
+              "test": "./internal/registry:TestAnswersBusyPastItsLimitOfRequestsInProgress",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.7",
+          "tests": [
+            {
+              "test": "./internal/registry:TestKeepsEverySecretOutOfItsAnswersAndItsLog",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.7",
+          "tests": [
+            {
+              "test": "./internal/registry:TestRefusesADeviceThatLeftTheListAndCutsItsTransfers",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.5",
+          "tests": [
+            {
+              "test": "./internal/registry:TestServesTheConfigAndTheLayersOfAManifestTheDeviceMayFetch",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.6",
+          "tests": [
+            {
+              "test": "./internal/registry:TestRefusesABlobNoManifestOfTheDeviceNamesWithoutFetchingIt",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.8",
+          "tests": [
+            {
+              "test": "./internal/registry:TestWritesOneLogLineForEachRequestUnderV2",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.3",
+          "tests": [
+            {
+              "test": "./internal/registry:TestStreamsABlobFollowingTheUpstreamsRedirectsItself",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            },
+            {
+              "test": "./internal/registry:TestStreamsALargeBlobWithoutHoldingIt",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.4",
+          "tests": [
+            {
+              "test": "./internal/registry:TestPassesOnThatTheUpstreamDoesNotHaveIt",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.6",
+          "tests": [
+            {
+              "test": "./internal/registry:TestEndsABlobTransferTheUpstreamStallsOrBreaks",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 6,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-6.1",
+          "tests": [
+            {
+              "test": "./test/check:TestTheBaseManifestsRunTheRegistryFrontAsTwoRestrictedReplicas",
+              "failed": {
+                "at": "2026-12-16T09:48:54Z",
+                "tree": "9041dba79622f38372c1db2d0832c543fc742a6f"
+              },
+              "passed": {
+                "at": "2026-12-16T09:53:29Z",
+                "tree": "fde42804e9695016de0f286dba6ac93d3bfd843a"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.2",
+          "tests": [
+            {
+              "test": "./test/check:TestTheBaseManifestsPublishTheRegistryFrontThroughAnEdgeAndAPassthroughRoute",
+              "failed": {
+                "at": "2026-12-16T09:48:54Z",
+                "tree": "9041dba79622f38372c1db2d0832c543fc742a6f"
+              },
+              "passed": {
+                "at": "2026-12-16T09:53:29Z",
+                "tree": "fde42804e9695016de0f286dba6ac93d3bfd843a"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.3",
+          "tests": [
+            {
+              "test": "./test/check:TestTheBaseManifestsGiveTheRegistryFrontItsCertificatesUnderTheFleetsCA",
+              "failed": {
+                "at": "2026-12-16T09:48:54Z",
+                "tree": "9041dba79622f38372c1db2d0832c543fc742a6f"
+              },
+              "passed": {
+                "at": "2026-12-16T09:53:29Z",
+                "tree": "fde42804e9695016de0f286dba6ac93d3bfd843a"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.4",
+          "tests": [
+            {
+              "test": "./test/check:TestTheBaseManifestsMountTheOperatorsTwoSecretsInTheRegistryFrontAndCreateNeither",
+              "failed": {
+                "at": "2026-12-16T09:48:54Z",
+                "tree": "9041dba79622f38372c1db2d0832c543fc742a6f"
+              },
+              "passed": {
+                "at": "2026-12-16T09:53:29Z",
+                "tree": "fde42804e9695016de0f286dba6ac93d3bfd843a"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.5",
+          "tests": [
+            {
+              "test": "./test/e2e:TestOverlaysSetTheNamespaceImageAdminEmailAndRouteHost",
+              "failed": {
+                "at": "2026-12-16T09:48:54Z",
+                "tree": "9041dba79622f38372c1db2d0832c543fc742a6f"
+              },
+              "passed": {
+                "at": "2026-12-16T09:53:29Z",
+                "tree": "fde42804e9695016de0f286dba6ac93d3bfd843a"
+              }
+            },
+            {
+              "test": "./test/e2e:TestAnotherImageChangesTheDeploymentAndLeavesTheBootstrapJobAsItWas",
+              "failed": {
+                "at": "2026-12-16T09:48:54Z",
+                "tree": "9041dba79622f38372c1db2d0832c543fc742a6f"
+              },
+              "passed": {
+                "at": "2026-12-16T09:53:29Z",
+                "tree": "fde42804e9695016de0f286dba6ac93d3bfd843a"
+              }
+            },
+            {
+              "test": "./test/e2e:TestEveryPodRunsUnderTheRestrictedSecurityContext",
+              "failed": {
+                "at": "2026-12-16T09:48:54Z",
+                "tree": "9041dba79622f38372c1db2d0832c543fc742a6f"
+              },
+              "passed": {
+                "at": "2026-12-16T09:53:29Z",
+                "tree": "fde42804e9695016de0f286dba6ac93d3bfd843a"
+              }
+            },
+            {
+              "test": "./test/e2e:TestTheFleetServiceIsPublishedOnlyThroughItsServiceAndAnEdgeRoute",
+              "failed": {
+                "at": "2026-12-16T09:48:54Z",
+                "tree": "9041dba79622f38372c1db2d0832c543fc742a6f"
+              },
+              "passed": {
+                "at": "2026-12-16T09:53:29Z",
+                "tree": "fde42804e9695016de0f286dba6ac93d3bfd843a"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 7,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "tests": [
+            {
+              "test": "./internal/registry:TestADevicePullsAnImageOfItsDesiredStateThroughTheFront",
+              "passed": {
+                "at": "2026-12-16T09:56:51Z",
+                "tree": "18a8bca17660d19efa46f03d8838256f6f41b22c"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "PATH-2",
+          "tests": [
+            {
+              "test": "./internal/registry:TestADeletedDeviceIsRefusedWithACredentialThatHasNotExpired",
+              "passed": {
+                "at": "2026-12-16T09:56:51Z",
+                "tree": "18a8bca17660d19efa46f03d8838256f6f41b22c"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

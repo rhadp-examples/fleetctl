@@ -1364,3 +1364,90 @@ func TestSaysWhenItsCAFileCannotBeReadAsAListArrivesAndVerifiesTheConnectionsAga
 	under.expectDropped(t, patience)
 	tb.log.expect(t, map[string]any{"event": "disconnected", "did": deviceD, "reason": "untrusted"})
 }
+
+func TestAdmitsTheRegistryFrontBeyondTheListAndTheLimitAndSendsItEveryShardAndTheList(t *testing.T) {
+	tb := startBrokerWith(t, broker.Options{MaxClients: 2})
+	fleet := tb.connect(t, broker.FleetService)
+	fleet.publishList(t, deviceD)
+	for i := 0; i < 4096; i++ {
+		if resp, err := fleet.publish(fmt.Sprintf("%s%03x", broker.ImagesTopicPrefix, i), `{"devices":{}}`, 1, true); err != nil {
+			t.Fatalf("publish the shard %03x: %v (PUBACK %+v)", i, err, resp)
+		}
+	}
+	// As many clients are connected as the broker takes.
+	tb.connect(t, deviceD)
+
+	fronts := []*client{tb.connect(t, broker.FleetRegistry), tb.connect(t, broker.FleetRegistry)}
+	for i, front := range fronts {
+		front.mustSubscribe(t, broker.ListTopic)
+		front.mustSubscribe(t, broker.ImagesTopicPrefix+"#")
+		waitFor(t, fmt.Sprintf("front %d to receive the list and every shard", i), func() bool { return len(front.received()) >= 4097 })
+		shards := map[string]bool{}
+		for _, m := range front.received() {
+			if shard, ok := strings.CutPrefix(m.topic, broker.ImagesTopicPrefix); ok {
+				shards[shard] = true
+			}
+		}
+		if len(shards) != 4096 {
+			t.Errorf("front %d received %d shards, want 4096", i, len(shards))
+		}
+	}
+	// One shard alone may be subscribed to as well.
+	fronts[0].mustSubscribe(t, broker.ImagesTopicPrefix+"0af")
+
+	// A list that does not name the front leaves both connected.
+	fleet.publishList(t, deviceD, deviceE)
+	for i, front := range fronts {
+		waitFor(t, fmt.Sprintf("front %d to receive the new list", i), func() bool {
+			got := front.received()
+			return slices.Contains(got, message{broker.ListTopic, `{"devices":["` + deviceD + `","` + deviceE + `"]}`})
+		})
+		select {
+		case d := <-front.dropped:
+			t.Errorf("the broker disconnected front %d (reason 0x%02X)", i, d.ReasonCode)
+		default:
+		}
+	}
+}
+
+func TestRefusesTheRegistryFrontsPublicationsAndWhatItMayNotReadAndKeepsADeviceFromTheImages(t *testing.T) {
+	tb := startBroker(t)
+	fleet := tb.connect(t, broker.FleetService)
+	fleet.publishList(t, deviceD)
+	front := tb.connect(t, broker.FleetRegistry)
+	device := tb.connect(t, deviceD)
+
+	refusal := func(name, topic string) map[string]any {
+		return map[string]any{"event": "refused", "common_name": name, "topic": topic, "reason": "not-your-topic"}
+	}
+	for _, topic := range []string{broker.ImagesTopicPrefix + "abc", broker.ListTopic} {
+		t.Run("the front publishes on "+topic, func(t *testing.T) {
+			resp, err := front.publish(topic, `{"devices":[]}`, 1, false)
+			if err == nil || resp == nil || resp.ReasonCode != notAuthorized {
+				t.Fatalf("PUBACK %+v (%v), want the reason 0x%02X", resp, err, notAuthorized)
+			}
+			tb.log.expect(t, refusal(broker.FleetRegistry, topic))
+		})
+	}
+	for _, filter := range []string{"#", "fleet/" + deviceD, deviceD + "/fleet", broker.ImagesTopicPrefix + "zzzz"} {
+		t.Run("the front subscribes to "+filter, func(t *testing.T) {
+			ack, err := front.subscribe(filter)
+			if err == nil || ack == nil || len(ack.Reasons) != 1 || ack.Reasons[0] != notAuthorized {
+				t.Fatalf("SUBACK %+v (%v), want the reason 0x%02X", ack, err, notAuthorized)
+			}
+			tb.log.expect(t, refusal(broker.FleetRegistry, filter))
+		})
+	}
+	for _, filter := range []string{broker.ImagesTopicPrefix + "#", broker.ImagesTopicPrefix + deviceD[:3], broker.ListTopic} {
+		t.Run("a device subscribes to "+filter, func(t *testing.T) {
+			ack, err := device.subscribe(filter)
+			if err == nil || ack == nil || len(ack.Reasons) != 1 || ack.Reasons[0] != notAuthorized {
+				t.Fatalf("SUBACK %+v (%v), want the reason 0x%02X", ack, err, notAuthorized)
+			}
+			tb.log.expect(t, refusal(deviceD, filter))
+		})
+	}
+	// The list the front published was not taken: the device is admitted
+	// still.
+	tb.connect(t, deviceD)
+}
