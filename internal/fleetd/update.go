@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,7 +13,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
-	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
 
 	"github.com/rhadp/fleetctl/internal/approvals"
@@ -61,14 +59,6 @@ const (
 	// never left: the fleet service is not connected to the broker, or the
 	// broker did not take it.
 	nudgeExpired = "expired"
-)
-
-// The error types of an update's refusals, which are those of the fleets'
-// and the devices' own routes in internal/fleets.
-const (
-	errorTypeInvalidRequest = "invalid-request"
-	errorTypeUnknownDevice  = "unknown-device"
-	errorTypeUnknownFleet   = "unknown-fleet"
 )
 
 // The audit entry of a force: one for each device a forced update tells,
@@ -142,7 +132,7 @@ func (u *updates) updateDevice(c echo.Context) error {
 	}
 	asked, err := parseUpdate(c)
 	if err != nil {
-		return apikit.WriteAPIErrorWithType(c, http.StatusBadRequest, err.Error(), errorTypeInvalidRequest)
+		return catalog.InvalidRequest(c, err)
 	}
 	if err := mayForce(c, asked); err != nil {
 		return err
@@ -151,7 +141,7 @@ func (u *updates) updateDevice(c echo.Context) error {
 	_, err = u.fleets.Device(c.Request().Context(), did)
 	switch {
 	case errors.Is(err, fleets.ErrUnknownDevice):
-		return apikit.WriteAPIErrorWithType(c, http.StatusNotFound, fmt.Sprintf("unknown device %q", did), errorTypeUnknownDevice)
+		return catalog.UnknownDevice(c, did)
 	case err != nil:
 		return updateReadFailed(c, err)
 	}
@@ -176,7 +166,7 @@ func (u *updates) updateFleet(c echo.Context) error {
 	}
 	asked, err := parseUpdate(c)
 	if err != nil {
-		return apikit.WriteAPIErrorWithType(c, http.StatusBadRequest, err.Error(), errorTypeInvalidRequest)
+		return catalog.InvalidRequest(c, err)
 	}
 	if err := mayForce(c, asked); err != nil {
 		return err
@@ -186,7 +176,7 @@ func (u *updates) updateFleet(c echo.Context) error {
 	_, err = u.fleets.Fleet(ctx, name)
 	switch {
 	case errors.Is(err, fleets.ErrUnknownFleet):
-		return apikit.WriteAPIErrorWithType(c, http.StatusNotFound, fmt.Sprintf("unknown fleet %q", name), errorTypeUnknownFleet)
+		return catalog.UnknownFleet(c, name)
 	case err != nil:
 		return updateReadFailed(c, err)
 	}
@@ -262,11 +252,7 @@ func (u *updates) force(c echo.Context, dids []string) error {
 // updateReadFailed logs err, a read or a write of the database that failed,
 // and answers 500 internal.
 func updateReadFailed(c echo.Context, err error) error {
-	logrus.WithFields(logrus.Fields{
-		"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
-		"error":      err.Error(),
-	}).Error("update read failed")
-	return apikit.WriteAPIErrorWithType(c, http.StatusInternalServerError, "internal server error", "internal")
+	return catalog.ReadFailed(c, "update read failed", err)
 }
 
 // parseUpdate reads the body of an update on demand: the time-to-live of its
@@ -276,15 +262,9 @@ func updateReadFailed(c echo.Context, err error) error {
 // is no whole number of seconds within its range, a force that is neither
 // true nor false, or a field an update does not have.
 func parseUpdate(c echo.Context) (update, error) {
-	raw, err := io.ReadAll(c.Request().Body)
-	if err != nil {
-		return update{}, fmt.Errorf("invalid body: %w", err)
-	}
 	var body updateBody
-	if len(bytes.TrimSpace(raw)) > 0 {
-		if err := catalog.DecodeBody(bytes.NewReader(raw), &body); err != nil {
-			return update{}, err
-		}
+	if err := catalog.DecodeOptionalBody(c.Request().Body, &body); err != nil {
+		return update{}, err
 	}
 	ttlSeconds, err := parseSeconds("ttl_seconds", body.TTLSeconds, defaultUpdateTTLSeconds, minUpdateTTLSeconds, maxUpdateTTLSeconds)
 	if err != nil {

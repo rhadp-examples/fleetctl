@@ -15,6 +15,7 @@
 package bootstrap
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -111,7 +112,7 @@ func Run(ctx context.Context, opts Options) error {
 			"no second admin token is made; rotate the admin token deliberately and store it in the Secret", dbPath, SecretName, ns)
 	}
 
-	email := firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL"))
+	email := cmp.Or(opts.AdminEmail, os.Getenv("ADMIN_EMAIL"))
 	if email == "" {
 		return errors.New("ADMIN_EMAIL is not set: the first start needs the admin's email")
 	}
@@ -191,7 +192,7 @@ func readToken(path string) (string, error) {
 
 // databasePath resolves the database as `fleetd serve` does.
 func databasePath(path string) (string, error) {
-	if path = firstOf(path, os.Getenv("FLEETD_DB")); path != "" {
+	if path = cmp.Or(path, os.Getenv("FLEETD_DB")); path != "" {
 		return path, nil
 	}
 	cfg, err := apikit.LoadConfig()
@@ -279,14 +280,4 @@ func redact(err error, secrets ...string) error {
 		return err
 	}
 	return errors.New(msg)
-}
-
-// firstOf returns the first value that is not empty.
-func firstOf(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }

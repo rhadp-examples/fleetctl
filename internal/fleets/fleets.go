@@ -11,24 +11,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/labstack/echo/v4"
+	"github.com/rhadp/fleetctl/internal/apierr"
 	"github.com/rhadp/fleetctl/internal/audit"
 	"github.com/rhadp/fleetctl/internal/catalog"
-	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
-)
-
-// The error types the fleets' handlers name themselves; the fleet service
-// gives every other refusal one from its status.
-const (
-	errorTypeInvalidRequest    = "invalid-request"
-	errorTypeAlreadyExists     = "already-exists"
-	errorTypeUnknownFleet      = "unknown-fleet"
-	errorTypeNotFound          = "not-found"
-	errorTypeUnknownDeviceType = "unknown-device-type"
-	errorTypeUnknownRelease    = "unknown-release"
-	errorTypeTypeMismatch      = "type-mismatch"
-	errorTypeUnavailable       = "unavailable"
-	errorTypeInternal          = "internal"
 )
 
 // maxPairLength is how many characters a key or a value of a selector or of
@@ -108,14 +94,14 @@ func (h *handlers) createFleet(c echo.Context) error {
 	switch {
 	case errors.Is(err, catalog.ErrUnknownDeviceType):
 		return apikit.WriteAPIErrorWithType(c, http.StatusNotFound,
-			fmt.Sprintf("unknown device type %q", f.DeviceType), errorTypeUnknownDeviceType)
+			fmt.Sprintf("unknown device type %q", f.DeviceType), apierr.TypeUnknownDeviceType)
 	case errors.Is(err, catalog.ErrUnknownRelease):
-		return unknownRelease(c, *f.Release)
+		return catalog.UnknownRelease(c, *f.Release)
 	case errors.As(err, &mismatch):
 		return typeMismatch(c, mismatch)
 	case errors.Is(err, ErrFleetExists):
 		return apikit.WriteAPIErrorWithType(c, http.StatusConflict,
-			fmt.Sprintf("fleet %q exists already", f.Name), errorTypeAlreadyExists)
+			fmt.Sprintf("fleet %q exists already", f.Name), apierr.TypeAlreadyExists)
 	case err != nil:
 		return writeFailed(c, err)
 	}
@@ -131,7 +117,7 @@ func (h *handlers) showFleet(c echo.Context) error {
 	name := c.Param("name")
 	f, err := h.store.Fleet(c.Request().Context(), name)
 	if errors.Is(err, ErrUnknownFleet) {
-		return unknownFleet(c, name)
+		return catalog.UnknownFleet(c, name)
 	}
 	if err != nil {
 		return readFailed(c, err)
@@ -160,9 +146,9 @@ func (h *handlers) setFleet(c echo.Context) error {
 	var mismatch *catalog.TypeMismatchError
 	switch {
 	case errors.Is(err, ErrUnknownFleet):
-		return unknownFleet(c, name)
+		return catalog.UnknownFleet(c, name)
 	case errors.Is(err, catalog.ErrUnknownRelease):
-		return unknownRelease(c, *ch.Release)
+		return catalog.UnknownRelease(c, *ch.Release)
 	case errors.As(err, &mismatch):
 		return typeMismatch(c, mismatch)
 	case err != nil:
@@ -213,7 +199,7 @@ func (h *handlers) deleteFleet(c echo.Context) error {
 	name := c.Param("name")
 	err := h.store.DeleteFleet(c.Request().Context(), name)
 	if errors.Is(err, ErrUnknownFleet) {
-		return unknownFleet(c, name)
+		return catalog.UnknownFleet(c, name)
 	}
 	if err != nil {
 		return writeFailed(c, err)
@@ -436,51 +422,30 @@ func checkKey(field, k string) error {
 	return nil
 }
 
-// invalidRequest answers 400 invalid-request with err's message.
-func invalidRequest(c echo.Context, err error) error {
-	return apikit.WriteAPIErrorWithType(c, http.StatusBadRequest, err.Error(), errorTypeInvalidRequest)
-}
-
-// unknownFleet answers 404 unknown-fleet naming name.
-func unknownFleet(c echo.Context, name string) error {
-	return apikit.WriteAPIErrorWithType(c, http.StatusNotFound,
-		fmt.Sprintf("unknown fleet %q", name), errorTypeUnknownFleet)
-}
-
 // notFound answers 404 not-found with message.
 func notFound(c echo.Context, message string) error {
-	return apikit.WriteAPIErrorWithType(c, http.StatusNotFound, message, errorTypeNotFound)
-}
-
-// unknownRelease answers 404 unknown-release naming name.
-func unknownRelease(c echo.Context, name string) error {
-	return apikit.WriteAPIErrorWithType(c, http.StatusNotFound,
-		fmt.Sprintf("unknown release %q", name), errorTypeUnknownRelease)
+	return apikit.WriteAPIErrorWithType(c, http.StatusNotFound, message, apierr.TypeNotFound)
 }
 
 // typeMismatch answers 409 type-mismatch for a release of another device type
 // than the fleet's.
 func typeMismatch(c echo.Context, err *catalog.TypeMismatchError) error {
-	return apikit.WriteAPIErrorWithType(c, http.StatusConflict, "invalid release: "+err.Error(), errorTypeTypeMismatch)
+	return apikit.WriteAPIErrorWithType(c, http.StatusConflict, "invalid release: "+err.Error(), apierr.TypeTypeMismatch)
+}
+
+// invalidRequest answers 400 invalid-request with err's message.
+func invalidRequest(c echo.Context, err error) error {
+	return catalog.InvalidRequest(c, err)
 }
 
 // writeFailed logs err, a change the database did not take, and answers 503
 // unavailable.
 func writeFailed(c echo.Context, err error) error {
-	logrus.WithFields(logrus.Fields{
-		"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
-		"error":      err.Error(),
-	}).Error("fleet change not written")
-	return apikit.WriteAPIErrorWithType(c, http.StatusServiceUnavailable,
-		"the change could not be written to the database; try again later", errorTypeUnavailable)
+	return catalog.WriteFailed(c, "fleet change not written", err)
 }
 
 // readFailed logs err, a read of the database that failed, and answers 500
 // internal.
 func readFailed(c echo.Context, err error) error {
-	logrus.WithFields(logrus.Fields{
-		"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
-		"error":      err.Error(),
-	}).Error("fleet read failed")
-	return apikit.WriteAPIErrorWithType(c, http.StatusInternalServerError, "internal server error", errorTypeInternal)
+	return catalog.ReadFailed(c, "fleet read failed", err)
 }

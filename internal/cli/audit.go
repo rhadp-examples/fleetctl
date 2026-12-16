@@ -6,7 +6,6 @@ import (
 	"strconv"
 
 	"github.com/spf13/cobra"
-	"github.com/txsvc/apikit"
 )
 
 // newAuditCmd returns the command group audit.
@@ -31,15 +30,7 @@ func newAuditListCmd() *cobra.Command {
 			"path":   "/audit",
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			client, err := ClientFromCmd(cmd)
-			if err != nil {
-				return apikit.CLIHandleError(cmd, err)
-			}
-			result, err := client.Do(cmd.Context(), http.MethodGet, "/audit", auditQuery(cmd), nil)
-			if err != nil {
-				return apikit.CLIHandleError(cmd, err)
-			}
-			return apikit.CLIPrintResult(cmd, result)
+			return runRequest(cmd, http.MethodGet, "/audit", auditQuery(cmd), nil)
 		},
 	}
 	cmd.Flags().String("since", "", "Only entries at or after this time (RFC 3339)")

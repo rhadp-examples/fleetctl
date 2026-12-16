@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The auth file of a credential holds it as base64.
+base64.workspace = true
 logline = { path = "../logline" }
 serde.workspace = true
 serde_json.workspace = true

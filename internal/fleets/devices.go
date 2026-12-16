@@ -14,10 +14,6 @@ import (
 	"github.com/txsvc/apikit"
 )
 
-// errorTypeUnknownDevice is the error type of a request under a DID no
-// device has, or under a value that is not a DID.
-const errorTypeUnknownDevice = "unknown-device"
-
 // registerDevices adds the devices' routes to api. No route adds a device:
 // AddDevice does, when an enrollment is approved.
 func registerDevices(api *echo.Group, h *handlers) {
@@ -45,12 +41,12 @@ func (h *handlers) showDevice(c echo.Context) error {
 		return err
 	}
 	did := c.Param("did")
-	if !validDID(did) {
-		return unknownDevice(c, did)
+	if !catalog.ValidDID(did) {
+		return catalog.UnknownDevice(c, did)
 	}
 	d, err := h.store.Device(c.Request().Context(), did)
 	if errors.Is(err, ErrUnknownDevice) {
-		return unknownDevice(c, did)
+		return catalog.UnknownDevice(c, did)
 	}
 	if err != nil {
 		return readFailed(c, err)
@@ -68,8 +64,8 @@ func (h *handlers) labelDevice(c echo.Context) error {
 		return err
 	}
 	did := c.Param("did")
-	if !validDID(did) {
-		return unknownDevice(c, did)
+	if !catalog.ValidDID(did) {
+		return catalog.UnknownDevice(c, did)
 	}
 	var body map[string]json.RawMessage
 	if err := catalog.DecodeBody(c.Request().Body, &body); err != nil {
@@ -92,8 +88,8 @@ func (h *handlers) setOverride(c echo.Context) error {
 		return err
 	}
 	did := c.Param("did")
-	if !validDID(did) {
-		return unknownDevice(c, did)
+	if !catalog.ValidDID(did) {
+		return catalog.UnknownDevice(c, did)
 	}
 	var body overrideBody
 	if err := catalog.DecodeBody(c.Request().Body, &body); err != nil {
@@ -107,7 +103,7 @@ func (h *handlers) setOverride(c echo.Context) error {
 	var mismatch *catalog.TypeMismatchError
 	switch {
 	case errors.Is(err, catalog.ErrUnknownRelease):
-		return unknownRelease(c, *o.Release)
+		return catalog.UnknownRelease(c, *o.Release)
 	case errors.As(err, &mismatch):
 		return typeMismatch(c, mismatch)
 	}
@@ -122,8 +118,8 @@ func (h *handlers) clearOverride(c echo.Context) error {
 		return err
 	}
 	did := c.Param("did")
-	if !validDID(did) {
-		return unknownDevice(c, did)
+	if !catalog.ValidDID(did) {
+		return catalog.UnknownDevice(c, did)
 	}
 	d, err := h.store.ClearOverride(c.Request().Context(), did)
 	return h.answerDevice(c, "device.override-clear", did, d, err)
@@ -140,7 +136,7 @@ func (h *handlers) setMetricsOverride(c echo.Context) error {
 		return err
 	}
 	did := c.Param("did")
-	if !validDID(did) {
+	if !catalog.ValidDID(did) {
 		return unknownMetricsDevice(c, did)
 	}
 	var body metricsBody
@@ -168,7 +164,7 @@ func (h *handlers) clearMetricsOverride(c echo.Context) error {
 		return err
 	}
 	did := c.Param("did")
-	if !validDID(did) {
+	if !catalog.ValidDID(did) {
 		return unknownMetricsDevice(c, did)
 	}
 	d, err := h.store.ClearMetricsOverride(c.Request().Context(), did)
@@ -191,12 +187,12 @@ func (h *handlers) deleteDevice(c echo.Context) error {
 		return err
 	}
 	did := c.Param("did")
-	if !validDID(did) {
-		return unknownDevice(c, did)
+	if !catalog.ValidDID(did) {
+		return catalog.UnknownDevice(c, did)
 	}
 	err := h.store.DeleteDevice(c.Request().Context(), did)
 	if errors.Is(err, ErrUnknownDevice) {
-		return unknownDevice(c, did)
+		return catalog.UnknownDevice(c, did)
 	}
 	if err != nil {
 		return writeFailed(c, err)
@@ -215,7 +211,7 @@ func (h *handlers) answerDevice(c echo.Context, action, did string, d Device, er
 		audit.Name(c, action, deviceResource(did))
 		return c.JSON(http.StatusOK, d)
 	case errors.Is(err, ErrUnknownDevice):
-		return unknownDevice(c, did)
+		return catalog.UnknownDevice(c, did)
 	case errors.Is(err, ErrInvalidDevice):
 		return invalidRequest(c, err)
 	default:
@@ -263,10 +259,4 @@ func (b overrideBody) override() (Override, error) {
 		o.UpdateMode = &mode
 	}
 	return o, nil
-}
-
-// unknownDevice answers 404 unknown-device naming did.
-func unknownDevice(c echo.Context, did string) error {
-	return apikit.WriteAPIErrorWithType(c, http.StatusNotFound,
-		fmt.Sprintf("unknown device %q", did), errorTypeUnknownDevice)
 }

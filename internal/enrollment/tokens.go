@@ -9,20 +9,16 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v4"
+	"github.com/rhadp/fleetctl/internal/apierr"
 	"github.com/rhadp/fleetctl/internal/audit"
 	"github.com/rhadp/fleetctl/internal/catalog"
-	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
 )
 
 // The error types enrollment's handlers name themselves; the fleet service
 // gives every other refusal one from its status.
 const (
-	errorTypeInvalidRequest = "invalid-request"
-	errorTypeUnknownToken   = "unknown-enrollment-token"
-	errorTypeWrongState     = "wrong-state"
-	errorTypeUnavailable    = "unavailable"
-	errorTypeInternal       = "internal"
+	errorTypeUnknownToken = "unknown-enrollment-token"
 )
 
 // tokenList is the name of the list of enrollment tokens, which its cursors
@@ -73,11 +69,11 @@ func (h *handlers) createTokens(c echo.Context) error {
 	}
 	var body tokenBody
 	if err := catalog.DecodeBody(c.Request().Body, &body); err != nil {
-		return invalidRequest(c, err)
+		return catalog.InvalidRequest(c, err)
 	}
 	count, ttl, err := body.parse()
 	if err != nil {
-		return invalidRequest(c, err)
+		return catalog.InvalidRequest(c, err)
 	}
 	tokens, err := h.store.CreateTokens(c.Request().Context(), count, ttl)
 	if err != nil {
@@ -100,11 +96,11 @@ func (h *handlers) listTokens(c echo.Context) error {
 	}
 	q, err := catalog.ParseListQuery(c.QueryParams(), tokenList)
 	if err != nil {
-		return invalidRequest(c, err)
+		return catalog.InvalidRequest(c, err)
 	}
 	tokens, err := h.store.ListTokens(c.Request().Context(), q.After, q.Limit+1)
 	if errors.Is(err, ErrInvalidCursor) {
-		return invalidRequest(c, err)
+		return catalog.InvalidRequest(c, err)
 	}
 	if err != nil {
 		return readFailed(c, err)
@@ -128,7 +124,7 @@ func (h *handlers) revokeToken(c echo.Context) error {
 			fmt.Sprintf("unknown enrollment token %q", id), errorTypeUnknownToken)
 	case errors.As(err, &wrong):
 		return apikit.WriteAPIErrorWithType(c, http.StatusConflict,
-			fmt.Sprintf("enrollment token %q is %s; only an unused token can be revoked", id, wrong.State), errorTypeWrongState)
+			fmt.Sprintf("enrollment token %q is %s; only an unused token can be revoked", id, wrong.State), apierr.TypeWrongState)
 	case err != nil:
 		return writeFailed(c, err)
 	}
@@ -169,28 +165,14 @@ func parseTTL(s string) (time.Duration, error) {
 	return time.ParseDuration(s)
 }
 
-// invalidRequest answers 400 invalid-request with err's message.
-func invalidRequest(c echo.Context, err error) error {
-	return apikit.WriteAPIErrorWithType(c, http.StatusBadRequest, err.Error(), errorTypeInvalidRequest)
-}
-
 // writeFailed logs err, a change that could not be written, and answers 503
 // unavailable.
 func writeFailed(c echo.Context, err error) error {
-	logrus.WithFields(logrus.Fields{
-		"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
-		"error":      err.Error(),
-	}).Error("enrollment change not written")
-	return apikit.WriteAPIErrorWithType(c, http.StatusServiceUnavailable,
-		"the change could not be written to the database; try again later", errorTypeUnavailable)
+	return catalog.WriteFailed(c, "enrollment change not written", err)
 }
 
 // readFailed logs err, a read of the database that failed, and answers 500
 // internal.
 func readFailed(c echo.Context, err error) error {
-	logrus.WithFields(logrus.Fields{
-		"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
-		"error":      err.Error(),
-	}).Error("enrollment read failed")
-	return apikit.WriteAPIErrorWithType(c, http.StatusInternalServerError, "internal server error", errorTypeInternal)
+	return catalog.ReadFailed(c, "enrollment read failed", err)
 }

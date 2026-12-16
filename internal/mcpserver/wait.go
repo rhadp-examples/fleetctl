@@ -28,8 +28,8 @@ const (
 var waitSecondsArg = Arg{
 	Name:    waitSecondsName,
 	Kind:    KindInteger,
-	Minimum: func() *int64 { n := minWaitSeconds; return &n }(),
-	Maximum: func() *int64 { n := maxWaitSeconds; return &n }(),
+	Minimum: int64Ptr(minWaitSeconds),
+	Maximum: int64Ptr(maxWaitSeconds),
 	Description: fmt.Sprintf("With release: wait at most this many seconds, %d to %d, until every member of the fleet "+
 		"shows a desired state that has taken the change in and rests: the member never reported, or is offline and was "+
 		"not activating an OS image when it last reported (such a member is away for the reboot), or its "+
@@ -47,8 +47,8 @@ var waitSecondsArg = Arg{
 var metricsWaitSecondsArg = Arg{
 	Name:    waitSecondsName,
 	Kind:    KindInteger,
-	Minimum: func() *int64 { n := minWaitSeconds; return &n }(),
-	Maximum: func() *int64 { n := maxWaitSeconds; return &n }(),
+	Minimum: int64Ptr(minWaitSeconds),
+	Maximum: int64Ptr(maxWaitSeconds),
 	Description: fmt.Sprintf("Wait at most this many seconds, %d to %d, until every device the change concerns, the fleet's "+
 		"members or the one device, is done: its desired state shows the change, and it never reported or is offline, or its "+
 		"last report names the change of its desired state and its metrics collection in QM, metrics.qm, as active, inactive "+
@@ -57,14 +57,6 @@ var metricsWaitSecondsArg = Arg{
 		"the timeout error with the devices as last read, the change staying accepted. Not sent to the fleet service.",
 		minWaitSeconds, maxWaitSeconds),
 }
-
-// pollInterval is how long a wait pauses between two passes over the
-// members, so that it lists them at most once a second.
-const pollInterval = time.Second
-
-// waitPageLimit is the page size a wait lists the members with: the most a
-// list gives, so that a pass takes as few requests as it can.
-const waitPageLimit = 1000
 
 // errorTypeTimeout is the error_type of a wait whose seconds ran out before
 // every member had taken the change in and come to rest. The change itself
@@ -76,122 +68,6 @@ const errorTypeTimeout = "timeout"
 // other refusal of a tool has, and 504 is the one of a server that waited in
 // vain for something else to be done.
 const timeoutCode = http.StatusGatewayTimeout
-
-// waitDevice is one member of a fleet as a wait returns it: its DID, its
-// state, the release of its desired state (null for none), whether the wait
-// is done with it (listedDevice.waited), and the update of the OS image and
-// of each app of its last report that has one, never null.
-type waitDevice struct {
-	DID            string       `json:"did"`
-	State          string       `json:"state"`
-	DesiredRelease *string      `json:"desired_release"`
-	Done           bool         `json:"done"`
-	Updates        []waitUpdate `json:"updates"`
-}
-
-// waitUpdate is the update of the OS image or of one app of a member as a
-// wait returns it: targetOS or the app's name, the state of the update, and
-// why it failed or waits, null when the device gives no reason.
-type waitUpdate struct {
-	Target string  `json:"target"`
-	State  string  `json:"state"`
-	Reason *string `json:"reason"`
-}
-
-// The states of a device that reports nothing a wait could wait for: one
-// that never reported, and one that is away.
-const (
-	stateEnrolled = "enrolled"
-	stateOffline  = "offline"
-)
-
-// restingStates are the states of an app's update in which nothing more
-// happens to the app until the desired state changes or somebody acts.
-// AwaitingApproval and Denied are the two of a change held back in safe
-// mode: it waits for an approval, or the operator denied it.
-var restingStates = map[string]bool{
-	"updated": true, "rolled-back": true, "failed": true, "blocked": true, "awaiting-approval": true, "denied": true,
-}
-
-// restingOSStates are the states of the OS update in which nothing more
-// happens to the OS image until the desired state changes or somebody acts.
-// Blocked is not one of them: only an app waits for a newer OS image.
-var restingOSStates = map[string]bool{
-	"updated": true, "rolled-back": true, "failed": true, "awaiting-approval": true, "denied": true,
-}
-
-// activatingState is the state of an OS update whose device reboots into the
-// image, or checks it after the reboot: a device that is Offline with it is
-// away for the update and comes back with its end, so it does not rest.
-const activatingState = "activating"
-
-// targetOS is the target of the OS update among a device's updates; no app
-// has that name on a device that names its OS update.
-const targetOS = "os"
-
-// listedDevice is what a wait reads of a device as GET /devices lists it.
-// Actual is the device's last report as the device sent it, null before the
-// first.
-type listedDevice struct {
-	DID     string `json:"did"`
-	State   string `json:"state"`
-	Desired struct {
-		Release *string `json:"release"`
-		Change  int64   `json:"change"`
-	} `json:"desired"`
-	Actual json.RawMessage `json:"actual"`
-}
-
-// waited returns the device as a wait for change returns it, by the rule of
-// fleetctl's --wait. The device is done when its desired state was worked
-// out under change or a later change and the device rests: it is Enrolled,
-// or Offline with a last report whose OS update is not activatingState, or
-// its report names the change of its desired state, or a later
-// one, its OS update is null or in one of restingOSStates, and every app's
-// update in it is null or in one of restingStates. The OS update is the
-// first of the updates. A
-// report that is not of the shape of an inventory, as the fleet service
-// keeps whatever a device sends, lists no updates and does not rest.
-func (d listedDevice) waited(change int64) waitDevice {
-	out := waitDevice{DID: d.DID, State: d.State, DesiredRelease: d.Desired.Release, Updates: []waitUpdate{}}
-	var report struct {
-		DesiredChange int64 `json:"desired_change"`
-		OSUpdate      *struct {
-			State  string  `json:"state"`
-			Reason *string `json:"reason"`
-		} `json:"os_update"`
-		Apps []struct {
-			Name   string `json:"name"`
-			Update *struct {
-				State  string  `json:"state"`
-				Reason *string `json:"reason"`
-			} `json:"update"`
-		} `json:"apps"`
-	}
-	reported := len(d.Actual) != 0 && string(d.Actual) != "null"
-	readable := reported && json.Unmarshal(d.Actual, &report) == nil
-	rests := readable && report.DesiredChange >= d.Desired.Change
-	rebooting := false
-	if readable {
-		if os := report.OSUpdate; os != nil {
-			os.State = devicestate.Normalize(os.State)
-			out.Updates = append(out.Updates, waitUpdate{Target: targetOS, State: os.State, Reason: os.Reason})
-			rests = rests && restingOSStates[os.State]
-			rebooting = os.State == activatingState
-		}
-		for _, app := range report.Apps {
-			if app.Update == nil {
-				continue
-			}
-			app.Update.State = devicestate.Normalize(app.Update.State)
-			out.Updates = append(out.Updates, waitUpdate{Target: app.Name, State: app.Update.State, Reason: app.Update.Reason})
-			rests = rests && restingStates[app.Update.State]
-		}
-	}
-	away := d.State == stateEnrolled || (d.State == stateOffline && !rebooting)
-	out.Done = d.Desired.Change >= change && (away || rests)
-	return out
-}
 
 // deviceList, deviceShow, fleetList and fleetShow are the actions of
 // device_list, device_show, fleet_list and fleet_show, whose REST requests a
@@ -240,6 +116,21 @@ func (a Action) waitFor(args map[string]json.RawMessage) (seconds int64, wait bo
 	return seconds, true, nil
 }
 
+// ask sends the action's REST request with args to api with authorization,
+// as send does, and returns the body of its answer. A request that could not
+// be sent is returned as the internal tool error, and one the REST API
+// refused as the tool's result, as the REST API gives it.
+func (a Action) ask(ctx context.Context, api http.Handler, args map[string]json.RawMessage, authorization string) (body []byte, refusal *mcp.CallToolResult) {
+	status, body, err := a.send(ctx, api, args, authorization)
+	if err != nil {
+		return nil, toolError(http.StatusInternalServerError, err.Error(), "internal")
+	}
+	if status >= http.StatusBadRequest {
+		return nil, toolResult(status, body)
+	}
+	return body, nil
+}
+
 // watchFleet reads, before a change of the fleet args name that would wait,
 // what the wait reads, with the REST requests sent to api with
 // authorization: the fleet, with fleet_show's, and, when the call's release
@@ -250,12 +141,9 @@ func (a Action) waitFor(args map[string]json.RawMessage) (seconds int64, wait bo
 // change. It returns whether the call waits: one that leaves the release as
 // it is does not.
 func watchFleet(ctx context.Context, api http.Handler, authorization string, args map[string]json.RawMessage) (waits bool, refusal *mcp.CallToolResult) {
-	status, body, err := fleetShow.send(ctx, api, map[string]json.RawMessage{"name": args["name"]}, authorization)
-	if err != nil {
-		return false, toolError(http.StatusInternalServerError, err.Error(), "internal")
-	}
-	if status >= http.StatusBadRequest {
-		return false, toolResult(status, body)
+	body, refusal := fleetShow.ask(ctx, api, map[string]json.RawMessage{"name": args["name"]}, authorization)
+	if refusal != nil {
+		return false, refusal
 	}
 	var current struct {
 		Release *string `json:"release"`
@@ -273,21 +161,17 @@ func watchFleet(ctx context.Context, api http.Handler, authorization string, arg
 		return false, nil
 	}
 
-	status, body, err = deviceList.send(ctx, api, map[string]json.RawMessage{
+	if _, refusal := deviceList.ask(ctx, api, map[string]json.RawMessage{
 		"fleet": args["name"], "limit": json.RawMessage("1"),
-	}, authorization)
-	if err != nil {
-		return false, toolError(http.StatusInternalServerError, err.Error(), "internal")
-	}
-	if status >= http.StatusBadRequest {
-		return false, toolResult(status, body)
+	}, authorization); refusal != nil {
+		return false, refusal
 	}
 	return true, nil
 }
 
 // waitForFleet waits until every member of the fleet of answer, the fleet
 // that a change of it answered, shows a desired state worked out under the
-// change of answer or a later change and rests (listedDevice.waited); it
+// change of answer or a later change and rests (devicestate.Listed.Waited); it
 // lists the members with device_list's
 // REST request to api, with authorization, at most once a second, for at
 // most seconds. It returns the fleet and the members, each done, or, when the
@@ -305,14 +189,14 @@ func waitForFleet(ctx context.Context, api http.Handler, authorization string, a
 			"the change of the fleet was accepted, but its answer names no fleet and change to wait for", "internal")
 	}
 
-	seen := []waitDevice{}
+	seen := []devicestate.WaitDevice{}
 	done, refusal := pollUntil(ctx, seconds, func(ctx context.Context) (bool, *mcp.CallToolResult) {
 		devices, refusal := listMembers(ctx, api, authorization, fleet.Name, fleet.Change)
 		if refusal != nil {
 			return false, refusal
 		}
 		seen = devices
-		return countDone(devices) == len(devices), nil
+		return devicestate.CountDone(devices) == len(devices), nil
 	})
 	switch {
 	case done:
@@ -322,7 +206,7 @@ func waitForFleet(ctx context.Context, api http.Handler, authorization string, a
 			fmt.Sprintf("change %d of fleet %q was accepted and stays, but the wait could not list the fleet's members", fleet.Change, fleet.Name))
 	}
 	return timedOut(fmt.Sprintf("%d of %d members of fleet %q, as last listed, had taken change %d in and come to rest %s; the change stays accepted",
-		countDone(seen), len(seen), fleet.Name, fleet.Change, ended(ctx, seconds)), seen)
+		devicestate.CountDone(seen), len(seen), fleet.Name, fleet.Change, ended(ctx, seconds)), seen)
 }
 
 // pollUntil runs pass at most once a second, for at most seconds, until it
@@ -345,7 +229,7 @@ func pollUntil(ctx context.Context, seconds int64, pass func(context.Context) (b
 		if done {
 			return true, nil
 		}
-		pause := time.NewTimer(pollInterval)
+		pause := time.NewTimer(devicestate.PollInterval)
 		select {
 		case <-waitCtx.Done():
 			pause.Stop()
@@ -366,16 +250,16 @@ func ended(ctx context.Context, seconds int64) string {
 
 // listMembers lists the members of the fleet name, every page, with
 // device_list's REST request to api with authorization, each as a wait for
-// change returns it (listedDevice.waited). A refusal of the listing is
+// change returns it (devicestate.Listed.Waited). A refusal of the listing is
 // returned as the tool error to return.
-func listMembers(ctx context.Context, api http.Handler, authorization, name string, change int64) ([]waitDevice, *mcp.CallToolResult) {
+func listMembers(ctx context.Context, api http.Handler, authorization, name string, change int64) ([]devicestate.WaitDevice, *mcp.CallToolResult) {
 	listed, refusal := listFleet(ctx, api, authorization, name)
 	if refusal != nil {
 		return nil, refusal
 	}
-	devices := make([]waitDevice, 0, len(listed))
+	devices := make([]devicestate.WaitDevice, 0, len(listed))
 	for _, d := range listed {
-		devices = append(devices, d.waited(change))
+		devices = append(devices, d.Waited(change))
 	}
 	return devices, nil
 }
@@ -383,33 +267,30 @@ func listMembers(ctx context.Context, api http.Handler, authorization, name stri
 // listFleet lists the members of the fleet name, every page, with
 // device_list's REST request to api with authorization. A refusal of the
 // listing is returned as the tool error to return.
-func listFleet(ctx context.Context, api http.Handler, authorization, name string) ([]listedDevice, *mcp.CallToolResult) {
+func listFleet(ctx context.Context, api http.Handler, authorization, name string) ([]devicestate.Listed, *mcp.CallToolResult) {
 	fleetArg, err := json.Marshal(name)
 	if err != nil {
 		return nil, toolError(http.StatusInternalServerError, err.Error(), "internal")
 	}
-	devices := []listedDevice{}
+	devices := []devicestate.Listed{}
 	cursor := ""
 	for {
 		args := map[string]json.RawMessage{
 			"fleet": fleetArg,
-			"limit": json.RawMessage(strconv.Itoa(waitPageLimit)),
+			"limit": json.RawMessage(strconv.Itoa(devicestate.WaitPageLimit)),
 		}
 		if cursor != "" {
 			if args["cursor"], err = json.Marshal(cursor); err != nil {
 				return nil, toolError(http.StatusInternalServerError, err.Error(), "internal")
 			}
 		}
-		status, body, err := deviceList.send(ctx, api, args, authorization)
-		if err != nil {
-			return nil, toolError(http.StatusInternalServerError, err.Error(), "internal")
-		}
-		if status >= http.StatusBadRequest {
-			return nil, toolResult(status, body)
+		body, refusal := deviceList.ask(ctx, api, args, authorization)
+		if refusal != nil {
+			return nil, refusal
 		}
 		var page struct {
-			Items      []listedDevice `json:"items"`
-			NextCursor string         `json:"next_cursor"`
+			Items      []devicestate.Listed `json:"items"`
+			NextCursor string               `json:"next_cursor"`
 		}
 		if err := json.Unmarshal(body, &page); err != nil {
 			return nil, toolError(http.StatusInternalServerError,
@@ -421,17 +302,6 @@ func listFleet(ctx context.Context, api http.Handler, authorization, name string
 		}
 		cursor = page.NextCursor
 	}
-}
-
-// countDone returns how many of devices are done.
-func countDone(devices []waitDevice) int {
-	n := 0
-	for _, d := range devices {
-		if d.Done {
-			n++
-		}
-	}
-	return n
 }
 
 // waited is the result of a wait that every device it waited for reached:
@@ -483,53 +353,6 @@ func timedOut(message string, devices any) *mcp.CallToolResult {
 	return toolResult(timeoutCode, body)
 }
 
-// metricsDevice is one device as the wait of a metrics tool returns it: its
-// DID, its state, whether the wait is done with it
-// (listedDevice.metricsWaited), and the entry of the metrics collection in
-// QM of its last report, null when the report has none.
-type metricsDevice struct {
-	DID     string          `json:"did"`
-	State   string          `json:"state"`
-	Done    bool            `json:"done"`
-	Metrics json.RawMessage `json:"metrics"`
-}
-
-// collectionStates are the states of the metrics collection in QM in which
-// a device says where its collection stands: it records, it records
-// nothing, or it could not do what its desired state says.
-var collectionStates = map[string]bool{"active": true, "inactive": true, "failed": true}
-
-// metricsWaited returns the device as the wait for change of a metrics tool
-// returns it, by the rule of fleetctl's --wait of the metrics commands. The
-// device is done when its desired state was worked out under change or a
-// later change and it is Enrolled or Offline, as it cannot report, or its
-// last report names the change of its desired state, or a later one, and
-// carries metrics.qm with a state of collectionStates. The updates of its
-// apps and of its OS image are not looked at: switching the collection
-// restarts nothing. A report that is not an object, or has no metrics.qm, as
-// one of an agent that does not report its collection, is not done and is
-// returned with the metrics null.
-func (d listedDevice) metricsWaited(change int64) metricsDevice {
-	out := metricsDevice{DID: d.DID, State: d.State, Metrics: json.RawMessage("null")}
-	var report struct {
-		DesiredChange int64 `json:"desired_change"`
-		Metrics       *struct {
-			QM json.RawMessage `json:"qm"`
-		} `json:"metrics"`
-	}
-	stands := false
-	if json.Unmarshal(d.Actual, &report) == nil && report.Metrics != nil && len(report.Metrics.QM) != 0 && string(report.Metrics.QM) != "null" {
-		out.Metrics = report.Metrics.QM
-		var qm struct {
-			State string `json:"state"`
-		}
-		stands = json.Unmarshal(report.Metrics.QM, &qm) == nil && collectionStates[devicestate.Normalize(qm.State)] && report.DesiredChange >= d.Desired.Change
-	}
-	away := d.State == stateEnrolled || d.State == stateOffline
-	out.Done = d.Desired.Change >= change && (away || stands)
-	return out
-}
-
 // watchMetrics checks, before a change of a metrics setting that would
 // wait, that the caller may read what the wait reads, with the REST
 // requests sent to api with authorization: devices, with device_list's for
@@ -545,19 +368,15 @@ func watchMetrics(ctx context.Context, api http.Handler, authorization string, a
 		reads = append(reads, fleetList)
 	}
 	for _, read := range reads {
-		status, body, err := read.send(ctx, api, map[string]json.RawMessage{"limit": json.RawMessage("1")}, authorization)
-		if err != nil {
-			return toolError(http.StatusInternalServerError, err.Error(), "internal")
-		}
-		if status >= http.StatusBadRequest {
-			return toolResult(status, body)
+		if _, refusal := read.ask(ctx, api, map[string]json.RawMessage{"limit": json.RawMessage("1")}, authorization); refusal != nil {
+			return refusal
 		}
 	}
 	return nil
 }
 
 // waitForMetrics waits until every device a change of a metrics setting
-// concerns is done (listedDevice.metricsWaited) under the change of answer,
+// concerns is done (devicestate.Listed.MetricsWaited) under the change of answer,
 // the fleet or the device the change answered, as the call's args say: the
 // members of the fleet, listed with device_list's REST request, or the one
 // device, read with device_show's, sent to api with authorization at most
@@ -581,23 +400,23 @@ func waitForMetrics(ctx context.Context, api http.Handler, authorization string,
 		return toolError(http.StatusInternalServerError,
 			fmt.Sprintf("the change of the metrics of the %s was accepted, but its answer names no %s and change to wait for", key, key), "internal")
 	}
-	read := func(ctx context.Context) ([]listedDevice, *mcp.CallToolResult) {
+	read := func(ctx context.Context) ([]devicestate.Listed, *mcp.CallToolResult) {
 		if key == "fleet" {
 			return listFleet(ctx, api, authorization, *name)
 		}
 		return readDevice(ctx, api, authorization, *name)
 	}
 
-	seen := []metricsDevice{}
+	seen := []devicestate.MetricsDevice{}
 	done, refusal := pollUntil(ctx, seconds, func(ctx context.Context) (bool, *mcp.CallToolResult) {
 		listed, refusal := read(ctx)
 		if refusal != nil {
 			return false, refusal
 		}
-		devices := make([]metricsDevice, 0, len(listed))
+		devices := make([]devicestate.MetricsDevice, 0, len(listed))
 		all := true
 		for _, d := range listed {
-			m := d.metricsWaited(changed.Change)
+			m := d.MetricsWaited(changed.Change)
 			all = all && m.Done
 			devices = append(devices, m)
 		}
@@ -624,22 +443,19 @@ func waitForMetrics(ctx context.Context, api http.Handler, authorization string,
 // readDevice reads the device did with device_show's REST request to api
 // with authorization, the one device a wait for a change of it reads. A
 // refusal is returned as the tool error to return.
-func readDevice(ctx context.Context, api http.Handler, authorization, did string) ([]listedDevice, *mcp.CallToolResult) {
+func readDevice(ctx context.Context, api http.Handler, authorization, did string) ([]devicestate.Listed, *mcp.CallToolResult) {
 	didArg, err := json.Marshal(did)
 	if err != nil {
 		return nil, toolError(http.StatusInternalServerError, err.Error(), "internal")
 	}
-	status, body, err := deviceShow.send(ctx, api, map[string]json.RawMessage{"did": didArg}, authorization)
-	if err != nil {
-		return nil, toolError(http.StatusInternalServerError, err.Error(), "internal")
+	body, refusal := deviceShow.ask(ctx, api, map[string]json.RawMessage{"did": didArg}, authorization)
+	if refusal != nil {
+		return nil, refusal
 	}
-	if status >= http.StatusBadRequest {
-		return nil, toolResult(status, body)
-	}
-	var d listedDevice
+	var d devicestate.Listed
 	if err := json.Unmarshal(body, &d); err != nil {
 		return nil, toolError(http.StatusInternalServerError,
 			fmt.Sprintf("the answer to GET /devices/%s is not a device: %v", did, err), "internal")
 	}
-	return []listedDevice{d}, nil
+	return []devicestate.Listed{d}, nil
 }

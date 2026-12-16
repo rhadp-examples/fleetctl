@@ -4,7 +4,6 @@ import (
 	"net/http"
 
 	"github.com/spf13/cobra"
-	"github.com/txsvc/apikit"
 )
 
 // newCACmd returns the command group ca.
@@ -32,15 +31,7 @@ func newCAShowCmd() *cobra.Command {
 			"path":   "/ca",
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			client, err := ClientFromCmd(cmd)
-			if err != nil {
-				return apikit.CLIHandleError(cmd, err)
-			}
-			result, err := client.Do(cmd.Context(), http.MethodGet, "/ca", nil, nil)
-			if err != nil {
-				return apikit.CLIHandleError(cmd, err)
-			}
-			return apikit.CLIPrintResult(cmd, result)
+			return runRequest(cmd, http.MethodGet, "/ca", nil, nil)
 		},
 	}
 }

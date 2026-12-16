@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/labstack/echo/v4"
+	"github.com/rhadp/fleetctl/internal/apierr"
 	"github.com/rhadp/fleetctl/internal/audit"
 	"github.com/txsvc/apikit"
 )
@@ -39,6 +40,8 @@ var (
 	// digestPattern is a pinned OS image: sha256: and 64 lowercase
 	// hexadecimal characters.
 	digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	// didPattern is what a DID is: 32 lowercase hexadecimal characters.
+	didPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	// tagPattern is an image tag, which is what an OS image given by tag
 	// instead of by digest looks like.
 	tagPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
@@ -51,6 +54,15 @@ var (
 			`(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?` +
 			`(@sha256:[0-9a-f]{64})?$`)
 )
+
+// ValidDigest reports whether s is a digest, sha256: and 64 lowercase
+// hexadecimal characters.
+func ValidDigest(s string) bool { return digestPattern.MatchString(s) }
+
+// ValidDID reports whether did is a DID, 32 lowercase hexadecimal
+// characters. It is here, beside the digest, so that every part of the fleet
+// service that is handed a DID reads it the same way.
+func ValidDID(did string) bool { return didPattern.MatchString(did) }
 
 // SplitReference reads an image reference in the grammar of a release's
 // image: the registry host with its port, "" for a reference that names
@@ -118,7 +130,7 @@ func (h *handlers) createRelease(c echo.Context) error {
 	}
 	var body releaseBody
 	if err := DecodeBody(c.Request().Body, &body); err != nil {
-		return invalidRequest(c, err)
+		return InvalidRequest(c, err)
 	}
 	r, err := body.release()
 	var notPinned *notPinnedError
@@ -126,7 +138,7 @@ func (h *handlers) createRelease(c echo.Context) error {
 		return apikit.WriteAPIErrorWithType(c, http.StatusConflict, notPinned.Error(), errorTypeNotPinned)
 	}
 	if err != nil {
-		return invalidRequest(c, err)
+		return InvalidRequest(c, err)
 	}
 
 	created, err := h.store.CreateRelease(c.Request().Context(), r)
@@ -135,7 +147,7 @@ func (h *handlers) createRelease(c echo.Context) error {
 		return unknownDeviceType(c, r.DeviceType)
 	case errors.Is(err, ErrReleaseExists):
 		return apikit.WriteAPIErrorWithType(c, http.StatusConflict,
-			fmt.Sprintf("release %q exists already", r.Name), errorTypeAlreadyExists)
+			fmt.Sprintf("release %q exists already", r.Name), apierr.TypeAlreadyExists)
 	case err != nil:
 		return writeFailed(c, err)
 	}
@@ -153,7 +165,7 @@ func (h *handlers) listReleases(c echo.Context) error {
 	}
 	q, err := ParseListQuery(c.QueryParams(), releaseList)
 	if err != nil {
-		return invalidRequest(c, err)
+		return InvalidRequest(c, err)
 	}
 	releases, err := h.store.ListReleases(c.Request().Context(), c.QueryParam("type"), q.After, q.Limit+1)
 	if err != nil {
@@ -171,7 +183,7 @@ func (h *handlers) showRelease(c echo.Context) error {
 	name := c.Param("name")
 	r, err := h.store.Release(c.Request().Context(), name)
 	if errors.Is(err, ErrUnknownRelease) {
-		return unknownRelease(c, name)
+		return UnknownRelease(c, name)
 	}
 	if err != nil {
 		return readFailed(c, err)
@@ -191,7 +203,7 @@ func (h *handlers) deleteRelease(c echo.Context) error {
 	var inUse *InUseError
 	switch {
 	case errors.Is(err, ErrUnknownRelease):
-		return unknownRelease(c, name)
+		return UnknownRelease(c, name)
 	case errors.As(err, &inUse):
 		return apikit.WriteAPIErrorWithType(c, http.StatusConflict, inUse.Error(), errorTypeInUse)
 	case err != nil:
@@ -224,7 +236,7 @@ func (b releaseBody) release() (Release, error) {
 		return Release{}, errors.New("missing os_image_digest: a release needs the digest of its OS image, " + pinnedDigestTemplate)
 	}
 	switch d := *b.OSImageDigest; {
-	case digestPattern.MatchString(d):
+	case ValidDigest(d):
 	case tagPattern.MatchString(d):
 		notPinned = &notPinnedError{fmt.Sprintf("os_image_digest %q is a tag, not a digest: give the OS image as %s", d, pinnedDigestTemplate)}
 	default:
@@ -434,9 +446,3 @@ func usableConfigPath(path string) bool {
 
 // releaseResource is the resource the audit log names a release by.
 func releaseResource(name string) string { return "releases/" + name }
-
-// unknownRelease answers 404 unknown-release naming name.
-func unknownRelease(c echo.Context, name string) error {
-	return apikit.WriteAPIErrorWithType(c, http.StatusNotFound,
-		fmt.Sprintf("unknown release %q", name), errorTypeUnknownRelease)
-}

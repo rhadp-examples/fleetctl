@@ -120,15 +120,8 @@ func serve(args []string, stderr io.Writer) int {
 	fs.StringVar(&opts.Addr, "addr", "", "address to listen on, host:port (default $FLEETD_ADDR, else "+fleetd.DefaultAddr+")")
 	fs.StringVar(&opts.DBPath, "db", "", "database file (default $FLEETD_DB, else apikit's database.path)")
 	fs.StringVar(&opts.AdminEmail, "admin-email", "", "the admin's email, for the first start (default $ADMIN_EMAIL)")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
-	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "fleetd serve: unexpected argument %q\n", fs.Arg(0))
-		return 2
+	if code, ok := parse(fs, args, stderr); !ok {
+		return code
 	}
 
 	srv, err := fleetd.New(opts)

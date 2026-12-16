@@ -85,6 +85,17 @@ impl Credential {
         let whole = |text: &str| !text.is_empty() && !text.contains(['\n', '\r']);
         whole(&self.username) && whole(&self.password) && !self.username.contains(':')
     }
+
+    /// The auth file that logs the credential in at the registry `host`,
+    /// as `podman` and `skopeo` read the one `REGISTRY_AUTH_FILE` names:
+    /// `{"auths": {"<host>": {"auth": "<base64 of username:password>"}}}`.
+    #[must_use]
+    pub fn auth_file(&self, host: &str) -> String {
+        use base64::Engine;
+        let login = format!("{}:{}", self.username, self.password);
+        let auth = base64::engine::general_purpose::STANDARD.encode(login);
+        serde_json::json!({"auths": {host: {"auth": auth}}}).to_string()
+    }
 }
 
 impl std::fmt::Debug for Credential {
@@ -470,12 +481,6 @@ impl Qm {
 pub struct Signals {
     /// Every signal of the device, by name.
     pub signals: BTreeMap<String, String>,
-}
-
-/// The host agent as a uProtocol entity.
-#[must_use]
-pub fn host() -> StaticUriProvider {
-    StaticUriProvider::new(HOST_AUTHORITY, HOST_ENTITY, VERSION)
 }
 
 /// The app agent as a uProtocol entity.

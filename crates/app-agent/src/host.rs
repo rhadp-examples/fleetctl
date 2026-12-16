@@ -193,12 +193,18 @@ pub async fn run(
     let mut link: Option<Link> = None;
     // The desired state the agent kept is taken in when the agent starts.
     let mut taken_in = true;
+    let mut wanted = None;
     loop {
         if link.is_none() {
             link = connect(socket, options.answer_limit).await;
         }
-        taken_in |= qm.desired.has_changed().unwrap_or(false);
-        let wanted = qm.desired.borrow_and_update().clone();
+        let differs = qm.desired.has_changed();
+        taken_in |= matches!(differs, Ok(true));
+        // Read again only when it may differ from what was read last: one
+        // nobody can change any more does not say whether it does.
+        if taken_in || differs.is_err() {
+            wanted = qm.desired.borrow_and_update().clone();
+        }
         if std::mem::take(&mut taken_in) {
             qm.driver.taken_in();
         }

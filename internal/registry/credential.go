@@ -8,7 +8,9 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"github.com/rhadp/fleetctl/internal/catalog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,7 +70,7 @@ func (f *Front) authenticate(r *http.Request) (did, reason string) {
 	if !ok {
 		return "", reasonBadCredential
 	}
-	if validDID(username) {
+	if catalog.ValidDID(username) {
 		did = username
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(password)
@@ -116,7 +118,7 @@ func writeCredentialError(w http.ResponseWriter, status int, reason string) {
 func writeJSON(w http.ResponseWriter, status int, body any) {
 	encoded, _ := json.Marshal(body)
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Content-Length", itoa(len(encoded)))
+	w.Header().Set("Content-Length", strconv.Itoa(len(encoded)))
 	w.WriteHeader(status)
 	_, _ = w.Write(encoded)
 }
@@ -147,7 +149,7 @@ func (f *Front) serveCredential(w http.ResponseWriter, r *http.Request) {
 	// could not tell the client why it is refused.
 	commonName, reason := broker.VerifyClient(*r.TLS, f.clientCAs(), now)
 	did := ""
-	if validDID(commonName) {
+	if catalog.ValidDID(commonName) {
 		did = commonName
 	}
 	if reason == "" && !f.data.enrolled(commonName) {

@@ -4,6 +4,7 @@
 package fleetd
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -223,7 +224,7 @@ func New(opts Options) (*Server, error) {
 	}
 	cfg.Server.Bind = host
 	cfg.Server.Port = port
-	cfg.Database.Path = firstOf(opts.DBPath, os.Getenv("FLEETD_DB"), cfg.Database.Path)
+	cfg.Database.Path = cmp.Or(opts.DBPath, os.Getenv("FLEETD_DB"), cfg.Database.Path)
 
 	settings := enrollment.Settings{
 		CACertFile: opts.CACertFile, CAKeyFile: opts.CAKeyFile, BrokerPublicURL: opts.BrokerPublicURL,
@@ -253,7 +254,7 @@ func New(opts Options) (*Server, error) {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
 
-	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, settings, opts.Extensions, opts.Commands, brokerCfg, opts.EntitlementPassInterval, overlapLength, opts.CAPollInterval, certManagerOf(opts), serverCertificatesOf(opts), brokerClientCertificateOf(opts), registry)
+	srv, err := newServer(cfg, db, cmp.Or(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, settings, opts.Extensions, opts.Commands, brokerCfg, opts.EntitlementPassInterval, overlapLength, opts.CAPollInterval, certManagerOf(opts), serverCertificatesOf(opts), brokerClientCertificateOf(opts), registry)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -529,7 +530,7 @@ func (s *Server) Echo() *echo.Echo { return s.api.Echo() }
 
 // listenAddr resolves the address to listen on and splits it for apikit.
 func listenAddr(addr string) (string, int, error) {
-	addr = firstOf(addr, os.Getenv("FLEETD_ADDR"), DefaultAddr)
+	addr = cmp.Or(addr, os.Getenv("FLEETD_ADDR"), DefaultAddr)
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
 		return "", 0, fmt.Errorf("listen address %q: %w", addr, err)
@@ -578,14 +579,4 @@ func newHealthCheck(db *apikit.DB) (apikit.HealthChecker, error) {
 		}
 		return nil
 	}, nil
-}
-
-// firstOf returns the first value that is not empty.
-func firstOf(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/rhadp/fleetctl/internal/apierr"
+	"github.com/rhadp/fleetctl/internal/devicestate"
 	"github.com/spf13/cobra"
 	"github.com/txsvc/apikit"
 )
@@ -44,7 +45,7 @@ func newFleetCmd() *cobra.Command {
 // parts of the fleet its flags name, and nothing else. With --wait and a
 // changed release it then waits until every member of the fleet shows a
 // desired state worked out under the change's number and rests there
-// (listedDevice.waited).
+// (devicestate.Listed.Waited).
 func newFleetSetCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "set <name>",
@@ -117,7 +118,7 @@ func runFleetSet(cmd *cobra.Command, args []string) error {
 	if !done {
 		return printWaitTimeout(cmd, fmt.Sprintf(
 			"%d of %d members of fleet %q, as last listed, had taken change %d in and come to rest when %d s ran out; the change stays accepted",
-			countDone(devices), len(devices), name, change, waitSeconds), devices)
+			devicestate.CountDone(devices), len(devices), name, change, waitSeconds), devices)
 	}
 	return apikit.CLIPrintResult(cmd, map[string]any{"fleet": answer, "devices": devices})
 }

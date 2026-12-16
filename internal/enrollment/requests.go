@@ -10,20 +10,18 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 
 	"github.com/labstack/echo/v4"
+	"github.com/rhadp/fleetctl/internal/apierr"
 	"github.com/rhadp/fleetctl/internal/catalog"
 	"github.com/txsvc/apikit"
 )
 
 // The error types of the device's endpoints.
 const (
-	errorTypeInvalidToken    = "invalid-enrollment-token"
-	errorTypeDIDInUse        = "did-in-use"
-	errorTypeTooManyPending  = "too-many-pending"
-	errorTypeTooLarge        = "too-large"
-	errorTypeUnauthenticated = "unauthenticated"
+	errorTypeInvalidToken   = "invalid-enrollment-token"
+	errorTypeDIDInUse       = "did-in-use"
+	errorTypeTooManyPending = "too-many-pending"
 )
 
 // maxRequestBytes is the largest body of an enrollment request: a signing
@@ -35,9 +33,6 @@ const (
 	archAarch64 = "aarch64"
 	archX8664   = "x86_64"
 )
-
-// didPattern is what a DID is: 32 lowercase hexadecimal characters.
-var didPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // RegisterDevice adds the device's endpoints to e, outside /api/v1, where
 // no operator credential is asked for: POST /enroll/requests, which takes an
@@ -84,15 +79,15 @@ func (h *deviceHandlers) submitRequest(c echo.Context) error {
 		return tooLarge(c)
 	}
 	if err != nil {
-		return invalidRequest(c, fmt.Errorf("invalid body: %w", err))
+		return catalog.InvalidRequest(c, fmt.Errorf("invalid body: %w", err))
 	}
 	var body requestBody
 	if err := catalog.DecodeBody(bytes.NewReader(raw), &body); err != nil {
-		return invalidRequest(c, err)
+		return catalog.InvalidRequest(c, err)
 	}
 	csr, err := body.check()
 	if err != nil {
-		return invalidRequest(c, err)
+		return catalog.InvalidRequest(c, err)
 	}
 
 	stored, err := h.store.SubmitRequest(r.Context(), body.Token, Request{
@@ -122,7 +117,7 @@ func (b requestBody) check() (string, error) {
 	switch {
 	case b.DID == "":
 		return "", errors.New("invalid did: missing")
-	case !didPattern.MatchString(b.DID):
+	case !catalog.ValidDID(b.DID):
 		return "", fmt.Errorf("invalid did: %q is not 32 lowercase hexadecimal characters", b.DID)
 	case b.DeviceType == "":
 		return "", errors.New("invalid device_type: missing")
@@ -205,5 +200,5 @@ func ReadRenewalCSR(text string) (*x509.CertificateRequest, error) {
 // tooLarge answers 413 too-large for a body over maxRequestBytes.
 func tooLarge(c echo.Context) error {
 	return apikit.WriteAPIErrorWithType(c, http.StatusRequestEntityTooLarge,
-		fmt.Sprintf("the body is larger than %d bytes", maxRequestBytes), errorTypeTooLarge)
+		fmt.Sprintf("the body is larger than %d bytes", maxRequestBytes), apierr.TypeTooLarge)
 }

@@ -130,10 +130,7 @@ func (o *outbox) put(messages ...outgoing) {
 		}
 	}
 	o.mu.Unlock()
-	select {
-	case o.ready <- struct{}{}:
-	default:
-	}
+	signal(o.ready)
 }
 
 // next takes the message that is sent next out of those that wait; false

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/rhadp/fleetctl/internal/catalog"
 	"io"
 	"net"
 	"net/http"
@@ -119,8 +120,7 @@ func ended(ctx context.Context) *failure {
 	case errors.Is(cause, errLeft):
 		return notEnrolled()
 	case errors.Is(cause, errClosing):
-		return &failure{status: http.StatusServiceUnavailable, code: codeUnavailable, reason: reasonStopping,
-			message: "the front is stopping", unanswered: true}
+		return &failure{status: http.StatusServiceUnavailable, reason: reasonStopping, unanswered: true}
 	default:
 		return &failure{status: statusDeviceGone, reason: reasonDeviceGone, unanswered: true}
 	}
@@ -478,15 +478,15 @@ func readManifest(mediaType string, body []byte) *manifest {
 	// What is no SHA-256 digest names nothing the front serves or asks an
 	// upstream for.
 	for _, listed := range read.Manifests {
-		if isDigest(listed.Digest) {
+		if catalog.ValidDigest(listed.Digest) {
 			m.lists = append(m.lists, listed.Digest)
 		}
 	}
-	if isDigest(read.Config.Digest) {
+	if catalog.ValidDigest(read.Config.Digest) {
 		m.blobs = append(m.blobs, read.Config.Digest)
 	}
 	for _, layer := range read.Layers {
-		if isDigest(layer.Digest) {
+		if catalog.ValidDigest(layer.Digest) {
 			m.blobs = append(m.blobs, layer.Digest)
 		}
 	}

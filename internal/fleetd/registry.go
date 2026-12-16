@@ -1,6 +1,7 @@
 package fleetd
 
 import (
+	"cmp"
 	"fmt"
 	"net/url"
 	"os"
@@ -28,8 +29,8 @@ const (
 // error that names the setting at fault.
 func registryOf(opts Options) (fleets.Registry, error) {
 	r := fleets.Registry{
-		PublicURL:     firstOf(opts.RegistryPublicURL, os.Getenv(RegistryPublicURLEnv)),
-		CredentialURL: firstOf(opts.RegistryCredentialURL, os.Getenv(RegistryCredentialURLEnv)),
+		PublicURL:     cmp.Or(opts.RegistryPublicURL, os.Getenv(RegistryPublicURLEnv)),
+		CredentialURL: cmp.Or(opts.RegistryCredentialURL, os.Getenv(RegistryCredentialURLEnv)),
 	}
 	switch {
 	case r.PublicURL == "" && r.CredentialURL == "":
