@@ -109,6 +109,12 @@ package settings on GitHub. To use a namespace of your own,
 set `NAMESPACE` for every command, for example in your shell's
 environment.
 
+That holds with `PRIVATE=off`, which is the default, and in either mode
+for the steps that build an OS image and flash a device. With
+`PRIVATE=on` the devices pull through the fleet's registry front, and the
+packages can be private once the devices run: see
+[Private packages](#private-packages).
+
 **Locally** you need what the repository's own local walk-through needs
 (see [../README.md](../README.md#building-and-checking) and
 [../docs/device.md](../docs/device.md#devices-in-qemu)): Go and Rust for
@@ -153,6 +159,13 @@ pushed images, the OS images and their disks, the devices' seeds and leases.
 | `bin/device did <n>` | prints the device's DID |
 | `bin/device console <n>` / `bin/device stop <n>` | on OpenShift: a shell of the device's lease (`j console start` shows its console), and the end of the lease |
 | `bin/status` | one line per device and per app: release, change, OS version, and each app's version, unit, health and update |
+
+Two settings of [config.env](config.env) say how the devices pull:
+
+| Setting | What it does |
+|---|---|
+| `PRIVATE=off` (default) | the devices pull from `REGISTRY` without credentials: the packages are public |
+| `PRIVATE=on` with `REGISTRY_URL=https://<registry route host>` | the devices pull through the registry front; `bin/release` first asks `REGISTRY_URL/healthz` and refuses when the front does not answer. Any other value of `PRIVATE` is refused by every script |
 
 The apps a release can install are defined in [apps/](apps/): `tocker`,
 an independent app, and `tocker-ondemand`, the same image as a feature on
@@ -213,7 +226,9 @@ examples/bin/images 2
 ```
 
 Make the packages `ticker`, `tocker` and `watchdog` public now
-([Before you start](#before-you-start)).
+([Before you start](#before-you-start)): `os-image` pulls two of them in
+the next step, in either mode, and with `PRIVATE=off` the devices pull
+them too.
 
 **3. Build the OS image of version 1.** It takes `watchdog:1` and
 `ticker:1` from the registry.
@@ -222,7 +237,9 @@ Make the packages `ticker`, `tocker` and `watchdog` public now
 examples/bin/os-image 1
 ```
 
-Make the package `example-os` public (and on OpenShift `example-os-disk`).
+Make the package `example-os` public (and on OpenShift `example-os-disk`):
+the device is flashed from it in either mode, and with `PRIVATE=off` it
+pulls its OS updates from it.
 
 **4. Create the device type.** A device can be approved only once its
 device type exists. `os_image_repository` is where `os-image` pushes the OS
@@ -501,7 +518,8 @@ examples/bin/os-image 1
 ```
 
 Make the package `example-noqm-os` public (and on OpenShift
-`example-noqm-os-disk`).
+`example-noqm-os-disk`), as in scenario 1: for the flashing in either
+mode, and for the device's pulls with `PRIVATE=off`.
 
 **3. Create the device type.**
 
@@ -556,6 +574,49 @@ From here, a release can install `tocker` on them as in scenario 3
 (`examples/bin/release noqm-2 --app tocker=1`, with `bin/images 1` built):
 it runs as a container of the host.
 
+## Private packages
+
+With a registry front the devices need no public packages: they pull
+every image through the front, which checks each device's certificate and
+pulls from ghcr.io with a token only it holds
+([../docs/registry.md](../docs/registry.md)). The examples run that way
+with `PRIVATE=on`.
+
+It needs the fleet service **on OpenShift**, deployed with its registry
+front, and a certificate at the front's registry Route that the devices
+trust without being told: a publicly trusted one, as the cluster's router
+has when its default certificate is. A local fleet service
+(`examples/bin/connect local`) has no front, and its examples stay
+`PRIVATE=off`.
+
+Private mode covers what **devices** pull: app images, feature images and
+OS updates. `examples/bin/os-image` and `examples/bin/device` pull from
+ghcr.io themselves, when they build an OS image and when they flash a
+device, and the scripts give them no login. So the order is:
+
+1. Build and flash while the packages are public: scenario 1 up to the
+   devices being enrolled (and `bin/images`, `bin/os-image` for every
+   version you will use).
+2. Make the packages private in their settings on GitHub.
+3. Give the front a token that may read them: the Secret
+   `fleetreg-upstream`, as
+   [../docs/registry.md](../docs/registry.md) describes, with a token for
+   `ghcr.io` that has `read:packages`.
+4. Switch the examples over, and go on with the releases and updates of
+   the scenarios:
+
+   ```sh
+   export PRIVATE=on REGISTRY_URL=https://<registry route host>
+   examples/bin/release example-2 --os 2
+   ```
+
+`bin/release` refuses with `PRIVATE=on` when `REGISTRY_URL` is not set or
+the front does not answer `GET $REGISTRY_URL/healthz` with 200 inside
+10 s: a release made then would name images no device could pull. What the
+devices are given is the same release either way; the fleet service
+rewrites each reference for the front when it hands a device its desired
+state.
+
 ## Tearing down
 
 Locally: end each device with Ctrl-A X in its terminal, then `make
@@ -582,10 +643,12 @@ registry.
 | Symptom | What to check |
 |---|---|
 | `images` or `os-image` cannot push | the Podman login to `REGISTRY` and its right to push to `NAMESPACE` |
-| `os-image` fails pulling `watchdog` or `ticker`, or a device cannot pull `tocker` | the package is still private: make it public |
+| `os-image` fails pulling `watchdog` or `ticker`, or a device cannot pull `tocker` | the package is still private: make it public. `os-image` and the flashing of a device need that in either mode; a device's pulls need it with `PRIVATE=off` |
+| `release` refuses with `PRIVATE=on needs …` | `REGISTRY_URL` is the `https://` address of the front's registry Route, and `curl $REGISTRY_URL/healthz` answers 200: the front runs once its two Secrets exist ([../docs/registry.md](../docs/registry.md)) |
+| with `PRIVATE=on` an app or OS update ends `failed`, `registry-…` | the front refused the device a credential: `registry-not-enrolled` for a device the fleet does not know, `registry-expired` or `registry-untrusted` for its certificate |
 | a local `os-image` fails in osbuild with `Unknown pipeline '…'` | a failure of the image builder's cache, seen once: run `os-image` again |
 | no enrollment request appears | locally the device's console; on OpenShift `examples/bin/device run <n> 'qmc exec -- journalctl -u app-agent -o cat -n 20'`: `fleet-service-unreachable` means the device does not reach the fleet service's route |
-| an OS update ends `failed`, `pull-failed` | the device reaches the registry and the package is public; `journalctl -u host-agent` on the device |
+| an OS update ends `failed`, `pull-failed` | the device reaches the registry and, with `PRIVATE=off`, the package is public; with `PRIVATE=on` the front's log says what it refused or could not get upstream; `journalctl -u host-agent` on the device |
 | an OS update ends `rolled-back` | `failed_checks` in `fleetctl device show`: `app-unhealthy:ticker` means `ticker` was not healthy after the reboot |
 | an app does not start on a device without QM | `examples/bin/device run <n> 'journalctl -u app-agent -o cat'`: `Access denied` from `systemctl`, or `Permission denied`, is SELinux; its other denials are in `journalctl \| grep 'avc:  denied'` (the device has no audit daemon) |
 | an app ends `rolled-back` or `failed`, `health-check-failed` | `qmc exec -- journalctl -u <app>` on the device |

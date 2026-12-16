@@ -3,31 +3,546 @@
   "spec_id": "21",
   "spec_name": "pulls_through_registry_front",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-16T11:16:50Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "./internal/fleets:TestADeviceIsGivenEveryImageThroughTheRegistryFrontWhenOneIsSet",
+              "failed": {
+                "at": "2026-12-16T10:27:15Z",
+                "tree": "d4136857e33b352f4c684e2c4f1a4001959fea22"
+              },
+              "passed": {
+                "at": "2026-12-16T10:36:39Z",
+                "tree": "79a66088e682fd2cdeef739ee3751a5cc9ef13a2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "no_red": "a desired state without a front is what the code delivered before this package; the test pins it and passes before and after",
+          "tests": [
+            {
+              "test": "./internal/fleets:TestADeviceIsGivenTheReleasesOwnReferencesWithoutARegistryFront",
+              "passed": {
+                "at": "2026-12-16T10:36:39Z",
+                "tree": "79a66088e682fd2cdeef739ee3751a5cc9ef13a2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "./cmd/fleetd:TestServeRefusesToStartWithRegistrySettingsItCannotUse",
+              "failed": {
+                "at": "2026-12-16T10:27:15Z",
+                "tree": "d4136857e33b352f4c684e2c4f1a4001959fea22"
+              },
+              "passed": {
+                "at": "2026-12-16T10:36:39Z",
+                "tree": "79a66088e682fd2cdeef739ee3751a5cc9ef13a2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.4",
+          "tests": [
+            {
+              "test": "./internal/fleets:TestAStartWithOtherRegistrySettingsGivesEveryDeviceOneNewChangeNumber",
+              "failed": {
+                "at": "2026-12-16T10:27:15Z",
+                "tree": "d4136857e33b352f4c684e2c4f1a4001959fea22"
+              },
+              "passed": {
+                "at": "2026-12-16T10:36:39Z",
+                "tree": "79a66088e682fd2cdeef739ee3751a5cc9ef13a2"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestAStartWithOtherRegistrySettingsNudgesEveryDeviceToFetchItsDesiredStateAnew",
+              "failed": {
+                "at": "2026-12-16T10:27:15Z",
+                "tree": "d4136857e33b352f4c684e2c4f1a4001959fea22"
+              },
+              "passed": {
+                "at": "2026-12-16T10:36:39Z",
+                "tree": "79a66088e682fd2cdeef739ee3751a5cc9ef13a2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.5",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestNamesTheRegistryFrontToTheDeviceAndTheUpstreamToEveryoneElse",
+              "failed": {
+                "at": "2026-12-16T10:27:15Z",
+                "tree": "d4136857e33b352f4c684e2c4f1a4001959fea22"
+              },
+              "passed": {
+                "at": "2026-12-16T10:36:39Z",
+                "tree": "79a66088e682fd2cdeef739ee3751a5cc9ef13a2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.6",
+          "tests": [
+            {
+              "test": "./internal/fleets:TestWorkOutKeepsThePreviousDesiredStateForAnImageOfARegistryWithAPortBehindAFront",
+              "failed": {
+                "at": "2026-12-16T10:27:15Z",
+                "tree": "d4136857e33b352f4c684e2c4f1a4001959fea22"
+              },
+              "passed": {
+                "at": "2026-12-16T10:36:39Z",
+                "tree": "79a66088e682fd2cdeef739ee3751a5cc9ef13a2"
+              }
+            },
+            {
+              "test": "./internal/fleets:TestADeviceKeepsItsDesiredStateWhenAChangeNamesAnOSImageOfARegistryWithAPortBehindAFront",
+              "failed": {
+                "at": "2026-12-16T10:27:15Z",
+                "tree": "d4136857e33b352f4c684e2c4f1a4001959fea22"
+              },
+              "passed": {
+                "at": "2026-12-16T10:36:39Z",
+                "tree": "79a66088e682fd2cdeef739ee3751a5cc9ef13a2"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-2.8",
+          "tests": [
+            {
+              "test": "cargo:app-agent:apps:a_revision_named_with_another_image_reference_is_the_one_the_agent_holds",
+              "failed": {
+                "at": "2026-12-16T10:37:52Z",
+                "tree": "b29a0b59996d9127a6398fcc0cbdd52ec7d8efae"
+              },
+              "passed": {
+                "at": "2026-12-16T10:40:08Z",
+                "tree": "651b214c705b91b6605c744e627780d9713de5a1"
+              }
+            },
+            {
+              "test": "cargo:app-agent:apps:a_staged_or_previous_revision_named_with_another_image_reference_is_not_pulled_again",
+              "failed": {
+                "at": "2026-12-16T10:37:52Z",
+                "tree": "b29a0b59996d9127a6398fcc0cbdd52ec7d8efae"
+              },
+              "passed": {
+                "at": "2026-12-16T10:40:08Z",
+                "tree": "651b214c705b91b6605c744e627780d9713de5a1"
+              }
+            },
+            {
+              "test": "cargo:app-agent:features:a_features_revision_named_with_another_image_reference_is_the_one_the_agent_holds",
+              "failed": {
+                "at": "2026-12-16T10:37:52Z",
+                "tree": "b29a0b59996d9127a6398fcc0cbdd52ec7d8efae"
+              },
+              "passed": {
+                "at": "2026-12-16T10:40:08Z",
+                "tree": "651b214c705b91b6605c744e627780d9713de5a1"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "cargo:app-agent:registry:asks_with_the_devices_certificate_and_keeps_the_credential_until_an_hour_before_it_expires",
+              "failed": {
+                "at": "2026-12-16T10:47:21Z",
+                "tree": "a9e673b421117709643fedea3a197f3815845596"
+              },
+              "passed": {
+                "at": "2026-12-16T10:53:32Z",
+                "tree": "da344260812ea2ba1ce2e8432feaa7acc73d6aac"
+              }
+            },
+            {
+              "test": "cargo:app-agent:registry:trusts_an_endpoint_under_the_next_ca_and_asks_nothing_without_a_certificate",
+              "failed": {
+                "at": "2026-12-16T10:47:21Z",
+                "tree": "a9e673b421117709643fedea3a197f3815845596"
+              },
+              "passed": {
+                "at": "2026-12-16T10:53:32Z",
+                "tree": "da344260812ea2ba1ce2e8432feaa7acc73d6aac"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "cargo:app-agent:apps:a_credential_the_front_refuses_fails_the_update_with_its_reason_and_nothing_is_pulled",
+              "failed": {
+                "at": "2026-12-16T10:47:21Z",
+                "tree": "a9e673b421117709643fedea3a197f3815845596"
+              },
+              "passed": {
+                "at": "2026-12-16T10:53:32Z",
+                "tree": "da344260812ea2ba1ce2e8432feaa7acc73d6aac"
+              }
+            },
+            {
+              "test": "cargo:app-agent:registry:tells_a_refusal_with_its_reason_from_an_endpoint_that_gives_no_answer_to_act_on",
+              "failed": {
+                "at": "2026-12-16T10:47:21Z",
+                "tree": "a9e673b421117709643fedea3a197f3815845596"
+              },
+              "passed": {
+                "at": "2026-12-16T10:53:32Z",
+                "tree": "da344260812ea2ba1ce2e8432feaa7acc73d6aac"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "tests": [
+            {
+              "test": "cargo:app-agent:apps:a_credential_endpoint_that_gives_no_credential_is_a_failed_attempt_of_the_pull",
+              "failed": {
+                "at": "2026-12-16T10:47:21Z",
+                "tree": "a9e673b421117709643fedea3a197f3815845596"
+              },
+              "passed": {
+                "at": "2026-12-16T10:53:32Z",
+                "tree": "da344260812ea2ba1ce2e8432feaa7acc73d6aac"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "tests": [
+            {
+              "test": "cargo:app-agent:apps:pulls_an_image_of_the_registry_front_with_the_credential_it_asked_for_and_keeps_it_nowhere",
+              "failed": {
+                "at": "2026-12-16T10:47:21Z",
+                "tree": "a9e673b421117709643fedea3a197f3815845596"
+              },
+              "passed": {
+                "at": "2026-12-16T10:53:32Z",
+                "tree": "da344260812ea2ba1ce2e8432feaa7acc73d6aac"
+              }
+            },
+            {
+              "test": "cargo:app-agent:features:pulls_a_features_image_of_the_registry_front_with_the_credential_it_asked_for",
+              "failed": {
+                "at": "2026-12-16T10:47:21Z",
+                "tree": "a9e673b421117709643fedea3a197f3815845596"
+              },
+              "passed": {
+                "at": "2026-12-16T10:53:32Z",
+                "tree": "da344260812ea2ba1ce2e8432feaa7acc73d6aac"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.5",
+          "no_red": "a pull without a credential is what the agent did before this package; the test pins it and passes before and after",
+          "tests": [
+            {
+              "test": "cargo:app-agent:apps:pulls_without_a_credential_while_the_desired_state_names_no_credential_endpoint",
+              "passed": {
+                "at": "2026-12-16T10:53:32Z",
+                "tree": "da344260812ea2ba1ce2e8432feaa7acc73d6aac"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.6",
+          "tests": [
+            {
+              "test": "cargo:app-agent:apps:a_pull_that_failed_with_a_credential_is_tried_again_with_a_new_one",
+              "failed": {
+                "at": "2026-12-16T10:47:21Z",
+                "tree": "a9e673b421117709643fedea3a197f3815845596"
+              },
+              "passed": {
+                "at": "2026-12-16T10:53:32Z",
+                "tree": "da344260812ea2ba1ce2e8432feaa7acc73d6aac"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.7",
+          "tests": [
+            {
+              "test": "cargo:app-agent:apps:pulls_an_image_of_the_registry_front_with_the_credential_it_asked_for_and_keeps_it_nowhere",
+              "failed": {
+                "at": "2026-12-16T10:47:21Z",
+                "tree": "a9e673b421117709643fedea3a197f3815845596"
+              },
+              "passed": {
+                "at": "2026-12-16T10:53:32Z",
+                "tree": "da344260812ea2ba1ce2e8432feaa7acc73d6aac"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "cargo:app-agent:os:asks_to_stage_an_image_of_the_registry_front_with_the_credential_it_asked_for",
+              "failed": {
+                "at": "2026-12-16T10:57:16Z",
+                "tree": "824b6e23af47124762e2fce79f02578075d5ef1e"
+              },
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:stages_with_the_requests_credential_in_an_auth_file_that_is_gone_when_the_stage_ends",
+              "failed": {
+                "at": "2026-12-16T10:57:16Z",
+                "tree": "824b6e23af47124762e2fce79f02578075d5ef1e"
+              },
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "no_red": "a stage without a credential is what the host agent did before this package; the test pins it and passes before and after",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:stages_without_an_auth_file_when_the_request_carries_no_credential",
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.4",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:refuses_a_stage_request_whose_credential_is_none_and_runs_nothing",
+              "failed": {
+                "at": "2026-12-16T10:57:16Z",
+                "tree": "824b6e23af47124762e2fce79f02578075d5ef1e"
+              },
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.5",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:deletes_an_auth_file_it_finds_when_it_starts",
+              "failed": {
+                "at": "2026-12-16T10:57:16Z",
+                "tree": "824b6e23af47124762e2fce79f02578075d5ef1e"
+              },
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.6",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:stages_with_the_requests_credential_in_an_auth_file_that_is_gone_when_the_stage_ends",
+              "failed": {
+                "at": "2026-12-16T10:57:16Z",
+                "tree": "824b6e23af47124762e2fce79f02578075d5ef1e"
+              },
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.7",
+          "tests": [
+            {
+              "test": "cargo:app-agent:os:waits_as_staging_for_a_credential_endpoint_that_gives_none_and_asks_it_every_ten_seconds",
+              "failed": {
+                "at": "2026-12-16T10:57:16Z",
+                "tree": "824b6e23af47124762e2fce79f02578075d5ef1e"
+              },
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            },
+            {
+              "test": "cargo:app-agent:os:a_credential_the_front_refuses_fails_the_os_update_and_no_stage_is_asked_for",
+              "failed": {
+                "at": "2026-12-16T10:57:16Z",
+                "tree": "824b6e23af47124762e2fce79f02578075d5ef1e"
+              },
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            },
+            {
+              "test": "cargo:app-agent:os:a_stage_that_failed_to_pull_with_a_credential_is_asked_for_again_with_a_new_one",
+              "failed": {
+                "at": "2026-12-16T10:57:16Z",
+                "tree": "824b6e23af47124762e2fce79f02578075d5ef1e"
+              },
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.7",
+          "tests": [
+            {
+              "test": "./test/e2e:TestOverlaysSetTheNamespaceImageAdminEmailAndRouteHost",
+              "failed": {
+                "at": "2026-12-16T11:09:10Z",
+                "tree": "b7cd111017e75cf9d86a690fc39b9fb3b85a9cf2"
+              },
+              "passed": {
+                "at": "2026-12-16T11:11:40Z",
+                "tree": "2778106486004e8fe1c27e9a33795983a43460b5"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "./test/check:TestTheExamplesRefuseAPrivateReleaseWithoutARegistryFrontThatAnswers",
+              "failed": {
+                "at": "2026-12-16T11:09:10Z",
+                "tree": "b7cd111017e75cf9d86a690fc39b9fb3b85a9cf2"
+              },
+              "passed": {
+                "at": "2026-12-16T11:11:40Z",
+                "tree": "2778106486004e8fe1c27e9a33795983a43460b5"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "tests": [
+            {
+              "test": "./test/check:TestTheExamplesCreateTheSameReleaseWithPrivatePackagesAsWithPublicOnes",
+              "failed": {
+                "at": "2026-12-16T11:09:10Z",
+                "tree": "b7cd111017e75cf9d86a690fc39b9fb3b85a9cf2"
+              },
+              "passed": {
+                "at": "2026-12-16T11:11:40Z",
+                "tree": "2778106486004e8fe1c27e9a33795983a43460b5"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.3",
+          "tests": [
+            {
+              "test": "./test/check:TestTheExamplesRefuseAValueOfPrivateThatIsNeitherOnNorOff",
+              "failed": {
+                "at": "2026-12-16T11:09:10Z",
+                "tree": "b7cd111017e75cf9d86a690fc39b9fb3b85a9cf2"
+              },
+              "passed": {
+                "at": "2026-12-16T11:11:40Z",
+                "tree": "2778106486004e8fe1c27e9a33795983a43460b5"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 6,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "no_red": "the path's steps were implemented by tasks 1 to 5, each with tests seen failing first; this test runs the finished path end to end and passes on its first run",
+          "tests": [
+            {
+              "test": "./test/device:TestADevicePullsItsAppAndStagesItsOSThroughTheRegistryFrontWithACredentialOfItsOwn",
+              "passed": {
+                "at": "2026-12-16T11:16:44Z",
+                "tree": "177e9aa4940fcf28e83fad103bc277a3416b78dd"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

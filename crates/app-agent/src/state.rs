@@ -169,10 +169,15 @@ pub fn write_whole(path: &Path, content: &[u8], mode: u32, dir_mode: u32) -> Res
         .mode(mode)
         .open(&unfinished)
         .map_err(failed)?;
-    file.write_all(content)
+    let written = file
+        .write_all(content)
         .and_then(|()| file.sync_all())
-        .and_then(|()| std::fs::rename(&unfinished, path))
-        .map_err(failed)
+        .and_then(|()| std::fs::rename(&unfinished, path));
+    if written.is_err() {
+        // What was written of it stays nowhere.
+        let _ = std::fs::remove_file(&unfinished);
+    }
+    written.map_err(failed)
 }
 
 /// The device's key pair.
@@ -261,6 +266,23 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn a_file_that_cannot_be_put_in_its_place_leaves_nothing_of_its_content_behind() {
+        let dir = tempfile::tempdir().expect("a directory");
+        // A directory that is not empty is where the file should go.
+        let path = dir.path().join("auth.json");
+        std::fs::create_dir(&path).expect("a directory");
+        std::fs::write(path.join("in-the-way"), "").expect("a file");
+
+        assert!(write_whole(&path, b"secret", 0o600, 0o700).is_err());
+
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("the directory")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        assert_eq!(left, ["auth.json"]);
+    }
 
     #[test]
     fn writes_each_file_whole_for_its_owner_alone_and_reads_it_back() {

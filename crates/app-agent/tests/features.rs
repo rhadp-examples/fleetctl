@@ -1831,3 +1831,109 @@ fn puts_back_the_units_of_installed_features_lost_with_a_restart_of_the_device()
     assert_eq!(reconcile(&mut qm).features, report.features);
     assert_eq!(qm.changes(), [""; 0]);
 }
+
+#[test]
+fn a_features_revision_named_with_another_image_reference_is_the_one_the_agent_holds() {
+    let mut qm = Qm::quick();
+    let (scent, seats) = (image("scent", 'a'), image("seats", 'b'));
+    let of = |scent: &str, seats: &str| {
+        desired(
+            "safe",
+            &[],
+            &[
+                feature("cabin-scent", scent, '1', None, false, false),
+                feature("heated-seats", seats, '2', Some("a=1"), true, false),
+            ],
+        )
+    };
+    let on = holding(true);
+    let reconcile = |qm: &mut Qm, wanted: &DesiredState| {
+        qm.stand_ins.forget_calls();
+        qm.reconciler
+            .reconcile_with(wanted, Some(BOOTED), &|| approval::Device::NotSafe, &on);
+        qm.reconciler.reports().borrow().clone()
+    };
+    let report = reconcile(&mut qm, &of(&scent, &seats));
+    assert_eq!(state_of(&report, "cabin-scent"), Some(State::Active));
+    let units = [
+        read(&qm.unit("cabin-scent")),
+        read(&qm.unit("heated-seats")),
+    ];
+
+    // The same revisions, pulled through a registry front from now on.
+    let moved = of(
+        &format!("reg.example.com/{scent}"),
+        &format!("reg.example.com/{seats}"),
+    );
+    let again = reconcile(&mut qm, &moved);
+
+    assert_eq!(qm.calls("podman pull"), [""; 0]);
+    assert_eq!(qm.changes(), [""; 0]);
+    assert_eq!(again.features, report.features);
+    assert_eq!(again.pending, []);
+    assert_eq!(
+        [
+            read(&qm.unit("cabin-scent")),
+            read(&qm.unit("heated-seats"))
+        ],
+        units
+    );
+
+    // Lost with a restart of the device, the units are put back with the
+    // references the agent holds.
+    std::fs::remove_file(qm.unit("cabin-scent")).expect("the unit removed");
+    std::fs::remove_file(qm.unit("heated-seats")).expect("the unit removed");
+    qm.restart();
+
+    let back = reconcile(&mut qm, &moved);
+
+    assert_eq!(
+        [
+            read(&qm.unit("cabin-scent")),
+            read(&qm.unit("heated-seats"))
+        ],
+        units
+    );
+    assert_eq!(qm.calls("podman pull"), [""; 0]);
+    assert_eq!(back.features, report.features);
+}
+
+#[test]
+fn pulls_a_features_image_of_the_registry_front_with_the_credential_it_asked_for() {
+    let pki = common::Pki::new();
+    let server = common::CredentialServer::start(&pki);
+    server.answer(
+        200,
+        &common::issued("for-the-feature", common::now() + 24 * 60 * 60),
+    );
+    let mut qm = Qm::enrolled(&pki);
+    qm.record_logins();
+    let scent = format!("{}/{}", common::FRONT, image("scent", 'a'));
+    let answer = json!({
+        "change": 1,
+        "release": "r",
+        "update_mode": "automatic",
+        "os_image": null,
+        "apps": [],
+        "features": [feature("cabin-scent", &scent, '1', None, false, false)],
+        "available_features": [],
+        "registry_host": common::FRONT,
+        "registry_credential_url": server.url,
+    });
+    let wanted = desired::parse(answer.to_string().as_bytes()).expect("a desired state");
+
+    let report = reconcile(&mut qm, &wanted, approval::Device::Unavailable);
+
+    assert_eq!(state_of(&report, "cabin-scent"), Some(State::Active));
+    assert_eq!(qm.calls("podman pull"), [format!("podman pull {scent}")]);
+    let logins = qm.logins();
+    assert_eq!(logins.len(), 1);
+    let auth = logins[0].auth.as_ref().expect("an auth file");
+    assert_eq!(
+        auth.content,
+        common::auth_for(common::FRONT, common::DID, "for-the-feature")
+    );
+    assert_eq!(auth.mode, "-rw-------");
+    assert_eq!(server.asked().len(), 1);
+    assert!(!qm.runtime_dir().join("auth.json").exists());
+}

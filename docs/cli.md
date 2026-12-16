@@ -512,10 +512,12 @@ The rest of its settings are environment variables:
 | `FLEETD_BROKER_URL` | the broker to connect to, `tls://host:port`; unset means no broker |
 | `FLEETD_BROKER_CLIENT_CERT_FILE`, `FLEETD_BROKER_CLIENT_KEY_FILE` | the service's client certificate for the broker |
 | `FLEETD_BROKER_PUBLIC_URL` | the broker's address as devices reach it, which an approved device is told |
+| `FLEETD_REGISTRY_PUBLIC_URL`, `FLEETD_REGISTRY_CREDENTIAL_URL` | the registry front's registry and credential endpoints as devices reach them, `https://host[:port]`; set both or neither. With them every image reference a device is given names the front ([registry.md](registry.md#how-devices-use-it)) |
 
 A bad setting (an unknown signer, a missing issuer, an overlap that is not a
 positive duration, a broker URL that is not `tls://host:port`, an unreadable
-client certificate) stops `serve` at start with a message naming it. A
+client certificate, one registry front address without the other or one
+that is not `https://host[:port]`) stops `serve` at start with a message naming it. A
 broker that cannot be reached stops nothing: the REST API, the MCP server
 and `/readyz` keep answering. How CA replacement and signing work is in
 [enrollment.md](enrollment.md).

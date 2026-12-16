@@ -63,11 +63,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use base64::Engine;
 use hostlink::Dropped;
 use hostlink::{
-    pinned, Os, OsUpdate, OsUpdateState, Qm, APP_AGENT_NOT_CONNECTED, APP_UNHEALTHY,
-    BOOTC_UNAVAILABLE, BOOT_FAILED, BUSY, DROP_FAILED, HEALTH_CHECK_FAILED, NOT_PINNED, NOT_STAGED,
-    NO_ROLLBACK_IMAGE, PULL_FAILED, QM_NOT_RUNNING, ROLLBACK_FAILED, ROLLED_BACK, TYPE_MISMATCH,
+    pinned, Credential, Os, OsUpdate, OsUpdateState, Qm, APP_AGENT_NOT_CONNECTED, APP_UNHEALTHY,
+    BAD_CREDENTIAL, BOOTC_UNAVAILABLE, BOOT_FAILED, BUSY, DROP_FAILED, HEALTH_CHECK_FAILED,
+    NOT_PINNED, NOT_STAGED, NO_ROLLBACK_IMAGE, PULL_FAILED, QM_NOT_RUNNING, ROLLBACK_FAILED,
+    ROLLED_BACK, TYPE_MISMATCH,
 };
 use serde_json::{json, Value};
 use tokio::time::Instant;
@@ -121,6 +123,9 @@ pub struct Settings {
     pub state_dir: PathBuf,
     /// The file that holds the id of the host's boot.
     pub boot_id_file: PathBuf,
+    /// The file the credential of a stage is written into for as long as
+    /// the stage runs: where `bootc` looks for one.
+    pub auth_file: PathBuf,
 }
 
 /// What the host agent updates the OS with, the update it was last asked
@@ -272,6 +277,13 @@ impl Updates {
     /// Answers a stage request with the payload `{"image": "<reference>"}`:
     /// the update as it stands once the request is taken.
     ///
+    /// The payload may name a `credential`, `{"username", "password"}`, to
+    /// log in at the image's registry with: it is kept in memory for the
+    /// stage this request starts, and for nothing else. One that is
+    /// neither left out nor null and does not fit an auth file
+    /// ([`Credential::fits`]) is refused with `INVALID_ARGUMENT` and
+    /// [`BAD_CREDENTIAL`].
+    ///
     /// A reference that is not pinned by digest is refused with
     /// `INVALID_ARGUMENT` and [`NOT_PINNED`], and so is a payload that names
     /// no image. The image the host left again is refused with
@@ -295,6 +307,17 @@ impl Updates {
             );
             return Err(ServiceInvocationError::InvalidArgument(NOT_PINNED.into()));
         };
+        let Ok(credential) = credential(payload) else {
+            // Nothing of what was sent as a credential is logged.
+            hostlink::log(
+                "warn",
+                "refused",
+                json!({"operation": STAGE, "reason": BAD_CREDENTIAL, "image": image}),
+            );
+            return Err(ServiceInvocationError::InvalidArgument(
+                BAD_CREDENTIAL.into(),
+            ));
+        };
 
         let staging = OsUpdate::new(OsUpdateState::Staging, digest);
         {
@@ -314,7 +337,7 @@ impl Updates {
         // Only one such task runs at a time: until it has set the update's
         // end, every other image is refused and this one starts nothing.
         tokio::spawn(async move {
-            let ended = inner.stage(&image, &digest).await;
+            let ended = inner.stage(&image, &digest, credential.as_ref()).await;
             inner.lock().update = Some(ended);
         });
         Ok(staging)
@@ -1023,16 +1046,49 @@ impl Inner {
 
     /// Checks the device type of `image` and stages it, and returns the
     /// update as it ends: ready to activate, or failed with the reason.
-    async fn stage(&self, image: &str, digest: &str) -> OsUpdate {
+    ///
+    /// With a `credential` the registry is asked with it: the auth file
+    /// holds it for the image's registry host from before the label is read
+    /// until the stage has ended, however it ends. `skopeo` is pointed at
+    /// the file, and `bootc` finds it where it looks for one. An auth file
+    /// that cannot be written fails the stage as a pull that failed.
+    async fn stage(&self, image: &str, digest: &str, credential: Option<&Credential>) -> OsUpdate {
         // Without a device type of its own no image can be the right one:
         // nothing is asked of the registry.
         let Some(device_type) = self.settings.device_type.as_deref() else {
             return mismatch(digest, None, None);
         };
+        // Deleted when this returns.
+        let auth = match credential {
+            None => None,
+            Some(credential) => {
+                match AuthFile::write(&self.settings.auth_file, image, credential) {
+                    Ok(file) => Some(file),
+                    Err(err) => {
+                        hostlink::log(
+                            "warn",
+                            "stage-failed",
+                            json!({
+                                "step": "write-auth-file",
+                                "digest": digest,
+                                "why": err.to_string(),
+                                "reason": PULL_FAILED,
+                            }),
+                        );
+                        return OsUpdate::failed(digest, PULL_FAILED);
+                    }
+                }
+            }
+        };
         let source = format!("docker://{image}");
+        let auth_path = auth.as_ref().map(|file| file.0.to_string_lossy());
+        let inspect: Vec<&str> = match auth_path.as_deref() {
+            Some(path) => vec!["inspect", "--authfile", path, &source],
+            None => vec!["inspect", &source],
+        };
         let read = self
             .attempts("read-label", digest, || async {
-                match run(&self.settings.skopeo, &["inspect", &source], INSPECT_LIMIT).await {
+                match run(&self.settings.skopeo, &inspect, INSPECT_LIMIT).await {
                     Ok((true, printed)) => labelled(&printed).ok_or("not-read"),
                     Ok((false, _)) => Err("failed"),
                     Err(why) => Err(why),
@@ -1115,6 +1171,85 @@ fn boot_id(file: &Path) -> Option<String> {
 /// state file names one.
 fn told_of(left: Option<&RolledBack>) -> Option<OsUpdate> {
     left.map(|left| OsUpdate::rolled_back(&left.digest, &left.reason, &left.failed_checks))
+}
+
+/// The auth file of a stage, which is deleted when this is dropped: when
+/// the stage ends, however it does.
+struct AuthFile(PathBuf);
+
+impl AuthFile {
+    /// Writes `credential` into the file at `path` as what logs in at the
+    /// registry host of `image`, the part of the reference before the first
+    /// `/`: `{"auths": {"<host>": {"auth": "<base64 of
+    /// username:password>"}}}`. The file is for the host agent alone to
+    /// read, and so is its directory when this makes it.
+    fn write(path: &Path, image: &str, credential: &Credential) -> std::io::Result<AuthFile> {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let host = image.split('/').next().unwrap_or_default();
+        let login = format!("{}:{}", credential.username, credential.password);
+        let auth = base64::engine::general_purpose::STANDARD.encode(login);
+        let content = json!({"auths": {host: {"auth": auth}}}).to_string();
+        if let Some(dir) = path.parent() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        // One that is there is not written into: it may be open to others.
+        match std::fs::remove_file(path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        // From here on the file is deleted, written whole or not.
+        let written = AuthFile(path.into());
+        file.write_all(content.as_bytes())?;
+        Ok(written)
+    }
+}
+
+impl Drop for AuthFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The credential a stage request's payload names: none when it names none
+/// or null.
+///
+/// # Errors
+///
+/// When it names anything else that is no credential that fits an auth
+/// file.
+fn credential(payload: Option<&[u8]>) -> Result<Option<Credential>, ()> {
+    let payload: Option<Value> = payload.and_then(|payload| serde_json::from_slice(payload).ok());
+    let named = match payload
+        .as_ref()
+        .and_then(|payload| payload.get("credential"))
+    {
+        None | Some(Value::Null) => return Ok(None),
+        Some(named) => named,
+    };
+    let text = |key: &str| {
+        named
+            .get(key)
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    };
+    let credential = Credential {
+        username: text("username").ok_or(())?,
+        password: text("password").ok_or(())?,
+    };
+    if credential.fits() {
+        Ok(Some(credential))
+    } else {
+        Err(())
+    }
 }
 
 /// The text a request's payload names under `key`, when it is a JSON object

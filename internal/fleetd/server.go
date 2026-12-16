@@ -91,6 +91,14 @@ type Options struct {
 	// waits for the signer before the device is answered that it cannot be
 	// issued now; DefaultRenewalSignTimeout, 60 s, when 0.
 	RenewalSignTimeout time.Duration
+	// RegistryPublicURL and RegistryCredentialURL are the two public
+	// addresses of the registry front, https://host[:port] each: the
+	// registry endpoint devices pull from and the credential endpoint a
+	// device asks for its pull credential. The environment's
+	// FLEETD_REGISTRY_PUBLIC_URL and FLEETD_REGISTRY_CREDENTIAL_URL when "";
+	// without both there is no front.
+	RegistryPublicURL     string
+	RegistryCredentialURL string
 	// CAOverlap is how long the overlap lasts that starts when the CA is
 	// replaced, in which certificates under the old and the new CA both
 	// count; else FLEETD_CA_OVERLAP, a duration such as 720h, else
@@ -235,13 +243,17 @@ func New(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	registry, err := registryOf(opts)
+	if err != nil {
+		return nil, err
+	}
 
 	db, err := apikit.OpenDatabase(cfg.Database.Path)
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
 
-	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, settings, opts.Extensions, opts.Commands, brokerCfg, opts.EntitlementPassInterval, overlapLength, opts.CAPollInterval, certManagerOf(opts), serverCertificatesOf(opts), brokerClientCertificateOf(opts))
+	srv, err := newServer(cfg, db, firstOf(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, settings, opts.Extensions, opts.Commands, brokerCfg, opts.EntitlementPassInterval, overlapLength, opts.CAPollInterval, certManagerOf(opts), serverCertificatesOf(opts), brokerClientCertificateOf(opts), registry)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -249,7 +261,7 @@ func New(opts Options) (*Server, error) {
 	return srv, nil
 }
 
-func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration, settings enrollment.Settings, extensions []Extension, commands []string, brokerCfg *brokerConfig, entitlementPassInterval, overlapLength, caPollInterval time.Duration, certManager *kube.Client, serverCertificates []string, brokerClientCertificate string) (*Server, error) {
+func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration, settings enrollment.Settings, extensions []Extension, commands []string, brokerCfg *brokerConfig, entitlementPassInterval, overlapLength, caPollInterval time.Duration, certManager *kube.Client, serverCertificates []string, brokerClientCertificate string, registry fleets.Registry) (*Server, error) {
 	err := apikit.Bootstrap(context.Background(), db, apikit.BootstrapOptions{AdminEmail: adminEmail})
 	if errors.Is(err, apikit.ErrBootstrapComplete) {
 		return nil, &BootstrapCompleteError{TokenFile: tokenFile()}
@@ -281,7 +293,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	if err != nil {
 		return nil, err
 	}
-	fl, err := fleets.NewStore(db, cat, now, fleets.WithFeatures(feat.Read, feat.Added))
+	fl, err := fleets.NewStore(db, cat, now, fleets.WithFeatures(feat.Read, feat.Added), fleets.WithRegistry(registry))
 	if err != nil {
 		return nil, err
 	}
@@ -317,6 +329,16 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 		// Likewise of the devices whose desired state changed, each of which
 		// is nudged.
 		fl.OnDesiredChange(broker.desiredChanged)
+	}
+	// A start with another registry front than the last gives every device
+	// a new change number: its image references are other ones now. No
+	// device is reached yet, so each is nudged once the broker has the list.
+	moved, err := fl.ApplyRegistry(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("applying the registry settings: %w", err)
+	}
+	if moved && broker != nil {
+		broker.nudgeAll.Store(true)
 	}
 	// The CA is watched with or without a broker: the overlap is what GET
 	// /api/v1/ca shows and what approved devices are answered. With one, the

@@ -165,6 +165,15 @@ The fleet service's pod mounts only the `ca.crt` key of the Secret
 `fleetd-ca`, never the CA's key. The approved device is told
 `FLEETD_BROKER_PUBLIC_URL`, which is `tls://<broker route host>:443`.
 
+The fleet service is also given the registry front's two addresses:
+`FLEETD_REGISTRY_PUBLIC_URL` is `https://<host of the Route fleetreg>`, and
+`FLEETD_REGISTRY_CREDENTIAL_URL` is `https://<host of the Route
+fleetreg-credential>:443`. Like the broker's address they follow the hosts
+an overlay sets at the routes, through the variables `REGISTRY_ROUTE_HOST`
+and `REGISTRY_CREDENTIAL_ROUTE_HOST` of the Deployment. Devices of this
+deployment therefore pull every image through the front
+([registry.md](registry.md#how-devices-use-it)).
+
 **The route's certificate.** The manifests hold no certificate for the
 fleet service's route. The route's annotations ask cert-manager's
 `openshift-routes` controller for one: it has the issuer `fleetd-ca` sign a

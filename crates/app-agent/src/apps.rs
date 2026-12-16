@@ -174,6 +174,7 @@
 //! `pull`, unless the [`Config`] says otherwise.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -193,6 +194,7 @@ use crate::desired::{App, DesiredState, Feature, UpdateMode};
 use crate::features::{self, Demand, Plan, Signals, Switch};
 use crate::host::Reading;
 use crate::inventory::{at, changed};
+use crate::registry::{self, Credentials, Front, Refusal};
 use crate::state::{self, State};
 
 /// How long an activated revision has to be running and healthy, unless
@@ -394,6 +396,14 @@ pub(crate) mod call {
     }
 }
 
+/// The directory the agent keeps what must not outlast a start of the
+/// device in, as the auth file of a pull.
+pub const RUNTIME_DIR: &str = "/run/app-agent";
+
+/// The file of the runtime directory that holds the credential of the pull
+/// under way, and is there for no longer.
+pub const AUTH_FILE: &str = "auth.json";
+
 /// The programs the reconciler acts on QM with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Programs {
@@ -433,6 +443,11 @@ pub struct Config {
     /// The pause before a feature is started or stopped again by its signal
     /// after a start or a stop that failed.
     pub switch_retry: Duration,
+    /// Where the agent asks for the pull credential of a registry front;
+    /// none for a reconciler that pulls every image without one.
+    pub credentials: Option<Credentials>,
+    /// The directory the auth file of a pull is written into.
+    pub runtime_dir: PathBuf,
 }
 
 impl Config {
@@ -450,6 +465,8 @@ impl Config {
             change_limit: CHANGE_LIMIT,
             pull_limit: PULL_LIMIT,
             switch_retry: SWITCH_RETRY,
+            credentials: None,
+            runtime_dir: RUNTIME_DIR.into(),
         }
     }
 
@@ -931,6 +948,20 @@ impl Revision {
         }
     }
 
+    /// Whether `other` is this revision but for where its image is pulled
+    /// from: the same revision, config digest, config paths and kind of
+    /// unit, each with an image. The fleet service names one revision under
+    /// another reference when the registry the device pulls through
+    /// changes, and nothing of what runs is new then.
+    fn same_but_image(&self, other: &Revision) -> bool {
+        self.image.is_some()
+            && other.image.is_some()
+            && self.revision == other.revision
+            && self.config_digest == other.config_digest
+            && self.paths == other.paths
+            && self.by_signal == other.by_signal
+    }
+
     /// The name of the revision's directory under [`REVISIONS`].
     fn id(&self) -> String {
         self.revision
@@ -1006,6 +1037,23 @@ impl Kept {
             revision: &running.revision,
             started: !self.stopped,
         })
+    }
+
+    /// The revision `wanted` as the agent holds it: with the image
+    /// reference of the kept revision, running, staged or the one before,
+    /// that it is but for its image reference, and as it is when there is
+    /// none. So the reference an image was pulled under stays the one in
+    /// the unit and in what is kept, and nothing is pulled for a revision
+    /// only because the desired state names it somewhere else.
+    fn held(&self, wanted: Revision) -> Revision {
+        let kept = [&self.running, &self.staged, &self.previous]
+            .into_iter()
+            .flatten()
+            .find(|kept| kept.same_but_image(&wanted));
+        match kept {
+            Some(kept) => kept.clone(),
+            None => wanted,
+        }
     }
 
     /// Whether a revision the agent keeps runs this image, so that QM's
@@ -1233,8 +1281,15 @@ fn end(child: &mut Child) {
 /// `limit` is killed with whatever it started, which is logged, and counts
 /// as one that failed.
 pub(crate) fn ask(program: &Path, args: &[String], limit: Duration) -> Ran {
+    ask_with(program, args, limit, &[])
+}
+
+/// As [`ask`], with the variables `env` in the program's environment
+/// beside the agent's own.
+fn ask_with(program: &Path, args: &[String], limit: Duration, env: &[(&str, &OsStr)]) -> Ran {
     let started = Command::new(program)
         .args(args)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1286,7 +1341,13 @@ pub(crate) fn ask(program: &Path, args: &[String], limit: Duration) -> Ran {
 /// Runs a program to its end, as [`ask`] does. One that does not exit 0 is
 /// logged, once.
 pub(crate) fn execute(program: &Path, args: &[String], limit: Duration) -> Ran {
-    let ran = ask(program, args, limit);
+    execute_with(program, args, limit, &[])
+}
+
+/// As [`execute`], with the variables `env` in the program's environment
+/// beside the agent's own. They are not logged.
+fn execute_with(program: &Path, args: &[String], limit: Duration, env: &[(&str, &OsStr)]) -> Ran {
+    let ran = ask_with(program, args, limit, env);
     if !ran.succeeded() && !ran.timed_out {
         hostlink::log(
             "warn",
@@ -1511,6 +1572,9 @@ struct Hold<'a> {
     decisions: &'a [Approval],
     force: bool,
     device: &'a dyn Fn() -> Device,
+    /// The registry front of the desired state, if it names one: an image
+    /// of its host is pulled with the front's credential.
+    front: Option<&'a Front>,
 }
 
 impl Hold<'_> {
@@ -1726,11 +1790,13 @@ impl Reconciler {
         // for the first reconcile that knows the signals.
         let resumed = self.unswitched;
         self.switch_failed.store(false, Ordering::SeqCst);
+        let front = desired.front();
         let hold = Hold {
             mode: desired.update_mode,
             decisions: &desired.approvals,
             force: desired.force,
             device,
+            front: front.as_ref(),
         };
         let left = self.remove_left(desired, &hold, demand, resumed);
         let mut apps: Vec<(&App, Class, Kept)> = desired
@@ -2252,7 +2318,7 @@ impl Reconciler {
         hold: &Hold,
         kept: &Kept,
     ) -> Option<Change> {
-        let wanted = Revision::of(app, class, manner.by_signal);
+        let wanted = kept.held(Revision::of(app, class, manner.by_signal));
         if kept.staged.as_ref() != Some(&wanted) || kept.activating.is_some() {
             return None;
         }
@@ -2316,7 +2382,7 @@ impl Reconciler {
                 json!({"app": app.name, "revision": app.revision, "reason": reason}),
             );
         };
-        let wanted = Revision::of(app, class, manner.by_signal);
+        let wanted = kept.held(Revision::of(app, class, manner.by_signal));
         // What runs is put back without the approval of a restart: an app
         // and a feature without a signal are started as they ran, and a
         // feature with one is put in place for its signal to start it.
@@ -2341,14 +2407,19 @@ impl Reconciler {
 
         if kept.staged.as_ref() != Some(&wanted) {
             if let Some(image) = &wanted.image {
-                if !kept.holds_image(image) && !self.in_storage(image) && !self.pull(image) {
+                let pulled = if kept.holds_image(image) || self.in_storage(image) {
+                    Ok(())
+                } else {
+                    self.pull(image, hold.front)
+                };
+                if let Err(reason) = pulled {
                     kept.failed.push(Failed {
                         revision: wanted.revision.clone(),
                         state: UpdateState::Failed,
-                        reason: "pull-failed".into(),
+                        reason: reason.clone(),
                     });
                     self.keep(&app.name, kept);
-                    return failed("pull-failed");
+                    return failed(&reason);
                 }
             }
             if let Err(reason) = self.write_revision(app, &wanted) {
@@ -2841,21 +2912,83 @@ impl Reconciler {
             .succeeded()
     }
 
-    /// Pulls the image, [`PULLS`] times at most, and says whether QM's
-    /// storage holds it then.
-    fn pull(&self, image: &str) -> bool {
-        let podman = &self.config.programs.podman;
+    /// Pulls the image, [`PULLS`] times at most, so that QM's storage
+    /// holds it then.
+    ///
+    /// An image of the host of `front` is pulled with the front's
+    /// credential: each attempt gets the credential, which is the one the
+    /// agent holds or a new one, and an attempt that cannot get one
+    /// failed as a pull that failed. A credential an attempt failed with
+    /// is forgotten, so that the next one asks for another. Any other
+    /// image is pulled without a credential.
+    ///
+    /// # Errors
+    ///
+    /// The reason the update fails with: `pull-failed` after the last
+    /// attempt, and at once `registry-<reason>` when the front refuses the
+    /// device a credential, which no further attempt changes.
+    fn pull(&self, image: &str, front: Option<&Front>) -> Result<(), String> {
+        let login = front
+            .filter(|front| front.serves(image))
+            .zip(self.config.credentials.as_ref());
         let mut wait = self.config.pull_retry;
         for attempt in 1..=PULLS {
-            if execute(podman, &call::pull(image), self.config.pull_limit).succeeded() {
-                return true;
+            let pulled = match login {
+                None => self.pull_once(image, None),
+                Some((front, credentials)) => match credentials.get(&front.credential_url) {
+                    Ok(credential) => {
+                        let pulled = self.pull_once(image, Some((front, &credential)));
+                        if !pulled {
+                            credentials.forget();
+                        }
+                        pulled
+                    }
+                    Err(Refusal::Refused(reason)) => return Err(format!("registry-{reason}")),
+                    Err(Refusal::Unavailable) => false,
+                },
+            };
+            if pulled {
+                return Ok(());
             }
             if attempt < PULLS {
                 std::thread::sleep(wait);
                 wait *= 2;
             }
         }
-        false
+        Err("pull-failed".into())
+    }
+
+    /// Pulls the image once, and says whether that went through. With a
+    /// credential, `podman` is told the same and finds the credential in
+    /// the file `REGISTRY_AUTH_FILE` names, which is there for this call
+    /// alone: [`AUTH_FILE`] in the runtime directory, which nobody else
+    /// reads.
+    fn pull_once(&self, image: &str, login: Option<(&Front, &registry::Credential)>) -> bool {
+        let podman = &self.config.programs.podman;
+        let limit = self.config.pull_limit;
+        let Some((front, credential)) = login else {
+            return execute(podman, &call::pull(image), limit).succeeded();
+        };
+        let file = self.config.runtime_dir.join(AUTH_FILE);
+        let content = registry::auth_file(&front.host, credential);
+        if let Err(reason) = state::write_whole(&file, content.as_bytes(), 0o600, 0o700) {
+            hostlink::log(
+                "warn",
+                "auth-file-not-written",
+                json!({"file": file.display().to_string(), "reason": reason}),
+            );
+            return false;
+        }
+        // The file is gone when the pull ends, however it ends.
+        struct Removed<'a>(&'a Path);
+        impl Drop for Removed<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+        let _removed = Removed(&file);
+        let env = [("REGISTRY_AUTH_FILE", file.as_os_str())];
+        execute_with(podman, &call::pull(image), limit, &env).succeeded()
     }
 
     /// The directory of a revision's config files.

@@ -86,6 +86,20 @@ spec:
               value: fleetd-broker.apps.example.com
             - name: FLEETD_BROKER_PUBLIC_URL
               value: tls://$(BROKER_ROUTE_HOST):443
+            # The registry front as a device is told it: the host of the
+            # front's registry route stands before every image reference a
+            # device is given, and the device asks for its pull credential
+            # at the front's credential route, on the router's port. The two
+            # ..._ROUTE_HOST variables are no settings of the fleet service;
+            # they hold the hosts, which an overlay sets at the routes.
+            - name: REGISTRY_ROUTE_HOST
+              value: fleetreg.apps.example.com
+            - name: REGISTRY_CREDENTIAL_ROUTE_HOST
+              value: fleetreg-credential.apps.example.com
+            - name: FLEETD_REGISTRY_PUBLIC_URL
+              value: https://$(REGISTRY_ROUTE_HOST)
+            - name: FLEETD_REGISTRY_CREDENTIAL_URL
+              value: https://$(REGISTRY_CREDENTIAL_ROUTE_HOST):443
           ports:
             - name: http
               containerPort: 8080

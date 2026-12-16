@@ -40,8 +40,9 @@
 //! change in it.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use hostlink::{pinned, Link, Os, OsUpdate, OsUpdateState, Status, NOT_PINNED};
+use hostlink::{pinned, Link, Os, OsUpdate, OsUpdateState, Status, NOT_PINNED, PULL_FAILED};
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::watch;
@@ -49,6 +50,7 @@ use up_rust::communication::ServiceInvocationError;
 
 use crate::approval::{self, Approvals, Change, Device};
 use crate::desired::{DesiredState, UpdateMode};
+use crate::registry::{Credentials, Refusal};
 use crate::state::State;
 
 /// Where the OS update stands, as the inventory says it: the states the
@@ -187,7 +189,20 @@ pub struct Driver {
     /// Where `forced` is kept, so that the agent that starts after the
     /// reboot still says it; nowhere for a driver that keeps nothing.
     kept: Option<State>,
+    /// Where the pull credential of a registry front is asked for; nowhere
+    /// for a driver that stages every image without one.
+    credentials: Option<Credentials>,
+    /// When the credential endpoint last gave no answer to act on, until
+    /// it gives one.
+    not_given: Option<Instant>,
+    /// The digest of the image whose stage was last asked for with a
+    /// credential, until that stage is known to have failed to pull.
+    logged_in: Option<String>,
 }
+
+/// The least time between two requests to a credential endpoint that gave
+/// no answer to act on.
+const ASK_AGAIN: Duration = Duration::from_secs(10);
 
 /// The file of the state directory that holds the digest of the OS image
 /// whose reboot was forced.
@@ -210,6 +225,9 @@ impl Driver {
             not_dropped: false,
             forced: None,
             kept: None,
+            credentials: None,
+            not_given: None,
+            logged_in: None,
         }
     }
 
@@ -227,6 +245,82 @@ impl Driver {
             forced,
             kept: Some(kept),
             ..Driver::new()
+        }
+    }
+
+    /// The driver with where it asks for the pull credential of a registry
+    /// front: an image of the front a desired state names is staged with
+    /// it.
+    #[must_use]
+    pub fn with_credentials(self, credentials: Credentials) -> Driver {
+        Driver {
+            credentials: Some(credentials),
+            ..self
+        }
+    }
+
+    /// The credential a stage request for `image` carries: that of the
+    /// front `desired` names, when the image is the front's, and none
+    /// otherwise, as for a driver without credentials.
+    ///
+    /// # Errors
+    ///
+    /// What the look reports instead of asking for the stage. A front that
+    /// refuses the device a credential fails the update with the reason
+    /// `registry-<error>`, and is asked no more until a desired state is
+    /// taken in. An endpoint that gives no answer to act on leaves the
+    /// update on its way: the next look asks it again, once [`ASK_AGAIN`]
+    /// has passed since this one did.
+    async fn login(
+        &mut self,
+        desired: &DesiredState,
+        image: &str,
+        digest: &str,
+    ) -> Result<Option<hostlink::Credential>, Update> {
+        let Some((front, credentials)) = desired
+            .front()
+            .filter(|front| front.serves(image))
+            .zip(self.credentials.clone())
+        else {
+            self.not_given = None;
+            return Ok(None);
+        };
+        let staging = || Update::of(UpdateState::Staging, digest);
+        if self.not_given.is_some_and(|at| at.elapsed() < ASK_AGAIN) {
+            return Err(staging());
+        }
+        // The request waits for the network, for 30 s at most: beside the
+        // agent's other work, not in its way.
+        let url = front.credential_url;
+        let asked = tokio::task::spawn_blocking(move || credentials.get(&url)).await;
+        match asked {
+            Ok(Ok(credential)) => {
+                self.not_given = None;
+                self.logged_in = Some(digest.into());
+                Ok(Some(hostlink::Credential {
+                    username: credential.username,
+                    password: credential.password,
+                }))
+            }
+            Ok(Err(Refusal::Refused(reason))) => {
+                self.not_given = None;
+                let reason = format!("registry-{reason}");
+                hostlink::log(
+                    "warn",
+                    "os-stage-refused",
+                    json!({"digest": digest, "reason": reason}),
+                );
+                let update = Update::failed(Some(digest), &reason);
+                self.refused = Some(Refused {
+                    digest: digest.into(),
+                    reason,
+                });
+                Err(update)
+            }
+            Ok(Err(Refusal::Unavailable)) | Err(_) => {
+                self.not_given = Some(Instant::now());
+                Err(staging())
+            }
         }
     }
 
@@ -442,6 +536,20 @@ impl Driver {
             .os_update
             .as_ref()
             .filter(|update| update.digest == digest);
+        // A stage that was asked for with a credential and failed to pull
+        // may have failed for the credential: the next one asks for
+        // another.
+        if self.logged_in.as_deref() == Some(digest)
+            && told.is_some_and(|update| {
+                update.state == OsUpdateState::Failed
+                    && update.reason.as_deref() == Some(PULL_FAILED)
+            })
+        {
+            self.logged_in = None;
+            if let Some(credentials) = &self.credentials {
+                credentials.forget();
+            }
+        }
         let shown = || told.map(|update| Update::told(update, holds));
         let (booted, rollback) = match &status.os {
             Os::Images {
@@ -488,8 +596,9 @@ impl Driver {
                 };
             }
             // The host agent gave the image up: it is asked again only for
-            // a desired state that was taken in since.
-            Some(OsUpdateState::Failed) if anew => {}
+            // a desired state that was taken in since, and then for as long
+            // as the front's credential endpoint gives none to ask with.
+            Some(OsUpdateState::Failed) if anew || self.not_given.is_some() => {}
             Some(_) => return shown(),
             None => {}
         }
@@ -507,7 +616,11 @@ impl Driver {
                 "os-stage",
                 json!({"image": image, "digest": digest}),
             );
-            ("stage", link.stage(image).await)
+            let credential = match self.login(desired, image, digest).await {
+                Ok(credential) => credential,
+                Err(update) => return Some(update),
+            };
+            ("stage", link.stage_with(image, credential.as_ref()).await)
         };
         match asked {
             Ok(update) => Some(Update::told(&update, holds)),

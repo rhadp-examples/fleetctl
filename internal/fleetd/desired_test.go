@@ -421,3 +421,103 @@ func TestSendsNoNudgeWhenItIsToldNotTo(t *testing.T) {
 		t.Errorf("the desired state is %s, want the release r1", raw)
 	}
 }
+
+// The registry front the tests' fleet service is told of.
+const (
+	frontPublicURL     = "https://reg.example.com"
+	frontCredentialURL = "https://cred.example.com:443"
+)
+
+// frontOf is what a desired state says of the registry front.
+type frontOf struct {
+	Change                int64   `json:"change"`
+	OSImage               *string `json:"os_image"`
+	RegistryHost          string  `json:"registry_host"`
+	RegistryCredentialURL string  `json:"registry_credential_url"`
+	Apps                  []struct {
+		Image    *string `json:"image"`
+		Revision string  `json:"revision"`
+	} `json:"apps"`
+}
+
+func TestNamesTheRegistryFrontToTheDeviceAndTheUpstreamToEveryoneElse(t *testing.T) {
+	b, svc, device := startWithDevice(t, fleetdtest.Config{RegistryPublicURL: frontPublicURL, RegistryCredentialURL: frontCredentialURL})
+	createRelease(t, svc, "r1", osDigest("a"))
+	createFleet(t, svc, "r1", "1")
+	device.Subscribe(t, "fleet/"+firstApproved)
+	gateway, logger, osImage := "ghcr.io/ns/gateway@"+osDigest("1"), "ghcr.io/ns/logger@"+osDigest("2"), "ghcr.io/ns/os@"+osDigest("a")
+
+	// What an operator reads names the images where they are.
+	for _, path := range []string{"/api/v1/devices/" + firstApproved, "/api/v1/releases/r1"} {
+		raw := mustDo(t, svc, http.MethodGet, path, nil, http.StatusOK)
+		if strings.Contains(string(raw), "reg.example.com") {
+			t.Errorf("GET %s names the front: %s", path, raw)
+		}
+		if !strings.Contains(string(raw), gateway) {
+			t.Errorf("GET %s does not name the release's own reference %s: %s", path, gateway, raw)
+		}
+	}
+	// So does what the front is told the device may pull.
+	watchImages(t, b).expect(t, firstApproved, gateway, logger, osImage)
+
+	// The device is sent to the front.
+	_, raw := desiredOf(t, device, firstApproved)
+	var state frontOf
+	fleetdtest.Decode(t, raw, &state)
+	if state.RegistryHost != "reg.example.com" || state.RegistryCredentialURL != frontCredentialURL {
+		t.Errorf("registry_host is %q and registry_credential_url %q, want reg.example.com and %s: %s", state.RegistryHost, state.RegistryCredentialURL, frontCredentialURL, raw)
+	}
+	if state.OSImage == nil || *state.OSImage != "reg.example.com/"+osImage {
+		t.Errorf("the OS image is %v, want reg.example.com/%s", state.OSImage, osImage)
+	}
+	if len(state.Apps) != 2 || state.Apps[0].Image == nil || *state.Apps[0].Image != "reg.example.com/"+gateway || *state.Apps[1].Image != "reg.example.com/"+logger {
+		t.Errorf("the apps' images are not the front's: %s", raw)
+	}
+}
+
+func TestAStartWithOtherRegistrySettingsNudgesEveryDeviceToFetchItsDesiredStateAnew(t *testing.T) {
+	b, svc, device := startWithDevice(t, fleetdtest.Config{})
+	createRelease(t, svc, "r1", osDigest("a"))
+	createFleet(t, svc, "r1", "1")
+	device.Subscribe(t, "fleet/"+firstApproved)
+	for device.Within(time.Second) != nil {
+		// The nudges of the fleet's creation.
+	}
+	_, raw := desiredOf(t, device, firstApproved)
+	var before frontOf
+	fleetdtest.Decode(t, raw, &before)
+	if before.RegistryHost != "" {
+		t.Fatalf("a desired state without a front names registry_host %q", before.RegistryHost)
+	}
+	restart := func(public, credential string) {
+		t.Helper()
+		svc.Stop(t)
+		svc = fleetdtest.StartWith(t, fleetdtest.Config{Dir: svc.Dir, AdminToken: svc.AdminToken, Broker: b, RegistryPublicURL: public, RegistryCredentialURL: credential})
+	}
+
+	restart(frontPublicURL, frontCredentialURL)
+	if p := device.Within(5 * time.Second); p == nil || fleetdtest.UserProperty(p, "2") != "up-req.v1" {
+		t.Fatalf("no nudge within 5 s of a start with registry settings: %v", p)
+	}
+	_, raw = desiredOf(t, device, firstApproved)
+	var after frontOf
+	fleetdtest.Decode(t, raw, &after)
+	if after.Change <= before.Change || after.RegistryHost != "reg.example.com" {
+		t.Errorf("after the start the desired state has the change %d and registry_host %q, want a number greater than %d and reg.example.com", after.Change, after.RegistryHost, before.Change)
+	}
+	// The same revisions, under other references: nothing a device runs is new.
+	if len(after.Apps) != len(before.Apps) || len(after.Apps) == 0 || after.Apps[0].Revision != before.Apps[0].Revision {
+		t.Errorf("the apps' revisions changed with the settings: %+v, before %+v", after.Apps, before.Apps)
+	}
+
+	restart(frontPublicURL, frontCredentialURL)
+	if p := device.Within(nudgePatience); p != nil {
+		t.Errorf("a start with the same settings sent the device a message of the type %s", fleetdtest.UserProperty(p, "2"))
+	}
+	_, raw = desiredOf(t, device, firstApproved)
+	var same frontOf
+	fleetdtest.Decode(t, raw, &same)
+	if same.Change != after.Change {
+		t.Errorf("a start with the same settings gave the change %d, want it to stay %d", same.Change, after.Change)
+	}
+}

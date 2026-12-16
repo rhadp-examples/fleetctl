@@ -9,6 +9,7 @@
 //! change what it prints by itself: after a call that changes the host's
 //! slots, the test says what `bootc status` names from then on.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use hostlink::{
@@ -1910,4 +1911,296 @@ async fn tells_a_queued_image_as_ready_after_a_restart_and_forgets_one_that_is_q
     assert_eq!(read["os_update"], Value::Null);
     assert_eq!(read["rolled_back_digest"], Value::Null);
     assert_eq!(kept(&host), json!({"pending": null, "rolled_back": null}));
+}
+
+/// The registry front's host in the references of these tests.
+const FRONT: &str = "reg.example.com";
+
+/// The image of `of` as a device behind a registry front is given it.
+fn fronted(of: char) -> String {
+    format!("{FRONT}/{}", pinned(of))
+}
+
+/// A stage request's payload for `image` with this credential.
+fn with_credential(image: &str, username: &str, password: &str) -> Value {
+    json!({"image": image, "credential": {"username": username, "password": password}})
+}
+
+/// The auth file that logs in at `host` as `username` with `password`.
+fn auth_for(host: &str, username: &str, password: &str) -> Value {
+    use base64::Engine;
+    let auth = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+    json!({"auths": {host: {"auth": auth}}})
+}
+
+/// Starts the host agent, retrying after a second, with a `skopeo` and a
+/// `bootc` that note what the auth file holds when they are asked to
+/// inspect or to switch, before the stand-ins answer: see [`logins`].
+fn agent_whose_programs_note_the_auth_file(host: &Device) -> Program {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = host.host_state_dir().with_file_name("noting");
+    std::fs::create_dir_all(&dir).expect("a directory");
+    let mut args = host.host_agent_args();
+    for name in ["skopeo", "bootc"] {
+        let flag = format!("--{name}");
+        let at = args
+            .iter()
+            .position(|arg| arg.to_str() == Some(flag.as_str()))
+            .expect("the flag")
+            + 1;
+        let script = format!(
+            r#"#!/bin/sh
+auth='{auth}'
+if [ "$1" != inspect ] && [ "$1" != switch ]; then
+    exec '{stand_in}' "$@"
+fi
+if [ -e "$auth" ]; then
+    printf '%s\t%s\t%s\t%s\n' {name} "$(ls -l "$auth" | cut -c1-10)" \
+        "$(ls -ld "$(dirname "$auth")" | cut -c1-10)" "$(cat "$auth")" >>'{record}'
+else
+    printf '%s\tnone\n' {name} >>'{record}'
+fi
+exec '{stand_in}' "$@"
+"#,
+            auth = host.auth_file().display(),
+            record = dir.join("logins").display(),
+            stand_in = args[at].to_string_lossy(),
+        );
+        let program = dir.join(name);
+        std::fs::write(&program, script).expect("the script");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("the script's mode");
+        args[at] = program.into();
+    }
+    args.extend(["--pull-retry-seconds".into(), "1".into()]);
+    let agent = Program::start(HOST_AGENT, args, &[]);
+    wait_started(&agent);
+    agent
+}
+
+/// The auth file as a program found it: its mode and its directory's as
+/// `ls -l` prints them, and what it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Held {
+    mode: String,
+    dir_mode: String,
+    content: Value,
+}
+
+/// What each `skopeo inspect` and `bootc switch` found in the auth file,
+/// in order: the program, and the file, or none when there was none.
+fn logins(host: &Device) -> Vec<(String, Option<Held>)> {
+    let record = host
+        .host_state_dir()
+        .with_file_name("noting")
+        .join("logins");
+    std::fs::read_to_string(record)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let found = (fields[1] != "none").then(|| Held {
+                mode: fields[1].into(),
+                dir_mode: fields[2].into(),
+                content: serde_json::from_str(fields[3]).expect("an auth file"),
+            });
+            (fields[0].to_string(), found)
+        })
+        .collect()
+}
+
+/// Fails the test when `marker` is in what the agent logged, in a file of
+/// its state directory or in an argument of a program it ran.
+fn assert_kept_nowhere(host: &Device, agent: &Program, marker: &str) {
+    for line in agent.stderr() {
+        assert!(!line.text.contains(marker), "logged: {}", line.text);
+    }
+    fn walk(dir: &Path, marker: &str) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                walk(&path, marker);
+                continue;
+            }
+            let content = std::fs::read(&path).expect("a file of the state directory");
+            assert!(
+                !String::from_utf8_lossy(&content).contains(marker),
+                "kept in {}",
+                path.display()
+            );
+        }
+    }
+    walk(&host.host_state_dir(), marker);
+    for call in host.host_stand_ins().calls() {
+        assert!(!call.contains(marker), "an argument of {call:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stages_with_the_requests_credential_in_an_auth_file_that_is_gone_when_the_stage_ends() {
+    let host = demo_a_device();
+    let agent = agent_whose_programs_note_the_auth_file(&host);
+    let link = link(&host).await;
+    let auth = host.auth_file();
+    let image = fronted('b');
+
+    let answer = stage_with(
+        &link,
+        Some(&with_credential(&image, "device-1", "S3cr3t-marker")),
+    )
+    .await
+    .expect("an answer");
+    assert_eq!(answer, json!({"state": "staging", "digest": digest('b')}));
+    update_in(
+        &link,
+        OsUpdateState::ReadyToActivate,
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // skopeo is pointed at the file; bootc is told what it is told without
+    // a credential, and reads the file where it always looks.
+    assert_eq!(
+        calls(&host, "skopeo"),
+        [format!(
+            "skopeo inspect --authfile {} docker://{image}",
+            auth.display()
+        )]
+    );
+    assert_eq!(
+        calls(&host, "bootc switch"),
+        [format!("bootc switch {image}")]
+    );
+    let held = Some(Held {
+        mode: "-rw-------".into(),
+        dir_mode: "drwx------".into(),
+        content: auth_for(FRONT, "device-1", "S3cr3t-marker"),
+    });
+    assert_eq!(
+        logins(&host),
+        [
+            ("skopeo".to_string(), held.clone()),
+            ("bootc".to_string(), held.clone())
+        ]
+    );
+    assert!(!auth.exists(), "the auth file outlasted the stage");
+    assert_kept_nowhere(&host, &agent, "S3cr3t-marker");
+
+    // A stage that fails, after every attempt, leaves no file either.
+    let other = fronted('c');
+    host.host_stand_ins()
+        .answer(&format!("bootc switch {other}"), 1, "");
+    stage_with(
+        &link,
+        Some(&with_credential(&other, "device-1", "S3cr3t-marker")),
+    )
+    .await
+    .expect("an answer");
+    let failed = update_in(&link, OsUpdateState::Failed, Duration::from_secs(10)).await;
+    assert_eq!(failed, OsUpdate::failed(&digest('c'), "pull-failed"));
+    assert_eq!(calls(&host, &format!("bootc switch {other}")).len(), 3);
+    // Every attempt found the credential.
+    let found = logins(&host);
+    assert_eq!(found.len(), 6, "{found:?}");
+    assert!(found.iter().all(|(_, login)| *login == held), "{found:?}");
+    assert!(!auth.exists(), "the auth file outlasted the failed stage");
+    assert_kept_nowhere(&host, &agent, "S3cr3t-marker");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stages_without_an_auth_file_when_the_request_carries_no_credential() {
+    let host = demo_a_device();
+    let _agent = agent_whose_programs_note_the_auth_file(&host);
+    let link = link(&host).await;
+    // A file that is somebody else's: the agent started without one.
+    let auth = host.auth_file();
+    std::fs::create_dir_all(auth.parent().expect("a directory")).expect("the directory");
+    std::fs::write(&auth, "not the agent's").expect("the file");
+
+    for (of, payload) in [
+        ('b', json!({"image": pinned('b')})),
+        ('c', json!({"image": pinned('c'), "credential": null})),
+    ] {
+        stage_with(&link, Some(&payload)).await.expect("an answer");
+        let ready = update_in(
+            &link,
+            OsUpdateState::ReadyToActivate,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(ready.digest, digest(of));
+        assert_eq!(
+            calls(&host, "skopeo").last(),
+            Some(&format!("skopeo inspect docker://{}", pinned(of)))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&auth).expect("the file"),
+            "not the agent's"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_a_stage_request_whose_credential_is_none_and_runs_nothing() {
+    let host = demo_a_device();
+    let agent = host.host_agent();
+    let link = link(&host).await;
+    let credentials = [
+        json!("x"),
+        json!({}),
+        json!(["u", "p"]),
+        json!({"username": "u"}),
+        json!({"password": "p"}),
+        json!({"username": "", "password": "p"}),
+        json!({"username": "u", "password": ""}),
+        json!({"username": 1, "password": "p"}),
+        json!({"username": "a:b", "password": "p"}),
+        json!({"username": "u", "password": "p\nq"}),
+        json!({"username": "u\rv", "password": "p"}),
+    ];
+    let before = status(&link).await;
+    host.host_stand_ins().forget_calls();
+
+    for credential in &credentials {
+        let payload = json!({"image": fronted('b'), "credential": credential});
+        match stage_with(&link, Some(&payload)).await {
+            Err(ServiceInvocationError::InvalidArgument(message)) => {
+                assert_eq!(message, "bad-credential", "{credential}");
+            }
+            other => panic!("{credential}: {other:?}"),
+        }
+    }
+
+    // Nothing was run, not even later, and nothing written.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(host.host_stand_ins().calls(), Vec::<String>::new());
+    assert!(!host.auth_file().exists());
+    assert_eq!(status(&link).await, before);
+    assert_eq!(
+        refusals(&agent, "bad-credential").len(),
+        credentials.len(),
+        "{:?}",
+        agent.stderr()
+    );
+    // What was refused is not logged with what it held.
+    for line in agent.stderr() {
+        assert!(!line.text.contains("a:b"), "{}", line.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deletes_an_auth_file_it_finds_when_it_starts() {
+    let host = demo_a_device();
+    let auth = host.auth_file();
+    std::fs::create_dir_all(auth.parent().expect("a directory")).expect("the directory");
+    std::fs::write(&auth, "left by a stage that was cut short").expect("the file");
+
+    let _agent = host.host_agent();
+    let link = link(&host).await;
+    status(&link).await;
+
+    assert!(!auth.exists());
 }

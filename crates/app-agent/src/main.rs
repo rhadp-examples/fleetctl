@@ -3,7 +3,7 @@
 
 use std::process::ExitCode;
 
-use app_agent::{parse_args, run, USAGE};
+use app_agent::{forget_login, parse_args, run, USAGE};
 use serde_json::json;
 use tokio::signal::unix::{signal, SignalKind};
 
@@ -31,6 +31,8 @@ async fn main() -> ExitCode {
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }
+    // A pull that is cut short here leaves no credential behind.
+    forget_login(&options.runtime_dir);
     hostlink::log("info", "stopped", json!({}));
     // The session's own shutdown can take longer than a service manager
     // waits; nothing is left to flush.

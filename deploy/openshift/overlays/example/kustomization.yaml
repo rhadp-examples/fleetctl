@@ -92,7 +92,8 @@ replacements:
         fieldPaths:
           - spec.template.spec.containers.[name=fleetd].env.[name=BROKER_ROUTE_HOST].value
   # The certificate of the registry front's credential endpoint follows the
-  # host of its route, set above.
+  # host of its route, set above, and so does where the fleet service tells
+  # the devices to ask for their pull credential.
   - source:
       kind: Route
       name: fleetreg-credential
@@ -103,3 +104,20 @@ replacements:
           name: fleetreg-credential
         fieldPaths:
           - spec.dnsNames.0
+      - select:
+          kind: Deployment
+          name: fleetd
+        fieldPaths:
+          - spec.template.spec.containers.[name=fleetd].env.[name=REGISTRY_CREDENTIAL_ROUTE_HOST].value
+  # The registry in the image references the fleet service gives the devices
+  # is the host of the front's registry route, set above.
+  - source:
+      kind: Route
+      name: fleetreg
+      fieldPath: spec.host
+    targets:
+      - select:
+          kind: Deployment
+          name: fleetd
+        fieldPaths:
+          - spec.template.spec.containers.[name=fleetd].env.[name=REGISTRY_ROUTE_HOST].value

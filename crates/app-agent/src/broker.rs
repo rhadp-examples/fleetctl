@@ -978,6 +978,7 @@ mod tests {
             metrics_max_megabytes: 50,
             metrics_max_age: Duration::from_secs(86_400),
             metrics_min_free_megabytes: 20,
+            runtime_dir: dir.path().join("run"),
         };
         std::fs::create_dir(&options.seed_dir).expect("the seed's directory");
         for (name, content) in [

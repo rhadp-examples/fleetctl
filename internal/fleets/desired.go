@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -153,6 +154,57 @@ type Inputs struct {
 	Fleets       []Fleet
 	FeatureAdds  []FeatureAdd
 	Entitlements []FeatureEntitlement
+	// Registry is the registry front devices pull through, when one is set.
+	Registry Registry
+}
+
+// Registry is the two public addresses of the registry front: the registry
+// endpoint devices pull from and the credential endpoint a device asks for
+// its pull credential. The zero value is no front.
+type Registry struct {
+	PublicURL     string
+	CredentialURL string
+}
+
+// Set reports whether there is a front: both addresses are there.
+func (r Registry) Set() bool { return r.PublicURL != "" && r.CredentialURL != "" }
+
+// Host is the front's host as it stands before an image reference that goes
+// through it: the host of the registry endpoint's address, with its port
+// when the address names one. It is "" for an address that is no URL.
+func (r Registry) Host() string {
+	u, err := url.Parse(r.PublicURL)
+	if err != nil {
+		return ""
+	}
+	return u.Host
+}
+
+// through returns the image reference as a device pulls it through the
+// front whose host is host: the reference with the host and, for one that
+// names no registry, docker.io before it, as the front reads the first part
+// of a repository as the upstream registry. A reference of a registry with a
+// port has no such form and is returned as it is, as is what is no reference
+// in the grammar of a release's image.
+func through(host, reference string) string {
+	upstream, path, _, _, ok := catalog.SplitReference(reference)
+	switch {
+	case !ok || strings.Contains(upstream, ":"):
+		return reference
+	case upstream != "":
+		return host + "/" + reference
+	case strings.Contains(path, "/"):
+		return host + "/docker.io/" + reference
+	default:
+		return host + "/docker.io/library/" + reference
+	}
+}
+
+// portOf returns whether the image reference names a registry with a port,
+// which no front serves.
+func portOf(reference string) bool {
+	upstream, _, _, _, ok := catalog.SplitReference(reference)
+	return ok && strings.Contains(upstream, ":")
 }
 
 // FeatureAdd is a feature an operator added to a fleet, for its members, or
@@ -209,9 +261,10 @@ func WorkOut(d Device, in Inputs, change int64) Device {
 	}
 
 	var defaultRelease *string
+	repository := ""
 	for _, dt := range in.DeviceTypes {
 		if dt.Name == d.DeviceType {
-			defaultRelease = dt.DefaultRelease
+			defaultRelease, repository = dt.DefaultRelease, dt.OSImageRepository
 			break
 		}
 	}
@@ -261,6 +314,30 @@ func WorkOut(d Device, in Inputs, change int64) Device {
 				})
 			}
 			return d
+		}
+		if in.Registry.Set() {
+			// Behind a front every image is pulled as <front>/<registry>/…,
+			// which a registry with a port cannot be written as.
+			images := []string{repository + "@" + release.OSImageDigest}
+			for _, a := range apps {
+				if a.Image != nil {
+					images = append(images, *a.Image)
+				}
+			}
+			held := false
+			for _, image := range images {
+				if portOf(image) {
+					held = true
+					d.Conditions = append(d.Conditions, Condition{
+						Type: ConditionUpstreamPort,
+						Message: fmt.Sprintf("release %q: image %s names a registry with a port, which a registry front cannot serve; the previous desired state stays in force",
+							*desired.Release, image),
+					})
+				}
+			}
+			if held {
+				return d
+			}
 		}
 		for _, a := range apps {
 			if a.Class != catalog.ClassFeatureOnDemand {
@@ -451,6 +528,12 @@ type Delivered struct {
 	Approvals         []DeliveredApproval `json:"approvals"`
 	Metrics           Metrics             `json:"metrics"`
 	Force             bool                `json:"force,omitempty"`
+	// RegistryHost is the registry front's host as it stands before every
+	// image reference that goes through it, and RegistryCredentialURL where
+	// the device asks for its pull credential. Neither key is there without
+	// a front.
+	RegistryHost          string `json:"registry_host,omitempty"`
+	RegistryCredentialURL string `json:"registry_credential_url,omitempty"`
 }
 
 // revised is what an app's revision is the digest of: its image, nil for an
@@ -504,7 +587,14 @@ func digestOf(v any) string {
 // Deliver returns the desired state d as a device is given it. repository is
 // the OS image repository of the device's type and osImageDigest the digest
 // of the OS image of d's release; without a release there is no OS image.
-func Deliver(d Desired, repository, osImageDigest string) Delivered {
+//
+// With a front, every image reference is the one the device pulls through
+// it (<front host>/<reference>, with docker.io for a reference that names no
+// registry), and the desired state names the front's host and its credential
+// endpoint. A reference of a registry with a port, and what is no reference,
+// stay as they are. The revisions are those of the apps as stored: where an
+// image is pulled from is no part of what runs.
+func Deliver(d Desired, repository, osImageDigest string, front Registry) Delivered {
 	out := Delivered{
 		Change:     d.Change,
 		Release:    d.Release,
@@ -526,6 +616,26 @@ func Deliver(d Desired, repository, osImageDigest string) Delivered {
 	for _, a := range d.Apps {
 		revision, configDigest := AppRevision(a)
 		out.Apps = append(out.Apps, DeliveredApp{App: a, Revision: revision, ConfigDigest: configDigest})
+	}
+	if !front.Set() {
+		return out
+	}
+	host := front.Host()
+	out.RegistryHost, out.RegistryCredentialURL = host, front.CredentialURL
+	// A copy of each reference is rewritten: the app's own belongs to d.
+	rewrite := func(image *string) *string {
+		if image == nil {
+			return nil
+		}
+		rewritten := through(host, *image)
+		return &rewritten
+	}
+	out.OSImage = rewrite(out.OSImage)
+	for i := range out.Apps {
+		out.Apps[i].Image = rewrite(out.Apps[i].Image)
+	}
+	for i := range out.Features {
+		out.Features[i].Image = rewrite(out.Features[i].Image)
 	}
 	return out
 }
@@ -554,7 +664,7 @@ func (s *Store) Delivered(ctx context.Context, did string) (Delivered, error) {
 				return fmt.Errorf("reading the release of device %s: %w", did, err)
 			}
 		}
-		out = Deliver(d.Desired, repository, digest)
+		out = Deliver(d.Desired, repository, digest, s.registry)
 		return nil
 	})
 	if err != nil {

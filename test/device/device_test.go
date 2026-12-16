@@ -409,6 +409,7 @@ func (d *device) StartHostAgent(t *testing.T, args ...string) *process {
 		"--skopeo", filepath.Join(d.HostStandIns, "skopeo"),
 		"--state-dir", d.HostStateDir,
 		"--boot-id-file", d.path("boot-id"),
+		"--auth-file", filepath.Join(d.path("ostree"), "auth.json"),
 	}, args...)...)
 	d.HostAgent.Wait(t, startLimit, "started", nil)
 	return d.HostAgent
@@ -425,6 +426,7 @@ func (d *device) StartQM(t *testing.T, args ...string) *process {
 	return startWith(t, env, "app-agent", append([]string{
 		"--socket", d.path("l.sock"), "--seed-dir", d.SeedDir, "--state-dir", d.StateDir,
 		"--units-dir", d.UnitsDir, "--metrics-dir", d.ArchiveDir,
+		"--runtime-dir", d.path("run"),
 	}, args...)...)
 }
 

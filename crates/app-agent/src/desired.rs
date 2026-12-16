@@ -59,6 +59,7 @@ use crate::approval::Approval;
 use crate::broker::{self, Unsent, Uplink};
 use crate::features;
 use crate::inventory::{self, at, changed};
+use crate::registry::Front;
 use crate::renewal;
 use crate::state::State;
 
@@ -133,6 +134,12 @@ pub struct DesiredState {
     /// Whether resource metrics are recorded in QM and how often; off at
     /// [`DEFAULT_METRICS_INTERVAL`] in an answer without the key.
     pub metrics: Metrics,
+    /// The registry front's host as it stands before the image references
+    /// that are pulled through it, and where the device asks for its pull
+    /// credential; none in an answer without the keys, which is that of a
+    /// fleet without a front.
+    pub registry_host: Option<String>,
+    pub registry_credential_url: Option<String>,
 }
 
 /// The bounds of a metrics setting's interval, in seconds.
@@ -182,6 +189,17 @@ where
 }
 
 impl DesiredState {
+    /// The registry front the images of this desired state are pulled
+    /// through; none unless it names both the front's host and its
+    /// credential endpoint.
+    #[must_use]
+    pub fn front(&self) -> Option<Front> {
+        Front::of(
+            self.registry_host.as_deref(),
+            self.registry_credential_url.as_deref(),
+        )
+    }
+
     /// What the inventory says of this desired state.
     fn named(&self) -> inventory::Desired {
         inventory::Desired {
@@ -227,6 +245,12 @@ struct Answer {
     /// collection off.
     #[serde(default)]
     metrics: Metrics,
+    /// A fleet without a registry front names neither key, as does a
+    /// desired state the device kept from before there were fronts.
+    #[serde(default)]
+    registry_host: Option<String>,
+    #[serde(default)]
+    registry_credential_url: Option<String>,
 }
 
 /// An app of the desired state.
@@ -357,6 +381,8 @@ pub fn parse(payload: &[u8]) -> Result<DesiredState, String> {
         features: answer.features,
         available_features: answer.available_features,
         metrics: answer.metrics,
+        registry_host: answer.registry_host,
+        registry_credential_url: answer.registry_credential_url,
     })
 }
 
@@ -1189,6 +1215,41 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_registry_front_an_answer_names_and_keeps_it_with_the_desired_state() {
+        let front = |state: DesiredState| (state.registry_host, state.registry_credential_url);
+        let fronted = with(
+            &["registry_credential_url"],
+            Some(json!("https://cred.example.com")),
+        );
+        let mut fronted = fronted;
+        fronted["registry_host"] = json!("reg.example.com");
+        let named = (
+            Some("reg.example.com".to_string()),
+            Some("https://cred.example.com".to_string()),
+        );
+        assert_eq!(read(&fronted).map(front), Ok(named.clone()));
+        let dir = tempfile::tempdir().expect("a directory");
+        State::new(dir.path())
+            .write(DESIRED, &fronted.to_string())
+            .expect("written");
+        assert_eq!(kept(dir.path()).map(front), Some(named));
+
+        // Without the keys, or with null, there is no front.
+        assert_eq!(read(&answered()).map(front), Ok((None, None)));
+        let null = with(&["registry_host"], Some(Value::Null));
+        assert_eq!(read(&null).map(front), Ok((None, None)));
+        // A value of another type makes the answer none.
+        for key in ["registry_host", "registry_credential_url"] {
+            for value in [json!(7), json!(["reg.example.com"]), json!({})] {
+                assert!(
+                    read(&with(&[key], Some(value.clone()))).is_err(),
+                    "{key} {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn takes_a_desired_state_of_the_whole_shape_and_nothing_else() {
         assert_eq!(
             read(&answered()),
@@ -1217,6 +1278,8 @@ mod tests {
                     enabled: false,
                     interval_seconds: 10,
                 },
+                registry_host: None,
+                registry_credential_url: None,
             })
         );
         // The metrics setting is taken in with the desired state and read

@@ -116,6 +116,7 @@ pub mod inventory;
 pub mod metrics;
 pub mod os;
 mod reach;
+pub mod registry;
 mod renewal;
 mod seed;
 mod state;
@@ -133,6 +134,7 @@ use desired::DesiredState;
 use enroll::Enrollment;
 use host::Reading;
 use inventory::Desired;
+use registry::Credentials;
 
 /// How long the host agent has to answer before it counts as unreachable,
 /// unless `--answer-limit-seconds` says otherwise.
@@ -184,15 +186,16 @@ pub const USAGE: &str = "usage: app-agent [--socket <path>] [--answer-limit-seco
 [--inventory-interval-seconds <n>] [--reconcile-interval-seconds <n>] [--units-dir <path>] \
 [--health-timeout-seconds <n>] [--pull-retry-seconds <n>] [--renewal-limit-seconds <n>] \
 [--metrics-dir <path>] [--metrics-look-seconds <n>] [--metrics-max-megabytes <n>] \
-[--metrics-max-age-seconds <n>] [--metrics-min-free-megabytes <n>]";
+[--metrics-max-age-seconds <n>] [--metrics-min-free-megabytes <n>] [--runtime-dir <path>]";
 
 /// The flags that take a path.
-const PATH_FLAGS: [&str; 5] = [
+const PATH_FLAGS: [&str; 6] = [
     "--socket",
     "--seed-dir",
     "--state-dir",
     "--units-dir",
     "--metrics-dir",
+    "--runtime-dir",
 ];
 
 /// The flags that take a wait in whole seconds.
@@ -249,6 +252,10 @@ pub struct Options {
     /// How many megabytes their file system must have free for the logger
     /// to record.
     pub metrics_min_free_megabytes: u64,
+    /// Where the agent writes what must not outlast a start of the device:
+    /// the auth file of a pull through a registry front, for as long as the
+    /// pull runs.
+    pub runtime_dir: PathBuf,
 }
 
 /// Reads the command line, without the program's name. Each flag is given
@@ -337,11 +344,43 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             metrics::MAX_BYTES / metrics::MEGABYTE,
         ),
         metrics_max_age: wait("--metrics-max-age-seconds", metrics::MAX_AGE),
+        runtime_dir: path("--runtime-dir", apps::RUNTIME_DIR),
         metrics_min_free_megabytes: amount(
             "--metrics-min-free-megabytes",
             metrics::MIN_FREE_BYTES / metrics::MEGABYTE,
         ),
     })
+}
+
+/// Removes the auth file of a pull from the runtime directory, and one whose
+/// writing was cut short: what an agent that ends during a pull would leave
+/// there.
+pub fn forget_login(runtime_dir: &Path) {
+    let _ = std::fs::remove_file(runtime_dir.join(apps::AUTH_FILE));
+    let _ = std::fs::remove_file(runtime_dir.join(format!(".{}.new", apps::AUTH_FILE)));
+}
+
+/// Makes the runtime directory, for the agent alone to read, and removes
+/// the auth file an agent that was stopped during a pull left there. A
+/// directory that cannot be made is logged: a pull that needs it fails
+/// then, as a pull that failed.
+fn make_private(runtime_dir: &Path) {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let made = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(runtime_dir)
+        .and_then(|()| {
+            std::fs::set_permissions(runtime_dir, std::fs::Permissions::from_mode(0o700))
+        });
+    if let Err(err) = made {
+        hostlink::log(
+            "warn",
+            "runtime-dir-not-made",
+            serde_json::json!({"dir": runtime_dir.display().to_string(), "reason": err.to_string()}),
+        );
+    }
+    forget_login(runtime_dir);
 }
 
 /// The agent's three jobs side by side, each of which ends only with the
@@ -371,14 +410,20 @@ pub async fn run(socket: &Path, options: &Options) {
     });
     let collection = collector.reports();
     let metrics_wanted = apps_wanted.clone();
+    make_private(&options.runtime_dir);
+    // The one credential the agent holds: a pull of an app's image and a
+    // request to stage the OS image ask for it when they need one.
+    let credentials = Credentials::new(&options.state_dir, registry::system_clock());
     let config = apps::Config {
         health_timeout: options.health_timeout,
         pull_retry: options.pull_retry,
+        credentials: Some(credentials.clone()),
+        runtime_dir: options.runtime_dir.clone(),
         ..apps::Config::new(&options.state_dir, &options.units_dir)
     };
     let observer = apps::Observer::new(config.clone());
     let reconciler = apps::Reconciler::new(config);
-    let driver = os::Driver::keeping(&options.state_dir);
+    let driver = os::Driver::keeping(&options.state_dir).with_credentials(credentials);
     let (told_apps, platform_apps) = watch::channel(Vec::new());
     let fleet = Fleet {
         host,
@@ -544,7 +589,51 @@ mod tests {
             metrics_max_megabytes: 50,
             metrics_max_age: Duration::from_secs(86_400),
             metrics_min_free_megabytes: 20,
+            runtime_dir: "/run/app-agent".into(),
         }
+    }
+
+    #[test]
+    fn writes_what_must_not_outlast_a_start_into_run_unless_told_another_directory() {
+        let read = parse_args(&args(&["--runtime-dir", "/tmp/run"]));
+        assert_eq!(
+            read,
+            Ok(Options {
+                runtime_dir: "/tmp/run".into(),
+                ..options(None, 5, 10)
+            })
+        );
+        assert!(parse_args(&args(&["--runtime-dir"])).is_err());
+    }
+
+    #[test]
+    fn makes_the_runtime_directory_its_own_and_empties_it_of_an_auth_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("a directory");
+        let runtime = dir.path().join("run/app-agent");
+        let mode = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("the directory")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        make_private(&runtime);
+        assert_eq!(mode(&runtime), 0o700);
+
+        // One that is there for all to read, with the file an agent that
+        // was stopped during a pull left.
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755))
+            .expect("the mode");
+        std::fs::write(runtime.join(apps::AUTH_FILE), "{}").expect("a file");
+        // And one whose writing was cut short.
+        let unfinished = runtime.join(format!(".{}.new", apps::AUTH_FILE));
+        std::fs::write(&unfinished, "{}").expect("a file");
+        make_private(&runtime);
+        assert_eq!(mode(&runtime), 0o700);
+        assert!(!runtime.join(apps::AUTH_FILE).exists());
+        assert!(!unfinished.exists());
     }
 
     #[test]

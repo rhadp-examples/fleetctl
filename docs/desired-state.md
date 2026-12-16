@@ -260,6 +260,7 @@ is not, or not only, what its fleet says. It is `[]` when all is well.
 | `fleet-conflict` | two or more fleets of the device's type match it | kept as it was |
 | `type-mismatch` | a fleet of another type with a non-empty selector matches it | worked out as usual |
 | `render-error` | a config file of an app, or of a feature the device gets, cannot be rendered, or the desired release no longer exists | kept as it was |
+| `upstream-port` | the fleet service names a registry front, and the change would give the device an image of a registry with a port, which no front serves ([registry.md](registry.md#how-devices-use-it)) | kept as it was |
 | `UnknownFeature` | a feature was added to the device or its fleet that the desired release does not list, or there is no release | worked out as usual, without that feature |
 
 "Kept as it was" means the device keeps its old change number too: it gets no
@@ -343,6 +344,7 @@ database failure `INTERNAL`; neither carries a desired state.
 | Addition | Meaning |
 |---|---|
 | `os_image` | the release's OS image as one reference, `<device type's OS image repository>@<digest>`; null without a release |
+| `registry_host`, `registry_credential_url` | only from a fleet service that names a registry front: the front's host, which then stands before `os_image` and every `image`, and where the device asks for its pull credential ([registry.md](registry.md#how-devices-use-it)); absent otherwise |
 | `revision`, `config_digest` on each app and feature | fingerprints that let the device tell whether an app changed (below) |
 | `approvals` | the operator's decision, `approved` or `denied`, for each held-back change of the device that has one, sorted by id; `[]` for none ([api.md](api.md#approvals)) |
 | `force` | `true` while an operator's forced update applies to this change number, and absent otherwise ([api.md](api.md#forcing)) |
@@ -351,7 +353,9 @@ Decisions and forced updates do not change the change number; they reach the
 device with a nudge of their own.
 
 An app's **revision** changes when its image or one of its config files
-changes, and nothing else about an app does. Both values are `sha256:` and
+changes, and nothing else about an app does. It is worked out from the
+image as the release names it, so a registry front before the reference
+does not change it. Both values are `sha256:` and
 the lowercase hex SHA-256 of compact JSON, files sorted by the byte order of
 their paths (`[]` for none), `"image":null` for an app without an image:
 

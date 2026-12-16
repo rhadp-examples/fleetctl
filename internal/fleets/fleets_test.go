@@ -626,3 +626,123 @@ func TestFleetsAndDevicesStoredBeforeMetricsReadAsOffAtTenWithoutAnOverrideAndKe
 			d.Fleet, d.Change, d.Desired.Change, added.Change, added.Desired.Change)
 	}
 }
+
+func TestADeviceKeepsItsDesiredStateWhenAChangeNamesAnOSImageOfARegistryWithAPortBehindAFront(t *testing.T) {
+	svc := fleetdtest.StartWith(t, fleetdtest.Config{RegistryPublicURL: front.PublicURL, RegistryCredentialURL: front.CredentialURL})
+	status, raw := svc.Do(t, http.MethodPost, "/api/v1/device-types", svc.AdminToken, map[string]any{
+		"name": "ported", "os_image_repository": "registry.example:5000/os", "architecture": "aarch64",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create the device type: status %d: %s", status, raw)
+	}
+	mustCreateDeviceType(t, svc, "demo-a")
+	mustCreateRelease(t, svc, "rp", "ported")
+	mustCreateRelease(t, svc, "r1", "demo-a")
+	before := mustAddDevice(t, svc, didOf(1), "ported", nil)
+	mustAddDevice(t, svc, didOf(2), "demo-a", nil)
+
+	mustCreateFleet(t, svc, map[string]any{"name": "ported", "device_type": "ported", "release": "rp"})
+	mustCreateFleet(t, svc, map[string]any{"name": "plain", "device_type": "demo-a", "release": "r1"})
+
+	d := waitForDevice(t, svc, didOf(1), "shown with the condition upstream-port", func(d fleets.Device) bool {
+		return len(conditionsOf(d, fleets.ConditionUpstreamPort)) > 0
+	})
+	if message := conditionsOf(d, fleets.ConditionUpstreamPort)[0].Message; !strings.Contains(message, "registry.example:5000/os@sha256:") {
+		t.Errorf("the condition's message %q does not name the image", message)
+	}
+	if releaseOf(d) != "" || d.Desired.Change != before.Desired.Change {
+		t.Errorf("the desired state is %+v, want the one from before the change, %+v", d.Desired, before.Desired)
+	}
+	// A device the change gives no such image takes it.
+	waitForDevice(t, svc, didOf(2), "on r1", func(d fleets.Device) bool { return releaseOf(d) == "r1" })
+}
+
+func TestAStartWithOtherRegistrySettingsGivesEveryDeviceOneNewChangeNumber(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "fleetd.db")
+	// open opens the store on the database with the settings, tells it to
+	// apply them, and returns the two devices and the DIDs the desired-change
+	// hook named.
+	open := func(what string, settings fleets.Registry, held bool) ([]fleets.Device, []string) {
+		t.Helper()
+		db, err := apikit.OpenDatabase(path)
+		if err != nil {
+			t.Fatalf("%s: open database: %v", what, err)
+		}
+		defer db.Close()
+		cat, err := catalog.NewStore(db, nil)
+		if err != nil {
+			t.Fatalf("%s: catalog.NewStore: %v", what, err)
+		}
+		if _, err := cat.DeviceType(ctx, "demo-a"); err != nil {
+			if _, err := cat.CreateDeviceType(ctx, catalog.DeviceType{Name: "demo-a", OSImageRepository: "ghcr.io/ns/os", Architecture: "aarch64"}); err != nil {
+				t.Fatalf("create device type: %v", err)
+			}
+		}
+		s, err := fleets.NewStore(db, cat, nil, fleets.WithRegistry(settings))
+		if err != nil {
+			t.Fatalf("%s: fleets.NewStore: %v", what, err)
+		}
+		for n := 1; n <= 2; n++ {
+			if _, err := s.Device(ctx, didOf(n)); err != nil {
+				if _, err := s.AddDevice(ctx, fleets.Device{DID: didOf(n), DeviceType: "demo-a"}); err != nil {
+					t.Fatalf("add device: %v", err)
+				}
+			}
+		}
+		var named []string
+		s.OnDesiredChange(func(dids []string) { named = append(named, dids...) })
+		if held {
+			s.HoldWorkingOut()
+		}
+		changed, err := s.ApplyRegistry(ctx)
+		if err != nil {
+			t.Fatalf("%s: ApplyRegistry: %v", what, err)
+		}
+		if changed != (len(named) > 0) {
+			t.Errorf("%s: ApplyRegistry says changed = %v and the hook named %v", what, changed, named)
+		}
+		var devices []fleets.Device
+		for n := 1; n <= 2; n++ {
+			d, err := s.Device(ctx, didOf(n))
+			if err != nil {
+				t.Fatalf("%s: read the device: %v", what, err)
+			}
+			devices = append(devices, d)
+		}
+		return devices, named
+	}
+	// expectNew fails the test unless both devices are under one change
+	// number greater than last, and returns it.
+	expectNew := func(what string, devices []fleets.Device, named []string, last int64) int64 {
+		t.Helper()
+		if devices[0].Desired.Change != devices[1].Desired.Change || devices[0].Desired.Change <= last {
+			t.Fatalf("%s: the devices are under the changes %d and %d, want one new number greater than %d", what, devices[0].Desired.Change, devices[1].Desired.Change, last)
+		}
+		if !reflect.DeepEqual(named, []string{didOf(1), didOf(2)}) {
+			t.Errorf("%s: the hook named %v, want both devices", what, named)
+		}
+		return devices[0].Desired.Change
+	}
+
+	first, named := open("a first start without settings", fleets.Registry{}, false)
+	if len(named) != 0 {
+		t.Errorf("a database that remembers no settings, started without any, named %v", named)
+	}
+	last := max(first[0].Desired.Change, first[1].Desired.Change)
+
+	devices, named := open("a start with settings", front, false)
+	last = expectNew("a start with settings", devices, named, last)
+
+	devices, named = open("a second start with the same settings", front, false)
+	if len(named) != 0 || devices[0].Desired.Change != last || devices[1].Desired.Change != last {
+		t.Errorf("a second start with the same settings named %v and left the changes %d and %d, want nothing and %d", named, devices[0].Desired.Change, devices[1].Desired.Change, last)
+	}
+
+	// Also while working out is held.
+	devices, named = open("a start with another credential address", fleets.Registry{PublicURL: front.PublicURL, CredentialURL: "https://other.example.com"}, true)
+	last = expectNew("a start with another credential address", devices, named, last)
+
+	devices, named = open("a start without settings again", fleets.Registry{}, false)
+	expectNew("a start without settings again", devices, named, last)
+}

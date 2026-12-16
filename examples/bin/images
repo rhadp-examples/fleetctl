@@ -12,8 +12,10 @@
 # It records each image pinned by the digest the registry reported in
 # examples/build/images/<version>.json, which examples/bin/os-image and
 # examples/bin/release read, and prints that file on stdout. Podman needs a
-# login to REGISTRY that may push to NAMESPACE (podman login ghcr.io), and
-# the packages have to be public for the devices to pull them.
+# login to REGISTRY that may push to NAMESPACE (podman login ghcr.io). With
+# PRIVATE=off the packages have to be public for the devices to pull them;
+# with PRIVATE=on the devices pull them through the registry front, which
+# holds the credential (see "Private packages" in examples/README.md).
 #
 # PROGRAMS="tocker" builds only some of the three.
 . "$(dirname "$0")/lib.sh"

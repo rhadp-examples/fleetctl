@@ -279,14 +279,14 @@ func readDevices(ctx context.Context, tx *sql.Tx, now time.Time, where string, a
 // and, from a store with features, the feature adds and the entitlements
 // that are stored.
 func (s *Store) readInputs(ctx context.Context, tx *sql.Tx, devices []Device) (Inputs, error) {
-	var in Inputs
+	in := Inputs{Registry: s.registry}
 	if s.features != nil {
 		var err error
 		if in.FeatureAdds, in.Entitlements, err = s.features(ctx, tx); err != nil {
 			return Inputs{}, err
 		}
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT name, default_release FROM device_types`)
+	rows, err := tx.QueryContext(ctx, `SELECT name, os_image_repository, default_release FROM device_types`)
 	if err != nil {
 		return Inputs{}, fmt.Errorf("reading device types: %w", err)
 	}
@@ -295,7 +295,7 @@ func (s *Store) readInputs(ctx context.Context, tx *sql.Tx, devices []Device) (I
 			dt         catalog.DeviceType
 			defaultRel sql.NullString
 		)
-		if err := rows.Scan(&dt.Name, &defaultRel); err != nil {
+		if err := rows.Scan(&dt.Name, &dt.OSImageRepository, &defaultRel); err != nil {
 			rows.Close()
 			return Inputs{}, fmt.Errorf("reading device types: %w", err)
 		}

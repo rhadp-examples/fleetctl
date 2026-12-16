@@ -148,6 +148,9 @@ type Store struct {
 	// features reads the feature adds and the entitlements a working-out
 	// rests on; nil for a store without features.
 	features FeatureReader
+	// registry is the registry front devices pull through, the zero value
+	// for none.
+	registry Registry
 	// added reads the features added to the fleets and the devices that are
 	// shown; nil for a store without features.
 	added AddedReader
@@ -216,6 +219,63 @@ type Option func(*Store)
 // devices the store shows. Without the option no device has a feature.
 func WithFeatures(read FeatureReader, added AddedReader) Option {
 	return func(s *Store) { s.features, s.added = read, added }
+}
+
+// WithRegistry tells the store of the registry front devices pull through:
+// the desired state a device is given then names the front, and a device is
+// kept from a desired state the front cannot serve. Without the option, or
+// with the zero value, there is no front.
+func WithRegistry(r Registry) Option {
+	return func(s *Store) { s.registry = r }
+}
+
+// ApplyRegistry gives every device a new change number, in one change, when
+// the store's registry front is another than the one the database remembers,
+// and remembers the store's. changed says whether it did.
+//
+// A device is given its image references by the front that is set, so that
+// each must fetch its desired state anew when the front changes: the number
+// is written whether or not working out is held, since nothing is worked
+// out. A database that remembers no front counts as one without. The
+// functions registered with OnDesiredChange are told every device once the
+// change is committed.
+func (s *Store) ApplyRegistry(ctx context.Context) (changed bool, err error) {
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
+		var last Registry
+		err := tx.QueryRowContext(ctx, `SELECT public_url, credential_url FROM registry_settings WHERE id = 1`).Scan(&last.PublicURL, &last.CredentialURL)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("reading the registry settings: %w", err)
+		}
+		if last == s.registry {
+			return nil
+		}
+		devices, err := readDevices(ctx, tx, s.now(), ``)
+		if err != nil {
+			return err
+		}
+		if len(devices) > 0 {
+			change, err := nextChange(ctx, tx)
+			if err != nil {
+				return err
+			}
+			for _, d := range devices {
+				d.Desired.Change = change
+				if err := writeWorkedOut(ctx, tx, d); err != nil {
+					return err
+				}
+				s.noteWorked(tx, d.DID)
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO registry_settings (id, public_url, credential_url) VALUES (1, ?, ?)
+			 ON CONFLICT (id) DO UPDATE SET public_url = excluded.public_url, credential_url = excluded.credential_url`,
+			s.registry.PublicURL, s.registry.CredentialURL); err != nil {
+			return fmt.Errorf("remembering the registry settings: %w", err)
+		}
+		changed = len(devices) > 0
+		return nil
+	})
+	return changed, err
 }
 
 // OnDevicesChanged adds fn to what is told once a device was added or
@@ -352,6 +412,15 @@ func NewStore(db *apikit.DB, cat *catalog.Store, now func() time.Time, opts ...O
 	}
 	if err := addDeviceColumns(db.SqlDB); err != nil {
 		return nil, err
+	}
+	// The registry front the fleet service last started with: one row, none
+	// in a database that was never started with one.
+	if _, err := db.SqlDB.Exec(`CREATE TABLE IF NOT EXISTS registry_settings (
+		id             INTEGER PRIMARY KEY CHECK (id = 1),
+		public_url     TEXT NOT NULL,
+		credential_url TEXT NOT NULL
+	)`); err != nil {
+		return nil, fmt.Errorf("creating registry settings table: %w", err)
 	}
 	// A database made while the states were capitalized holds Enrolled.
 	if _, err := db.SqlDB.Exec(`UPDATE devices SET state = ? WHERE state = 'Enrolled'`, StateEnrolled); err != nil {

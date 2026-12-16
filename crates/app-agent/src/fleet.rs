@@ -185,7 +185,7 @@ impl FleetService {
 /// service's Go TLS proxy and stay on the classical key exchanges both
 /// sides have.
 #[allow(deprecated)]
-fn crypto() -> Arc<rustls::crypto::CryptoProvider> {
+pub(crate) fn crypto() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 

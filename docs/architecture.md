@@ -86,8 +86,11 @@ an image of its own. It is a registry that holds the credentials of the
 registries the images are in, and serves a device the images of its own
 desired state for a pull credential the device gets with its certificate.
 It learns who is enrolled and what each device may pull from the broker,
-where the fleet service publishes both. No device is pointed at it yet: the
-desired state still names the images where they are.
+where the fleet service publishes both. A fleet service that is given the
+front's two addresses puts the front before every image reference of the
+desired state it gives a device, and the device's agents pull through it:
+the app agent asks the front for a credential, pulls app and feature images
+with it, and hands it to the host agent to stage the OS image.
 [registry.md](registry.md) describes it.
 
 **On the device** run three programs, written in Rust. An AutoSD device is
