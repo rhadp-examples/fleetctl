@@ -14,7 +14,8 @@ use testkit::{event, Device};
 
 mod common;
 use common::{
-    calls_of, config_digest, first, health_check, image, read, sha256, Qm, BOOTED, CONFIG_PATH,
+    auth_for, calls_of, config_digest, first, health_check, image, issued, now, read, sha256,
+    Asked, AuthFile, CredentialServer, Login, Pki, Qm, BOOTED, CONFIG_PATH, DID, FRONT,
 };
 
 /// An app of a desired state: the independent `ticker-extra` with an image
@@ -2227,4 +2228,234 @@ fn a_staged_or_previous_revision_named_with_another_image_reference_is_not_pulle
     assert_eq!(entry(&returned, "ticker-extra").update, updated('1'));
     let unit = read(&qm.unit("ticker-extra"));
     assert!(unit.contains(&format!("Image={first_image}\n")), "{unit}");
+}
+
+const DAY: i64 = 24 * 60 * 60;
+
+/// The desired state with these apps as a device behind a registry front
+/// is given it, with the front's credential endpoint at `url`.
+fn behind(url: &str, apps: &[Value]) -> DesiredState {
+    let answer = json!({
+        "change": 1,
+        "release": "r",
+        "update_mode": "automatic",
+        "os_image": null,
+        "apps": apps,
+        "registry_host": FRONT,
+        "registry_credential_url": url,
+    });
+    desired::parse(answer.to_string().as_bytes()).expect("a desired state")
+}
+
+/// The one request for a credential the tests' device makes.
+fn asked_once() -> Vec<Asked> {
+    vec![Asked {
+        request: "POST /credential".into(),
+        client: Some(DID.into()),
+    }]
+}
+
+/// What a pull of `image` finds to log in at the front with `password`.
+fn logged_in(image: &str, password: &str) -> Login {
+    Login {
+        image: image.into(),
+        auth: Some(AuthFile {
+            mode: "-rw-------".into(),
+            dir_mode: "drwx------".into(),
+            content: auth_for(FRONT, DID, password),
+        }),
+    }
+}
+
+#[test]
+fn pulls_an_image_of_the_registry_front_with_the_credential_it_asked_for_and_keeps_it_nowhere() {
+    let pki = Pki::new();
+    let server = CredentialServer::start(&pki);
+    server.answer(200, &issued("S3cr3t-marker", now() + DAY));
+    let mut qm = Qm::enrolled(&pki);
+    qm.record_logins();
+    let extra = through_the_front(&image("ticker-extra", 'a'));
+    // An image of another registry is none the front's credential is for.
+    let other = format!("localhost:5000/other@{}", sha256('b'));
+
+    let entries = qm.reconcile(&behind(
+        &server.url,
+        &[
+            app("ticker-extra", Some(&extra), "one\n", '1'),
+            app("other", Some(&other), "two\n", '2'),
+        ],
+    ));
+
+    assert_eq!(entry(&entries, "ticker-extra").update, updated('1'));
+    assert_eq!(entry(&entries, "other").update, updated('2'));
+    // Podman is told what it is told without a credential.
+    assert_eq!(
+        qm.calls("podman pull"),
+        [
+            format!("podman pull {extra}"),
+            format!("podman pull {other}")
+        ]
+    );
+    assert_eq!(
+        qm.logins(),
+        [
+            logged_in(&extra, "S3cr3t-marker"),
+            Login {
+                image: other,
+                auth: None
+            }
+        ]
+    );
+    assert_eq!(server.asked(), asked_once());
+    assert!(!qm.runtime_dir().join("auth.json").exists());
+
+    // The password is in no file the agent keeps and in no argument.
+    for (path, content) in qm.state_files() {
+        assert!(
+            !String::from_utf8_lossy(&content).contains("S3cr3t-marker"),
+            "{}",
+            path.display()
+        );
+    }
+    let calls = qm.stand_ins.calls().join("\n");
+    assert!(!calls.contains("S3cr3t-marker"), "{calls}");
+
+    // A later pull logs in with the credential the agent holds.
+    let next = through_the_front(&image("ticker-extra", 'c'));
+    qm.reconcile(&behind(
+        &server.url,
+        &[app("ticker-extra", Some(&next), "three\n", '3')],
+    ));
+    assert_eq!(qm.logins().last(), Some(&logged_in(&next, "S3cr3t-marker")));
+    assert_eq!(server.asked(), asked_once());
+}
+
+#[test]
+fn pulls_without_a_credential_while_the_desired_state_names_no_credential_endpoint() {
+    let pki = Pki::new();
+    let server = CredentialServer::start(&pki);
+    let mut qm = Qm::enrolled(&pki);
+    qm.record_logins();
+    let extra = through_the_front(&image("ticker-extra", 'a'));
+
+    let entries = qm.reconcile(&automatic(&[app(
+        "ticker-extra",
+        Some(&extra),
+        "one\n",
+        '1',
+    )]));
+
+    assert_eq!(entry(&entries, "ticker-extra").update, updated('1'));
+    assert_eq!(
+        qm.logins(),
+        [Login {
+            image: extra,
+            auth: None
+        }]
+    );
+    assert_eq!(server.asked(), []);
+    assert!(!qm.runtime_dir().join("auth.json").exists());
+}
+
+#[test]
+fn a_credential_the_front_refuses_fails_the_update_with_its_reason_and_nothing_is_pulled() {
+    for error in ["not-enrolled", "untrusted", "expired", "no-certificate"] {
+        let pki = Pki::new();
+        let server = CredentialServer::start(&pki);
+        server.answer(401, &json!({"error": error}));
+        let mut qm = Qm::enrolled(&pki);
+        let extra = through_the_front(&image("ticker-extra", 'a'));
+        let wanted = behind(
+            &server.url,
+            &[app("ticker-extra", Some(&extra), "one\n", '1')],
+        );
+
+        let entries = qm.reconcile(&wanted);
+
+        assert_eq!(
+            entry(&entries, "ticker-extra").update,
+            failed(&format!("registry-{error}"), '1')
+        );
+        assert_eq!(qm.calls("podman pull"), [""; 0]);
+        // A refusal is no attempt that is made again.
+        assert_eq!(server.asked(), asked_once());
+
+        // Nor is it asked again while the desired state names the revision.
+        assert_not_tried_again(&mut qm, &wanted, &entries);
+        assert_eq!(server.asked(), asked_once());
+    }
+}
+
+#[test]
+fn a_credential_endpoint_that_gives_no_credential_is_a_failed_attempt_of_the_pull() {
+    let pki = Pki::new();
+    let extra = through_the_front(&image("ticker-extra", 'a'));
+    let apps = [app("ticker-extra", Some(&extra), "one\n", '1')];
+
+    // Not ready twice, then it is.
+    let server = CredentialServer::start(&pki);
+    server.answer_next(503, &json!({"error": "not-ready"}));
+    server.answer_next(503, &json!({"error": "not-ready"}));
+    let mut qm = Qm::enrolled(&pki);
+    let entries = qm.reconcile(&behind(&server.url, &apps));
+    assert_eq!(entry(&entries, "ticker-extra").update, updated('1'));
+    assert_eq!(server.asked().len(), 3);
+    assert_eq!(qm.calls("podman pull"), [format!("podman pull {extra}")]);
+
+    // Never ready.
+    let server = CredentialServer::start(&pki);
+    server.answer(503, &json!({"error": "not-ready"}));
+    let mut qm = Qm::enrolled(&pki);
+    let entries = qm.reconcile(&behind(&server.url, &apps));
+    assert_eq!(
+        entry(&entries, "ticker-extra").update,
+        failed("pull-failed", '1')
+    );
+    assert_eq!(server.asked().len(), 3);
+    assert_eq!(qm.calls("podman pull"), [""; 0]);
+
+    // An endpoint whose certificate another CA issued.
+    let server = CredentialServer::start(&Pki::new());
+    let mut qm = Qm::enrolled(&pki);
+    let entries = qm.reconcile(&behind(&server.url, &apps));
+    assert_eq!(
+        entry(&entries, "ticker-extra").update,
+        failed("pull-failed", '1')
+    );
+    assert_eq!(server.asked(), []);
+    assert_eq!(qm.calls("podman pull"), [""; 0]);
+}
+
+#[test]
+fn a_pull_that_failed_with_a_credential_is_tried_again_with_a_new_one() {
+    let pki = Pki::new();
+    let server = CredentialServer::start(&pki);
+    server.answer_next(200, &issued("first", now() + DAY));
+    server.answer(200, &issued("second", now() + DAY));
+    let mut qm = Qm::enrolled(&pki);
+    qm.record_logins();
+    qm.fail_pulls(1);
+    let extra = through_the_front(&image("ticker-extra", 'a'));
+
+    let entries = qm.reconcile(&behind(
+        &server.url,
+        &[app("ticker-extra", Some(&extra), "one\n", '1')],
+    ));
+
+    assert_eq!(entry(&entries, "ticker-extra").update, updated('1'));
+    assert_eq!(
+        qm.logins(),
+        [logged_in(&extra, "first"), logged_in(&extra, "second")]
+    );
+    assert_eq!(server.asked().len(), 2);
+    assert!(!qm.runtime_dir().join("auth.json").exists());
+
+    // The credential of the pull that went through is kept.
+    let next = through_the_front(&image("ticker-extra", 'c'));
+    qm.reconcile(&behind(
+        &server.url,
+        &[app("ticker-extra", Some(&next), "three\n", '3')],
+    ));
+    assert_eq!(qm.logins().last(), Some(&logged_in(&next, "second")));
+    assert_eq!(server.asked().len(), 2);
 }

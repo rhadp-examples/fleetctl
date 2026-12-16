@@ -513,6 +513,12 @@ impl Device {
         self.path("units")
     }
 
+    /// The app agent's runtime directory, which the agent makes.
+    #[must_use]
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.path("run")
+    }
+
     /// The stand-ins for the `podman` and `systemctl` the app agent runs.
     #[must_use]
     pub fn stand_ins(&self) -> &StandIns {
@@ -542,6 +548,8 @@ impl Device {
             self.state_dir().into(),
             "--units-dir".into(),
             self.units_dir().into(),
+            "--runtime-dir".into(),
+            self.runtime_dir().into(),
             "--metrics-dir".into(),
             self.archive_dir().into(),
         ]

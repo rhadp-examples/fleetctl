@@ -425,6 +425,7 @@ func (d *device) StartQM(t *testing.T, args ...string) *process {
 	return startWith(t, env, "app-agent", append([]string{
 		"--socket", d.path("l.sock"), "--seed-dir", d.SeedDir, "--state-dir", d.StateDir,
 		"--units-dir", d.UnitsDir, "--metrics-dir", d.ArchiveDir,
+		"--runtime-dir", d.path("run"),
 	}, args...)...)
 }
 

@@ -1897,3 +1897,43 @@ fn a_features_revision_named_with_another_image_reference_is_the_one_the_agent_h
     assert_eq!(qm.calls("podman pull"), [""; 0]);
     assert_eq!(back.features, report.features);
 }
+
+#[test]
+fn pulls_a_features_image_of_the_registry_front_with_the_credential_it_asked_for() {
+    let pki = common::Pki::new();
+    let server = common::CredentialServer::start(&pki);
+    server.answer(
+        200,
+        &common::issued("for-the-feature", common::now() + 24 * 60 * 60),
+    );
+    let mut qm = Qm::enrolled(&pki);
+    qm.record_logins();
+    let scent = format!("{}/{}", common::FRONT, image("scent", 'a'));
+    let answer = json!({
+        "change": 1,
+        "release": "r",
+        "update_mode": "automatic",
+        "os_image": null,
+        "apps": [],
+        "features": [feature("cabin-scent", &scent, '1', None, false, false)],
+        "available_features": [],
+        "registry_host": common::FRONT,
+        "registry_credential_url": server.url,
+    });
+    let wanted = desired::parse(answer.to_string().as_bytes()).expect("a desired state");
+
+    let report = reconcile(&mut qm, &wanted, approval::Device::Unavailable);
+
+    assert_eq!(state_of(&report, "cabin-scent"), Some(State::Active));
+    assert_eq!(qm.calls("podman pull"), [format!("podman pull {scent}")]);
+    let logins = qm.logins();
+    assert_eq!(logins.len(), 1);
+    let auth = logins[0].auth.as_ref().expect("an auth file");
+    assert_eq!(
+        auth.content,
+        common::auth_for(common::FRONT, common::DID, "for-the-feature")
+    );
+    assert_eq!(auth.mode, "-rw-------");
+    assert_eq!(server.asked().len(), 1);
+    assert!(!qm.runtime_dir().join("auth.json").exists());
+}
