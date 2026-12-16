@@ -1,0 +1,206 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "21",
+  "spec_name": "pulls_through_registry_front",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "evidence_tests": "go run ./internal/evidencetests {tests}"
+  },
+  "dependencies": [
+    {
+      "spec": "20",
+      "reason": "pulls through the front it builds, asks its credential endpoint, and relies on the image sets it authorizes by"
+    },
+    {
+      "spec": "06",
+      "reason": "adds the fleet service's registry settings to the manifests of deploy/openshift"
+    },
+    {
+      "spec": "10",
+      "reason": "changes the references of the desired state a device is given"
+    },
+    {
+      "spec": "11",
+      "reason": "gives the app pulls a credential and changes when a revision counts as new"
+    },
+    {
+      "spec": "12",
+      "reason": "adds a credential to the stage request and to the host agent's staging"
+    },
+    {
+      "spec": "14",
+      "reason": "gives the feature pulls a credential"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Name the front in what a device is given, and keep ports and old settings out",
+      "criteria": [
+        "REQ-1.1",
+        "REQ-1.2",
+        "REQ-1.3",
+        "REQ-1.4",
+        "REQ-1.5",
+        "REQ-1.6"
+      ],
+      "steps": [
+        "Add the behaviours to internal/fleets/desired_test.go, internal/fleets/fleets_test.go, internal/fleetd/desired_test.go and cmd/fleetd/main_test.go and confirm they fail",
+        "In internal/fleets, add the type Registry{PublicURL, CredentialURL string} with the methods Set() bool (both URLs are there) and Host() string (the public URL's host, with `:port` when it names one), the store option WithRegistry(Registry) beside WithFeatures, and a field Registry on Inputs that the store fills from its own",
+        "Give Deliver a fourth parameter of that type: when it is set, prefix os_image and every app's and feature's image with the front's host and `/`, with `docker.io/` between for a reference without a registry host and `docker.io/library/` for one of a single part, read with package 20's catalog.SplitReference, leaving a null image null and a reference whose registry host carries a port as it is, and add `registry_host` and `registry_credential_url` to Delivered, each with `omitempty`; revisions stay AppRevision of the app as stored. Store.Delivered passes the store's Registry; a reference SplitReference cannot read is left as it is, and WorkOut gives no condition for it",
+        "Have the store's read of the inputs of working out load each device type's os_image_repository into Inputs.DeviceTypes. In WorkOut, when Inputs.Registry is set and the device type's OS image repository or the image of an app or feature the device gets has a registry host with a port, as catalog.SplitReference returns it, return the device with its previous desired state and a Condition of the new type ConditionUpstreamPort (`upstream-port`, beside ConditionRenderError in membership.go), message `release \"<r>\": image <reference> names a registry with a port, which a registry front cannot serve; the previous desired state stays in force`, where the render error does the same",
+        "Remember the settings: a new table `registry_settings` with one row of the two URLs, made where the store makes its tables. Add the method Store.ApplyRegistry(ctx) (changed bool, err error): when the row differs from the store's Registry (no row counts as two empty values), it takes in one transaction the next change number where working-in takes its, writes it as the desired change of every device directly, whether or not working out is held, writes the row, names every DID to the desired-change hooks after the commit, and returns true; otherwise it does nothing",
+        "In internal/fleetd, add the options RegistryPublicURL and RegistryCredentialURL, read from the environment where the other options are, and the constants RegistryPublicURLEnv (`FLEETD_REGISTRY_PUBLIC_URL`) and RegistryCredentialURLEnv (`FLEETD_REGISTRY_CREDENTIAL_URL`) in a new file registry.go; validate them where the broker's settings are validated: both or neither, each `https`, a host, an optional port, and nothing else; `fleetd serve` exits 1 naming the variable. Give fleetdtest.Config the two fields and pass them to fleetd.Options",
+        "internal/fleetd calls ApplyRegistry once at start, after its hooks are registered and before it serves; when it returns true, the broker client nudges every device of the list once, right after it has published the list on its first connection, and the image sets are published on that connection as on every one",
+        "Keep the image-set publication of package 20 on the stored, upstream references",
+        "Update docs/desired-state.md (the new field, the rewritten references, the condition) and docs/uplink.md (the desired state's shape)"
+      ],
+      "touches": [
+        "internal/fleets/desired.go",
+        "internal/fleets/store.go",
+        "internal/fleets/reconcile.go",
+        "internal/fleets/membership.go",
+        "internal/fleets/desired_test.go",
+        "internal/fleets/fleets_test.go",
+        "internal/fleetd/registry.go",
+        "internal/fleetd/server.go",
+        "internal/fleetd/desired_test.go",
+        "cmd/fleetd/main.go",
+        "cmd/fleetd/main_test.go",
+        "docs/desired-state.md",
+        "docs/uplink.md",
+        "internal/fleetd/fleetdtest/fleetdtest.go",
+        "internal/fleetd/broker.go",
+        "internal/fleetd/desired.go"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Keep a revision whose image reference alone changed",
+      "criteria": [
+        "REQ-2.8"
+      ],
+      "steps": [
+        "Add the behaviour to crates/app-agent/tests/apps.rs beside the test of putting back a lost unit, and for a feature in crates/app-agent/tests/features.rs, and confirm they fail",
+        "In crates/app-agent/src/apps.rs, compare a kept revision with a desired one by revision, config digest, paths and unit kind, not by image: where the reconciler asks whether the wanted revision is the running, staged, previous or failed one, a wanted revision that differs only in its image is that kept revision",
+        "For such a revision use the kept image reference everywhere the wanted one is used today: the unit that is written or put back, the check that the storage holds the image, and the state file, which keeps the old reference; nothing is pulled for it",
+        "Describe the rule in docs/device.md where an app's revision is explained"
+      ],
+      "touches": [
+        "crates/app-agent/src/apps.rs",
+        "crates/app-agent/src/features.rs",
+        "crates/app-agent/tests/apps.rs",
+        "crates/app-agent/tests/features.rs",
+        "docs/device.md"
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Ask the front for a pull credential and pull app and feature images with it",
+      "criteria": [
+        "REQ-2.1",
+        "REQ-2.2",
+        "REQ-2.3",
+        "REQ-2.4",
+        "REQ-2.5",
+        "REQ-2.6",
+        "REQ-2.7"
+      ],
+      "steps": [
+        "Add the behaviours to crates/app-agent/tests/registry.rs (new), apps.rs and features.rs, with two helpers in crates/app-agent/tests/common/mod.rs: one that makes a CA, a server certificate for 127.0.0.1 and a device certificate with rcgen's CertificateParams and writes the state directory's files, and a credential server (rustls; it asks for a client certificate, records it and answers `/credential` as the test sets it); confirm they fail",
+        "Read `registry_credential_url` and `registry_host` in crates/app-agent/src/desired.rs as optional strings of the answer (absent or null is none; any other type makes the answer none, as for its other keys), keep them in the desired state the agent stores, and hand them to the app reconciler and the OS driver with the desired state. The credential is used for an image only when both are there and the image's registry host is `registry_host`",
+        "Add the public module crates/app-agent/src/registry.rs with Credential{username, password, expires_at} and Credentials, which is Clone and shares one kept credential behind a mutex: the public type Clock = Arc<dyn Fn() -> i64 + Send + Sync> giving Unix seconds; Credentials::new(state_dir, clock); Debug written by hand to print no part of a credential, and PartialEq and Eq as identity of the shared credential (Arc::ptr_eq), so that apps::Config keeps its derives; get(url) -> Result<Credential, Refusal>, where Refusal is Refused(error) for a 401 with a JSON `error` and Unavailable otherwise; forget(). get returns the kept credential while more than 1 h of it is left, else sends the POST with ureq on rustls as crates/app-agent/src/fleet.rs builds its client, with device.crt and device.key as the client certificate and ca.crt plus ca.crt.next as the only roots and a 30 s limit, and parses expires_at with the time crate's Rfc3339, for which the workspace's time dependency gains the feature `parsing`",
+        "Add the flag `--runtime-dir` (default `/run/app-agent`) where the app agent's flags are read; the agent makes the directory with mode 0700 at start. Build one Credentials at start and give it to the app reconciler as the new fields `credentials: Option<Credentials>` and `runtime_dir: PathBuf` of apps::Config and to the OS driver through a new builder method `with_credentials`; crates/app-agent/tests/common/mod.rs does the same",
+        "In the reconciler's pull: for an image under `registry_host` with a credential URL, before each attempt get the credential; Refused(error) ends the pull at once and fails the update with reason `registry-<error>`; Unavailable counts as a failed attempt; write auth.json (mode 0600) for the image's registry host, run the same `podman pull <image>` with REGISTRY_AUTH_FILE set for that one call, delete the file, and after a failed attempt forget the credential. Any other pull is as today",
+        "Have the testkit device and the Go device of test/device pass `--runtime-dir` under the device's directory",
+        "Describe the flag, the credential request and the reasons in docs/device.md"
+      ],
+      "touches": [
+        "Cargo.toml",
+        "crates/app-agent/src/registry.rs",
+        "crates/app-agent/src/lib.rs",
+        "crates/app-agent/src/desired.rs",
+        "crates/app-agent/src/apps.rs",
+        "crates/app-agent/src/features.rs",
+        "crates/app-agent/tests/common/mod.rs",
+        "crates/app-agent/tests/registry.rs",
+        "crates/app-agent/tests/apps.rs",
+        "crates/app-agent/tests/features.rs",
+        "crates/testkit/src/device.rs",
+        "test/device/device_test.go",
+        "docs/device.md",
+        "crates/app-agent/src/os.rs"
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Carry the credential over the host link and stage with it",
+      "criteria": [
+        "REQ-3"
+      ],
+      "steps": [
+        "Add the behaviours to crates/host-agent/tests/os.rs and crates/app-agent/tests/os.rs and confirm they fail",
+        "In the hostlink crate, add to lib.rs the type Credential{username, password}, the constant BAD_CREDENTIAL (`bad-credential`) and the documentation of the stage payload's optional `credential` object; in link.rs add Link::stage_with(image, credential: Option<&Credential>), which sends the payload with the credential when there is one, and have Link::stage(image) call it with none, so that its callers stay as they are",
+        "In the app agent's OS driver (crates/app-agent/src/os.rs): for an image under `registry_host` with a credential URL, get the credential before a stage request, on a blocking task (tokio's spawn_blocking), and send it with stage_with; Refused(error) fails the OS update with reason `registry-<error>` and asks for no stage; Unavailable leaves the update `staging` and is asked again at the next look, at most once in 10 s; when a stage ends `failed` with `pull-failed`, forget the credential",
+        "In the host agent, add the flag `--auth-file` (default `/run/ostree/auth.json`) in main.rs and delete that file at start, before the socket is served",
+        "In update.rs, read `credential` from the stage payload (absent or null is none): refuse a malformed one with BAD_CREDENTIAL where an unpinned image is refused; keep it in memory with the stage alone, never in the state file; before the label is read write the auth file (directory 0700 when missing, file 0600) for the image's registry host and add `--authfile <file>` to skopeo's arguments; run `bootc switch <image>` unchanged; delete the file when the stage ends, on every way out; the base64 is the workspace's base64 crate, added to crates/host-agent/Cargo.toml",
+        "Confirm in the documentation or the source of bootc 1.17.5 that `bootc switch` reads registry credentials from `/run/ostree/auth.json`, and write down in docs/device.md what was read and where; when it reads another path, stop and report instead of choosing one",
+        "Have the testkit device and the Go device of test/device pass `--auth-file` under the device's directory",
+        "Describe the payload and the refusal in docs/hostlink.md and the flag and the auth file in docs/device.md"
+      ],
+      "touches": [
+        "crates/hostlink/src/lib.rs",
+        "crates/hostlink/src/link.rs",
+        "crates/app-agent/src/os.rs",
+        "crates/app-agent/tests/os.rs",
+        "crates/host-agent/src/main.rs",
+        "crates/host-agent/src/update.rs",
+        "crates/host-agent/tests/os.rs",
+        "crates/testkit/src/device.rs",
+        "test/device/device_test.go",
+        "docs/hostlink.md",
+        "docs/device.md",
+        "crates/host-agent/Cargo.toml"
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Set the fleet service's registry settings on OpenShift and give the examples a private mode",
+      "criteria": [
+        "REQ-1.7",
+        "REQ-4"
+      ],
+      "steps": [
+        "Add the behaviours to test/e2e/openshift_test.go's offline overlay checks and to test/check/examples_test.go (new) and confirm they fail",
+        "In test/check/examples_test.go, run the scripts with EXAMPLES_BUILD under t.TempDir(), holding a fleet.env that sets EXAMPLES_ENV and what examples/bin/release reads of it, the os.json `--os 1` reads, and a recording stub as FLEETCTL, and with a recording curl stub first on PATH",
+        "In deploy/openshift/base/fleetd.yaml give the fleet service the variables REGISTRY_ROUTE_HOST and REGISTRY_CREDENTIAL_ROUTE_HOST, and FLEETD_REGISTRY_PUBLIC_URL as `https://$(REGISTRY_ROUTE_HOST)` and FLEETD_REGISTRY_CREDENTIAL_URL as `https://$(REGISTRY_CREDENTIAL_ROUTE_HOST):443`, as FLEETD_BROKER_PUBLIC_URL is made from BROKER_ROUTE_HOST; in overlays/example and overlays/e2e add replacements that copy the hosts of the Routes `fleetreg` and `fleetreg-credential` into the two variables",
+        "In examples/config.env add `PRIVATE=${PRIVATE:-off}` and `REGISTRY_URL=${REGISTRY_URL:-}` and change its comment that says the packages have to be public to name both modes; in examples/bin/lib.sh refuse any other value of PRIVATE with exit 1 beside the check of QM. In examples/bin/lib.sh let the environment name the build directory and the fleetctl program (`BUILD=${EXAMPLES_BUILD:-$EXAMPLES/build}`, `FLEETCTL=${FLEETCTL:-$BUILD/bin/fleetctl}`), which the checks use, and add a function that, with PRIVATE=on, refuses as REQ-4.1 says, asking `curl -s -o /dev/null -w '%{http_code}' --max-time 10 \"$REGISTRY_URL/healthz\"`; examples/bin/release calls it before its first fleetctl call. Replace the comment in examples/bin/images that says the packages have to be public with one that names both modes; the scripts print nothing about package visibility today, so nothing else changes in them",
+        "Add to examples/README.md a section `Private packages`: that it needs the fleet service and the front on OpenShift with a publicly trusted certificate at the registry Route; that private mode covers what devices pull, while `examples/bin/os-image` and `examples/bin/device` pull from ghcr.io themselves when they build and flash and are given no login by the scripts; the order that follows: build and flash while the packages are public, then make them private, create the Secret `fleetreg-upstream` with a read token for ghcr.io, `export PRIVATE=on REGISTRY_URL=https://<registry route host>`, and run the releases and updates of the scenarios. Add the switch to the scripts table, and to every passage and troubleshooting row of the README that tells the user to make a package public the words that it holds with `PRIVATE=off` and for the build and flash steps",
+        "Update docs/registry.md (how devices use the front, the fleet service's two settings, that every device image must carry these agents before the settings are set), docs/openshift.md (the two variables) and docs/architecture.md (the pull path), and record in the new ADR docs/adr/41-rewrite-image-references-for-the-front-when-a-device-is-given-its-desired-state.md the decisions the code alone does not show: where references are rewritten, the same-revision rule, how each tool gets the credential, and the reasons",
+        "Create test/device/registry_test.go with the harness PATH-1's smoke check runs on: the fleet service of cloud_test.go with the two settings and its broker; registry.Start with a signing key, an upstream credential file for `ghcr.io`, Options.UpstreamDial naming the registrytest registry for `ghcr.io`, the broker's CA as its CA file, a credential endpoint certificate for the IP address 127.0.0.1 from pki.NewServerCert under that CA, and the client certificate of fleetdtest's Broker.ClientCert(t, \"fleet-registry\"); and the three stand-in scripts the path describes"
+      ],
+      "touches": [
+        "deploy/openshift/base/fleetd.yaml",
+        "deploy/openshift/overlays/example/kustomization.yaml",
+        "deploy/openshift/overlays/e2e/kustomization.yaml",
+        "test/e2e/openshift_test.go",
+        "test/check/examples_test.go",
+        "examples/config.env",
+        "examples/bin/release",
+        "examples/bin/images",
+        "examples/README.md",
+        "docs/registry.md",
+        "docs/openshift.md",
+        "docs/architecture.md",
+        "docs/adr/41-rewrite-image-references-for-the-front-when-a-device-is-given-its-desired-state.md",
+        "test/device/registry_test.go",
+        "examples/bin/lib.sh"
+      ],
+      "done_when": [
+        "with `PRIVATE` unset, `bash -n` passes for every script under examples/bin and `examples/bin/status` prints as before"
+      ]
+    }
+  ]
+}

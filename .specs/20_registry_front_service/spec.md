@@ -145,7 +145,7 @@ The upstream's `404` is passed on as `404` (`MANIFEST_UNKNOWN`, `BLOB_UNKNOWN`).
 Settled while this package was written, from the code:
 
 1. **Scope** This package is the first part of the split of `.specs/prd/04-registry-front.prd.json`: `fleetreg` itself. Why: the person confirmed the split, and the second part builds on this one.
-2. **Topics** `fleetreg` reads the list of enrolled devices and the CAs from the existing retained `fleet/broker`, and each device's images from a new retained topic `registry/images/<did>`, payload `{"images": ["<repository>@sha256:<hex>", …]}`; an empty retained payload removes a device's set. Why: the list already holds what the front needs, and one message per device stays far below the broker's 1 MiB packet limit at 29 000 devices.
+2. **Topics** `fleetreg` reads the list of enrolled devices and the CAs from the existing retained `fleet/broker`, and the devices' images from 4096 new retained topics `registry/images/<shard>`, where a device's shard is the first three characters of its DID; the payload is `{"devices": {"<did>": ["<repository>@sha256:<hex>", …]}}` for every device of the shard, and an empty retained payload for a shard without devices. Why: the list already holds what the front needs; the broker sends a new subscriber at most 8192 retained messages, so one message per device would not reach the front at 29 000 devices, while 4096 shards of about 7 devices each stay far below that and below the 1 MiB packet limit.
 3. **Images of a device** are its desired state's `os_image`, the image of every entry of `apps`, and the image of every entry of `features`. Why: those are the references the device is ever told to pull.
 4. **Not ready** A replica that has not received the list, and a request of an enrolled device whose image set has not arrived, are answered `503` with `Retry-After: 10`, never `403`. Why: retained messages arrive one by one, and a refusal that is only a delay must not fail an update.
 5. **Settings** come from the environment alone, as the broker's do (`FLEETREG_…`); an unset required one exits 2 and names it, an unusable file exits 1. Why: `fleetd broker` set the convention.
@@ -156,6 +156,20 @@ Settled while this package was written, from the code:
 10. **Health** `GET /healthz` on the registry endpoint answers `200` once the list was read, else `503`; it needs no credential. Why: rolling updates of two replicas need a readiness probe.
 11. **Too many requests** The 1001st request is answered `503` with error code `UNAVAILABLE`. Why: the distribution specification has no code for it, and clients retry a `503`.
 12. **Local** Nothing in the Makefile starts `fleetreg`; `make build` builds `bin/fleetreg`. Why: the PRD keeps the front out of local fleets.
+
+13. **Upstream host with a port** `fleetreg` accepts an upstream host with a port (`registry.example:5000`) as the first part of a request path and in an image set. Why: the limit on ports is in the references the fleet service rewrites for devices, which is the next package's; the front's own tests reach their registry at `127.0.0.1:<port>`.
+14. **A deleted device's set** leaves with the next publication of its shard, which the fleet service makes when the devices of the shard change; `fleetreg` serves only DIDs of the list, whatever a shard still names, and keeps what a shard says of a DID the list does not name yet. Why: retained messages arrive in any order, and a deletion made while the fleet service was disconnected is repaired when it publishes every shard on connecting.
+15. **A DID** is 32 lowercase hexadecimal characters, in topics, lists and user names. Why: it is the fleet service's own rule.
+16. **Files that are renewed** The credential endpoint's certificate and key and the CA file are read for each connection, and the broker client certificate for each connection attempt, as the broker does; the signing key and the upstream credential file are read once. Why: cert-manager renews the first three.
+17. **The log** has one `request` line for every request under `/v2/`, with `kind` `ping` for `/v2/` itself, and none for `/healthz`.
+18. **Authorizing needs manifests** When a manifest of the device's set cannot be fetched to decide on an index entry or a blob: an upstream failure is answered `502`, and a manifest the upstream does not have names nothing. Manifests are kept in memory, least recently used first out, at most 1000, each at most 4 MiB.
+
+19. **A reference without a registry host** (`acme/app@sha256:…`, which a release may name) is `docker.io/acme/app@sha256:…` to the front, and one of a single part (`nginx@sha256:…`) is `docker.io/library/nginx@sha256:…`; the fleet service publishes them in that form: a first part with no `.`, no `:` and other than `localhost` is no host. Why: it is the convention of the tools that pull.
+20. **Manifests in memory are served from memory** A manifest request for a digest the front holds verified is answered without the upstream, and a `HEAD` is answered from a verified `GET`. Why: a digest names its bytes for good.
+21. **Error codes beyond the distribution specification's** `UNAVAILABLE` for every `503` and `UPSTREAM` for every `502`.
+
+22. **What the fleet service publishes of a reference** is host, path and digest: a tag a release names beside the digest is left out, and a reference that is not in the grammar of a release's image (a device type's OS image repository is not checked when it is created) is left out of the set and logged. Why: a device asks for a manifest by digest alone, and one bad repository must not cost a whole shard its images.
+23. **The log's `detail`** names what `upstream` stands for: the upstream's status, or `timeout`, `connect`, `redirects`, `stalled` or `broken`.
 
 ## Dependencies
 - 04 `enrollment` (draft, every task done): the device certificate and the list of enrolled devices.
@@ -208,40 +222,43 @@ Status: **verified**
 
 #### Criteria
 
-1. [REQ-1.1] WHEN `fleetreg` is started with every required setting of its environment usable (`FLEETREG_TLS_CERT_FILE`, `FLEETREG_TLS_KEY_FILE`, `FLEETREG_CA_FILE`, `FLEETREG_SIGNING_KEY_FILE`, `FLEETREG_UPSTREAM_CREDENTIALS_FILE`, `FLEETREG_BROKER_URL`, `FLEETREG_BROKER_CLIENT_CERT_FILE`, `FLEETREG_BROKER_CLIENT_KEY_FILE`; optional `FLEETREG_REGISTRY_ADDR`, `FLEETREG_CREDENTIAL_ADDR`, `FLEETREG_UPSTREAM_CA_FILE`), THE fleetreg SHALL listen on the registry address (default `:8884`, plain HTTP) and on the credential address (default `:8885`, TLS with the certificate of its files), connect to the broker with its client certificate, and write one JSON log line with event `started` and both addresses
-   → the process keeps running; `GET /v2/` on the registry address answers 401 and a TLS handshake on the credential address presents the certificate of the files
+1. [REQ-1.1] WHEN `fleetreg` is started with every required setting of its environment usable (`FLEETREG_TLS_CERT_FILE`, `FLEETREG_TLS_KEY_FILE`, `FLEETREG_CA_FILE`, `FLEETREG_SIGNING_KEY_FILE`, `FLEETREG_UPSTREAM_CREDENTIALS_FILE`, `FLEETREG_BROKER_URL`, `FLEETREG_BROKER_CLIENT_CERT_FILE`, `FLEETREG_BROKER_CLIENT_KEY_FILE`; optional `FLEETREG_REGISTRY_ADDR`, `FLEETREG_CREDENTIAL_ADDR`, `FLEETREG_UPSTREAM_CA_FILE`), THE fleetreg SHALL listen on the registry address (default `:8884`, plain HTTP) and on the credential address (default `:8885`, TLS with the certificate of its files), connect to the broker with its client certificate, and write one JSON log line with event `started`, `version` (the Makefile's VERSION, linked into the command's `version` variable, `dev` otherwise) and both addresses
+   → the process keeps running; `GET /v2/` on the registry address answers 503 before the list arrives and 401 after it; a TLS handshake on the credential address presents the certificate of the files
    Check: integration
-   - setup: a broker started with broker.Start and a CA from internal/pki
+   - setup: a broker started with broker.Start and a CA from internal/pki; a client certificate with common name fleet-registry
    ```
-   in cmd/fleetreg/main_test.go (new), shaped as TestBrokerCommandServesWithItsCertificateUntilSIGTERMAndExitsZero in cmd/fleetd/main_test.go: run the command with files under t.TempDir() and a broker from internal/broker; assert GET http://<registry addr>/v2/ == 401; assert the TLS peer certificate on the credential addr is the file's; assert a log line with event 'started'; send SIGTERM while a blob transfer is in progress; assert exit code 0 inside 10 s
+   in cmd/fleetreg/main_test.go (new), shaped as TestBrokerCommandServesWithItsCertificateUntilSIGTERMAndExitsZero in cmd/fleetd/main_test.go, calling run(args, stdout, stderr) with the variables set by t.Setenv and files under t.TempDir(): assert GET http://<registry addr>/v2/ == 503; publish a list on fleet/broker as the client fleet-service; assert eventually GET /v2/ == 401; assert the TLS peer certificate on the credential addr is the file's; assert a log line with event 'started' and both addresses; replace the certificate files with another certificate and assert the next handshake presents it
    ```
 1. [REQ-1.2] IF a file a setting names cannot be used: the certificate, key or CA file cannot be read, the certificate does not match the key, the signing key file is missing or holds fewer than 32 bytes, the upstream credential file is not valid JSON of the form `{"registries": {"<host>": {"username": "…", "password": "…"}}}`, or `FLEETREG_BROKER_URL` is not a `tls://` URL, THEN THE fleetreg SHALL write one line to stderr that names the environment variable of the setting and exit without listening
    → exit code 1; stderr holds one line starting `fleetreg: ` that names the variable; neither address accepts a connection
    Check: unit
    ```
-   in cmd/fleetreg/main_test.go, a table as TestBrokerCommandRefusesToStartOnSettingsItCannotUse over {unreadable cert, key of another cert, unreadable CA, missing signing key, 31-byte signing key, credentials file '{', credentials entry without password, broker URL 'http://x'}: code = run(env); assert code == 1; assert stderr names the variable; assert dial of both addrs fails
+   in cmd/fleetreg/main_test.go, a table as TestBrokerCommandRefusesToStartOnSettingsItCannotUse over {unreadable cert, key of another cert, unreadable CA, missing signing key, 31-byte signing key, credentials file '{', credentials entry without password, broker URL 'http://x'}: code = run(nil, stdout, stderr) with the variables set by t.Setenv; assert code == 1; assert stderr names the variable; assert dial of both addrs fails
    ```
-1. [REQ-1.3] IF `fleetreg` is started with an argument or flag it does not have, or with a required environment variable unset, THEN THE fleetreg SHALL write a line naming the mistake to stderr and exit without listening
-   → exit code 2; stderr names the flag, or `<VARIABLE> is not set`
+1. [REQ-1.3] IF `fleetreg` is started with a flag other than `-h` or `--help`, with a positional argument, or with a required environment variable unset, THEN THE fleetreg SHALL write a line naming the mistake to stderr and exit without listening
+   → exit code 2; stderr names the flag or argument, or says `<VARIABLE> is not set`; `-h` and `--help` print the usage with every variable to stdout and exit 0
    Check: unit
    ```
-   in cmd/fleetreg/main_test.go, a table as TestBrokerCommandExitsTwoOnAMisusedFlag over {'--nope', a positional argument, each required variable unset in turn}: assert run(args, env) == 2; assert stderr names it
+   in cmd/fleetreg/main_test.go, a table as TestBrokerCommandExitsTwoOnAMisusedFlag over {'--nope', a positional argument, each required variable unset in turn}: assert run(args, stdout, stderr) == 2; assert stderr names it; assert run(['--help']) == 0 and stdout names FLEETREG_SIGNING_KEY_FILE
    ```
 1. [REQ-1.4] WHEN the running `fleetreg` receives SIGTERM or SIGINT, THE fleetreg SHALL stop accepting connections, end the requests in progress, close its broker connection and exit
-   → exit code 0 inside 10 s, also while a blob transfer is in progress
-   Check: same as REQ-1.1
-1. [REQ-1.5] IF a request under `/v2/` is not a `GET` or `HEAD` of `/v2/`, of a manifest or of a blob: a push (`POST`, `PUT`, `PATCH`, `DELETE`), a tag list (`…/tags/list`), `/v2/_catalog` or a referrers request, THEN THE fleetreg SHALL refuse the request without asking the upstream
+   → exit code 0 inside 10 s, also while a blob transfer is in progress, which is cut
+   Check: integration
+   ```
+   in cmd/fleetreg/main_test.go, with the test registry of internal/registry/registrytest sending a blob slowly, a broker, a list, a shard and a credential: start a blob download; send SIGTERM; assert the command returned 0 inside 10 s; assert the download ended with a short body
+   ```
+1. [REQ-1.5] IF a request under `/v2/` is not a `GET` or `HEAD` of `/v2/`, of a manifest or of a blob: a push (`POST`, `PUT`, `PATCH`, `DELETE`), a tag list (`…/tags/list`), `/v2/_catalog` or a referrers request, THEN THE fleetreg SHALL refuse the request without asking the upstream, after the checks of readiness and of the credential
    → HTTP 405 with body `{"errors": [{"code": "UNSUPPORTED", "message": …}]}`; the upstream received no request
    Check: unit
    - setup: a front with a test upstream that counts requests
    ```
    in internal/registry/registry_test.go (new), a table over {POST /v2/ghcr.io/a/b/blobs/uploads/, PUT manifests/<digest>, DELETE blobs/<digest>, GET /v2/ghcr.io/a/b/tags/list, GET /v2/_catalog} sent with a valid credential: assert status == 405; assert json.errors[0].code == 'UNSUPPORTED'; assert upstream.requests == 0
    ```
-1. [REQ-1.6] IF 1000 requests are in progress in one `fleetreg` process and another arrives on the registry endpoint, THEN THE fleetreg SHALL answer the further request at once without serving it
-   → HTTP 503 with header `Retry-After: 10` and error code `UNAVAILABLE`; the requests in progress are not disturbed
+1. [REQ-1.6] IF 1000 requests under `/v2/` are in progress in one `fleetreg` process and another arrives, THEN THE fleetreg SHALL answer the further request at once without serving it
+   → HTTP 503 with header `Retry-After: 10` and error code `UNAVAILABLE`, decided before readiness and the credential are looked at; the requests in progress are not disturbed; `/healthz` is neither counted nor refused
    Check: unit
    ```
-   in internal/registry/registry_test.go (new), with the limit set to 2 through the package's options: hold 2 blob requests open on a slow upstream; r = get(third); assert r.status == 503; assert r.header['Retry-After'] == '10'; release; assert both held requests completed with 200
+   in internal/registry/registry_test.go (new), with the limit set to 2 through the package's options: hold 2 blob requests open on a slow upstream; r = get(third); assert r.status == 503; assert r.header['Retry-After'] == '10'; release; assert both held requests completed with 200; assert get('/healthz').status == 200 while both are held
    ```
 1. [REQ-1.7] THE fleetreg SHALL for any response it sends and any line it logs, leave out every upstream user name's password or token, the signing key, and the password of every pull credential except in the body of the `200` answer that issues it
    Check: integration
@@ -262,51 +279,51 @@ Status: **verified**
 
 #### Criteria
 
-1. [REQ-2.1] WHEN the fleet service connects to the broker, the first time and after every reconnect, THE fleet service SHALL publish for every device it holds, retained with QoS 1 on `registry/images/<did>`, the JSON `{"images": [...]}` of the device's desired state: its `os_image`, the image of every entry of `apps` and the image of every entry of `features`, each `<repository>@sha256:<hex>` as the release names it, without duplicates, in ascending order; an empty array for a device whose desired state names none
-   → a subscriber of `registry/images/#` holds one retained message per device of `fleetctl device list`
+1. [REQ-2.1] WHEN the fleet service connects to the broker, the first time and after every reconnect, THE fleet service SHALL publish, whether or not nudges are switched off, retained with QoS 1 on each of the 4096 topics `registry/images/<shard>` (`000` to `fff`), the JSON `{"devices": {"<did>": [...]}}` with an entry for every device it holds whose DID begins with the shard: the images of the device's desired state (its `os_image`, the image of every entry of `apps` and of `features`), each as `<host>/<path>@sha256:<hex>`: without the tag a release may name beside the digest, with `docker.io/` before a reference without a registry host and `docker.io/library/` before one of a single part, and leaving out, with a log line of event `unpublishable-image` that names the device and the reference, one that is not in the grammar of a release's image, without duplicates, in ascending order, an empty array for a device whose desired state names none; and an empty payload on a shard without devices
+   → a subscriber of `registry/images/#` holds, for every device of `fleetctl device list`, that device's entry in the retained message of its shard, and no retained message for a shard without devices
    Check: integration
    ```
-   in internal/fleetd/broker_test.go, beside TestPublishesTheDevicesItHoldsRetainedOnConnectingAndAfterEachApprovalAndDeletion: two approved devices, one in a fleet whose release has an OS image, an app and a feature, one in no fleet; subscribe registry/images/# as the fleet service's peer; assert payload(did1).images == sorted{os, app, feature}; assert payload(did2).images == []; restart the broker as in TestPublishesTheListAgainToABrokerThatWasStartedAgain; assert both retained again
+   in internal/fleetd/broker_test.go, beside TestPublishesTheDevicesItHoldsRetainedOnConnectingAndAfterEachApprovalAndDeletion, with NoNudges: two approved devices with DIDs beginning 'abc' and 'abd', one in a fleet whose release has an OS image, an app and a feature, one in no fleet; subscribe registry/images/# as fleet-registry; assert payload('abc').devices[did1] == sorted{os, app, feature}; assert payload('abd').devices[did2] == []; assert no retained message on 'abe'; restart the broker as in TestPublishesTheListAgainToABrokerThatWasStartedAgain; assert both retained again; with an app image 'ghcr.io/a/b:1.0@sha256:D', an app image 'nginx@sha256:E' and a device type whose OS image repository is 'Not A Repository': assert the set holds 'ghcr.io/a/b@sha256:D' and 'docker.io/library/nginx@sha256:E', holds no OS image, and the log has an unpublishable-image line
    ```
-1. [REQ-2.2] WHEN a change that alters a device's desired state is committed (a fleet's release, a device's override, its labels, a feature, an entitlement, an approval of its enrollment), THE fleet service SHALL publish that device's set anew on its topic
-   → the retained message of that device holds the new set inside 5 s of the change's answer
+1. [REQ-2.2] WHEN a change that alters a device's desired state is committed (a fleet's release, a device's override, its labels, a feature, an entitlement), or a device is added by the approval of its enrollment, THE fleet service SHALL publish that device's shard anew
+   → the retained message of the device's shard holds the new set, or the new device's entry, inside 5 s of the change's answer
    Check: integration
    ```
-   in internal/fleetd/broker_test.go: with the device above connected state published, run fleet set to a release with another app image; assert eventually(5s) payload(did1).images holds the new image and not the old
+   in internal/fleetd/broker_test.go, with NoNudges: run fleet set to a release with another app image; assert eventually(5s) payload('abc').devices[did1] holds the new image and not the old; approve a third device's enrollment; assert eventually(5s) its shard names it; delete it and enroll and approve the same DID again on the same connection; assert eventually(5s) its shard names it again with an empty set, though did1's fleet gave it images before; and with the fleet service's publications held back until both the deletion and the approval are done, the same
    ```
-1. [REQ-2.3] WHEN a device is deleted, THE fleet service SHALL publish an empty retained payload on `registry/images/<did>`, which removes the device's set at the broker
-   → inside 5 s a new subscriber of `registry/images/#` receives no message for that DID, and the list on `fleet/broker` no longer names it
+1. [REQ-2.3] WHEN a device is deleted, THE fleet service SHALL publish its shard anew without it, as an empty payload when it was the shard's last device
+   → inside 5 s the retained message of the shard has no entry for the DID, and the list on `fleet/broker` no longer names it; a device deleted while the broker could not be reached is gone from its shard once the fleet service has connected
    Check: integration
    ```
-   in internal/fleetd/broker_test.go: delete did1 over the API; assert eventually(5s) a fresh subscription to registry/images/# yields did2 only; assert list.devices lacks did1
+   in internal/fleetd/broker_test.go: delete did1 over the API; assert eventually(5s) a fresh subscription to registry/images/# yields no message on 'abc' and did2 on 'abd'; assert list.devices lacks did1; and for a deletion the fleet service could not publish: before the fleet service is started, publish at the broker, as a client with the fleet service's certificate, a retained shard 'abf' that names a DID the store does not hold; start the fleet service; assert eventually no retained message on 'abf'
    ```
-1. [REQ-2.4] WHILE the broker cannot be reached, THE fleet service SHALL keep answering its API, and publish every device's set once it connects
+1. [REQ-2.4] WHILE the broker cannot be reached, THE fleet service SHALL keep answering its API, and publish every shard once it connects
    Check: integration
    ```
-   in internal/fleetd/broker_test.go, extending TestKeepsAnsweringWhileTheBrokerCannotBeReachedAndPublishesTheListOnceItCan: change a fleet's release while no broker listens; assert the API answered 200; start the broker; assert eventually payload(did).images is the new set
+   in internal/fleetd/broker_test.go, extending TestKeepsAnsweringWhileTheBrokerCannotBeReachedAndPublishesTheListOnceItCan: change a fleet's release while no broker listens; assert the API answered 200; start the broker; assert eventually payload(shard).devices[did] is the new set
    ```
-1. [REQ-2.5] WHEN a client connects to the broker with a certificate under a trusted CA whose common name is `fleet-registry`, THE broker SHALL admit the client whether or not the list of enrolled devices names it and whatever the number of connected clients, and let it subscribe to `fleet/broker` and to `registry/images/#`
+1. [REQ-2.5] WHEN a client connects to the broker with a certificate under a trusted CA whose common name is `fleet-registry`, THE broker SHALL admit the client whether or not the list of enrolled devices names it and whatever the number of connected clients, keep its connection when a list arrives, send it every retained message of both filters when it subscribes (4096 shards and the list), and let it subscribe to `fleet/broker`, to `registry/images/#` and to `registry/images/<shard>`; two such clients with different client ids are connected at the same time
    → CONNACK success; both subscriptions are granted and their retained messages delivered
    Check: integration
    ```
-   in internal/broker/broker_test.go, beside TestAdmitsTheFleetServiceAndAnEnrolledDeviceAndLogsEachAsConnected and TestRefusesADeviceWhileAsManyClientsAreConnectedAsItTakesAndStillAdmitsTheFleetService: connect with CN fleet-registry at a broker with MaxClients reached; subscribe to both filters; assert the retained list and a retained registry/images/<did> arrive
+   in internal/broker/broker_test.go, beside TestAdmitsTheFleetServiceAndAnEnrolledDeviceAndLogsEachAsConnected and TestRefusesADeviceWhileAsManyClientsAreConnectedAsItTakesAndStillAdmitsTheFleetService: as the fleet service publish a list and a retained message on each of the 4096 shards; connect two clients with CN fleet-registry and different client ids at a broker with MaxClients reached; subscribe each to both filters with QoS 1; assert each receives the list and 4096 shard messages; publish a new list as the fleet service; assert both are still connected and received it
    ```
-1. [REQ-2.6] IF the client `fleet-registry` publishes on any topic or subscribes to a filter other than `fleet/broker` and `registry/images/#`, or a device subscribes to `registry/images/#`, to `registry/images/<any did>` or to `fleet/broker`, THEN THE broker SHALL refuse the publication or the subscription and log it
+1. [REQ-2.6] IF the client `fleet-registry` publishes on any topic or subscribes to a filter other than `fleet/broker`, `registry/images/#` and `registry/images/<shard>`, or a device subscribes to `registry/images/#`, to `registry/images/<any shard>` or to `fleet/broker`, THEN THE broker SHALL refuse the publication or the subscription and log it
    → the subscription is answered Not authorized and the publication reaches no subscriber; the broker's log holds a line with event `refused` and reason `not-your-topic`
    Check: unit
    ```
-   in internal/broker/broker_test.go, extending the table of TestRefusesADevicesPublicationsAndSubscriptionsOutsideItsOwnTopics with {fleet-registry publishes registry/images/x, fleet-registry publishes fleet/broker, fleet-registry subscribes '#', fleet-registry subscribes fleet/<did>, device subscribes registry/images/#, device subscribes registry/images/<its own did>}: assert refused; assert log reason == 'not-your-topic'
+   in internal/broker/broker_test.go, extending the table of TestRefusesADevicesPublicationsAndSubscriptionsOutsideItsOwnTopics with {fleet-registry publishes registry/images/x, fleet-registry publishes fleet/broker, fleet-registry subscribes '#', fleet-registry subscribes fleet/<did>, device subscribes registry/images/#, device subscribes registry/images/<the shard of its own did>}: assert refused; assert log reason == 'not-your-topic'
    ```
-1. [REQ-2.7] IF `fleetreg` receives on `fleet/broker` or on `registry/images/<did>` a payload it cannot read: not JSON, `images` not an array of `<repository>@sha256:<64 lowercase hex>`, `cas` not PEM certificates alone, or a topic whose last part is not a DID, THEN THE fleetreg SHALL ignore the payload, keep the data it had, and log one line with event `invalid-front-data` and the topic
-   → requests are answered as before the payload; the log holds the line
+1. [REQ-2.7] IF `fleetreg` receives on `fleet/broker` or on `registry/images/<shard>` a payload it cannot read: not JSON, a list whose `devices` holds an entry that is not 32 lowercase hexadecimal characters or whose `cas` is not PEM certificates alone, a shard whose `devices` has a key that is not 32 lowercase hexadecimal characters beginning with the shard or a value that is not an array of `<repository>@sha256:<64 lowercase hex>` (host, path and digest as catalog.SplitReference reads them, with a registry host and no tag), or a topic whose last part is not three lowercase hexadecimal characters, THEN THE fleetreg SHALL ignore the payload, keep the data it had, and log one line with event `invalid-front-data` and the topic
+   → requests are answered as before the payload; the log holds the line; an empty payload on a shard is no fault and forgets the shard
    Check: unit
    ```
-   in internal/registry/data_test.go (new), a table over {'{', {images: 'x'}, {images: ['ghcr.io/a:tag']}, list with cas 'junk', topic registry/images/not-a-did}: deliver a good set, then the bad payload; assert the set is unchanged; assert log event == 'invalid-front-data'
+   in internal/registry/data_test.go (new), feeding the package's message handler directly, a table over {'{', {devices: {did: 'x'}}, {devices: {did: ['ghcr.io/a:tag']}}, {devices: {did: ['ghcr.io/a/b:1.0@sha256:…']}}, {devices: {did: ['acme/app@sha256:…']}}, {devices: {'NOT-A-DID': []}}, a shard 'abc' with a DID beginning 'abd', a list with cas 'junk', a list with devices ['NOT-A-DID'], topic registry/images/zzzz}: deliver a good list and shard, then the bad payload; assert the list and the shard the handler holds are unchanged; assert log event == 'invalid-front-data' with the topic; deliver a shard before any list and then the list: assert the device's set is known
    ```
-1. [REQ-2.8] WHILE `fleetreg` cannot reach the broker after it had read the list, THE fleetreg SHALL serve from the data it last received and try to connect again, waiting at most 30 s between two tries
+1. [REQ-2.8] WHILE `fleetreg` cannot reach the broker after it had read the list, THE fleetreg SHALL serve from the data it last received and try to connect again with a new attempt at most 30 s after the last, under an MQTT client id of its own (`fleetreg-` and 16 random hexadecimal characters, chosen at start), with a clean start and QoS 1 subscriptions, verifying the broker's certificate and name under the CAs of `FLEETREG_CA_FILE` and those of the list it last received
    Check: integration
    ```
-   in internal/registry/data_test.go: front connected to a real broker with a list and a set; stop the broker; assert an authorized manifest request is still served; start the broker on the same address; publish a new set as the fleet service; assert eventually the new digest is served
+   in internal/registry/data_test.go: two fronts connected to one real broker with a list and a shard; assert both hold them (neither took the other's connection over); stop the broker; assert an authorized manifest request is still served by each; start the broker on the same address; publish the list and the shard with a new set as the fleet service; assert eventually the new digest is served
    ```
 
 ### REQ-3: Give an enrolled device a pull credential
@@ -316,35 +333,35 @@ Status: **verified**
 #### Criteria
 
 1. [REQ-3.1] WHEN a client whose certificate is under a CA of `FLEETREG_CA_FILE` or of the list's `cas`, valid now, with a DID of the list as its common name, sends `POST /credential` to the credential endpoint, THE fleetreg SHALL answer with a pull credential for that DID that expires 24 h later
-   → HTTP 200 with JSON `{"username": "<did>", "password": "<string>", "expires_at": "<RFC 3339 UTC time 24 h from now>"}`
+   → HTTP 200 with JSON `{"username": "<did>", "password": "<string>", "expires_at": "<RFC 3339 UTC time in whole seconds, 24 h from now>"}`; the password is the unpadded URL-safe base64 of the expiry as 8 bytes (big-endian Unix seconds) followed by the HMAC-SHA256, under the signing key, of the DID, one zero byte and those 8 bytes; `GET /v2/` with the credential is answered 200 with body `{}` and header `Docker-Distribution-API-Version: registry/2.0`, whether or not the device's image set has arrived
    Check: unit
    - setup: a front with a list naming the DID and a CA from internal/pki
    ```
-   in internal/registry/credential_test.go (new): r = post('/credential') with an enrolled device's certificate; assert r.status == 200; assert r.json.username == did; assert r.json.expires_at == now + 24h (clock injected); assert a registry request with that user and password is not answered 401
+   in internal/registry/credential_test.go (new): r = post('/credential') with an enrolled device's certificate; assert r.status == 200; assert r.json.username == did; assert r.json.expires_at == clock.now + 24h in whole seconds (clock injected); assert r.json.password == base64url(expiry8 + hmac(key, did + 0x00 + expiry8)); g = get('/v2/') with the credential; assert g.status == 200, g.body == '{}', g.header['Docker-Distribution-API-Version'] == 'registry/2.0'
    ```
-1. [REQ-3.2] IF `POST /credential` comes with no client certificate, one under no trusted CA, one that is expired or not yet valid, or one whose common name is not a DID of the list, THEN THE fleetreg SHALL refuse and issue nothing
-   → HTTP 401 with JSON `{"error": "no-certificate" | "untrusted" | "expired" | "not-enrolled"}` and no `password` field; a log line with the reason
+1. [REQ-3.2] IF `POST /credential` comes with no client certificate (`no-certificate`), else one under no trusted CA (`untrusted`), else one that is expired or not yet valid (`expired`), else one whose common name is not a DID of the list (`not-enrolled`); a certificate with several of these faults gets the first in this order, THEN THE fleetreg SHALL refuse and issue nothing
+   → HTTP 401 with JSON `{"error": "no-certificate" | "untrusted" | "expired" | "not-enrolled"}` and no `password` field; a log line with `event` `credential`, `status` and `reason`, and `did` when the certificate's common name is one; any other method on `/credential` is answered 405 and any other path 404, each with `{"error": "unsupported"}`
    Check: unit
    ```
-   in internal/registry/credential_test.go (new), a table over {no certificate, certificate of another CA, expired certificate, not yet valid certificate -> 'expired', enrolled CA but DID not listed, common name 'fleet-service'}: assert status == 401; assert json.error == the case's reason; assert 'password' not in body
+   in internal/registry/credential_test.go, a table over {no certificate -> no-certificate, certificate of another CA -> untrusted, expired certificate of another CA -> untrusted, expired certificate -> expired, not yet valid certificate -> expired, trusted certificate whose DID is not listed -> not-enrolled, common name 'fleet-service' -> not-enrolled}: assert status == 401; assert json.error == the case's reason; assert 'password' not in body
    ```
 1. [REQ-3.3] IF `POST /credential` or a registry request arrives before the process has read the list from `fleet/broker`, THEN THE fleetreg SHALL answer that it is not ready
-   → HTTP 503 with header `Retry-After: 10`
+   → HTTP 503 with header `Retry-After: 10`; on the registry endpoint with error code `UNAVAILABLE`
    Check: unit
    ```
-   in internal/registry/credential_test.go (new): front without a list; assert post('/credential').status == 503 and header Retry-After == '10'; assert get('/v2/') with any credential == 503
+   in internal/registry/credential_test.go: front without a list; assert post('/credential').status == 503 and header Retry-After == '10'; assert get('/v2/') with any credential and with none == 503
    ```
-1. [REQ-3.4] IF a request on the registry endpoint other than `/healthz` carries no `Authorization` header, THEN THE fleetreg SHALL ask for a credential
+1. [REQ-3.4] IF a request under `/v2/` carries no `Authorization` header, once the list was read, THEN THE fleetreg SHALL ask for a credential
    → HTTP 401 with header `WWW-Authenticate: Basic realm="fleetreg"` and error code `UNAUTHORIZED`
    Check: unit
    ```
    in internal/registry/credential_test.go (new): r = get('/v2/'); assert r.status == 401; assert r.header['WWW-Authenticate'] == 'Basic realm="fleetreg"'; assert r.json.errors[0].code == 'UNAUTHORIZED'
    ```
-1. [REQ-3.5] IF a registry request carries a Basic credential whose password was not made with the signing key for that user name, is malformed, has expired, or whose user name is not a DID of the list, THEN THE fleetreg SHALL refuse the request and log the reason (`bad-credential`, `expired` or `not-enrolled`) without the password
-   → HTTP 401 with header `WWW-Authenticate: Basic realm="fleetreg"` and error code `UNAUTHORIZED`; the upstream received no request
+1. [REQ-3.5] IF a request under `/v2/` carries an `Authorization` header that is not Basic, or a Basic credential whose password is malformed or was not made with the signing key for that user name (reason `bad-credential`), has expired (`expired`), or whose user name is not a DID of the list (`not-enrolled`), THEN THE fleetreg SHALL refuse the request and log the reason without the password
+   → HTTP 401 with header `WWW-Authenticate: Basic realm="fleetreg"` and error code `UNAUTHORIZED`
    Check: unit
    ```
-   in internal/registry/credential_test.go (new), a table over {password of another DID, password with one byte changed, 'x', empty password, a Bearer header, a credential 24h + 1s old, a valid credential of a DID removed from the list}: assert status == 401; assert upstream.requests == 0; assert log reason is the case's
+   in internal/registry/credential_test.go, a table over {password of another DID -> bad-credential, password with one byte changed -> bad-credential, 'x' -> bad-credential, empty password -> bad-credential, a Bearer header -> bad-credential, a credential 24h + 1s old -> expired, a valid credential of a DID removed from the list -> not-enrolled}: assert status == 401; assert the request line's reason is the case's
    ```
 1. [REQ-3.6] THE fleetreg SHALL for any pull credential issued by a `fleetreg` process, accept it in every process started with the same signing key, also one started later, and refuse it in a process started with another signing key
    Check: unit
@@ -370,36 +387,36 @@ Status: **verified**
 
 #### Criteria
 
-1. [REQ-4.1] WHEN a device with a valid credential sends `GET` or `HEAD` `/v2/<upstream host>/<path>/manifests/sha256:<hex>` and its image set, as last received, holds `<upstream host>/<path>@sha256:<hex>`, THE fleetreg SHALL serve the manifest from the upstream `<upstream host>` under the repository `<path>`
+1. [REQ-4.1] WHEN a device with a valid credential sends `GET` or `HEAD` `/v2/<upstream host>/<path>/manifests/sha256:<hex>`, where `<upstream host>` is the first path part (a host name, with a port or without) and `<path>` what stands between it and `/manifests/`, and its image set, as its shard last named it, holds `<upstream host>/<path>@sha256:<hex>`, THE fleetreg SHALL serve the manifest: from its memory when it holds the verified manifest, else from the upstream `<upstream host>` under the repository `<path>`
    → HTTP 200 with the manifest; for `HEAD`, the headers alone
    Check: unit
-   - setup: a front with a list, the device's image set and a test upstream registry
+   - setup: a front with a list, the device's image set and a test upstream registry on an httptest TLS server at U (the test registry's host:port), whose CA is the front's upstream CA file
    ```
-   in internal/registry/authorize_test.go (new): set {ghcr.io/acme/app@D1}; assert get(/v2/ghcr.io/acme/app/manifests/D1).status == 200 and body == upstream's; assert head(...) == 200 with empty body; deliver set {ghcr.io/acme/app@D2}; assert get D2 == 200 and get D1 == 403
+   in internal/registry/authorize_test.go (new): set {U (the test registry's host:port)/acme/app@D1}; assert get(/v2/U (the test registry's host:port)/acme/app/manifests/D1).status == 200 and body == upstream's; assert head(...) == 200 with empty body; deliver set {U (the test registry's host:port)/acme/app@D2}; assert get D2 == 200 and get D1 == 403
    ```
-1. [REQ-4.2] IF the digest of a manifest request is not in the device's image set for that upstream host and path, including a digest that is in the set under another repository or in another device's set, and is not a manifest an index of the set lists, THEN THE fleetreg SHALL refuse without asking the upstream and log reason `not-in-desired-state`
-   → HTTP 403 with error code `DENIED`; the upstream received no request
+1. [REQ-4.2] IF the digest of a manifest request is not in the device's image set for that upstream host and path, including a digest that is in the set under another repository or in another device's set, and is not a manifest an index of the set lists, THEN THE fleetreg SHALL refuse and log reason `not-in-desired-state`, asking the upstream for nothing but the manifests of the device's own set for that upstream host and path that it does not hold yet, and never for the digest asked for
+   → HTTP 403 with error code `DENIED`; the upstream received no request for the digest asked for, and no request at all when the device's set names no image under that upstream host and path
    Check: unit
    ```
-   in internal/registry/authorize_test.go (new), a table over {unknown digest, digest of the set under repository ghcr.io/acme/other, digest only in another device's set, host docker.io with the same path}: assert status == 403; assert json.errors[0].code == 'DENIED'; assert upstream.requests == 0; assert log reason == 'not-in-desired-state'
+   in internal/registry/authorize_test.go, a table at a fresh front whose device has the set {U/acme/app@D1}: {unknown digest under U/acme/app -> the upstream saw at most a request for D1 and none for the digest; digest only in another device's set under U/acme/app -> the same; D1 asked under U/acme/other -> upstream.requests == 0; D1 asked under another host with the same path -> upstream.requests == 0}: assert status == 403; assert json.errors[0].code == 'DENIED'; assert the request line's reason == 'not-in-desired-state'
    ```
 1. [REQ-4.3] IF a manifest request names a tag instead of a digest, THEN THE fleetreg SHALL refuse without asking the upstream and log reason `tag`
    → HTTP 403 with error code `DENIED`; the upstream received no request
    Check: unit
    ```
-   in internal/registry/authorize_test.go (new): assert get(/v2/ghcr.io/acme/app/manifests/latest).status == 403; assert code == 'DENIED'; assert log reason == 'tag'; assert upstream.requests == 0
+   in internal/registry/authorize_test.go (new): assert get(/v2/U (the test registry's host:port)/acme/app/manifests/latest).status == 403; assert code == 'DENIED'; assert log reason == 'tag'; assert upstream.requests == 0
    ```
 1. [REQ-4.4] WHEN a device requests a manifest by a digest that an image index of its set lists in `manifests`, THE fleetreg SHALL serve it to that device under the same upstream host and path
-   → HTTP 200 with the listed manifest, also from a process that did not serve the index before
+   → HTTP 200 with the listed manifest, also from a process that did not serve the index before; when a manifest of the set cannot be fetched from the upstream to look for the digest, an upstream failure (REQ-5.5) is answered 502 and a manifest the upstream answers 404 for lists nothing
    Check: unit
    ```
-   in internal/registry/authorize_test.go (new): set {ghcr.io/acme/os@INDEX}, upstream index lists M-arm64 and M-amd64; at a fresh front, without fetching the index first: assert get(manifests/M-arm64).status == 200; assert get(a digest the index does not list) == 403
+   in internal/registry/authorize_test.go (new): set {U (the test registry's host:port)/acme/os@INDEX}, upstream index lists M-arm64 and M-amd64; at a fresh front, without fetching the index first: assert get(manifests/M-arm64).status == 200; assert get(a digest the index does not list) == 403; with the upstream answering 500 for INDEX: assert get(manifests/M-arm64).status == 502; with the upstream answering 404 for INDEX: assert 403
    ```
 1. [REQ-4.5] WHEN a device requests `/v2/<upstream host>/<path>/blobs/sha256:<hex>` and the digest is the config or a layer of a manifest that device may fetch under that host and path, directly or through an index, THE fleetreg SHALL serve the blob
    → HTTP 200 with the blob, also from a process that did not serve the manifest before
    Check: unit
    ```
-   in internal/registry/authorize_test.go (new): fresh front, set {ghcr.io/acme/app@D1} whose manifest has config C and layers L1, L2; without fetching the manifest: assert get(blobs/C), get(blobs/L1), get(blobs/L2) == 200; and for a layer of M-arm64 under the index of the case above == 200
+   in internal/registry/authorize_test.go (new): fresh front, set {U (the test registry's host:port)/acme/app@D1} whose manifest has config C and layers L1, L2; without fetching the manifest: assert get(blobs/C), get(blobs/L1), get(blobs/L2) == 200; and for a layer of M-arm64 under the index of the case above == 200
    ```
 1. [REQ-4.6] IF a device requests a blob that is not the config or a layer of a manifest it may fetch under that upstream host and path, THEN THE fleetreg SHALL refuse without fetching the blob and log reason `not-in-desired-state`
    → HTTP 403 with error code `DENIED`; the upstream received no blob request
@@ -407,17 +424,17 @@ Status: **verified**
    ```
    in internal/registry/authorize_test.go (new), a table over {a digest no manifest names, a layer of another device's image, a layer of the device's image asked under another repository}: assert status == 403; assert code == 'DENIED'; assert upstream.blobRequests == 0
    ```
-1. [REQ-4.7] IF a registry request comes from a DID of the list for which no image set has been received, THEN THE fleetreg SHALL answer that it is not ready, not that the image is denied
-   → HTTP 503 with header `Retry-After: 10`; after the set arrives the same request is answered by its rules
+1. [REQ-4.7] IF a registry request comes from a DID of the list that no shard received so far names, THEN THE fleetreg SHALL answer that it is not ready, not that the image is denied
+   → HTTP 503 with header `Retry-After: 10` and error code `UNAVAILABLE`; after a shard names the DID the same request is answered by its rules
    Check: unit
    ```
-   in internal/registry/authorize_test.go (new): list names the DID, no set delivered: assert get(manifest).status == 503 and Retry-After == '10'; deliver the set; assert 200
+   in internal/registry/authorize_test.go: list names the DID, no shard delivered: assert get(manifest).status == 503, Retry-After == '10', code == 'UNAVAILABLE'; deliver its shard without the DID: assert 503 still; deliver the shard with the DID's set; assert 200
    ```
-1. [REQ-4.8] WHEN a manifest or blob request ends, served or refused, THE fleetreg SHALL write one JSON log line with `time`, `event` `request`, `did`, `repository`, `digest`, `kind` (`manifest` or `blob`), `status`, and on a refusal `reason`
-   → exactly one line per request on the log, with those fields
+1. [REQ-4.8] WHEN a request under `/v2/` ends, served or refused, THE fleetreg SHALL write one JSON log line with `time`, `event` `request`, `kind` (`ping` for `/v2/`, `manifest`, `blob`, `other` for anything else, a request answered 405 among them), `status`, `did` (the Basic user name, when it is 32 lowercase hexadecimal characters), `repository` (`<upstream host>/<path>`) and `digest` (the reference as asked, a tag included) for a manifest or blob request, and on every answer that is not 200 or 206 a `reason`: `not-ready`, `busy`, `no-credential`, `bad-credential`, `expired`, `not-enrolled`, `unsupported`, `tag`, `not-in-desired-state`, `not-found`, `digest-mismatch`, `manifest-too-large`, `rate-limited` (a 429 passed on), `range` (a 416 passed on) or `upstream`; and with reason `upstream` a `detail`: the upstream's status as a decimal string, `timeout` (no response header in time), `connect` (no connection), `redirects` (a sixth redirect), `stalled` or `broken`
+   → exactly one line per request under `/v2/` on the log, with those fields; none for `/healthz`
    Check: unit
    ```
-   in internal/registry/authorize_test.go (new): after one served manifest, one served blob, one 403 and one 401: assert 4 lines with event 'request'; assert the fields of each; assert reason present only on the refusals
+   in internal/registry/authorize_test.go: after a ping, one served manifest, one served blob, one 403, one request with no header, one with a bad password, one tag request and one /healthz: assert 7 lines with event 'request'; assert kind, status, did, repository, digest and reason of each (no did on the request with no header; digest 'latest' and reason 'tag' on the tag request; no reason on the three served)
    ```
 
 ### REQ-5: Fetch from the upstream registry with the front's credentials
@@ -426,36 +443,36 @@ Status: **verified**
 
 #### Criteria
 
-1. [REQ-5.1] WHEN an authorized manifest request is to be served, THE fleetreg SHALL fetch it from `https://<upstream host>` (for `docker.io`, from `registry-1.docker.io`) with the credential the upstream credential file gives for that host, sent as Basic or, when the upstream answers 401 with a `Bearer` challenge, exchanged at the challenge's realm for a token; anonymously when the file names no credential for the host; and pass the bytes on unchanged
+1. [REQ-5.1] WHEN an authorized manifest request is to be served, THE fleetreg SHALL fetch it from `https://<upstream host>` (for `docker.io`, from `registry-1.docker.io`) under the system's CAs and those of `FLEETREG_UPSTREAM_CA_FILE`, first without a credential; when the upstream answers 401 with a `Basic` challenge, repeat with the credential the upstream credential file gives for that host; when it answers 401 with a `Bearer` challenge, `GET` the challenge's `realm` with its `service` and its `scope` (`repository:<path>:pull` when the challenge names none) as query parameters, with that credential as Basic when the file has one, take the answer's `token`, else its `access_token`, and repeat with it as Bearer, keeping the token for that host and path for the answer's `expires_in` seconds less 10 (60 when it names none); follow at most 5 redirects; and pass the bytes on unchanged
    → HTTP 200 whose body is the upstream's bytes, with the upstream's `Content-Type`, a `Docker-Content-Digest` header equal to the digest asked for, and `Content-Length`
    Check: integration
    - setup: test upstream registries on httptest TLS servers whose CA is in FLEETREG_UPSTREAM_CA_FILE
    ```
-   in internal/registry/upstream_test.go (new), a table over test upstream registries {Basic auth required, Bearer token flow with a realm that checks the Basic credential, anonymous}: assert body == manifest bytes; assert Content-Type == the upstream's media type; assert Docker-Content-Digest == digest; assert the upstream (or its realm) saw the file's credential, and none for the anonymous case
+   in internal/registry/upstream_test.go (new), a table over test upstream registries {Basic challenge, Bearer challenge whose realm requires the Basic credential and the query service=<its service> and scope=repository:acme/app:pull and answers {token, expires_in}, the same answering {access_token}, anonymous}: assert body == manifest bytes; assert Content-Type == the upstream's media type; assert Docker-Content-Digest == digest; assert the upstream or its realm saw the file's credential, and none in the anonymous case; fetch a second manifest of the same repository and assert the realm was asked once
    ```
-1. [REQ-5.2] IF the bytes the upstream answers a manifest request with do not hash (SHA-256) to the digest asked for, THEN THE fleetreg SHALL send none of the bytes and log reason `digest-mismatch`
-   → HTTP 502 with a JSON errors body whose message names `digest-mismatch`
+1. [REQ-5.2] IF the bytes the upstream answers a manifest request with do not hash (SHA-256) to the digest asked for (reason `digest-mismatch`), or are more than 4 MiB (reason `manifest-too-large`), THEN THE fleetreg SHALL send none of the bytes and log the reason
+   → HTTP 502 with error code `UPSTREAM` and a message that names the reason
    Check: unit
    ```
-   in internal/registry/upstream_test.go (new): upstream serves other bytes under digest D: assert status == 502; assert body lacks the upstream's bytes; assert log reason == 'digest-mismatch'
+   in internal/registry/upstream_test.go, a table over {other bytes under digest D -> digest-mismatch, a body of 4 MiB + 1 byte -> manifest-too-large}: assert status == 502; assert the body lacks the upstream's bytes; assert the request line's reason
    ```
 1. [REQ-5.3] WHEN an authorized blob request is to be served, THE fleetreg SHALL stream the blob from the upstream to the device, following the upstream's redirects itself, and pass a `Range` header of the request to the upstream and its partial answer back
-   → HTTP 200 with the blob's bytes, or HTTP 206 with the range's bytes and `Content-Range`; the device is never answered a redirect; a 64 MiB blob is served without the process holding it in memory
+   → HTTP 200 with the blob's bytes, or HTTP 206 with the range's bytes and `Content-Range`; the device is never answered a redirect; a 64 MiB blob is served without the process holding it in memory; an upstream `416` to a `Range` is passed on as 416 with error code `RANGE_INVALID`
    Check: integration
    ```
    in internal/registry/upstream_test.go (new): upstream answers the blob with 307 to a second server that needs no credential: assert status == 200; assert sha256(body) == digest; assert the second server saw no Authorization header; with Range: bytes=10-19: assert status == 206 and body == blob[10:20]; with a 64 MiB blob: assert heap growth during the transfer < 16 MiB
    ```
-1. [REQ-5.4] IF the upstream answers a manifest or blob request with 404, THEN THE fleetreg SHALL pass the absence on
+1. [REQ-5.4] IF the upstream answers with 404 a manifest request for a manifest the front does not hold in memory, or a blob request, THEN THE fleetreg SHALL pass the absence on
    → HTTP 404 with error code `MANIFEST_UNKNOWN` for a manifest and `BLOB_UNKNOWN` for a blob
    Check: unit
    ```
-   in internal/registry/upstream_test.go (new), a table over {manifest in the set that the upstream lacks, layer the upstream lacks}: assert status == 404; assert code is the case's
+   in internal/registry/upstream_test.go (new), a table over {manifest in the set that the upstream lacks, layer the upstream lacks}: assert status == 404; assert code is the case's; assert the request line's reason == 'not-found'
    ```
-1. [REQ-5.5] IF the upstream answers 401 or 403 to the front's credential, answers 5xx, cannot be connected to, or sends no response header inside 30 s, THEN THE fleetreg SHALL answer that the upstream failed and log reason `upstream` with the upstream's status or `timeout`
-   → HTTP 502 with a JSON errors body whose message names `upstream`; nothing of the upstream's answer body is passed on
+1. [REQ-5.5] IF the upstream answers 401 or 403 to the front's credential or token, answers 5xx or any other status this requirement does not name, redirects more than 5 times, cannot be connected to, or sends no response header inside 30 s, THEN THE fleetreg SHALL answer that the upstream failed and log reason `upstream` with the upstream's status or `timeout`
+   → HTTP 502 with error code `UPSTREAM` and a message that names `upstream`; nothing of the upstream's answer body is passed on
    Check: unit
    ```
-   in internal/registry/upstream_test.go (new), a table over {upstream 401 after the credential, 403, 500, connection refused, no header inside the limit (limit set to 100 ms through the package's options)}: assert status == 502; assert log reason == 'upstream' and the upstream status or 'timeout'
+   in internal/registry/upstream_test.go (new), a table over {upstream 401 after the credential, 403, 500, 400, a sixth redirect, connection refused, no header inside the limit (limit set to 100 ms through the package's options)}: assert status == 502; assert log reason == 'upstream' and the case's detail (the upstream status, 'redirects', 'connect' or 'timeout')
    ```
 1. [REQ-5.6] IF during a blob transfer the upstream sends no byte for 30 s or closes the connection before the last byte, THEN THE fleetreg SHALL end the response to the device without completing it, and log reason `upstream` with `stalled` or `broken`
    → the device's connection is closed with fewer bytes than `Content-Length` announced; a later request with a `Range` for the rest is served
@@ -476,31 +493,34 @@ Status: **verified**
 
 #### Criteria
 
-1. [REQ-6.1] WHEN an operator builds `deploy/openshift/base` (or the example overlay) with kustomize, THE deploy/openshift manifests SHALL create a Deployment `fleetreg` with 2 replicas and strategy `RollingUpdate`, whose one container runs the image named `fleetreg` under the restrictions the broker's pod has (non-root, no capability, no privilege escalation, `RuntimeDefault` seccomp, read-only root filesystem, no service account token, resource requests and limits), with a readiness probe on `GET /healthz` of the registry port
+1. [REQ-6.1] WHEN an operator applies `deploy/openshift/base` through an overlay, THE deploy/openshift manifests SHALL create a Deployment `fleetreg` with 2 replicas and strategy `RollingUpdate`, whose one container runs the image named `fleetreg` under the restrictions the broker's pod has (non-root, no capability, no privilege escalation, `RuntimeDefault` seccomp, read-only root filesystem, no service account token, resource requests and limits), with a readiness probe on `GET /healthz` of the registry port
    → the built manifests hold that Deployment
    Check: integration
    ```
-   in test/check/manifests_test.go, beside TestTheBaseManifestsDeployTheBrokerBesideTheFleetService: build the base; d = deployment('fleetreg'); assert replicas == 2; assert strategy == RollingUpdate; assert the security context fields; assert readOnlyRootFilesystem; assert automountServiceAccountToken == false; assert readinessProbe.httpGet.path == '/healthz'; assert service('fleetreg') has ports 8884 and 8885; assert route('fleetreg') is edge with insecure traffic refused, no certificate and the timeout annotation 1h; assert route('fleetreg-credential') is passthrough to 8885; assert certificates 'fleetreg-credential' (issuer fleetd-ca, dnsNames the credential route's host) and 'fleetreg-broker-client' (commonName fleet-registry); assert the pod mounts both, ca.crt of fleetd-ca, and the Secrets fleetreg-upstream and fleetreg-signing-key, neither optional, and that no built manifest is a Secret of those names; assert env FLEETREG_BROKER_URL == 'tls://fleetd-broker:8883' and every FLEETREG_ file variable names a mounted path; build overlays/example and assert the replacement copied the route host into the certificate
+   in test/check/manifests_test.go, beside TestTheBaseManifestsDeployTheBrokerBesideTheFleetService, over baseManifests(t), which reads the files the base kustomization lists: d = deployment('fleetreg'); assert replicas == 2; assert strategy == RollingUpdate; assert the security context fields; assert readOnlyRootFilesystem; assert automountServiceAccountToken == false; assert readinessProbe.httpGet.path == '/healthz'; assert service('fleetreg') has ports 8884 and 8885; assert route('fleetreg') is edge with insecure traffic refused, no certificate and the timeout annotation 1h; assert route('fleetreg-credential') is passthrough to 8885; assert certificates 'fleetreg-credential' (issuer fleetd-ca, dnsNames the credential route's host) and 'fleetreg-broker-client' (commonName fleet-registry); assert the pod mounts both, ca.crt of fleetd-ca, and the Secrets fleetreg-upstream and fleetreg-signing-key, neither optional, and that no built manifest is a Secret of those names; assert env FLEETREG_BROKER_URL == 'tls://fleetd-broker:8883' and every FLEETREG_ file variable names a mounted path
    ```
-1. [REQ-6.2] WHEN an operator builds `deploy/openshift/base`, THE deploy/openshift manifests SHALL create a Service `fleetreg` with the ports 8884 and 8885, an edge Route `fleetreg` to port 8884 that sets no certificate and refuses insecure traffic, with the annotation `haproxy.router.openshift.io/timeout: 1h`, and a passthrough Route `fleetreg-credential` to port 8885
+1. [REQ-6.2] WHEN an operator applies `deploy/openshift/base` through an overlay, THE deploy/openshift manifests SHALL create a Service `fleetreg` with the ports 8884 and 8885, an edge Route `fleetreg` to port 8884 that sets no certificate and refuses insecure traffic, with the annotation `haproxy.router.openshift.io/timeout: 1h`, and a passthrough Route `fleetreg-credential` to port 8885
    → the built manifests hold the Service and both Routes
    Check: same as REQ-6.1
-1. [REQ-6.3] WHEN an operator builds `deploy/openshift/base`, THE deploy/openshift manifests SHALL ask cert-manager's issuer `fleetd-ca` for a server certificate `fleetreg-credential` for the host of the Route `fleetreg-credential`, and for a client certificate `fleetreg-broker-client` with common name `fleet-registry`, and mount both in the pod with the `ca.crt` of `fleetd-ca`
-   → the built manifests hold both Certificates, and the Deployment's environment names the mounted files; the example overlay's replacement copies the credential Route's host into the server certificate
+1. [REQ-6.3] WHEN an operator applies `deploy/openshift/base` through an overlay, THE deploy/openshift manifests SHALL ask cert-manager's issuer `fleetd-ca` for a server certificate `fleetreg-credential` for the host of the Route `fleetreg-credential`, and for a client certificate `fleetreg-broker-client` with common name `fleet-registry`, and mount both in the pod with the `ca.crt` of `fleetd-ca`
+   → the base holds both Certificates, and the Deployment's environment names the mounted files
    Check: same as REQ-6.1
-1. [REQ-6.4] WHEN an operator builds `deploy/openshift/base`, THE deploy/openshift manifests SHALL mount the Secret `fleetreg-upstream` (key `credentials.json`) as the upstream credential file and the Secret `fleetreg-signing-key` (key `key`) as the signing key, neither marked optional and neither created by the manifests
+1. [REQ-6.4] WHEN an operator applies `deploy/openshift/base` through an overlay, THE deploy/openshift manifests SHALL mount the Secret `fleetreg-upstream` (key `credentials.json`) as the upstream credential file and the Secret `fleetreg-signing-key` (key `key`) as the signing key, neither marked optional and neither created by the manifests
    → the Deployment names both Secrets as volumes; no manifest of the base is a Secret of either name
    Check: same as REQ-6.1
-1. [REQ-6.5] WHEN the pod of the Deployment `fleetreg` starts in a namespace where the base was applied, THE deploy/openshift manifests SHALL connect to the broker at `tls://fleetd-broker:8883`
-   → `FLEETREG_BROKER_URL` of the Deployment is that address
-   Check: same as REQ-6.1
+1. [REQ-6.5] WHEN an operator renders `deploy/openshift/overlays/example` or the filled-in `deploy/openshift/overlays/e2e` with kustomize, THE deploy/openshift manifests SHALL set the image `fleetreg`, the hosts of the Routes `fleetreg` and `fleetreg-credential`, and the DNS name of the Certificate `fleetreg-credential` to the credential Route's host; leave the Deployment `fleetreg` unchanged when only the fleet service's image changes; and name `tls://fleetd-broker:8883` as `FLEETREG_BROKER_URL`
+   → the rendered objects carry the overlay's values: for the e2e overlay those of the new placeholders `FLEETD_E2E_REGISTRY_IMAGE`, `FLEETD_E2E_REGISTRY_ROUTE_HOST` and `FLEETD_E2E_REGISTRY_CREDENTIAL_ROUTE_HOST`
+   Check: integration
+   ```
+   in test/e2e/openshift_test.go: add the three placeholders to renderValues and their constants; extend assertOverlayValues, which TestOverlaysSetTheNamespaceImageAdminEmailAndRouteHost runs over every overlay: the fleetreg container's image, both Route hosts, the Certificate's dnsNames, FLEETREG_BROKER_URL; change TestAnotherImageChangesTheDeploymentAndLeavesTheBootstrapJobAsItWas to want the Deployments fleetd and fleetd-broker changed and fleetreg unchanged; change TestEveryPodRunsUnderTheRestrictedSecurityContext to want 4 pod templates, the front's among them; change assertPublishedOnlyThroughAnEdgeRoute, which runs offline and on the cluster, to allow exactly four Routes: `fleetd` and `fleetreg` with edge TLS and insecure traffic refused, `fleetd-broker` and `fleetreg-credential` with passthrough TLS
+   ```
 
 ## Execution Paths
 
 ### PATH-1: A device pulls an image of its desired state through the front
 
 1. **operator** starts the fleet service, the broker and `fleetreg` with an upstream credential file and a signing key, approves a device and sets its fleet's release to one with an app image in a private repository
-2. **fleet service** publishes the list of enrolled devices on `fleet/broker` and the device's images on `registry/images/<did>`
+2. **fleet service** publishes the list of enrolled devices on `fleet/broker` and the device's images in its shard on `registry/images/<shard>`
 3. **broker** admits `fleet-registry` and delivers both retained messages to it
 4. **device** sends `POST /credential` with its device certificate
 5. **fleetreg** answers with a pull credential valid for 24 h
@@ -520,20 +540,20 @@ Status: **verified**
 
 - the device holds the manifest and every blob, each hashing to its digest
 - a request of the same device for a digest of another device's image was answered 403
-- the test registry saw the file's credential on every request and never the device's
+- every request the test registry answered with 200 carried the file's credential, and none carried the device's
 - the front's log has one `request` line per request with the device's DID
 
 **Pseudocode:**
 
 ```
-new internal/registry/smoke_test.go: start fleetdtest with a broker, broker.Start, registry.Start; approve; fleet set; cred = post(credentialURL + '/credential', device cert).json; m = get(manifest, cred); for b in config+layers(m): assert sha256(get(blob b, cred)) == b; assert get(other device's digest, cred).status == 403
+internal/registry/smoke_test.go, on the harness task 5 puts there: start fleetdtest with a broker, broker.Start, registry.Start; approve; fleet set; cred = post(credentialURL + '/credential', device cert).json; m = get(manifest, cred); for b in config+layers(m): assert sha256(get(blob b, cred)) == b; assert get(other device's digest, cred).status == 403
 ```
 
 ### PATH-2: A deleted device is refused with a credential that has not expired
 
 1. **device** holds a pull credential and has pulled a manifest with it
 2. **operator** runs `fleetctl device delete <did> --confirm`
-3. **fleet service** publishes the list without the DID and an empty retained message on `registry/images/<did>`
+3. **fleet service** publishes the list without the DID and the device's shard without it
 4. **broker** delivers both to `fleetreg`
 5. **fleetreg** answers the device's next request with 401 and its next `POST /credential` with 401 `not-enrolled`
 
@@ -571,7 +591,7 @@ in internal/registry/smoke_test.go, after the pull: DELETE /api/v1/devices/<did>
 
 - **all_tests:** `make check`
 - **linter:** `go vet ./...`
-- **spec_tests:** `go test ./internal/registry/... ./cmd/fleetreg/... ./internal/broker/... ./internal/fleetd/... ./test/check/... -count=1`
+- **spec_tests:** `go test ./internal/registry/... ./cmd/fleetreg/... ./internal/broker/... ./internal/fleetd/... ./internal/fleets/... ./test/check/... ./test/e2e/... -count=1`
 - **evidence_tests:** `go run ./internal/evidencetests {tests}`
 
 ## Dependencies
@@ -585,28 +605,30 @@ in internal/registry/smoke_test.go, after the pull: DELETE /api/v1/devices/<did>
 
 ### 1. Publish each device's images to the broker and admit the front there (implement)
 
-**Criteria:** REQ-2.1, REQ-2.2, REQ-2.3, REQ-2.4, REQ-2.5, REQ-2.6
+**Criteria:** REQ-2.1, REQ-2.2, REQ-2.3, REQ-2.5, REQ-2.6, REQ-2.4
 
 **Steps:**
 
 - 1.1 Add the behaviours to internal/fleetd/broker_test.go and internal/broker/broker_test.go, beside the tests of the list of enrolled devices, and confirm they fail
-- 1.2 In internal/broker, name the client `fleet-registry` and the topic prefix `registry/images/` as exported constants beside FleetService and ListTopic; admit `fleet-registry` as the fleet service is admitted (not in the list, not counted against the client limit), and in the access check let it subscribe to `fleet/broker` and `registry/images/#` and publish nothing; a device's rules stay as they are
-- 1.3 In internal/fleets, give the store a read of one device's image references and of all devices' in pages: the desired state's os_image, every app's image and every feature's image, as upstream references, deduplicated and sorted
-- 1.4 In internal/fleetd's broker client, publish every device's set retained with QoS 1 on connecting, beside the list; publish one device's set when the fleet service's existing desired-changed notification names it; publish an empty retained payload for a deleted device. Publications that fail are retried at the next connection, as the list's are
-- 1.5 Keep the 5 s bound: publications go through the client's existing outgoing queue, never from inside a database transaction
-- 1.6 Describe the new client and topic in docs/broker.md (who may read what, the payload, what a deletion publishes)
+- 1.2 In internal/catalog/releases.go, export beside the unexported reference pattern the function SplitReference(reference) (host, path, tag, digest string, ok bool), which reads a reference in the grammar of a release's image; internal/fleets and internal/registry call it
+- 1.3 In internal/broker, export beside FleetService and ListTopic the constants FleetRegistry (`fleet-registry`) and ImagesTopicPrefix (`registry/images/`), a function ImagesShard(did) that returns the first three characters of a DID, and the list parser as ParseList (devices and CA certificates of a payload), which internal/registry will call
+- 1.4 Admit `fleet-registry` wherever the fleet service is exempt: it need not be in the list, is not counted against the client limit, and is not disconnected when a list arrives or for a CA that left the list. In the access check let it subscribe to `fleet/broker`, `registry/images/#` and `registry/images/<three lowercase hexadecimal characters>` and publish nothing; a device's rules stay as they are. The broker's capabilities stay as they are: 4096 shards and the list are fewer retained messages than the 8192 it sends a new subscriber
+- 1.5 In internal/fleets, give the store a read of the image references of every device whose DID begins with a prefix (the empty prefix is every device): per DID the desired state's os_image, every app's image and every feature's image, each as `<host>/<path>@sha256:<hex>` through catalog.SplitReference, without its tag, with `docker.io/` for no host and `docker.io/library/` for a single part, deduplicated and sorted; it returns beside them the references it left out as not in the grammar, which the caller logs as `unpublishable-image`; a prefix without devices gives none
+- 1.6 In internal/fleetd's broker client, keep a set of shards that are due, beside the list's due flag in the connection loop, and for each shard the payload last published on this connection. On connecting, all 4096 shards are due. The desired-changed notification marks the shards of its DIDs due before its nudge guard, so also with nudges off. When the list is published, read every device's set in one read and mark due every shard whose payload differs from the one last published, so that a device added, deleted, or deleted and enrolled again between two publications is caught by what its shard would say. Each turn of the loop does what is due in the order subscription, list, then at most 64 shards, each publication under brokerPublishTimeout of its own. A due shard is published retained with QoS 1 straight on the connection, as the list is, never through the outbox of device messages and never inside a database transaction, as the JSON of its devices or, without devices, as an empty payload; one that fails stays due for the next turn of the loop or the next connection
+- 1.7 Describe the new client and the shard topics in docs/broker.md: who may read what, the payload, and how a deletion leaves a shard
 
 **Touches:**
 
 - `internal/broker/broker.go`
 - `internal/broker/hook.go`
 - `internal/broker/broker_test.go`
-- `internal/fleets/desired.go`
 - `internal/fleets/store.go`
 - `internal/fleetd/broker.go`
 - `internal/fleetd/desired.go`
 - `internal/fleetd/broker_test.go`
 - `docs/broker.md`
+- `internal/catalog/releases.go`
+- `internal/fleets/desired.go`
 
 **Done when:**
 
@@ -616,18 +638,19 @@ in internal/registry/smoke_test.go, after the pull: DELETE /api/v1/devices/<did>
 
 ### 2. Start fleetreg with checked settings, two endpoints and the broker's data (implement)
 
-**Criteria:** REQ-1.1, REQ-1.2, REQ-1.3, REQ-1.4, REQ-1.8, REQ-2.7, REQ-2.8
+**Criteria:** REQ-1.1, REQ-1.2, REQ-1.3, REQ-1.8, REQ-2.7
 
 **Steps:**
 
-- 2.1 Add the behaviours to cmd/fleetreg/main_test.go and internal/registry/data_test.go and internal/registry/registry_test.go (all new) and confirm they fail
-- 2.2 Create the package internal/registry with a Start(Options) that returns a running front and a Close, as internal/broker has: Options carry the two addresses, the file paths, the broker URL, a log writer, and for tests a clock, the request limit, the upstream time limits and the upstream transport
-- 2.3 Read and check every file at start and return an error that names the Options field it came from, so the command can name the environment variable, as broker.FileError does; the signing key is the file's bytes and must be at least 32; the upstream credential file is JSON `{"registries": {host: {username, password}}}`
-- 2.4 Serve the registry endpoint over plain HTTP and the credential endpoint over TLS that requests a client certificate without requiring one; until later tasks add handlers, `/v2/` answers by the not-ready and no-credential rules and `/healthz` reports whether the list was read
-- 2.5 Connect to the broker with the client certificate, verifying the broker's name under the CA file as the fleet service's client does; subscribe to `fleet/broker` and `registry/images/#`; keep the list, its CAs and each device's set in memory; drop a set on an empty payload; ignore and log unreadable payloads; reconnect with a back-off capped at 30 s and keep the data meanwhile
-- 2.6 Log JSON lines to the log writer (stderr in the command) in the style of internal/broker/log.go: `started`, `invalid-front-data`, connection events
-- 2.7 Create cmd/fleetreg: read the FLEETREG_ variables, exit 2 for a misused flag or an unset required variable, 1 for a start error with the variable named, serve until SIGTERM or SIGINT and exit 0 inside 10 s
-- 2.8 Add bin/fleetreg to `make build`, with the version link flags the other Go binaries get
+- 2.1 Add the behaviours to cmd/fleetreg/main_test.go, internal/registry/data_test.go and internal/registry/registry_test.go (all new) and confirm they fail
+- 2.2 Create the package internal/registry with Start(Options) (*Front, error) and (*Front).Close() error, and a FileError with a Field naming the Options field, as internal/broker has. Options carry the two addresses, the file paths, the broker URL, a log writer, and for tests a clock, the request limit, the upstream time limits and extra upstream CAs and UpstreamDial, a map from upstream host to the `host:port` to dial for it, so that a test registry can stand under a name without a port: the front connects to the mapped address and verifies the certificate for the upstream host's name
+- 2.3 Check every file at start: the signing key is the file's bytes and must be at least 32; the upstream credential file is JSON `{"registries": {host: {username, password}}}` with both fields non-empty. The credential endpoint's certificate and key and the CA file are read again for each connection, and the broker client certificate for each connection attempt; the signing key and the credential file are read once
+- 2.4 Serve the registry endpoint over plain HTTP and the credential endpoint over TLS that requests a client certificate without requiring one. Until later tasks add handlers, every path under `/v2/` answers 503 with Retry-After 10 before the list was read and 401 with the Basic challenge after, and `/healthz` reports whether the list was read
+- 2.5 Move the fleet service's check of the broker's server name, verifyBroker in internal/fleetd/broker.go, to internal/broker as the exported VerifyServer and use it from both clients; `fleetreg` gives it the CAs of its CA file plus those of the list it last received. Connect with a client id of `fleetreg-` and 16 random hexadecimal characters, clean start, and subscribe with QoS 1 to `fleet/broker` and `registry/images/#`; reconnect with waits that double from 1 s to 30 s
+- 2.6 Keep the list (through broker.ParseList), its CAs and every shard in memory behind one message handler the tests can feed. A shard's payload replaces what was held of that shard, an empty one forgets it; shards are kept whether or not the list names their DIDs, and a device's set is known when a shard names its DID. A DID is 32 lowercase hexadecimal characters; a reference is read with catalog.SplitReference and must have a host, a digest and no tag; an unreadable payload is logged and ignored
+- 2.7 Log JSON lines to the log writer (stderr in the command) with the fields of internal/broker/log.go: `started` with version and addresses, `invalid-front-data` with the topic, `connected` and `disconnected` for the broker
+- 2.8 Create cmd/fleetreg with run(args []string, stdout, stderr io.Writer) int, as cmd/fleetd has: read the FLEETREG_ variables from the process environment; `-h` and `--help` print the usage and exit 0; any other flag, an argument or an unset required variable exits 2; a start error exits 1 with the variable named; serve until SIGTERM or SIGINT, then Close and exit 0
+- 2.9 Add bin/fleetreg to `make build`, linked with `-X main.version=$(VERSION)`
 
 **Touches:**
 
@@ -638,6 +661,9 @@ in internal/registry/smoke_test.go, after the pull: DELETE /api/v1/devices/<did>
 - `internal/registry/log.go`
 - `internal/registry/registry_test.go`
 - `internal/registry/data_test.go`
+- `internal/broker/broker.go`
+- `internal/broker/hook.go`
+- `internal/fleetd/broker.go`
 - `Makefile`
 
 **Done when:**
@@ -653,43 +679,15 @@ in internal/registry/smoke_test.go, after the pull: DELETE /api/v1/devices/<did>
 **Steps:**
 
 - 3.1 Add the behaviours to internal/registry/credential_test.go (new) and confirm they fail
-- 3.2 Handle `POST /credential` on the credential endpoint: verify the presented certificate in the handler under the CAs of the file plus the list's `cas`, at the injected clock's time, and take the DID from its common name; answer 401 with the JSON reason for each refusal, 503 with Retry-After before the list was read
-- 3.3 Make the password from the expiry and an HMAC-SHA256 over the DID and the expiry under the signing key, in URL-safe text; answer username, password and expires_at 24 h ahead
-- 3.4 On the registry endpoint, before anything else: 503 while not ready; 401 with `WWW-Authenticate: Basic realm="fleetreg"` and code UNAUTHORIZED for no header, a header that is not Basic, a password that does not verify in constant time, an expired one, or a DID not in the list; log the reason and never the password
-- 3.5 Write error bodies in the distribution specification's form `{"errors": [{"code", "message"}]}` through one helper the later tasks use
+- 3.2 Handle `POST /credential` on the credential endpoint: 503 with Retry-After before the list was read; then verify the presented certificate in the handler under the CAs of the file plus the list's `cas`, at the injected clock's time, in the order no certificate, untrusted, expired, not enrolled, with the DID its common name; answer 401 with `{"error": reason}` for each refusal and log it as `event` `credential` with `status`, `reason` and, when the common name is a DID, `did`. The 503 carries `{"error": "not-ready"}`; another method on `/credential` is 405 and another path 404, each with `{"error": "unsupported"}`
+- 3.3 Make the password as the criterion gives it (8 bytes of expiry, then the HMAC over DID, a zero byte and the expiry; unpadded URL-safe base64) and answer username, password and expires_at in whole seconds, 24 h ahead
+- 3.4 Under `/v2/`, after the request limit's place and the not-ready check: 401 with `WWW-Authenticate: Basic realm="fleetreg"` and code UNAUTHORIZED for no header (reason no-credential), a header that is not Basic or a password that does not verify in constant time (bad-credential), an expired one (expired), or a DID not in the list (not-enrolled). `GET` and `HEAD` of `/v2/` with a valid credential answer 200 with `{}` and the API version header
+- 3.5 Write error bodies in the distribution specification's form `{"errors": [{"code", "message"}]}` through one helper the later tasks use, and the `request` log line through one helper that takes kind, status, DID, repository, digest, reason and detail
 
 **Touches:**
 
 - `internal/registry/credential.go`
 - `internal/registry/credential_test.go`
-- `internal/registry/registry.go`
-
-**Done when:**
-
-- the checks of the criteria listed above exist as tests, are executable and pass
-- `make check` passes
-- `go vet ./...` passes
-
-### 4. Serve manifests of a device's image set from the upstream (implement)
-
-**Criteria:** REQ-1.5, REQ-4.1, REQ-4.2, REQ-4.3, REQ-4.4, REQ-4.7, REQ-4.8, REQ-5.1, REQ-5.2, REQ-5.4, REQ-5.5, REQ-5.7
-
-**Steps:**
-
-- 4.1 Add the behaviours to internal/registry/authorize_test.go and internal/registry/upstream_test.go (new), with a small test registry on an httptest TLS server that serves manifests and blobs by digest and can require Basic or the Bearer token flow, and confirm they fail
-- 4.2 Parse `/v2/<upstream host>/<path>/manifests/<reference>` and `/blobs/<digest>`: the first path part is the upstream host, the rest the repository; answer 405 UNSUPPORTED for every other method or route under `/v2/`
-- 4.3 Authorize a manifest request: 503 when the device has no set yet; 403 DENIED with reason `tag` for a tag; serve when the set holds host/path@digest; otherwise fetch the indexes among the set's manifests for that host and path and serve when one lists the digest; otherwise 403 DENIED with reason `not-in-desired-state`. A refusal of the first three kinds asks the upstream nothing
-- 4.4 Fetch from the upstream over HTTPS with the system's CAs plus the optional upstream CA file, `docker.io` at `registry-1.docker.io`; send the file's credential as Basic, answer a Bearer challenge by fetching a token from its realm with that credential (anonymously when the file has none) and retry once; send the Accept header for OCI and Docker manifests and indexes
-- 4.5 Verify a manifest's bytes against the digest before sending any; pass body, Content-Type and Docker-Content-Digest on; keep verified manifests in memory by digest so an authorization need not fetch one twice (bounded to 1000 entries)
-- 4.6 Map upstream failures: 404 to MANIFEST_UNKNOWN, 429 to TOOMANYREQUESTS with Retry-After, a refused credential, 5xx, no connection or no header inside 30 s to 502 with reason `upstream`
-- 4.7 Write the one `request` log line per manifest request with its fields
-
-**Touches:**
-
-- `internal/registry/authorize.go`
-- `internal/registry/upstream.go`
-- `internal/registry/authorize_test.go`
-- `internal/registry/upstream_test.go`
 - `internal/registry/registry.go`
 - `internal/registry/log.go`
 
@@ -699,20 +697,50 @@ in internal/registry/smoke_test.go, after the pull: DELETE /api/v1/devices/<did>
 - `make check` passes
 - `go vet ./...` passes
 
-### 5. Stream blobs through the front, within its limits (implement)
+### 4. Serve manifests of a device's image set from the upstream (implement)
 
-**Criteria:** REQ-1.6, REQ-1.7, REQ-3.7, REQ-4.5, REQ-4.6, REQ-5.3, REQ-5.6
+**Criteria:** REQ-1.5, REQ-2.8, REQ-4.1, REQ-4.2, REQ-4.3, REQ-4.4, REQ-4.7, REQ-5.1, REQ-5.2, REQ-5.5, REQ-5.7
 
 **Steps:**
 
-- 5.1 Add the behaviours to internal/registry/authorize_test.go, upstream_test.go, credential_test.go and registry_test.go and confirm they fail
-- 5.2 Authorize a blob request: the digest must be the config or a layer of a manifest the device may fetch under that host and path, found by fetching (or taking from memory) the manifests of the device's set and of their indexes; otherwise 403 DENIED, with no blob request to the upstream
-- 5.3 Stream the blob: follow the upstream's redirects in the front, dropping the Authorization header when the host changes; pass Range and If-Range to the upstream and 200 or 206 with Content-Length, Content-Range and Docker-Content-Digest back; copy with a buffer, never the whole blob in memory; 404 becomes BLOB_UNKNOWN
-- 5.4 End a transfer without completing it when the upstream sends nothing for 30 s or closes early, so that the device sees a short body, and log `stalled` or `broken`
-- 5.5 Track each transfer by DID and cancel those of a DID that leaves the list, so they end inside 10 s
-- 5.6 Count requests in progress on the registry endpoint and answer the one past the limit (1000, an option in tests) 503 with Retry-After 10 and code UNAVAILABLE
+- 4.1 Create the package internal/registry/registrytest, as internal/fleetd/fleetdtest is one: a test registry on a TLS test server, whose certificate a CA of its own issues with pki.NewServerCert for 127.0.0.1 and the DNS names the test gives, and which gives out that CA's PEM and its address; it serves manifests and blobs by digest, can require Basic or the Bearer flow with its service and scope, can send a blob slowly, stall or break off, redirect a blob to a second server, and records its requests with their Authorization headers; the front reaches it by its host:port with its CA among the extra upstream CAs. Add the behaviours to internal/registry/authorize_test.go, upstream_test.go (new) and data_test.go on it and confirm they fail
+- 4.2 Route requests under `/v2/` after the credential check: `<upstream host>` is the first path part, with a port or without, `<path>` what stands before `/manifests/<reference>` or `/blobs/<digest>`; `GET` and `HEAD` only; everything else is 405 UNSUPPORTED (reason unsupported)
+- 4.3 Authorize a manifest request in this order: 503 UNAVAILABLE when no shard names the device; 403 DENIED with reason `tag` for a reference that is not `sha256:` and 64 hexadecimal characters; serve when the set holds host/path@digest; 403 DENIED with reason `not-in-desired-state`, asking the upstream nothing, when the set names no image under that host and path; otherwise look for the digest in the `manifests` of the set's manifests for that host and path that are indexes, fetching those not in memory, and serve it when one lists it; otherwise 403 DENIED with reason `not-in-desired-state`. A lookup reads the set's manifests it holds in memory first, then fetches the others in ascending order of their references, and ends at the first that lists the digest or at the first fetch that fails, with that failure's answer (a 429 passed on as 429)
+- 4.4 Fetch from the upstream as REQ-5.1 says, sending `Accept` for the OCI and Docker manifest and index media types; verify a manifest's size and bytes before sending any; pass body, Content-Type, Content-Length and Docker-Content-Digest on
+- 4.5 Keep verified manifests in memory by host, path and digest, least recently used first out, at most 1000; answer a manifest request from memory when the manifest is held, and a HEAD from a verified GET with the headers alone
+- 4.6 Map upstream failures: 404 to MANIFEST_UNKNOWN (reason not-found; in an authorization lookup, a manifest that lists nothing), 429 to TOOMANYREQUESTS with Retry-After, and a 401 or 403 after the credential or token, 5xx, any other status, a sixth redirect, no connection, or no response header inside 30 s to 502 with code UPSTREAM and reason `upstream`, in a lookup too. Every 503 carries code UNAVAILABLE
+- 4.7 Write the `request` line for every routed request
+
+**Touches:**
+
+- `internal/registry/authorize.go`
+- `internal/registry/upstream.go`
+- `internal/registry/authorize_test.go`
+- `internal/registry/upstream_test.go`
+- `internal/registry/data_test.go`
+- `internal/registry/registry.go`
+- `internal/registry/registrytest/registrytest.go`
+
+**Done when:**
+
+- the checks of the criteria listed above exist as tests, are executable and pass
+- `make check` passes
+- `go vet ./...` passes
+
+### 5. Stream blobs through the front, within its limits (implement)
+
+**Criteria:** REQ-1.4, REQ-1.6, REQ-1.7, REQ-3.7, REQ-4.5, REQ-4.6, REQ-4.8, REQ-5.3, REQ-5.4, REQ-5.6
+
+**Steps:**
+
+- 5.1 Add the behaviours to internal/registry/authorize_test.go, upstream_test.go, credential_test.go, registry_test.go and cmd/fleetreg/main_test.go and confirm they fail
+- 5.2 Authorize a blob request: the digest must be the config or a layer of a manifest the device may fetch under that host and path, looked for in the set's manifests and in those their indexes list, fetched when not in memory, with lookup failures answered as for manifests; otherwise 403 DENIED, with no blob request to the upstream
+- 5.3 Stream the blob with the upstream authentication of manifests: follow at most 5 redirects in the front, sending no Authorization header to another host; pass Range and If-Range to the upstream and 200 or 206 with Content-Length, Content-Range and Docker-Content-Digest back, and a 416 as 416 with code RANGE_INVALID; copy through a fixed buffer; 404 becomes BLOB_UNKNOWN
+- 5.4 End a transfer without completing it when the upstream sends nothing for 30 s (logged `upstream`, detail `stalled`) or closes early (`broken`), so that the device sees a short body
+- 5.5 Track each request by DID and cancel those of a DID that leaves the list; Close cancels every request, so that the command exits inside 10 s
+- 5.6 Count requests in progress under `/v2/` first of all and answer the one past the limit (1000, an option in tests) 503 with Retry-After 10 and code UNAVAILABLE (reason busy); `/healthz` is outside the count
 - 5.7 Add the test that captures every response and the whole log over the package's scenarios and finds no upstream password, signing key or credential password in them
-- 5.8 Write the `request` log line for blob requests
+- 5.8 Create internal/registry/smoke_test.go with the harness the two paths' smoke checks run on: the fleet service through fleetdtest with a broker, a front and the registrytest registry started together, an approved device with its certificate, and a release set for its fleet
 
 **Touches:**
 
@@ -723,6 +751,9 @@ in internal/registry/smoke_test.go, after the pull: DELETE /api/v1/devices/<did>
 - `internal/registry/upstream_test.go`
 - `internal/registry/credential_test.go`
 - `internal/registry/registry_test.go`
+- `internal/registry/smoke_test.go`
+- `cmd/fleetreg/main_test.go`
+- `internal/registry/registrytest/registrytest.go`
 
 **Done when:**
 
@@ -736,13 +767,14 @@ in internal/registry/smoke_test.go, after the pull: DELETE /api/v1/devices/<did>
 
 **Steps:**
 
-- 6.1 Add the behaviours to test/check/manifests_test.go beside the broker's and confirm they fail
+- 6.1 Add the behaviours to test/check/manifests_test.go beside the broker's, and to test/e2e/openshift_test.go's offline overlay checks, and confirm they fail
 - 6.2 Add containers/fleetreg/Containerfile after containers/fleetd/Containerfile: fleetreg alone, on the same runtime image, any user id in group 0, no writable path; and a job in .github/workflows/main.yaml that builds and pushes ghcr.io/rhadp/fleetreg for amd64 and arm64 as the fleetd job does
 - 6.3 Add deploy/openshift/base/registry.yaml: the Deployment (2 replicas, RollingUpdate, the broker pod's security settings, readiness probe on /healthz), the Service with ports 8884 and 8885, the edge Route `fleetreg` with the timeout annotation and no certificate, and the passthrough Route `fleetreg-credential`
 - 6.4 Add to certificates.yaml the server certificate `fleetreg-credential` and the client certificate `fleetreg-broker-client` (common name `fleet-registry`), both from `fleetd-ca`; mount them, the CA's `ca.crt`, and the operator's Secrets `fleetreg-upstream` and `fleetreg-signing-key`; set every FLEETREG_ variable, the broker at tls://fleetd-broker:8883
-- 6.5 List registry.yaml in the base kustomization; in overlays/example set the image `fleetreg` to ghcr.io/rhadp/fleetreg and the two Route hosts, with a replacement that copies the credential Route's host into its certificate; do the same in overlays/e2e
-- 6.6 Write docs/registry.md (what the front is, its settings, endpoints, answers, log, the two Secrets and how to create them, that local fleets do not use it) and link it from docs/README.md; add the front to docs/openshift.md's table of objects and traffic section and to docs/architecture.md's picture and trust section
-- 6.7 Record in a new ADR the decisions of this package that the code alone does not show: the two endpoints and their certificates, the credential's form, the data over the broker, and that nothing local starts the front
+- 6.5 List registry.yaml in the base kustomization. In overlays/example set the image `fleetreg` to ghcr.io/rhadp/fleetreg and the two Route hosts, with a replacement that copies the credential Route's host into the DNS names of its Certificate. In overlays/e2e do the same with the new placeholders FLEETD_E2E_REGISTRY_IMAGE, FLEETD_E2E_REGISTRY_ROUTE_HOST and FLEETD_E2E_REGISTRY_CREDENTIAL_ROUTE_HOST, and give test/e2e/openshift_test.go their constants and render values
+- 6.6 In test/e2e/openshift_test.go, have the cluster checks create the Secrets `fleetreg-upstream` (an empty `registries` object) and `fleetreg-signing-key` (32 random bytes) before they apply the overlay, and read the three new values from the environment as the others are, with the defaults ghcr.io/rhadp/fleetreg:latest, `fleetreg-<namespace>.<apps domain>` and `fleetreg-credential-<namespace>.<apps domain>`, built as the fleet service's and the broker's hosts are; pass them through the Makefile's e2e-openshift target. Change the offline checks the front's objects would fail: the count of pod templates becomes 4, the check of what is published allows the four Routes with their TLS kinds, and the test of an image change wants only the Deployments that run the fleet service's image changed
+- 6.7 Write docs/registry.md (what the front is, its settings, endpoints, answers, log, the two Secrets and how to create them, that local fleets do not use it) and link it from docs/README.md; add the front to docs/openshift.md's table of objects and traffic section and to docs/architecture.md's picture and trust section
+- 6.8 Record in the new ADR docs/adr/40-run-the-registry-front-as-a-program-of-its-own.md the decisions of this package that the code alone does not show: the two endpoints and their certificates, the credential's form, the data over the broker, and that nothing local starts the front
 
 **Touches:**
 
@@ -758,7 +790,9 @@ in internal/registry/smoke_test.go, after the pull: DELETE /api/v1/devices/<did>
 - `docs/README.md`
 - `docs/openshift.md`
 - `docs/architecture.md`
-- `docs/adr`
+- `test/e2e/openshift_test.go`
+- `Makefile`
+- `docs/adr/40-run-the-registry-front-as-a-program-of-its-own.md`
 
 **Done when:**
 
@@ -773,7 +807,7 @@ in internal/registry/smoke_test.go, after the pull: DELETE /api/v1/devices/<did>
 
 **Steps:**
 
-- 7.1 Run the smoke check of PATH-1 (A device pulls an image of its desired state through the front) with fleet service (internal/fleetd through fleetdtest), broker (internal/broker), fleetreg (internal/registry), an OCI registry on a TLS test server that requires a credential unmocked and confirm its end state: the device holds the manifest and every blob, each hashing to its digest; a request of the same device for a digest of another device's image was answered 403; the test registry saw the file's credential on every request and never the device's; the front's log has one `request` line per request with the device's DID
+- 7.1 Run the smoke check of PATH-1 (A device pulls an image of its desired state through the front) with fleet service (internal/fleetd through fleetdtest), broker (internal/broker), fleetreg (internal/registry), an OCI registry on a TLS test server that requires a credential unmocked and confirm its end state: the device holds the manifest and every blob, each hashing to its digest; a request of the same device for a digest of another device's image was answered 403; every request the test registry answered with 200 carried the file's credential, and none carried the device's; the front's log has one `request` line per request with the device's DID
 - 7.2 Trace PATH-1 through the real code; confirm each step calls the next and no stub remains
 - 7.3 Run the smoke check of PATH-2 (A deleted device is refused with a credential that has not expired) with fleet service (internal/fleetd through fleetdtest), broker (internal/broker), fleetreg (internal/registry) unmocked and confirm its end state: inside 10 s of the deletion's answer, the manifest request that was served before is answered 401; `POST /credential` with the device's certificate is answered 401 with error `not-enrolled`
 - 7.4 Trace PATH-2 through the real code; confirm each step calls the next and no stub remains
@@ -786,12 +820,13 @@ in internal/registry/smoke_test.go, after the pull: DELETE /api/v1/devices/<did>
 - `internal/broker/broker.go`
 - `internal/broker/hook.go`
 - `internal/broker/broker_test.go`
-- `internal/fleets/desired.go`
 - `internal/fleets/store.go`
 - `internal/fleetd/broker.go`
 - `internal/fleetd/desired.go`
 - `internal/fleetd/broker_test.go`
 - `docs/broker.md`
+- `internal/catalog/releases.go`
+- `internal/fleets/desired.go`
 - `cmd/fleetreg/main.go`
 - `cmd/fleetreg/main_test.go`
 - `internal/registry/registry.go`
@@ -806,6 +841,8 @@ in internal/registry/smoke_test.go, after the pull: DELETE /api/v1/devices/<did>
 - `internal/registry/upstream.go`
 - `internal/registry/authorize_test.go`
 - `internal/registry/upstream_test.go`
+- `internal/registry/registrytest/registrytest.go`
+- `internal/registry/smoke_test.go`
 - `containers/fleetreg/Containerfile`
 - `.github/workflows/main.yaml`
 - `deploy/openshift/base/registry.yaml`
@@ -818,7 +855,8 @@ in internal/registry/smoke_test.go, after the pull: DELETE /api/v1/devices/<did>
 - `docs/README.md`
 - `docs/openshift.md`
 - `docs/architecture.md`
-- `docs/adr`
+- `test/e2e/openshift_test.go`
+- `docs/adr/40-run-the-registry-front-as-a-program-of-its-own.md`
 
 **Done when:**
 

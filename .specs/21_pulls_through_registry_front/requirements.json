@@ -1,0 +1,455 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "21",
+  "spec_name": "pulls_through_registry_front",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Name the front in the desired state",
+      "rationale": "A device pulls what its desired state names, so naming the front there moves every pull with nothing in the device image.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "optional",
+          "condition": "the fleet service was started with `FLEETD_REGISTRY_PUBLIC_URL` and `FLEETD_REGISTRY_CREDENTIAL_URL`",
+          "action": "give a device its desired state with every image reference (`os_image`, the `image` of every entry of `apps` and of `features`) written as `<front host>/<upstream reference>` (`<front host>/docker.io/<reference>` for a reference without a registry host, `<front host>/docker.io/library/<reference>` for one of a single part, the host and the path being what catalog.SplitReference returns; unchanged for a reference whose registry host carries a port and for one SplitReference cannot read), where `<front host>` is the host of `FLEETD_REGISTRY_PUBLIC_URL` with its port when it names one, with the field `registry_host` holding `<front host>`, and with the field `registry_credential_url` holding the value of `FLEETD_REGISTRY_CREDENTIAL_URL`; `revision` and `config_digest` of every app stay those worked out over the release's reference",
+          "contract": "for a release with OS image `ghcr.io/acme/os@sha256:A` and app image `quay.io/acme/app@sha256:B` and the settings `https://reg.example.com` and `https://cred.example.com`: `os_image` is `reg.example.com/ghcr.io/acme/os@sha256:A`, the app's `image` is `reg.example.com/quay.io/acme/app@sha256:B`, its `revision` equals the one delivered without the settings, `registry_host` is `reg.example.com`, and `registry_credential_url` is `https://cred.example.com`; without the settings the desired state has neither field; an app without an image keeps `image` null",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/desired_test.go: d = a Desired with that release, an app with an image, one without, and a feature; got = Deliver(d, repository, digest, Registry{PublicURL, CredentialURL}); assert the three references, registry_host and registry_credential_url in json(got), and neither field in json(plain); plain = Deliver(d, repository, digest, Registry{}); assert got.Apps[i].Revision == plain.Apps[i].Revision and ConfigDigest likewise; assert an app image 'acme/app@sha256:C' becomes 'reg.example.com/docker.io/acme/app@sha256:C' and 'localhost:5000/app@sha256:D' stays as it is, and 'app@sha256:F' becomes 'reg.example.com/docker.io/library/app@sha256:F'; with public URL https://reg.example.com:8443 assert the prefix 'reg.example.com:8443/'; assert 'nginx@sha256:E' becomes 'reg.example.com/docker.io/library/nginx@sha256:E'; with the repository 'Not A Repository' assert os_image is unchanged"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "state_driven",
+          "condition": "the fleet service runs without the two settings",
+          "action": "give devices the desired state exactly as before this package: upstream references and no key `registry_credential_url`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/desired_test.go: assert json(Deliver(d, repository, digest, Registry{})) has no key 'registry_credential_url' and equals the bytes the existing delivery tests expect"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "unwanted",
+          "condition": "`fleetd serve` is started with one of the two settings and not the other, or with a value of either that is not `https://<host>` or `https://<host>:<port>` with no path, query or user",
+          "action": "refuse to start",
+          "contract": "exit code 1; stderr holds one line that names the variable at fault; nothing listens",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in cmd/fleetd/main_test.go, a table as TestServeRefusesToStartWithAnOverlapLengthThatIsNoDuration over {only PUBLIC set, only CREDENTIAL set, PUBLIC 'http://x', PUBLIC 'https://x/path', CREDENTIAL 'cred.example.com', CREDENTIAL 'https://u@x'}: assert run(['serve']) == 1; assert stderr names the variable (the unset one when one is missing)"
+          }
+        },
+        {
+          "id": "REQ-1.4",
+          "pattern": "event_driven",
+          "condition": "the fleet service starts with registry settings that differ from those it last started with, where a database that remembers none counts as last started without them",
+          "action": "give every device a new change number in one change, so that each is nudged and fetches its desired state anew, and remember the two settings",
+          "contract": "every device's desired `change` is the same new number, greater than any before, also while working out is held; inside 5 s of the fleet service's connecting to the broker each device connected there was nudged; a further start with the same settings changes no device and nudges none",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleets/fleets_test.go: open a store with two devices and no WithRegistry; note their change numbers; open the same database with WithRegistry(Registry{PublicURL, CredentialURL}), register OnDesiredChange, call ApplyRegistry(ctx); assert both devices' Desired.Change == one new number > before and the hook named both DIDs; open again with the same settings and call ApplyRegistry; assert unchanged and the hook was not called; open with no WithRegistry and call it; assert a new number again; and in internal/fleetd/desired_test.go: start with fleetdtest.Config{Dir, Broker} and an approved device subscribed to its nudges; stop the fleet service; start it on the same Dir and broker with the two registry settings; assert eventually(5s) the device received a nudge and its desired state's change is a new number with registry_host; start once more with the same settings: assert no nudge within 2 s"
+          }
+        },
+        {
+          "id": "REQ-1.5",
+          "pattern": "ubiquitous",
+          "action": "for any release and device, keep the upstream references in what `fleetctl release show`, `fleetctl device show` and the REST API print, and in the image set it publishes in the device's shard on `registry/images/<shard>`, whatever the registry settings",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/desired_test.go: startWithDevice with fleetdtest.Config{RegistryPublicURL, RegistryCredentialURL} and a broker; GET /api/v1/devices/<did> and /api/v1/releases/<name>: assert no reference starts with the front's host; assert the device's entry in the retained payload of its shard on registry/images/<first three characters of the DID> holds the upstream references; ask for the desired state over the broker as a device does: assert it holds the front's references and registry_credential_url"
+          }
+        },
+        {
+          "id": "REQ-1.6",
+          "pattern": "unwanted",
+          "condition": "the registry settings are set and a change would give a device a desired state that names an image whose registry host carries a port (`registry.example:5000/app@sha256:…`): the OS image repository of its device type, an app's image or a feature's",
+          "action": "leave that device's desired state as it was, with its change number, and give the device the condition `upstream-port` whose message names the image and says that the previous desired state stays in force",
+          "contract": "`fleetctl device show <did>` shows the desired state from before the change and a condition of type `upstream-port`; devices the change gives no such image take it; without the registry settings the same change is taken and there is no condition",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleets/desired_test.go, beside TestRenderErrorKeepsThePreviousDesiredStateAndNamesTheReference: WorkOut with Inputs.Registry set and a release whose app image is 'localhost:5000/app@sha256:…': assert the device's Desired equals its previous one; assert a Condition{Type: 'upstream-port'} whose message holds the image; a table over {the device type's OS image repository with a port, a feature's image with a port}; with Inputs.Registry empty: assert the new desired state and no condition; and in internal/fleets/fleets_test.go, through a store opened WithRegistry: a device type whose os_image_repository is 'registry.example:5000/os', a fleet set to a release for it: assert the device has the condition upstream-port and its previous desired state"
+          }
+        },
+        {
+          "id": "REQ-1.7",
+          "pattern": "event_driven",
+          "condition": "an operator renders `deploy/openshift/overlays/example` or the filled-in `deploy/openshift/overlays/e2e` with kustomize",
+          "system": "deploy/openshift manifests",
+          "action": "set the fleet service's `FLEETD_REGISTRY_PUBLIC_URL` to `https://` and the host of the Route `fleetreg`, and `FLEETD_REGISTRY_CREDENTIAL_URL` to `https://`, the host of the Route `fleetreg-credential` and `:443`",
+          "contract": "the Deployment `fleetd` carries both variables with the overlay's two hosts, through two variables `REGISTRY_ROUTE_HOST` and `REGISTRY_CREDENTIAL_ROUTE_HOST` that the overlay's replacements fill, as `BROKER_ROUTE_HOST` is filled",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/e2e/openshift_test.go: extend assertOverlayValues, which TestOverlaysSetTheNamespaceImageAdminEmailAndRouteHost runs over every overlay: the fleetd container's FLEETD_REGISTRY_PUBLIC_URL resolves to 'https://' + the registry route host and FLEETD_REGISTRY_CREDENTIAL_URL to 'https://' + the credential route host + ':443'"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "Pull app and feature images with a pull credential",
+      "rationale": "The device's certificate is in the app agent's hands; a credential carries its identity to Podman.",
+      "system": "app agent",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "the app agent is about to pull an image or to ask for a stage, the desired state names a `registry_credential_url`, and it holds no credential or one that expires in less than 1 h",
+          "action": "send `POST <registry_credential_url>/credential` with the device's certificate and key of its state directory (`device.crt`, `device.key`) as the TLS client certificate, verifying the server under the CA certificates of its state directory (`ca.crt` and, when there, `ca.crt.next`), with a limit of 30 s, and keep the answer's `username`, `password` and `expires_at` in memory",
+          "contract": "one request per credential: two pulls 10 minutes apart use the same credential, and a pull 23 h 1 min after the first asks again",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a CA, a server certificate for the IP address 127.0.0.1 and a client certificate whose common name is a DID, made with rcgen's CertificateParams as crates/app-agent/src/state.rs makes certificates, by a helper of crates/app-agent/tests/common/mod.rs that writes device.crt, device.key and ca.crt into a state directory"
+            ],
+            "pseudocode": "in crates/app-agent/tests/registry.rs (new), with the credential server of crates/app-agent/tests/common/mod.rs (rustls, asks for a client certificate, records it, answers POST /credential): clock = an app_agent::registry::Clock over an AtomicI64 the test advances; c = app_agent::registry::Credentials::new(state_dir, clock); a = c.get(url); assert the server saw the device's certificate and a POST to /credential; assert a.username == the answer's; b = c.get(url) 10 min later: assert the server was asked once; advance the clock by 23 h 1 min: assert it is asked again; c.forget(); assert the next get asks again"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "unwanted",
+          "condition": "the credential endpoint answers 401 with `{\"error\": \"not-enrolled\" | \"untrusted\" | \"expired\" | \"no-certificate\"}`",
+          "action": "fail that app's update, or that OS update, as a failed pull fails it, with the reason `registry-` followed by the answer's `error`, and ask no further for it until the desired state or the app agent's start gives the update another try, as for `pull-failed`",
+          "contract": "the inventory names the app's update `failed` with reason `registry-not-enrolled` (or the other three), and the OS update `failed` with that reason; nothing was pulled and no stage was asked for",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/app-agent/tests/apps.rs, beside the test of a pull that fails: credential server answers 401 {error: 'not-enrolled'}; desired state with registry_credential_url and a new app revision; assert the reported update is failed with reason 'registry-not-enrolled'; assert the stand-in podman saw no pull; in crates/app-agent/tests/os.rs the same for a new OS image: failed, 'registry-not-enrolled', no stage request reached the host agent"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "unwanted",
+          "condition": "while the app agent pulls an app's or a feature's image, the credential endpoint cannot be reached, its certificate does not verify, it does not answer inside 30 s, or it answers anything but 200 and 401 (a 503 before the front is ready among them)",
+          "action": "count it as a failed attempt of that pull and try again as failed pulls are tried again today, asking for the credential anew each time",
+          "contract": "after the last attempt the update is `failed` with reason `pull-failed`; when an attempt succeeds the update goes on",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/app-agent/tests/apps.rs: credential server answers 503 twice, then 200; assert the app is pulled and reaches updated; with a server that always answers 503: assert failed with 'pull-failed' after 3 attempts; with a server under another CA: the same"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "event_driven",
+          "condition": "the app agent pulls an app's or a feature's image, the desired state names a `registry_credential_url`, and the image's registry host (the part of the reference before the first `/`) is the desired state's `registry_host`",
+          "action": "write the credential as `{\"auths\": {\"<registry host of the image>\": {\"auth\": \"<base64 of username:password>\"}}}` to the file `auth.json` in its runtime directory (new flag `--runtime-dir`, default `/run/app-agent`; file mode 0600, directory 0700), run `podman pull <image>` with the environment variable `REGISTRY_AUTH_FILE` naming that file, and delete the file when the pull ends, however it ends",
+          "contract": "Podman's arguments are those of a pull without a credential; during the pull the file holds the credential for the image's registry host (the part of the reference before the first `/`); after it the file is gone; an image under another registry host is pulled as without a front: no credential request, no auth file, no `REGISTRY_AUTH_FILE`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/app-agent/tests/apps.rs: the stand-in for podman is a script that, on 'pull', copies \"$REGISTRY_AUTH_FILE\" and its mode beside the calls file; desired state with registry_credential_url, registry_host 'reg.example.com' and an app image 'reg.example.com/ghcr.io/acme/app@sha256:…'; assert the copy is {auths: {'reg.example.com': {auth: base64(user:pass)}}} with mode 0600; assert the recorded call is 'podman pull <image>'; assert <runtime-dir>/auth.json does not exist afterwards; the same for a feature's image in crates/app-agent/tests/features.rs; with a second app whose image is 'localhost:5000/app@sha256:…': assert its pull ran with REGISTRY_AUTH_FILE unset and the credential server was not asked for it"
+          }
+        },
+        {
+          "id": "REQ-2.5",
+          "pattern": "state_driven",
+          "condition": "the desired state names no `registry_credential_url`",
+          "action": "pull with no credential, no request to any credential endpoint and no `REGISTRY_AUTH_FILE`, as before this package",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/app-agent/tests/apps.rs: with the same stand-in and a desired state without the field: assert the pull ran with REGISTRY_AUTH_FILE unset and no auth.json was written; the existing pull tests pass unchanged"
+          }
+        },
+        {
+          "id": "REQ-2.6",
+          "pattern": "event_driven",
+          "condition": "an attempt made with a credential fails: a pull of an image, or a stage whose outcome is `failed` with `pull-failed`",
+          "action": "forget the credential it holds, so that the next attempt asks for a new one",
+          "contract": "the attempt after a failed one is preceded by a new `POST /credential`; an attempt that succeeds leaves the credential kept",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/app-agent/tests/apps.rs: stand-in podman fails the first pull and succeeds at the second; assert the credential server was asked twice and the second pull's auth file holds the second answer's password"
+          }
+        },
+        {
+          "id": "REQ-2.7",
+          "pattern": "ubiquitous",
+          "action": "for any credential, keep its password out of every file under its state directory, out of every argument list of a program it starts, and out of its log",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/app-agent/tests/apps.rs: after a pull with the password 'S3cr3t-marker': assert no file under the state directory contains it and the stand-in's calls file (arguments) does not; in crates/app-agent/tests/os.rs: after a stage with that password, assert no file under the state directory contains it; and in test/device/registry_test.go, where the agents run as programs: assert the output the device captured of the app agent and of the host agent does not contain the password the front issued"
+          }
+        },
+        {
+          "id": "REQ-2.8",
+          "pattern": "event_driven",
+          "condition": "the desired state names, for an app or feature, the `revision` and `config_digest` of the revision that runs (or is staged, or ran before) with another image reference",
+          "action": "treat it as the revision it holds: pull nothing, restart nothing, hold nothing for approval, keep the image reference it holds in its state and in the unit, and when the unit was lost with the device's restart put it back with the reference it holds, needing no network",
+          "contract": "the stand-in podman sees no pull and systemd no restart; the app's update stays `updated`; `state.json` and the unit keep the old reference; after the unit is deleted, the next reconcile writes it with the old reference and starts the app",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/app-agent/tests/apps.rs, beside the test of putting back a lost unit: app running at revision R with image 'ghcr.io/acme/app@sha256:B'; give a desired state with revision R, the same config and image 'reg.example.com/ghcr.io/acme/app@sha256:B' and update mode safe; assert no 'podman pull', no 'systemctl restart', update 'updated', no approval asked; delete the unit; reconcile with the credential server unreachable; assert the unit's Image= is the old reference and the app was started"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "Stage the OS image with a pull credential",
+      "rationale": "The host holds no key of the device, so the app agent's credential must reach skopeo and bootc through the host link.",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "event_driven",
+          "condition": "the app agent asks the host agent to stage an OS image, the desired state names a `registry_credential_url`, and the image's registry host is the desired state's `registry_host`",
+          "system": "app agent",
+          "action": "send the stage request with the payload `{\"image\": \"<reference>\", \"credential\": {\"username\": \"…\", \"password\": \"…\"}}`",
+          "contract": "the host agent receives both keys; without a `registry_credential_url`, or for an image under another registry host, the payload is `{\"image\": \"<reference>\"}` alone, as today, and the credential endpoint is not asked",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/app-agent/tests/os.rs, beside the test of a stage request: desired state with a new os_image under registry_host and registry_credential_url; assert the payload the host link's test listener received has image and credential.username/password of the credential server's answer; without the field: assert the payload has the one key 'image'; with an os_image under another host than registry_host: the same"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "event_driven",
+          "condition": "the host agent takes a stage request that carries a `credential`",
+          "system": "host agent",
+          "action": "write `{\"auths\": {\"<registry host of the image>\": {\"auth\": \"<base64 of username:password>\"}}}` to its auth file (new flag `--auth-file`, default `/run/ostree/auth.json`; mode 0600, its directory made with mode 0700 when missing), run `skopeo inspect --authfile <auth file> docker://<image>` and then `bootc switch <image>` as today, and delete the file when the stage ends, as `ready-to-activate` or as `failed`",
+          "contract": "during both programs' runs the file holds the credential; after the stage's outcome it is gone; bootc's arguments are those of a stage without a credential",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs, beside the test of a staged image: the stand-ins for skopeo and bootc are scripts that copy the auth file and its mode beside their calls; stage with a credential: assert skopeo's call is 'skopeo inspect --authfile <file> docker://<image>'; assert both copies hold {auths: {<host>: {auth: base64(user:pass)}}} with mode 0600; assert bootc's call is 'bootc switch <image>'; assert the file is gone once the status says ready-to-activate; with a bootc that fails every attempt: assert it is gone once the status says failed"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "state_driven",
+          "condition": "a stage request carries no `credential`, or `\"credential\": null`",
+          "system": "host agent",
+          "action": "stage as before this package: `skopeo inspect docker://<image>` with no `--authfile`, and no auth file written or deleted",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs: put a file at the auth file's path; stage without a credential; assert skopeo's call has no '--authfile'; assert the file is untouched; the existing stage tests pass unchanged"
+          }
+        },
+        {
+          "id": "REQ-3.4",
+          "pattern": "unwanted",
+          "condition": "a stage request's `credential` is neither absent nor null and is not an object with a non-empty string `username` and a non-empty string `password`, each without a line break and the user name without a colon",
+          "system": "host agent",
+          "action": "refuse the request before any program runs",
+          "contract": "the host link's answer is a failed invocation with the message `bad-credential` (new constant `BAD_CREDENTIAL` of the hostlink crate); no auth file is written; skopeo and bootc are not run",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs, sent with its helper for a raw stage payload, a table beside the test that refuses a stage request whose image is not pinned by digest, over {credential: 'x', {}, {username: 'u'}, {username: '', password: 'p'}, {username: 'a:b', password: 'p'}, {username: 'u', password: 'p\\nq'}}: assert the answer's message == 'bad-credential'; assert no call of skopeo or bootc; assert no auth file"
+          }
+        },
+        {
+          "id": "REQ-3.5",
+          "pattern": "event_driven",
+          "condition": "the host agent starts",
+          "system": "host agent",
+          "action": "delete its auth file when the file is there",
+          "contract": "a file a stage left behind when the host agent was stopped mid-stage is gone before the socket answers its first request",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs: write a file at the auth file's path; start the host agent; ask read status; assert the file does not exist"
+          }
+        },
+        {
+          "id": "REQ-3.6",
+          "pattern": "ubiquitous",
+          "system": "host agent",
+          "action": "for any stage request with a credential, keep the password out of its log, out of its state directory and out of every argument list",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/host-agent/tests/os.rs: stage with the password 'S3cr3t-marker', once to ready-to-activate and once failing: assert the captured log, every file under --state-dir and the stand-ins' calls files do not contain it"
+          }
+        },
+        {
+          "id": "REQ-3.7",
+          "pattern": "state_driven",
+          "condition": "the desired state names a new OS image under its `registry_host` and a `registry_credential_url`, and the credential endpoint cannot be reached, does not verify, does not answer inside 30 s, or answers anything but 200 and 401",
+          "system": "app agent",
+          "action": "report the OS update as `staging`, send no stage request, and ask the credential endpoint again at its next look, at most once in 10 s, for as long as that lasts",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in crates/app-agent/tests/os.rs: credential server answers 503; desired state with a new os_image and registry_credential_url; assert the reported OS update is staging and the host link saw no stage request over 25 s, with at most 3 requests at the credential server; let the server answer 200; assert the stage request arrives with the credential"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Run the examples with private packages",
+      "rationale": "The examples are how the whole flow is shown, and they must keep running without a credential.",
+      "system": "example scripts",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "unwanted",
+          "condition": "`examples/bin/release` is run with `PRIVATE=on` and `REGISTRY_URL` is unset, or `GET $REGISTRY_URL/healthz` does not answer 200 inside 10 s",
+          "action": "refuse before it creates anything",
+          "contract": "exit code 1; stderr says that `PRIVATE=on` needs a fleet service started with `FLEETD_REGISTRY_PUBLIC_URL` and `FLEETD_REGISTRY_CREDENTIAL_URL` and `REGISTRY_URL` set to the front's registry endpoint; `fleetctl` was not called",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/check/examples_test.go (new): run examples/bin/release noqm-1 --os 1 with PRIVATE=on, a PATH whose fleetctl and curl are recording stubs, and a build directory under t.TempDir(): a table over {REGISTRY_URL unset, curl stub printing 503, curl stub failing}: assert exit 1; assert stderr names PRIVATE=on, both FLEETD_ variables and REGISTRY_URL; assert the fleetctl stub was not called; with curl printing 200: assert fleetctl was called"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "state_driven",
+          "condition": "`PRIVATE` is unset or `off`",
+          "action": "run every script as before this package, asking nothing of a front",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/check/examples_test.go (new): run examples/bin/release with PRIVATE unset and the stubs: assert curl was not called and fleetctl was called with the same arguments as with PRIVATE=on and a healthy front"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "unwanted",
+          "condition": "`PRIVATE` is set to anything but `on` or `off`",
+          "action": "refuse the value",
+          "contract": "every script that reads `examples/config.env` exits 1 with a line that names `PRIVATE` and its two values",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in test/check/examples_test.go (new): run examples/bin/status with PRIVATE=yes: assert exit 1 and stderr names PRIVATE, on and off"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "An operator rolls out a release of private images and the device takes it through the front",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "starts the fleet service with the two registry settings, the broker and `fleetreg` with the upstream credential, creates a release with an app image of a registry that requires that credential and a device type whose OS image repository is in it, and sets the release for a fleet in update mode `safe`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "works out the device's desired state, publishes its images for the front, and nudges the device"
+        },
+        {
+          "actor": "app agent",
+          "action": "fetches the desired state, whose references name the front and which carries `registry_credential_url`"
+        },
+        {
+          "actor": "app agent",
+          "action": "asks the credential endpoint with its device certificate"
+        },
+        {
+          "actor": "fleetreg",
+          "action": "answers with a pull credential and later serves the device its manifests and blobs from the upstream"
+        },
+        {
+          "actor": "app agent",
+          "action": "pulls the app image with the credential in `REGISTRY_AUTH_FILE` and asks the host agent to stage the OS image with the credential"
+        },
+        {
+          "actor": "host agent",
+          "action": "checks the label with `skopeo inspect --authfile` and stages with `bootc switch`, then deletes the auth file"
+        },
+        {
+          "actor": "operator",
+          "action": "sees with `fleetctl device show <did>` the app's update and the OS update held for approval, both pulled through the front"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "fleet service (internal/fleetd through fleetdtest, as test/device/cloud_test.go starts it)",
+          "broker",
+          "fleetreg (registry.Start)",
+          "package 20's registrytest registry, which requires a credential",
+          "app agent",
+          "host agent"
+        ],
+        "setup": [
+          "the registrytest registry with a certificate for the name `ghcr.io`, which the front dials through Options.UpstreamDial{\"ghcr.io\": its address} with the registry's CA among its extra upstream CAs; the device type of cloud_test.go keeps its OS image repository `ghcr.io/ns/os`, and the app's image is `ghcr.io/ns/app@sha256:…`",
+          "the device of test/device with its stand-in for podman replaced by a script that, on `pull`, fetches the image's manifest with curl over plain HTTP from the front's registry endpoint with the credential of the file `REGISTRY_AUTH_FILE` names, and fails unless the answer is 200; its stand-ins for skopeo (on `inspect`, with the file after `--authfile`, printing the labels of the device type) and bootc (on `switch`, with the host agent's auth file) doing the same",
+          "an enrolled, approved device in a fleet in update mode `safe`"
+        ],
+        "end_state": [
+          "the fleet service shows the device's OS update as `awaiting-approval`",
+          "the stand-ins recorded `podman pull`, `skopeo inspect` and `bootc switch` with references that begin with the front's host",
+          "the front's log has `request` lines with status 200 for the app image's and the OS image's manifest under the device's DID",
+          "every request the test registry answered with 200 carried the upstream credential, and none the device's",
+          "no auth file is left in the app agent's runtime directory or at the host agent's auth file path",
+          "the output the device captured of the app agent and of the host agent does not contain the password the front issued"
+        ],
+        "pseudocode": "in test/device/registry_test.go, on the harness task 5 puts there, built on cloud_test.go's fleet service and newDevice: fleetdtest.Config{RegistryPublicURL: 'https://' + the front's registry address, RegistryCredentialURL: 'https://' + its credential address}; release create; fleet set in safe mode; assert eventually device show names the OS update awaiting-approval and the stand-in recorded the app's pull; assert the stand-ins' calls, the front's log lines, the registry's record and that both auth files are gone"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "ureq",
+      "version": "3.6.0",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "TlsConfigBuilder::client_cert",
+          "import_path": "ureq::tls",
+          "signature": "pub fn client_cert(mut self, v: Option<ClientCert>) -> Self"
+        },
+        {
+          "name": "ClientCert::new_with_certs",
+          "import_path": "ureq::tls",
+          "signature": "pub fn new_with_certs(chain: &[Certificate<'static>], key: PrivateKey<'static>) -> Self"
+        },
+        {
+          "name": "Certificate::from_pem",
+          "import_path": "ureq::tls",
+          "signature": "pub fn from_pem(pem: &'a [u8]) -> Result<Certificate<'static>, Error>"
+        },
+        {
+          "name": "PrivateKey::from_pem",
+          "import_path": "ureq::tls",
+          "signature": "pub fn from_pem(pem: &'a [u8]) -> Result<PrivateKey<'static>, Error>"
+        }
+      ]
+    },
+    {
+      "package": "podman",
+      "version": "6.2.0",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "REGISTRY_AUTH_FILE",
+          "import_path": "podman pull --help",
+          "signature": "--authfile string  Path of the authentication file. Use REGISTRY_AUTH_FILE environment variable to override"
+        }
+      ]
+    },
+    {
+      "package": "skopeo",
+      "version": "1.25.2",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "--authfile",
+          "import_path": "skopeo inspect --help",
+          "signature": "--authfile string  path of the registry credentials file"
+        }
+      ]
+    },
+    {
+      "package": "bootc",
+      "version": "1.17.5",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "/run/ostree/auth.json",
+          "import_path": "bootc switch",
+          "signature": "bootc reads registry credentials from /run/ostree/auth.json when the file exists"
+        }
+      ]
+    },
+    {
+      "package": "time",
+      "version": "0.3",
+      "verified": false,
+      "symbols": [
+        {
+          "name": "OffsetDateTime::parse",
+          "import_path": "time",
+          "signature": "pub fn parse(input: &str, description: &(impl Parsable + ?Sized)) -> Result<Self, error::Parse>, with time::format_description::well_known::Rfc3339, behind the feature `parsing`"
+        }
+      ]
+    }
+  ]
+}
