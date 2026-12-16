@@ -3,7 +3,7 @@
   "spec_id": "22",
   "spec_name": "front_image_paths",
   "schema_version": 3,
-  "updated_at": "2026-12-16T21:29:17Z",
+  "updated_at": "2026-12-16T21:35:02Z",
   "tasks": [
     {
       "id": 1,
@@ -257,7 +257,38 @@
     },
     {
       "id": 3,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-5.1",
+          "tests": [
+            {
+              "test": "./test/check:TestTheBaseManifestsGiveTheRegistryFrontTheClustersServiceCAAsItsUpstreamCA",
+              "failed": {
+                "at": "2026-12-16T21:32:42Z",
+                "tree": "43ce45a5ea8230ba637e85e96ed6189a8a9ae577"
+              },
+              "passed": {
+                "at": "2026-12-16T21:35:01Z",
+                "tree": "0da39a866d3685822c147602e43c5b5afd3a0d60"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.2",
+          "no_red": "the front's half of the behaviour off a cluster: the fleetreg binary serves a device, by its path, an image of a registry with a port (127.0.0.1:<port>) under a CA from FLEETREG_UPSTREAM_CA_FILE, delivered by task 1; the cluster half is test/e2e TestADeviceIsServedAnImageOfTheInternalRegistryThroughTheRegistryFront, which skips without a cluster and is declared an open item",
+          "tests": [
+            {
+              "test": "./cmd/fleetreg:TestExitsZeroInsideTenSecondsOfSIGTERMAndCutsABlobTransferInProgress",
+              "passed": {
+                "at": "2026-12-16T21:35:01Z",
+                "tree": "0da39a866d3685822c147602e43c5b5afd3a0d60"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 4,

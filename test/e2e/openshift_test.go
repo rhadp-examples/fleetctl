@@ -6,6 +6,7 @@ package e2e_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -30,6 +31,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/eclipse/paho.golang/paho"
 
 	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/rhadp/fleetctl/internal/pki"
@@ -923,6 +926,232 @@ func TestTheBrokerAdmitsTheFleetServiceThroughItsServiceAndADeviceThroughItsRout
 	if code, err := d.connectToBroker(t, host, nil); err == nil && code == 0 {
 		t.Errorf("the broker admitted a client without a certificate through the route")
 	}
+}
+
+// internalRegistry is the address of OpenShift's internal registry inside
+// the cluster: a registry with a port, under the cluster's service CA.
+const internalRegistry = "image-registry.openshift-image-registry.svc:5000"
+
+// internalSourceImage is the public image the check imports into the
+// internal registry.
+const internalSourceImage = "quay.io/libpod/alpine:latest"
+
+func TestADeviceIsServedAnImageOfTheInternalRegistryThroughTheRegistryFront(t *testing.T) {
+	d := onCluster(t)
+
+	// The operator imports an image into an ImageStream of the namespace.
+	stream := "e2e-" + randomHex(t, 4)
+	d.oc(t, "import-image", stream+":latest", "--from="+internalSourceImage, "--confirm", "--reference-policy=local")
+	digest := strings.TrimSpace(d.oc(t, "get", "istag", stream+":latest", "-o", "jsonpath={.image.metadata.name}"))
+	if !strings.HasPrefix(digest, "sha256:") {
+		t.Fatalf("the image stream tag %s:latest names the image %q, want a sha256 digest", stream, digest)
+	}
+	image := internalRegistry + "/" + d.Namespace + "/" + stream + "@" + digest
+
+	// It gives the front a service account's token that may pull from the
+	// namespace, for the internal registry, and starts the front anew to
+	// read it.
+	puller := "fleetreg-puller-" + randomHex(t, 4)
+	d.oc(t, "create", "serviceaccount", puller)
+	d.oc(t, "policy", "add-role-to-user", "system:image-puller", "-z", puller)
+	dir := t.TempDir()
+	tokenSecret := filepath.Join(dir, "token-secret.yaml")
+	if err := os.WriteFile(tokenSecret, []byte("apiVersion: v1\nkind: Secret\nmetadata:\n  name: "+puller+"\n  annotations:\n    kubernetes.io/service-account.name: "+puller+"\ntype: kubernetes.io/service-account-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.oc(t, "create", "-f", tokenSecret)
+	var token string
+	for deadline := time.Now().Add(readyWithin); token == ""; time.Sleep(2 * time.Second) {
+		token = strings.TrimSpace(d.oc(t, "get", "secret", puller, "-o", "jsonpath={.data.token}"))
+		if token == "" && time.Now().After(deadline) {
+			t.Fatalf("the Secret %s holds no token after %s", puller, readyWithin)
+		}
+	}
+	password, err := base64.StdEncoding.DecodeString(token)
+	if err != nil {
+		t.Fatalf("decode the token of the Secret %s: %v", puller, err)
+	}
+	credentials, err := json.Marshal(map[string]any{"registries": map[string]any{
+		internalRegistry: map[string]string{"username": puller, "password": string(password)},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentialsFile := filepath.Join(dir, "credentials.json")
+	if err := os.WriteFile(credentialsFile, credentials, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.oc(t, "set", "data", "secret/"+registryUpstreamSecret, "--from-file=credentials.json="+credentialsFile)
+	d.oc(t, "rollout", "restart", "deployment/"+registryName)
+	d.oc(t, "rollout", "status", "deployment/"+registryName, "--timeout="+readyWithin.String())
+
+	// A device is enrolled, and its fleet's release names the image by the
+	// internal registry's address.
+	did, key, deviceType := d.approveNewDeviceOfType(t)
+	state, certificate, _ := d.enrollmentOutcome(t, key, did)
+	if state != "approved" {
+		t.Fatalf("the device's outcome is %q, want Approved", state)
+	}
+	block, _ := pem.Decode([]byte(certificate))
+	if block == nil {
+		t.Fatalf("the device's outcome holds no certificate: %q", certificate)
+	}
+	device := tls.Certificate{Certificate: [][]byte{block.Bytes}, PrivateKey: key}
+	write := func(name string, object map[string]any) string {
+		raw, err := json.Marshal(object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(dir, name+".json")
+		if err := os.WriteFile(file, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	release, fleet := "e2e-"+randomHex(t, 4), "e2e-"+randomHex(t, 4)
+	d.mustFleetctl(t, d.AdminToken, "release", "create", write("release", map[string]any{
+		"name": release, "device_type": deviceType, "os_image_digest": "sha256:" + strings.Repeat("a", 64),
+		"apps": []map[string]any{{"name": "app", "class": "independent", "activation": "restart", "image": image,
+			"config_files": []map[string]any{{"path": "/etc/app/config.toml", "content": "x = 1\n"}}}},
+	}))
+	d.mustFleetctl(t, d.AdminToken, "fleet", "create", write("fleet", map[string]any{"name": fleet, "device_type": deviceType, "release": release}))
+
+	// The device is given the image by the front's registry route and its
+	// path alone.
+	registryHost := d.Values[registryRouteHostEnv]
+	if got, want := d.deliveredAppImage(t, did, device), registryHost+"/"+d.Namespace+"/"+stream+"@"+digest; got != want {
+		t.Errorf("the device's desired state names the app's image %q, want %q", got, want)
+	}
+
+	// It asks the front for a pull credential with its certificate, and
+	// fetches the image's manifest through the registry route with it.
+	credentialHost := d.Values[registryCredentialRouteHostEnv]
+	credentialClient := &http.Client{Timeout: httpTimeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		RootCAs: pool(t, d.CAPEM), ServerName: credentialHost, Certificates: []tls.Certificate{device},
+	}}}
+	resp, err := credentialClient.Post("https://"+credentialHost+"/credential", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /credential: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var issued struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &issued) != nil || issued.Password == "" {
+		t.Fatalf("POST /credential: status %d, body %s; want 200 with a credential", resp.StatusCode, body)
+	}
+	registryClient := &http.Client{Timeout: httpTimeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		RootCAs: d.routerRoots(t), ServerName: registryHost,
+	}}}
+	path := "/v2/" + d.Namespace + "/" + stream + "/manifests/" + digest
+	var status int
+	var manifest []byte
+	// The front reads the device's images from the broker after the fleet
+	// service has worked the fleet out.
+	for deadline := time.Now().Add(readyWithin); ; time.Sleep(2 * time.Second) {
+		req, err := http.NewRequest(http.MethodGet, "https://"+registryHost+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.SetBasicAuth(issued.Username, issued.Password)
+		if resp, err := registryClient.Do(req); err == nil {
+			status = resp.StatusCode
+			manifest, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+		}
+		if status == http.StatusOK || time.Now().After(deadline) {
+			break
+		}
+	}
+	if status != http.StatusOK {
+		t.Fatalf("GET %s through the front: status %d, body %s; want 200", path, status, manifest)
+	}
+	if got := fmt.Sprintf("sha256:%x", sha256.Sum256(manifest)); got != digest {
+		t.Errorf("the front answered a manifest of the digest %s, want %s", got, digest)
+	}
+}
+
+// deliveredAppImage connects to the broker through its route as the device
+// did, with its certificate, asks for its desired state as the app agent
+// does, and returns the image of its first app.
+func (d *deployment) deliveredAppImage(t *testing.T, did string, device tls.Certificate) string {
+	t.Helper()
+	host := d.Values[brokerRouteHostEnv]
+	received := make(chan *paho.Publish, 64)
+	config := paho.ClientConfig{OnPublishReceived: []func(paho.PublishReceived) (bool, error){
+		func(r paho.PublishReceived) (bool, error) {
+			select {
+			case received <- r.Packet:
+			default:
+			}
+			return true, nil
+		},
+	}}
+	tlsConfig := &tls.Config{RootCAs: pool(t, d.CAPEM), ServerName: host, Certificates: []tls.Certificate{device}}
+	var client *paho.Client
+	// The broker admits the device once the fleet service has told it of it.
+	for deadline := time.Now().Add(readyWithin); client == nil; time.Sleep(2 * time.Second) {
+		var err error
+		client, _, err = fleetdtest.ConnectMQTT(net.JoinHostPort(host, "443"), tlsConfig, httpTimeout,
+			&paho.Connect{ClientID: "e2e-" + randomHex(t, 4), KeepAlive: 30, CleanStart: true}, config)
+		if err != nil && time.Now().After(deadline) {
+			t.Fatalf("the broker did not admit the device %s through %s:443: %v", did, host, err)
+		}
+	}
+	defer func() { _ = client.Disconnect(&paho.Disconnect{}) }()
+	ctx, cancel := context.WithTimeout(context.Background(), readyWithin)
+	defer cancel()
+	if _, err := client.Subscribe(ctx, &paho.Subscribe{Subscriptions: []paho.SubscribeOptions{{Topic: "fleet/" + did, QoS: 1}}}); err != nil {
+		t.Fatalf("the device subscribes to fleet/%s: %v", did, err)
+	}
+	// The fleet may not be worked out yet: ask until the answer names an app.
+	for deadline := time.Now().Add(readyWithin); ; time.Sleep(2 * time.Second) {
+		request, id := fleetdtest.DesiredStateRequest(did)
+		if _, err := client.Publish(ctx, request); err != nil {
+			t.Fatalf("the device asks for its desired state: %v", err)
+		}
+		var state struct {
+			Apps []struct {
+				Image *string `json:"image"`
+			} `json:"apps"`
+		}
+	answer:
+		for wait := time.After(httpTimeout); ; {
+			select {
+			case p := <-received:
+				if fleetdtest.UserProperty(p, "2") == "up-res.v1" && bytes.Equal(p.Properties.CorrelationData, id[:]) {
+					_ = json.Unmarshal(p.Payload, &state)
+					break answer
+				}
+			case <-wait:
+				break answer
+			}
+		}
+		if len(state.Apps) > 0 && state.Apps[0].Image != nil {
+			return *state.Apps[0].Image
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the device's desired state names no app within %s", readyWithin)
+		}
+	}
+}
+
+// routerRoots are the roots a client trusts the cluster's router with: the
+// system's, and the router's own CA where the cluster publishes it, as on a
+// cluster whose ingress certificate no public CA signed.
+func (d *deployment) routerRoots(t *testing.T) *x509.CertPool {
+	t.Helper()
+	roots, err := x509.SystemCertPool()
+	if err != nil || roots == nil {
+		roots = x509.NewCertPool()
+	}
+	if bundle, _, exit := ocRun(t, "", nil, "get", "configmap", "default-ingress-cert", "-n", "openshift-config-managed",
+		"-o", `jsonpath={.data.ca-bundle\.crt}`); exit == 0 {
+		roots.AppendCertsFromPEM([]byte(bundle))
+	}
+	return roots
 }
 
 func TestEveryPodIsAdmittedUnderRestrictedV2(t *testing.T) {
@@ -2150,7 +2379,15 @@ func (d *deployment) enrollmentOutcome(t *testing.T, key *ecdsa.PrivateKey, did 
 // new key, and the approval. It returns the device's DID and key.
 func (d *deployment) approveNewDevice(t *testing.T) (did string, key *ecdsa.PrivateKey) {
 	t.Helper()
-	deviceType := "e2e-" + randomHex(t, 4)
+	did, key, _ = d.approveNewDeviceOfType(t)
+	return did, key
+}
+
+// approveNewDeviceOfType is approveNewDevice, which also returns the name of
+// the device type it created.
+func (d *deployment) approveNewDeviceOfType(t *testing.T) (did string, key *ecdsa.PrivateKey, deviceType string) {
+	t.Helper()
+	deviceType = "e2e-" + randomHex(t, 4)
 	typeFile := filepath.Join(t.TempDir(), "device-type.json")
 	if err := os.WriteFile(typeFile, []byte(`{"name": "`+deviceType+`", "os_image_repository": "ghcr.io/fleetd-e2e/os", "architecture": "aarch64"}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -2168,7 +2405,7 @@ func (d *deployment) approveNewDevice(t *testing.T) (did string, key *ecdsa.Priv
 	did = randomHex(t, 16)
 	key = d.requestEnrollment(t, issued.Items[0].Token, did, deviceType)
 	d.mustFleetctl(t, d.AdminToken, "enrollment", "approve", did)
-	return did, key
+	return did, key, deviceType
 }
 
 // connectToBroker connects to the broker at the host of its route, on the

@@ -21,6 +21,23 @@
 #                         upstream registries
 #   fleetreg-signing-key  key key: 32 random bytes or more, which pull
 #                         credentials are signed with
+#
+# The pod also mounts the ConfigMap fleetreg-service-ca below, which the
+# cluster's service CA operator fills, so that the front trusts the
+# certificates of the cluster's services beside the public CAs: OpenShift's
+# internal registry, image-registry.openshift-image-registry.svc:5000, is
+# one, and an upstream the operator may name in fleetreg-upstream.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fleetreg-service-ca
+  labels:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: registry
+  annotations:
+    # The service CA operator writes the CA as the key service-ca.crt.
+    service.beta.openshift.io/inject-cabundle: "true"
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -72,6 +89,9 @@ spec:
               value: /etc/fleetreg/signing-key/key
             - name: FLEETREG_UPSTREAM_CREDENTIALS_FILE
               value: /etc/fleetreg/upstream/credentials.json
+            # CAs an upstream's certificate may be under beside the system's.
+            - name: FLEETREG_UPSTREAM_CA_FILE
+              value: /etc/fleetreg/service-ca/service-ca.crt
             # The broker through its Service, under a name of its
             # certificate.
             - name: FLEETREG_BROKER_URL
@@ -131,6 +151,9 @@ spec:
             - name: upstream
               mountPath: /etc/fleetreg/upstream
               readOnly: true
+            - name: service-ca
+              mountPath: /etc/fleetreg/service-ca
+              readOnly: true
       volumes:
         - name: tls
           secret:
@@ -166,6 +189,14 @@ spec:
             items:
               - key: credentials.json
                 path: credentials.json
+        # Not there until the service CA operator has filled the ConfigMap:
+        # the pod waits for it.
+        - name: service-ca
+          configMap:
+            name: fleetreg-service-ca
+            items:
+              - key: service-ca.crt
+                path: service-ca.crt
 ---
 apiVersion: v1
 kind: Service
