@@ -1,0 +1,682 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "20",
+  "spec_name": "registry_front_service",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Run the registry front",
+      "rationale": "The front is a program of its own, so it needs settings it checks, two endpoints, a clean stop and a limit.",
+      "system": "fleetreg",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "event_driven",
+          "condition": "`fleetreg` is started with every required setting of its environment usable (`FLEETREG_TLS_CERT_FILE`, `FLEETREG_TLS_KEY_FILE`, `FLEETREG_CA_FILE`, `FLEETREG_SIGNING_KEY_FILE`, `FLEETREG_UPSTREAM_CREDENTIALS_FILE`, `FLEETREG_BROKER_URL`, `FLEETREG_BROKER_CLIENT_CERT_FILE`, `FLEETREG_BROKER_CLIENT_KEY_FILE`; optional `FLEETREG_REGISTRY_ADDR`, `FLEETREG_CREDENTIAL_ADDR`, `FLEETREG_UPSTREAM_CA_FILE`)",
+          "action": "listen on the registry address (default `:8884`, plain HTTP) and on the credential address (default `:8885`, TLS with the certificate of its files), connect to the broker with its client certificate, and write one JSON log line with event `started` and both addresses",
+          "contract": "the process keeps running; `GET /v2/` on the registry address answers 401 and a TLS handshake on the credential address presents the certificate of the files",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a broker started with broker.Start and a CA from internal/pki"
+            ],
+            "pseudocode": "in cmd/fleetreg/main_test.go (new), shaped as TestBrokerCommandServesWithItsCertificateUntilSIGTERMAndExitsZero in cmd/fleetd/main_test.go: run the command with files under t.TempDir() and a broker from internal/broker; assert GET http://<registry addr>/v2/ == 401; assert the TLS peer certificate on the credential addr is the file's; assert a log line with event 'started'; send SIGTERM while a blob transfer is in progress; assert exit code 0 inside 10 s"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "unwanted",
+          "condition": "a file a setting names cannot be used: the certificate, key or CA file cannot be read, the certificate does not match the key, the signing key file is missing or holds fewer than 32 bytes, the upstream credential file is not valid JSON of the form `{\"registries\": {\"<host>\": {\"username\": \"…\", \"password\": \"…\"}}}`, or `FLEETREG_BROKER_URL` is not a `tls://` URL",
+          "action": "write one line to stderr that names the environment variable of the setting and exit without listening",
+          "contract": "exit code 1; stderr holds one line starting `fleetreg: ` that names the variable; neither address accepts a connection",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in cmd/fleetreg/main_test.go, a table as TestBrokerCommandRefusesToStartOnSettingsItCannotUse over {unreadable cert, key of another cert, unreadable CA, missing signing key, 31-byte signing key, credentials file '{', credentials entry without password, broker URL 'http://x'}: code = run(env); assert code == 1; assert stderr names the variable; assert dial of both addrs fails"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "unwanted",
+          "condition": "`fleetreg` is started with an argument or flag it does not have, or with a required environment variable unset",
+          "action": "write a line naming the mistake to stderr and exit without listening",
+          "contract": "exit code 2; stderr names the flag, or `<VARIABLE> is not set`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in cmd/fleetreg/main_test.go, a table as TestBrokerCommandExitsTwoOnAMisusedFlag over {'--nope', a positional argument, each required variable unset in turn}: assert run(args, env) == 2; assert stderr names it"
+          }
+        },
+        {
+          "id": "REQ-1.4",
+          "pattern": "event_driven",
+          "condition": "the running `fleetreg` receives SIGTERM or SIGINT",
+          "action": "stop accepting connections, end the requests in progress, close its broker connection and exit",
+          "contract": "exit code 0 inside 10 s, also while a blob transfer is in progress",
+          "check": {
+            "same_as": "REQ-1.1"
+          }
+        },
+        {
+          "id": "REQ-1.5",
+          "pattern": "unwanted",
+          "condition": "a request under `/v2/` is not a `GET` or `HEAD` of `/v2/`, of a manifest or of a blob: a push (`POST`, `PUT`, `PATCH`, `DELETE`), a tag list (`…/tags/list`), `/v2/_catalog` or a referrers request",
+          "action": "refuse the request without asking the upstream",
+          "contract": "HTTP 405 with body `{\"errors\": [{\"code\": \"UNSUPPORTED\", \"message\": …}]}`; the upstream received no request",
+          "check": {
+            "kind": "unit",
+            "setup": [
+              "a front with a test upstream that counts requests"
+            ],
+            "pseudocode": "in internal/registry/registry_test.go (new), a table over {POST /v2/ghcr.io/a/b/blobs/uploads/, PUT manifests/<digest>, DELETE blobs/<digest>, GET /v2/ghcr.io/a/b/tags/list, GET /v2/_catalog} sent with a valid credential: assert status == 405; assert json.errors[0].code == 'UNSUPPORTED'; assert upstream.requests == 0"
+          }
+        },
+        {
+          "id": "REQ-1.6",
+          "pattern": "unwanted",
+          "condition": "1000 requests are in progress in one `fleetreg` process and another arrives on the registry endpoint",
+          "action": "answer the further request at once without serving it",
+          "contract": "HTTP 503 with header `Retry-After: 10` and error code `UNAVAILABLE`; the requests in progress are not disturbed",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/registry_test.go (new), with the limit set to 2 through the package's options: hold 2 blob requests open on a slow upstream; r = get(third); assert r.status == 503; assert r.header['Retry-After'] == '10'; release; assert both held requests completed with 200"
+          }
+        },
+        {
+          "id": "REQ-1.7",
+          "pattern": "ubiquitous",
+          "action": "for any response it sends and any line it logs, leave out every upstream user name's password or token, the signing key, and the password of every pull credential except in the body of the `200` answer that issues it",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "a front whose upstream password, signing key and issued password are known strings"
+            ],
+            "pseudocode": "in internal/registry/registry_test.go (new): run a credential request, a served manifest, a served blob, a 403, a 502 from an upstream that refuses the credential, and a 401, capturing every response (headers and body) and the whole log; assert none contains the upstream password, the signing key (raw or base64) or, outside the issuing body, the credential's password"
+          }
+        },
+        {
+          "id": "REQ-1.8",
+          "pattern": "event_driven",
+          "condition": "a client sends `GET /healthz` to the registry endpoint",
+          "action": "answer whether it has read the list of enrolled devices, needing no credential",
+          "contract": "HTTP 200 once the list from `fleet/broker` was read, HTTP 503 before",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/registry_test.go (new): front without a list: assert get('/healthz').status == 503; deliver a list; assert get('/healthz').status == 200"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "Tell the front which devices are enrolled and what each may pull",
+      "rationale": "The front opens no database: everything it decides on comes from the fleet service through the broker.",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "the fleet service connects to the broker, the first time and after every reconnect",
+          "system": "fleet service",
+          "action": "publish for every device it holds, retained with QoS 1 on `registry/images/<did>`, the JSON `{\"images\": [...]}` of the device's desired state: its `os_image`, the image of every entry of `apps` and the image of every entry of `features`, each `<repository>@sha256:<hex>` as the release names it, without duplicates, in ascending order; an empty array for a device whose desired state names none",
+          "contract": "a subscriber of `registry/images/#` holds one retained message per device of `fleetctl device list`",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/broker_test.go, beside TestPublishesTheDevicesItHoldsRetainedOnConnectingAndAfterEachApprovalAndDeletion: two approved devices, one in a fleet whose release has an OS image, an app and a feature, one in no fleet; subscribe registry/images/# as the fleet service's peer; assert payload(did1).images == sorted{os, app, feature}; assert payload(did2).images == []; restart the broker as in TestPublishesTheListAgainToABrokerThatWasStartedAgain; assert both retained again"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "event_driven",
+          "condition": "a change that alters a device's desired state is committed (a fleet's release, a device's override, its labels, a feature, an entitlement, an approval of its enrollment)",
+          "system": "fleet service",
+          "action": "publish that device's set anew on its topic",
+          "contract": "the retained message of that device holds the new set inside 5 s of the change's answer",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/broker_test.go: with the device above connected state published, run fleet set to a release with another app image; assert eventually(5s) payload(did1).images holds the new image and not the old"
+          }
+        },
+        {
+          "id": "REQ-2.3",
+          "pattern": "event_driven",
+          "condition": "a device is deleted",
+          "system": "fleet service",
+          "action": "publish an empty retained payload on `registry/images/<did>`, which removes the device's set at the broker",
+          "contract": "inside 5 s a new subscriber of `registry/images/#` receives no message for that DID, and the list on `fleet/broker` no longer names it",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/broker_test.go: delete did1 over the API; assert eventually(5s) a fresh subscription to registry/images/# yields did2 only; assert list.devices lacks did1"
+          }
+        },
+        {
+          "id": "REQ-2.4",
+          "pattern": "state_driven",
+          "condition": "the broker cannot be reached",
+          "system": "fleet service",
+          "action": "keep answering its API, and publish every device's set once it connects",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/fleetd/broker_test.go, extending TestKeepsAnsweringWhileTheBrokerCannotBeReachedAndPublishesTheListOnceItCan: change a fleet's release while no broker listens; assert the API answered 200; start the broker; assert eventually payload(did).images is the new set"
+          }
+        },
+        {
+          "id": "REQ-2.5",
+          "pattern": "event_driven",
+          "condition": "a client connects to the broker with a certificate under a trusted CA whose common name is `fleet-registry`",
+          "system": "broker",
+          "action": "admit the client whether or not the list of enrolled devices names it and whatever the number of connected clients, and let it subscribe to `fleet/broker` and to `registry/images/#`",
+          "contract": "CONNACK success; both subscriptions are granted and their retained messages delivered",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/broker/broker_test.go, beside TestAdmitsTheFleetServiceAndAnEnrolledDeviceAndLogsEachAsConnected and TestRefusesADeviceWhileAsManyClientsAreConnectedAsItTakesAndStillAdmitsTheFleetService: connect with CN fleet-registry at a broker with MaxClients reached; subscribe to both filters; assert the retained list and a retained registry/images/<did> arrive"
+          }
+        },
+        {
+          "id": "REQ-2.6",
+          "pattern": "unwanted",
+          "condition": "the client `fleet-registry` publishes on any topic or subscribes to a filter other than `fleet/broker` and `registry/images/#`, or a device subscribes to `registry/images/#`, to `registry/images/<any did>` or to `fleet/broker`",
+          "system": "broker",
+          "action": "refuse the publication or the subscription and log it",
+          "contract": "the subscription is answered Not authorized and the publication reaches no subscriber; the broker's log holds a line with event `refused` and reason `not-your-topic`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/broker/broker_test.go, extending the table of TestRefusesADevicesPublicationsAndSubscriptionsOutsideItsOwnTopics with {fleet-registry publishes registry/images/x, fleet-registry publishes fleet/broker, fleet-registry subscribes '#', fleet-registry subscribes fleet/<did>, device subscribes registry/images/#, device subscribes registry/images/<its own did>}: assert refused; assert log reason == 'not-your-topic'"
+          }
+        },
+        {
+          "id": "REQ-2.7",
+          "pattern": "unwanted",
+          "condition": "`fleetreg` receives on `fleet/broker` or on `registry/images/<did>` a payload it cannot read: not JSON, `images` not an array of `<repository>@sha256:<64 lowercase hex>`, `cas` not PEM certificates alone, or a topic whose last part is not a DID",
+          "system": "fleetreg",
+          "action": "ignore the payload, keep the data it had, and log one line with event `invalid-front-data` and the topic",
+          "contract": "requests are answered as before the payload; the log holds the line",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/data_test.go (new), a table over {'{', {images: 'x'}, {images: ['ghcr.io/a:tag']}, list with cas 'junk', topic registry/images/not-a-did}: deliver a good set, then the bad payload; assert the set is unchanged; assert log event == 'invalid-front-data'"
+          }
+        },
+        {
+          "id": "REQ-2.8",
+          "pattern": "state_driven",
+          "condition": "`fleetreg` cannot reach the broker after it had read the list",
+          "system": "fleetreg",
+          "action": "serve from the data it last received and try to connect again, waiting at most 30 s between two tries",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/registry/data_test.go: front connected to a real broker with a list and a set; stop the broker; assert an authorized manifest request is still served; start the broker on the same address; publish a new set as the fleet service; assert eventually the new digest is served"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "Give an enrolled device a pull credential",
+      "rationale": "The device's key stays where it is; a credential stands for it at the registry endpoint.",
+      "system": "fleetreg",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "event_driven",
+          "condition": "a client whose certificate is under a CA of `FLEETREG_CA_FILE` or of the list's `cas`, valid now, with a DID of the list as its common name, sends `POST /credential` to the credential endpoint",
+          "action": "answer with a pull credential for that DID that expires 24 h later",
+          "contract": "HTTP 200 with JSON `{\"username\": \"<did>\", \"password\": \"<string>\", \"expires_at\": \"<RFC 3339 UTC time 24 h from now>\"}`",
+          "check": {
+            "kind": "unit",
+            "setup": [
+              "a front with a list naming the DID and a CA from internal/pki"
+            ],
+            "pseudocode": "in internal/registry/credential_test.go (new): r = post('/credential') with an enrolled device's certificate; assert r.status == 200; assert r.json.username == did; assert r.json.expires_at == now + 24h (clock injected); assert a registry request with that user and password is not answered 401"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "unwanted",
+          "condition": "`POST /credential` comes with no client certificate, one under no trusted CA, one that is expired or not yet valid, or one whose common name is not a DID of the list",
+          "action": "refuse and issue nothing",
+          "contract": "HTTP 401 with JSON `{\"error\": \"no-certificate\" | \"untrusted\" | \"expired\" | \"not-enrolled\"}` and no `password` field; a log line with the reason",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/credential_test.go (new), a table over {no certificate, certificate of another CA, expired certificate, not yet valid certificate -> 'expired', enrolled CA but DID not listed, common name 'fleet-service'}: assert status == 401; assert json.error == the case's reason; assert 'password' not in body"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "unwanted",
+          "condition": "`POST /credential` or a registry request arrives before the process has read the list from `fleet/broker`",
+          "action": "answer that it is not ready",
+          "contract": "HTTP 503 with header `Retry-After: 10`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/credential_test.go (new): front without a list; assert post('/credential').status == 503 and header Retry-After == '10'; assert get('/v2/') with any credential == 503"
+          }
+        },
+        {
+          "id": "REQ-3.4",
+          "pattern": "unwanted",
+          "condition": "a request on the registry endpoint other than `/healthz` carries no `Authorization` header",
+          "action": "ask for a credential",
+          "contract": "HTTP 401 with header `WWW-Authenticate: Basic realm=\"fleetreg\"` and error code `UNAUTHORIZED`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/credential_test.go (new): r = get('/v2/'); assert r.status == 401; assert r.header['WWW-Authenticate'] == 'Basic realm=\"fleetreg\"'; assert r.json.errors[0].code == 'UNAUTHORIZED'"
+          }
+        },
+        {
+          "id": "REQ-3.5",
+          "pattern": "unwanted",
+          "condition": "a registry request carries a Basic credential whose password was not made with the signing key for that user name, is malformed, has expired, or whose user name is not a DID of the list",
+          "action": "refuse the request and log the reason (`bad-credential`, `expired` or `not-enrolled`) without the password",
+          "contract": "HTTP 401 with header `WWW-Authenticate: Basic realm=\"fleetreg\"` and error code `UNAUTHORIZED`; the upstream received no request",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/credential_test.go (new), a table over {password of another DID, password with one byte changed, 'x', empty password, a Bearer header, a credential 24h + 1s old, a valid credential of a DID removed from the list}: assert status == 401; assert upstream.requests == 0; assert log reason is the case's"
+          }
+        },
+        {
+          "id": "REQ-3.6",
+          "pattern": "ubiquitous",
+          "action": "for any pull credential issued by a `fleetreg` process, accept it in every process started with the same signing key, also one started later, and refuse it in a process started with another signing key",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/credential_test.go (new): issue at front A; start front B with the same key file and front C with another; assert B answers a registry request with A's credential like A; assert C answers 401"
+          }
+        },
+        {
+          "id": "REQ-3.7",
+          "pattern": "event_driven",
+          "condition": "a list arrives on `fleet/broker` that no longer names a DID",
+          "action": "refuse every further request of that DID and end the transfers it has in progress",
+          "contract": "inside 10 s of the list's publication: new requests with that DID's credential get 401 (reason `not-enrolled`), and a blob transfer in progress for it is cut before its last byte",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/registry/credential_test.go (new): device with a valid credential downloads a blob from an upstream that sends slowly; publish a list without the DID; assert the download ends with a short body inside 10 s; assert a new request == 401"
+          }
+        },
+        {
+          "id": "REQ-3.8",
+          "pattern": "event_driven",
+          "condition": "a list arrives whose `cas` names CA certificates",
+          "action": "verify client certificates at the credential endpoint under the CAs of its file and those of the list from then on",
+          "contract": "a certificate under a CA that only the list names is answered 200; after a list without that CA it is answered 401 `untrusted`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/credential_test.go (new), as TestAdmitsACertificateUnderACAOfTheFleetServicesListBesideTheCAsOfItsFile does for the broker: device certificate under CA2; list with cas CA2 -> 200; list with cas empty -> 401 'untrusted' (the file's CA1 alone stays)"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Serve a device only the images its desired state names",
+      "rationale": "A credential names a device, and a device has a right to its own images alone.",
+      "system": "fleetreg",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "event_driven",
+          "condition": "a device with a valid credential sends `GET` or `HEAD` `/v2/<upstream host>/<path>/manifests/sha256:<hex>` and its image set, as last received, holds `<upstream host>/<path>@sha256:<hex>`",
+          "action": "serve the manifest from the upstream `<upstream host>` under the repository `<path>`",
+          "contract": "HTTP 200 with the manifest; for `HEAD`, the headers alone",
+          "check": {
+            "kind": "unit",
+            "setup": [
+              "a front with a list, the device's image set and a test upstream registry"
+            ],
+            "pseudocode": "in internal/registry/authorize_test.go (new): set {ghcr.io/acme/app@D1}; assert get(/v2/ghcr.io/acme/app/manifests/D1).status == 200 and body == upstream's; assert head(...) == 200 with empty body; deliver set {ghcr.io/acme/app@D2}; assert get D2 == 200 and get D1 == 403"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "unwanted",
+          "condition": "the digest of a manifest request is not in the device's image set for that upstream host and path, including a digest that is in the set under another repository or in another device's set, and is not a manifest an index of the set lists",
+          "action": "refuse without asking the upstream and log reason `not-in-desired-state`",
+          "contract": "HTTP 403 with error code `DENIED`; the upstream received no request",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/authorize_test.go (new), a table over {unknown digest, digest of the set under repository ghcr.io/acme/other, digest only in another device's set, host docker.io with the same path}: assert status == 403; assert json.errors[0].code == 'DENIED'; assert upstream.requests == 0; assert log reason == 'not-in-desired-state'"
+          }
+        },
+        {
+          "id": "REQ-4.3",
+          "pattern": "unwanted",
+          "condition": "a manifest request names a tag instead of a digest",
+          "action": "refuse without asking the upstream and log reason `tag`",
+          "contract": "HTTP 403 with error code `DENIED`; the upstream received no request",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/authorize_test.go (new): assert get(/v2/ghcr.io/acme/app/manifests/latest).status == 403; assert code == 'DENIED'; assert log reason == 'tag'; assert upstream.requests == 0"
+          }
+        },
+        {
+          "id": "REQ-4.4",
+          "pattern": "event_driven",
+          "condition": "a device requests a manifest by a digest that an image index of its set lists in `manifests`",
+          "action": "serve it to that device under the same upstream host and path",
+          "contract": "HTTP 200 with the listed manifest, also from a process that did not serve the index before",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/authorize_test.go (new): set {ghcr.io/acme/os@INDEX}, upstream index lists M-arm64 and M-amd64; at a fresh front, without fetching the index first: assert get(manifests/M-arm64).status == 200; assert get(a digest the index does not list) == 403"
+          }
+        },
+        {
+          "id": "REQ-4.5",
+          "pattern": "event_driven",
+          "condition": "a device requests `/v2/<upstream host>/<path>/blobs/sha256:<hex>` and the digest is the config or a layer of a manifest that device may fetch under that host and path, directly or through an index",
+          "action": "serve the blob",
+          "contract": "HTTP 200 with the blob, also from a process that did not serve the manifest before",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/authorize_test.go (new): fresh front, set {ghcr.io/acme/app@D1} whose manifest has config C and layers L1, L2; without fetching the manifest: assert get(blobs/C), get(blobs/L1), get(blobs/L2) == 200; and for a layer of M-arm64 under the index of the case above == 200"
+          }
+        },
+        {
+          "id": "REQ-4.6",
+          "pattern": "unwanted",
+          "condition": "a device requests a blob that is not the config or a layer of a manifest it may fetch under that upstream host and path",
+          "action": "refuse without fetching the blob and log reason `not-in-desired-state`",
+          "contract": "HTTP 403 with error code `DENIED`; the upstream received no blob request",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/authorize_test.go (new), a table over {a digest no manifest names, a layer of another device's image, a layer of the device's image asked under another repository}: assert status == 403; assert code == 'DENIED'; assert upstream.blobRequests == 0"
+          }
+        },
+        {
+          "id": "REQ-4.7",
+          "pattern": "unwanted",
+          "condition": "a registry request comes from a DID of the list for which no image set has been received",
+          "action": "answer that it is not ready, not that the image is denied",
+          "contract": "HTTP 503 with header `Retry-After: 10`; after the set arrives the same request is answered by its rules",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/authorize_test.go (new): list names the DID, no set delivered: assert get(manifest).status == 503 and Retry-After == '10'; deliver the set; assert 200"
+          }
+        },
+        {
+          "id": "REQ-4.8",
+          "pattern": "event_driven",
+          "condition": "a manifest or blob request ends, served or refused",
+          "action": "write one JSON log line with `time`, `event` `request`, `did`, `repository`, `digest`, `kind` (`manifest` or `blob`), `status`, and on a refusal `reason`",
+          "contract": "exactly one line per request on the log, with those fields",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/authorize_test.go (new): after one served manifest, one served blob, one 403 and one 401: assert 4 lines with event 'request'; assert the fields of each; assert reason present only on the refusals"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "Fetch from the upstream registry with the front's credentials",
+      "rationale": "The upstream credentials exist in one place, and devices connect to the front alone.",
+      "system": "fleetreg",
+      "criteria": [
+        {
+          "id": "REQ-5.1",
+          "pattern": "event_driven",
+          "condition": "an authorized manifest request is to be served",
+          "action": "fetch it from `https://<upstream host>` (for `docker.io`, from `registry-1.docker.io`) with the credential the upstream credential file gives for that host, sent as Basic or, when the upstream answers 401 with a `Bearer` challenge, exchanged at the challenge's realm for a token; anonymously when the file names no credential for the host; and pass the bytes on unchanged",
+          "contract": "HTTP 200 whose body is the upstream's bytes, with the upstream's `Content-Type`, a `Docker-Content-Digest` header equal to the digest asked for, and `Content-Length`",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "test upstream registries on httptest TLS servers whose CA is in FLEETREG_UPSTREAM_CA_FILE"
+            ],
+            "pseudocode": "in internal/registry/upstream_test.go (new), a table over test upstream registries {Basic auth required, Bearer token flow with a realm that checks the Basic credential, anonymous}: assert body == manifest bytes; assert Content-Type == the upstream's media type; assert Docker-Content-Digest == digest; assert the upstream (or its realm) saw the file's credential, and none for the anonymous case"
+          }
+        },
+        {
+          "id": "REQ-5.2",
+          "pattern": "unwanted",
+          "condition": "the bytes the upstream answers a manifest request with do not hash (SHA-256) to the digest asked for",
+          "action": "send none of the bytes and log reason `digest-mismatch`",
+          "contract": "HTTP 502 with a JSON errors body whose message names `digest-mismatch`",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/upstream_test.go (new): upstream serves other bytes under digest D: assert status == 502; assert body lacks the upstream's bytes; assert log reason == 'digest-mismatch'"
+          }
+        },
+        {
+          "id": "REQ-5.3",
+          "pattern": "event_driven",
+          "condition": "an authorized blob request is to be served",
+          "action": "stream the blob from the upstream to the device, following the upstream's redirects itself, and pass a `Range` header of the request to the upstream and its partial answer back",
+          "contract": "HTTP 200 with the blob's bytes, or HTTP 206 with the range's bytes and `Content-Range`; the device is never answered a redirect; a 64 MiB blob is served without the process holding it in memory",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in internal/registry/upstream_test.go (new): upstream answers the blob with 307 to a second server that needs no credential: assert status == 200; assert sha256(body) == digest; assert the second server saw no Authorization header; with Range: bytes=10-19: assert status == 206 and body == blob[10:20]; with a 64 MiB blob: assert heap growth during the transfer < 16 MiB"
+          }
+        },
+        {
+          "id": "REQ-5.4",
+          "pattern": "unwanted",
+          "condition": "the upstream answers a manifest or blob request with 404",
+          "action": "pass the absence on",
+          "contract": "HTTP 404 with error code `MANIFEST_UNKNOWN` for a manifest and `BLOB_UNKNOWN` for a blob",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/upstream_test.go (new), a table over {manifest in the set that the upstream lacks, layer the upstream lacks}: assert status == 404; assert code is the case's"
+          }
+        },
+        {
+          "id": "REQ-5.5",
+          "pattern": "unwanted",
+          "condition": "the upstream answers 401 or 403 to the front's credential, answers 5xx, cannot be connected to, or sends no response header inside 30 s",
+          "action": "answer that the upstream failed and log reason `upstream` with the upstream's status or `timeout`",
+          "contract": "HTTP 502 with a JSON errors body whose message names `upstream`; nothing of the upstream's answer body is passed on",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/upstream_test.go (new), a table over {upstream 401 after the credential, 403, 500, connection refused, no header inside the limit (limit set to 100 ms through the package's options)}: assert status == 502; assert log reason == 'upstream' and the upstream status or 'timeout'"
+          }
+        },
+        {
+          "id": "REQ-5.6",
+          "pattern": "unwanted",
+          "condition": "during a blob transfer the upstream sends no byte for 30 s or closes the connection before the last byte",
+          "action": "end the response to the device without completing it, and log reason `upstream` with `stalled` or `broken`",
+          "contract": "the device's connection is closed with fewer bytes than `Content-Length` announced; a later request with a `Range` for the rest is served",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/upstream_test.go (new): upstream sends half a blob then stalls (limit 100 ms) or closes: assert the client's read fails with an unexpected EOF and len(received) < Content-Length; assert get with Range for the rest == 206"
+          }
+        },
+        {
+          "id": "REQ-5.7",
+          "pattern": "unwanted",
+          "condition": "the upstream answers 429",
+          "action": "pass the limit on",
+          "contract": "HTTP 429 with error code `TOOMANYREQUESTS` and the upstream's `Retry-After` header, when it sent one",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/upstream_test.go (new): upstream answers 429 with Retry-After: 7: assert status == 429; assert Retry-After == '7'; assert code == 'TOOMANYREQUESTS'"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-6",
+      "title": "Deploy the front on OpenShift",
+      "rationale": "Devices use the front on OpenShift only, so its deployment is part of what it is.",
+      "system": "deploy/openshift manifests",
+      "criteria": [
+        {
+          "id": "REQ-6.1",
+          "pattern": "event_driven",
+          "condition": "an operator builds `deploy/openshift/base` (or the example overlay) with kustomize",
+          "action": "create a Deployment `fleetreg` with 2 replicas and strategy `RollingUpdate`, whose one container runs the image named `fleetreg` under the restrictions the broker's pod has (non-root, no capability, no privilege escalation, `RuntimeDefault` seccomp, read-only root filesystem, no service account token, resource requests and limits), with a readiness probe on `GET /healthz` of the registry port",
+          "contract": "the built manifests hold that Deployment",
+          "check": {
+            "kind": "integration",
+            "pseudocode": "in test/check/manifests_test.go, beside TestTheBaseManifestsDeployTheBrokerBesideTheFleetService: build the base; d = deployment('fleetreg'); assert replicas == 2; assert strategy == RollingUpdate; assert the security context fields; assert readOnlyRootFilesystem; assert automountServiceAccountToken == false; assert readinessProbe.httpGet.path == '/healthz'; assert service('fleetreg') has ports 8884 and 8885; assert route('fleetreg') is edge with insecure traffic refused, no certificate and the timeout annotation 1h; assert route('fleetreg-credential') is passthrough to 8885; assert certificates 'fleetreg-credential' (issuer fleetd-ca, dnsNames the credential route's host) and 'fleetreg-broker-client' (commonName fleet-registry); assert the pod mounts both, ca.crt of fleetd-ca, and the Secrets fleetreg-upstream and fleetreg-signing-key, neither optional, and that no built manifest is a Secret of those names; assert env FLEETREG_BROKER_URL == 'tls://fleetd-broker:8883' and every FLEETREG_ file variable names a mounted path; build overlays/example and assert the replacement copied the route host into the certificate"
+          }
+        },
+        {
+          "id": "REQ-6.2",
+          "pattern": "event_driven",
+          "condition": "an operator builds `deploy/openshift/base`",
+          "action": "create a Service `fleetreg` with the ports 8884 and 8885, an edge Route `fleetreg` to port 8884 that sets no certificate and refuses insecure traffic, with the annotation `haproxy.router.openshift.io/timeout: 1h`, and a passthrough Route `fleetreg-credential` to port 8885",
+          "contract": "the built manifests hold the Service and both Routes",
+          "check": {
+            "same_as": "REQ-6.1"
+          }
+        },
+        {
+          "id": "REQ-6.3",
+          "pattern": "event_driven",
+          "condition": "an operator builds `deploy/openshift/base`",
+          "action": "ask cert-manager's issuer `fleetd-ca` for a server certificate `fleetreg-credential` for the host of the Route `fleetreg-credential`, and for a client certificate `fleetreg-broker-client` with common name `fleet-registry`, and mount both in the pod with the `ca.crt` of `fleetd-ca`",
+          "contract": "the built manifests hold both Certificates, and the Deployment's environment names the mounted files; the example overlay's replacement copies the credential Route's host into the server certificate",
+          "check": {
+            "same_as": "REQ-6.1"
+          }
+        },
+        {
+          "id": "REQ-6.4",
+          "pattern": "event_driven",
+          "condition": "an operator builds `deploy/openshift/base`",
+          "action": "mount the Secret `fleetreg-upstream` (key `credentials.json`) as the upstream credential file and the Secret `fleetreg-signing-key` (key `key`) as the signing key, neither marked optional and neither created by the manifests",
+          "contract": "the Deployment names both Secrets as volumes; no manifest of the base is a Secret of either name",
+          "check": {
+            "same_as": "REQ-6.1"
+          }
+        },
+        {
+          "id": "REQ-6.5",
+          "pattern": "event_driven",
+          "condition": "the pod of the Deployment `fleetreg` starts in a namespace where the base was applied",
+          "action": "connect to the broker at `tls://fleetd-broker:8883`",
+          "contract": "`FLEETREG_BROKER_URL` of the Deployment is that address",
+          "check": {
+            "same_as": "REQ-6.1"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "A device pulls an image of its desired state through the front",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "starts the fleet service, the broker and `fleetreg` with an upstream credential file and a signing key, approves a device and sets its fleet's release to one with an app image in a private repository"
+        },
+        {
+          "actor": "fleet service",
+          "action": "publishes the list of enrolled devices on `fleet/broker` and the device's images on `registry/images/<did>`"
+        },
+        {
+          "actor": "broker",
+          "action": "admits `fleet-registry` and delivers both retained messages to it"
+        },
+        {
+          "actor": "device",
+          "action": "sends `POST /credential` with its device certificate"
+        },
+        {
+          "actor": "fleetreg",
+          "action": "answers with a pull credential valid for 24 h"
+        },
+        {
+          "actor": "device",
+          "action": "requests the image's manifest and then its config and layers with the credential"
+        },
+        {
+          "actor": "fleetreg",
+          "action": "finds the digest in the device's image set and fetches each from the upstream registry with the upstream credential"
+        },
+        {
+          "actor": "upstream registry",
+          "action": "serves the manifest and the blobs to the front, which it would refuse to the device"
+        },
+        {
+          "actor": "device",
+          "action": "receives bytes that hash to the digests it asked for"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "fleet service (internal/fleetd through fleetdtest)",
+          "broker (internal/broker)",
+          "fleetreg (internal/registry)",
+          "an OCI registry on a TLS test server that requires a credential"
+        ],
+        "setup": [
+          "a CA from internal/pki; a device approved in the fleet service, with its certificate",
+          "a release whose app image is in the test registry, set for the device's fleet"
+        ],
+        "end_state": [
+          "the device holds the manifest and every blob, each hashing to its digest",
+          "a request of the same device for a digest of another device's image was answered 403",
+          "the test registry saw the file's credential on every request and never the device's",
+          "the front's log has one `request` line per request with the device's DID"
+        ],
+        "pseudocode": "new internal/registry/smoke_test.go: start fleetdtest with a broker, broker.Start, registry.Start; approve; fleet set; cred = post(credentialURL + '/credential', device cert).json; m = get(manifest, cred); for b in config+layers(m): assert sha256(get(blob b, cred)) == b; assert get(other device's digest, cred).status == 403"
+      }
+    },
+    {
+      "id": "PATH-2",
+      "title": "A deleted device is refused with a credential that has not expired",
+      "steps": [
+        {
+          "actor": "device",
+          "action": "holds a pull credential and has pulled a manifest with it"
+        },
+        {
+          "actor": "operator",
+          "action": "runs `fleetctl device delete <did> --confirm`"
+        },
+        {
+          "actor": "fleet service",
+          "action": "publishes the list without the DID and an empty retained message on `registry/images/<did>`"
+        },
+        {
+          "actor": "broker",
+          "action": "delivers both to `fleetreg`"
+        },
+        {
+          "actor": "fleetreg",
+          "action": "answers the device's next request with 401 and its next `POST /credential` with 401 `not-enrolled`"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "fleet service (internal/fleetd through fleetdtest)",
+          "broker (internal/broker)",
+          "fleetreg (internal/registry)"
+        ],
+        "setup": [
+          "the end state of PATH-1"
+        ],
+        "end_state": [
+          "inside 10 s of the deletion's answer, the manifest request that was served before is answered 401",
+          "`POST /credential` with the device's certificate is answered 401 with error `not-enrolled`"
+        ],
+        "pseudocode": "in internal/registry/smoke_test.go, after the pull: DELETE /api/v1/devices/<did>; assert eventually(10s) get(manifest, cred).status == 401; assert post('/credential', device cert).json.error == 'not-enrolled'"
+      }
+    }
+  ],
+  "external_apis": [
+    {
+      "package": "github.com/eclipse/paho.golang",
+      "version": "v0.24.0",
+      "verified": true,
+      "symbols": [
+        {
+          "name": "NewConnection",
+          "import_path": "github.com/eclipse/paho.golang/autopaho",
+          "signature": "func NewConnection(ctx context.Context, cfg ClientConfig) (*ConnectionManager, error)"
+        },
+        {
+          "name": "ConnectionManager.Subscribe",
+          "import_path": "github.com/eclipse/paho.golang/autopaho",
+          "signature": "func (c *ConnectionManager) Subscribe(ctx context.Context, s *paho.Subscribe) (*paho.Suback, error)"
+        },
+        {
+          "name": "Subscribe",
+          "import_path": "github.com/eclipse/paho.golang/paho",
+          "signature": "type Subscribe struct { Properties *SubscribeProperties; Subscriptions []SubscribeOptions }"
+        }
+      ]
+    }
+  ]
+}
