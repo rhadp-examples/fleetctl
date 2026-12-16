@@ -3,7 +3,7 @@
   "spec_id": "20",
   "spec_name": "registry_front_service",
   "schema_version": 3,
-  "updated_at": "2026-12-16T09:46:22Z",
+  "updated_at": "2026-12-16T09:53:32Z",
   "tasks": [
     {
       "id": 1,
@@ -691,7 +691,122 @@
     },
     {
       "id": 6,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-6.1",
+          "tests": [
+            {
+              "test": "./test/check:TestTheBaseManifestsRunTheRegistryFrontAsTwoRestrictedReplicas",
+              "failed": {
+                "at": "2026-12-16T09:48:54Z",
+                "tree": "9041dba79622f38372c1db2d0832c543fc742a6f"
+              },
+              "passed": {
+                "at": "2026-12-16T09:53:29Z",
+                "tree": "fde42804e9695016de0f286dba6ac93d3bfd843a"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.2",
+          "tests": [
+            {
+              "test": "./test/check:TestTheBaseManifestsPublishTheRegistryFrontThroughAnEdgeAndAPassthroughRoute",
+              "failed": {
+                "at": "2026-12-16T09:48:54Z",
+                "tree": "9041dba79622f38372c1db2d0832c543fc742a6f"
+              },
+              "passed": {
+                "at": "2026-12-16T09:53:29Z",
+                "tree": "fde42804e9695016de0f286dba6ac93d3bfd843a"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.3",
+          "tests": [
+            {
+              "test": "./test/check:TestTheBaseManifestsGiveTheRegistryFrontItsCertificatesUnderTheFleetsCA",
+              "failed": {
+                "at": "2026-12-16T09:48:54Z",
+                "tree": "9041dba79622f38372c1db2d0832c543fc742a6f"
+              },
+              "passed": {
+                "at": "2026-12-16T09:53:29Z",
+                "tree": "fde42804e9695016de0f286dba6ac93d3bfd843a"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.4",
+          "tests": [
+            {
+              "test": "./test/check:TestTheBaseManifestsMountTheOperatorsTwoSecretsInTheRegistryFrontAndCreateNeither",
+              "failed": {
+                "at": "2026-12-16T09:48:54Z",
+                "tree": "9041dba79622f38372c1db2d0832c543fc742a6f"
+              },
+              "passed": {
+                "at": "2026-12-16T09:53:29Z",
+                "tree": "fde42804e9695016de0f286dba6ac93d3bfd843a"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-6.5",
+          "tests": [
+            {
+              "test": "./test/e2e:TestOverlaysSetTheNamespaceImageAdminEmailAndRouteHost",
+              "failed": {
+                "at": "2026-12-16T09:48:54Z",
+                "tree": "9041dba79622f38372c1db2d0832c543fc742a6f"
+              },
+              "passed": {
+                "at": "2026-12-16T09:53:29Z",
+                "tree": "fde42804e9695016de0f286dba6ac93d3bfd843a"
+              }
+            },
+            {
+              "test": "./test/e2e:TestAnotherImageChangesTheDeploymentAndLeavesTheBootstrapJobAsItWas",
+              "failed": {
+                "at": "2026-12-16T09:48:54Z",
+                "tree": "9041dba79622f38372c1db2d0832c543fc742a6f"
+              },
+              "passed": {
+                "at": "2026-12-16T09:53:29Z",
+                "tree": "fde42804e9695016de0f286dba6ac93d3bfd843a"
+              }
+            },
+            {
+              "test": "./test/e2e:TestEveryPodRunsUnderTheRestrictedSecurityContext",
+              "failed": {
+                "at": "2026-12-16T09:48:54Z",
+                "tree": "9041dba79622f38372c1db2d0832c543fc742a6f"
+              },
+              "passed": {
+                "at": "2026-12-16T09:53:29Z",
+                "tree": "fde42804e9695016de0f286dba6ac93d3bfd843a"
+              }
+            },
+            {
+              "test": "./test/e2e:TestTheFleetServiceIsPublishedOnlyThroughItsServiceAndAnEdgeRoute",
+              "failed": {
+                "at": "2026-12-16T09:48:54Z",
+                "tree": "9041dba79622f38372c1db2d0832c543fc742a6f"
+              },
+              "passed": {
+                "at": "2026-12-16T09:53:29Z",
+                "tree": "fde42804e9695016de0f286dba6ac93d3bfd843a"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 7,

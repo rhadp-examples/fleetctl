@@ -21,6 +21,18 @@ jobs:
       id-token: write
       attestations: write
 
+  # The registry front (containers/fleetreg), as the fleet service's image.
+  build-fleetreg:
+    uses: ./.github/workflows/build.yaml
+    with:
+      container_name: fleetreg
+    secrets: inherit
+    permissions:
+      packages: write
+      contents: read
+      id-token: write
+      attestations: write
+
   build-app-agent:
     uses: ./.github/workflows/build.yaml
     with:

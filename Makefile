@@ -38,12 +38,21 @@ TAG            ?= $(COMMIT)
 # The checks that need a cluster: they apply deploy/openshift/overlays/e2e to
 # the empty namespace FLEETD_E2E_NAMESPACE of the cluster `oc` is logged in
 # to, with the fleet service's image FLEETD_E2E_IMAGE, and delete
-# what they applied afterwards. `make check` skips them.
+# what they applied afterwards. `make check` skips them. The registry front's
+# image and the hosts of its two routes have defaults
+# (ghcr.io/rhadp/fleetreg:latest, fleetreg-<namespace> and
+# fleetreg-credential-<namespace> under the cluster's apps domain), which
+# FLEETD_E2E_REGISTRY_IMAGE, FLEETD_E2E_REGISTRY_ROUTE_HOST and
+# FLEETD_E2E_REGISTRY_CREDENTIAL_ROUTE_HOST replace.
+E2E_REGISTRY_SETTINGS = \
+	$(if $(strip $(FLEETD_E2E_REGISTRY_IMAGE)),FLEETD_E2E_REGISTRY_IMAGE=$(FLEETD_E2E_REGISTRY_IMAGE)) \
+	$(if $(strip $(FLEETD_E2E_REGISTRY_ROUTE_HOST)),FLEETD_E2E_REGISTRY_ROUTE_HOST=$(FLEETD_E2E_REGISTRY_ROUTE_HOST)) \
+	$(if $(strip $(FLEETD_E2E_REGISTRY_CREDENTIAL_ROUTE_HOST)),FLEETD_E2E_REGISTRY_CREDENTIAL_ROUTE_HOST=$(FLEETD_E2E_REGISTRY_CREDENTIAL_ROUTE_HOST))
 .PHONY: e2e-openshift
 e2e-openshift: ## Run the OpenShift checks in FLEETD_E2E_NAMESPACE (FLEETD_E2E_IMAGE=... too)
 	$(if $(strip $(FLEETD_E2E_NAMESPACE)),,$(error FLEETD_E2E_NAMESPACE is not set: make e2e-openshift FLEETD_E2E_NAMESPACE=<empty namespace> FLEETD_E2E_IMAGE=<image>))
 	go build -ldflags "$(FLEETCTL_LDFLAGS)" -o bin/fleetctl ./cmd/fleetctl
-	FLEETD_E2E_NAMESPACE=$(FLEETD_E2E_NAMESPACE) FLEETD_E2E_FLEETCTL=$(CURDIR)/bin/fleetctl \
+	FLEETD_E2E_NAMESPACE=$(FLEETD_E2E_NAMESPACE) FLEETD_E2E_FLEETCTL=$(CURDIR)/bin/fleetctl $(strip $(E2E_REGISTRY_SETTINGS)) \
 		go test ./test/e2e/ -count=1 -v -timeout 30m
 
 # The device image. One manifest serves every device type:

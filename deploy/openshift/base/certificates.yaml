@@ -38,8 +38,8 @@ spec:
 ---
 # Signs under the CA: the route's server certificate, which cert-manager's
 # openshift-routes controller asks for (route.yaml), the device certificates
-# the fleet service asks for (FLEETD_SIGNER_ISSUER), and the two certificates
-# of the broker's connections below.
+# the fleet service asks for (FLEETD_SIGNER_ISSUER), the two certificates of
+# the broker's connections and the two of the registry front below.
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
@@ -89,6 +89,56 @@ metadata:
 spec:
   secretName: fleetd-broker-client
   commonName: fleet-service
+  usages:
+    - digital signature
+    - client auth
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    group: cert-manager.io
+    kind: Issuer
+    name: fleetd-ca
+---
+# The server certificate of the registry front's credential endpoint
+# (registry.yaml), for the host of its passthrough route, which is the one
+# name a device calls it by. An overlay that sets the route's host sets it
+# here as well.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: fleetreg-credential
+  labels:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: registry
+spec:
+  secretName: fleetreg-credential-tls
+  dnsNames:
+    - fleetreg-credential.apps.example.com
+  usages:
+    - digital signature
+    - server auth
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    group: cert-manager.io
+    kind: Issuer
+    name: fleetd-ca
+---
+# The certificate the registry front connects to the broker with. The broker
+# knows the front by this common name, and lets it read the list of enrolled
+# devices and their images, and publish nothing.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: fleetreg-broker-client
+  labels:
+    app.kubernetes.io/name: fleetd
+    app.kubernetes.io/component: registry
+spec:
+  secretName: fleetreg-broker-client
+  commonName: fleet-registry
   usages:
     - digital signature
     - client auth

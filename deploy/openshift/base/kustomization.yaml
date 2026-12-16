@@ -1,16 +1,23 @@
-# The fleet service and its broker on OpenShift under cert-manager's CA. An
-# overlay sets the namespace, the two images, the admin email and the hosts
-# of the two routes: overlays/example is the one an operator copies and
-# edits. The host of the broker's route is told in two more places, the
-# broker's certificate and the fleet service's BROKER_ROUTE_HOST: an overlay
-# sets it at the route and copies it to both with the replacements
-# overlays/example holds.
+# The fleet service, its broker and the registry front on OpenShift under
+# cert-manager's CA. An overlay sets the namespace, the three images, the
+# admin email and the hosts of the four routes: overlays/example is the one
+# an operator copies and edits. The host of the broker's route is told in two
+# more places, the broker's certificate and the fleet service's
+# BROKER_ROUTE_HOST, and the host of the front's credential route in one, the
+# front's certificate: an overlay sets each at its route and copies it with
+# the replacements overlays/example holds.
 #
-# The images are named fleetd (the two Deployments') and fleetd-bootstrap (the
-# one-time Job's). An upgrade changes fleetd only: a Job's pod template cannot
-# change once the Job exists (docs/adr/07-give-the-bootstrap-job-an-image-of-its-own.md).
-# Both are the fleet service's image, ghcr.io/rhadp/fleetd, which
-# overlays/example sets them to.
+# The images are named fleetd (the fleet service's and the broker's
+# Deployments'), fleetd-bootstrap (the one-time Job's) and fleetreg (the
+# registry front's). An upgrade of the fleet service changes fleetd only: a
+# Job's pod template cannot change once the Job exists
+# (docs/adr/07-give-the-bootstrap-job-an-image-of-its-own.md). The first two
+# are the fleet service's image, ghcr.io/rhadp/fleetd, and the third the
+# front's, ghcr.io/rhadp/fleetreg, which overlays/example sets them to.
+#
+# The registry front mounts two Secrets no manifest holds, fleetreg-upstream
+# and fleetreg-signing-key: the operator creates them before the first apply
+# (docs/registry.md).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
@@ -21,6 +28,7 @@ resources:
   - bootstrap-job.yaml
   - route.yaml
   - broker.yaml
+  - registry.yaml
 
 # The Job reads ADMIN_EMAIL from this ConfigMap, which an overlay merges its
 # address into. Its name carries no hash, so that a changed address changes
