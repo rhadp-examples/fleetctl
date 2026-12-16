@@ -81,8 +81,12 @@ service publishes them: of the images whose path is the one asked for, it
 asks the registry of the first, in ascending byte order of
 `<host>/<path>`, that names the digest, or that holds an index of the
 device's images listing it; for a blob, the first that holds a manifest of
-the device's images, or one such an index lists, naming the blob. It asks
-that registry alone, and answers its failure as any upstream failure. Two
+the device's images, or one such an index lists, naming the blob. It
+fetches the manifest or the blob from that registry alone, and answers its
+failure as any upstream failure. A registry whose manifests of the device's
+images cannot be read, while the front looks for an index, is passed over:
+its failure is the answer only when no other registry names what was asked
+for. Two
 devices that name the same path in different registries are each served
 from their own. A path none of the device's images has, the form
 `<upstream host>/<path>` included, is refused (`not-in-desired-state`)

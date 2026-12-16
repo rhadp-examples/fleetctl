@@ -112,19 +112,35 @@ func lists(m *manifest) []string { return m.lists }
 // it from: the first, in byte order, of the set's repositories of that path
 // that names the digest or holds an index that lists it. The upstream is
 // asked for manifests of the device's own set alone, never for the digest
-// asked for, and a failure is answered without asking the next.
+// asked for. A repository whose manifests cannot be read is passed over,
+// and its failure is the answer only when no other qualifies.
 func (f *Front) mayFetch(ctx context.Context, set []string, path, digest string) (string, *failure) {
-	for _, h := range holders(set, path) {
+	return firstHolding(set, path, func(h holder) (bool, *failure) {
 		if slices.Contains(h.digests, digest) {
+			return true, nil
+		}
+		return f.listing(ctx, h.repo, h.digests, digest, lists)
+	})
+}
+
+// firstHolding returns the first, in byte order, of the repositories of set
+// whose path is path that holds what it is asked for: what holds says.
+// Without one it returns the first failure of holds, with its repository,
+// and otherwise the refusal of what the set does not name.
+func firstHolding(set []string, path string, holds func(holder) (bool, *failure)) (string, *failure) {
+	var failedRepo string
+	var failed *failure
+	for _, h := range holders(set, path) {
+		held, err := holds(h)
+		switch {
+		case held:
 			return h.repo, nil
+		case err != nil && failed == nil:
+			failedRepo, failed = h.repo, err
 		}
-		listed, failed := f.listing(ctx, h.repo, h.digests, digest, lists)
-		if failed != nil {
-			return h.repo, failed
-		}
-		if listed {
-			return h.repo, nil
-		}
+	}
+	if failed != nil {
+		return failedRepo, failed
 	}
 	return "", denied()
 }
@@ -172,15 +188,12 @@ func blobs(m *manifest) []string { return m.blobs }
 // it from: the first, in byte order, of the set's repositories of that path
 // where it is the config or a layer of a manifest the device may fetch, one
 // of its set or one an index of its set lists. The upstream is asked for
-// manifests alone, and a failure is answered without asking the next.
+// manifests alone; a repository whose manifests cannot be read is passed
+// over, as mayFetch does.
 func (f *Front) mayFetchBlob(ctx context.Context, set []string, path, digest string) (string, *failure) {
-	for _, h := range holders(set, path) {
-		named, failed := f.names(ctx, h.repo, h.digests, digest)
-		if failed != nil || named {
-			return h.repo, failed
-		}
-	}
-	return "", denied()
+	return firstHolding(set, path, func(h holder) (bool, *failure) {
+		return f.names(ctx, h.repo, h.digests, digest)
+	})
 }
 
 // names says whether a manifest the digests of the repository repo name,

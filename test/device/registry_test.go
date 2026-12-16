@@ -266,19 +266,14 @@ func (d *device) authFilesLeft(t *testing.T) []string {
 	return left
 }
 
-func TestADevicePullsItsAppAndStagesItsOSThroughTheRegistryFrontWithACredentialOfItsOwn(t *testing.T) {
-	const app = "gateway"
-	c := startFrontedCloud(t)
-	appDigest := c.AddImage("ns/"+app, "the app")
-	osDigest := c.AddImage("ns/os", "the OS")
-	appImage := upstreamHost + "/ns/" + app + "@" + appDigest
-	// The device names each image by the front and its path alone, and is
-	// not told the registry it is in.
+// rollOut has the operator run a device on the release r1, which asks for
+// nothing, in a fleet in safe mode, and then roll out r2, whose app app is
+// appImage and whose OS image is osDigest's. It returns once the device has
+// pulled the app through the front by its path and staged the OS, held for
+// approval, with the device and its app agent.
+func (c *frontedCloud) rollOut(t *testing.T, app, appImage, appDigest, osDigest string) (*device, *process) {
+	t.Helper()
 	frontApp := c.Host + "/ns/" + app + "@" + appDigest
-	frontOS := c.Host + "/" + osPath + "@" + osDigest
-
-	// A device that runs the release r1, which asks for nothing, in a fleet
-	// in safe mode.
 	release := func(name, digest string, apps ...map[string]any) {
 		if apps == nil {
 			apps = []map[string]any{}
@@ -288,7 +283,6 @@ func TestADevicePullsItsAppAndStagesItsOSThroughTheRegistryFrontWithACredentialO
 	release("r1", bootedDigest)
 	c.CreateFleet(t, "r1")
 	d, qm, _ := connectedDevice(t, c.cloud, "--ask-again-seconds", "1", "--health-timeout-seconds", "3")
-	host := d.HostAgent
 	d.slotFile(t, "booted", bootcSlot(bootedImage, bootedDigest, bootedVersion))
 	d.slotFile(t, "rollback", bootcSlot(rollbackImage, rollbackDigest, rollbackVersion))
 	d.slotFile(t, "staged", nil)
@@ -300,24 +294,38 @@ func TestADevicePullsItsAppAndStagesItsOSThroughTheRegistryFrontWithACredentialO
 	c.Fleetctl(t, "fleet", "set", fleetName, "--update-mode", "safe")
 	takenIn(t, c.cloud, d.DID, reconcileLimit)
 
-	// The operator rolls out a release with a private app image and a
-	// private OS image: the device pulls the one and stages the other, and
-	// the reboot into the new OS is held for approval.
 	release("r2", osDigest, independentApp(app, appImage, "message = \"one\"\n"))
 	c.Fleetctl(t, "fleet", "set", fleetName, "--release", "r2")
-	diagnosis := func() string {
-		return fmt.Sprintf("the app agent's log:\n%s\nthe host agent's log:\n%s\nthe front's log: %v", qm.Log(), host.Log(), c.Log.Lines(t))
-	}
 	eventually(t, 60*time.Second, func() string {
+		diagnosis := fmt.Sprintf("the app agent's log:\n%s\nthe host agent's log:\n%s\nthe front's log: %v", qm.Log(), d.HostAgent.Log(), c.Log.Lines(t))
 		update := c.ShowOS(t, d.DID).Actual.OSUpdate
 		if update == nil || update.State != "awaiting-approval" || text(update.Digest) != osDigest {
-			return fmt.Sprintf("fleetctl device show prints the OS update %+v, want awaiting-approval for %s; %s", update, osDigest, diagnosis())
+			return fmt.Sprintf("fleetctl device show prints the OS update %+v, want awaiting-approval for %s; %s", update, osDigest, diagnosis)
 		}
 		if count(d.StandInCalls(t), "podman pull "+frontApp) == 0 {
-			return fmt.Sprintf("the stand-in for podman recorded no pull of %s: %v; %s", frontApp, d.StandInCalls(t), diagnosis())
+			return fmt.Sprintf("the stand-in for podman recorded no pull of %s: %v; %s", frontApp, d.StandInCalls(t), diagnosis)
 		}
 		return ""
 	})
+	return d, qm
+}
+
+func TestADevicePullsItsAppAndStagesItsOSThroughTheRegistryFrontWithACredentialOfItsOwn(t *testing.T) {
+	const app = "gateway"
+	c := startFrontedCloud(t)
+	appDigest := c.AddImage("ns/"+app, "the app")
+	osDigest := c.AddImage("ns/os", "the OS")
+	appImage := upstreamHost + "/ns/" + app + "@" + appDigest
+	// The device names each image by the front and its path alone, and is
+	// not told the registry it is in.
+	frontApp := c.Host + "/ns/" + app + "@" + appDigest
+	frontOS := c.Host + "/" + osPath + "@" + osDigest
+
+	// The operator rolls out a release with a private app image and a
+	// private OS image: the device pulls the one and stages the other, and
+	// the reboot into the new OS is held for approval.
+	d, qm := c.rollOut(t, app, appImage, appDigest, osDigest)
+	host := d.HostAgent
 
 	// Each program was given a reference of the front, and its arguments
 	// carry no credential.
@@ -407,47 +415,11 @@ func TestADevicePullsAnAppOfARegistryWithAPortThroughTheRegistryFront(t *testing
 	osDigest := c.AddImage("ns/os", "the OS")
 	// The release names the app by the registry's address with its port.
 	appImage := c.PortHost + "/ns/" + app + "@" + appDigest
-	frontApp := c.Host + "/ns/" + app + "@" + appDigest
 	frontOS := c.Host + "/" + osPath + "@" + osDigest
 
-	release := func(name, digest string, apps ...map[string]any) {
-		if apps == nil {
-			apps = []map[string]any{}
-		}
-		c.create(t, "release", map[string]any{"name": name, "device_type": deviceType, "os_image_digest": digest, "apps": apps})
-	}
-	release("r1", bootedDigest)
-	c.CreateFleet(t, "r1")
-	d, qm, _ := connectedDevice(t, c.cloud, "--ask-again-seconds", "1", "--health-timeout-seconds", "3")
-	host := d.HostAgent
-	d.slotFile(t, "booted", bootcSlot(bootedImage, bootedDigest, bootedVersion))
-	d.slotFile(t, "rollback", bootcSlot(rollbackImage, rollbackDigest, rollbackVersion))
-	d.slotFile(t, "staged", nil)
-	d.slotFile(t, "incoming", bootcSlot(c.Host+"/"+osPath, osDigest, "3.0"))
-	d.PullThroughRegistries(t)
-	d.AnswerHostStandIn(t, "skopeo inspect", 0, `{"Labels":{"device.type":"`+deviceType+`"}}`)
-	d.AnswerStandIn(t, inspectCall(frontApp), 0, appDigest+" 1f0e9d2")
-	takenIn(t, c.cloud, d.DID, reconcileLimit)
-	c.Fleetctl(t, "fleet", "set", fleetName, "--update-mode", "safe")
-	takenIn(t, c.cloud, d.DID, reconcileLimit)
-
 	// The operator rolls out a release whose app is in the registry with a
-	// port: the device pulls it and stages the OS, held for approval.
-	release("r2", osDigest, independentApp(app, appImage, "message = \"one\"\n"))
-	c.Fleetctl(t, "fleet", "set", fleetName, "--release", "r2")
-	diagnosis := func() string {
-		return fmt.Sprintf("the app agent's log:\n%s\nthe host agent's log:\n%s\nthe front's log: %v", qm.Log(), host.Log(), c.Log.Lines(t))
-	}
-	eventually(t, 60*time.Second, func() string {
-		update := c.ShowOS(t, d.DID).Actual.OSUpdate
-		if update == nil || update.State != "awaiting-approval" || text(update.Digest) != osDigest {
-			return fmt.Sprintf("fleetctl device show prints the OS update %+v, want awaiting-approval for %s; %s", update, osDigest, diagnosis())
-		}
-		if count(d.StandInCalls(t), "podman pull "+frontApp) == 0 {
-			return fmt.Sprintf("the stand-in for podman recorded no pull of %s: %v; %s", frontApp, d.StandInCalls(t), diagnosis())
-		}
-		return ""
-	})
+	// port: the device pulls it and stages its OS, held for approval.
+	d, _ := c.rollOut(t, app, appImage, appDigest, osDigest)
 
 	// The fleet service holds nothing back.
 	status, raw := c.Service.Do(t, http.MethodGet, "/api/v1/devices/"+d.DID, c.Service.AdminToken, nil)

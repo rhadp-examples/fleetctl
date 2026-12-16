@@ -464,6 +464,21 @@ func TestServesAPathTwoRegistriesOfTheDevicesImageSetHoldFromTheRegistryThatName
 			t.Error("the registry first in byte order was not asked")
 		}
 	})
+	t.Run("a registry that fails does not keep another from serving what it names", func(t *testing.T) {
+		first, second := twoRegistries(t)
+		onFirst, onSecond := addApp(first, "acme/app", "first"), addApp(second, "acme/app", "second")
+		first.Respond("acme/app", onFirst.digest, registrytest.Status(http.StatusInternalServerError, "broken"))
+		f := frontOf(t, first, second)
+		f.tell(t, map[string][]string{deviceA: {onFirst.image(), onSecond.image()}})
+
+		if r := f.manifest(t, deviceA, "acme/app", onSecond.digest); r.status != http.StatusOK || !bytes.Equal(r.body, onSecond.manifest) {
+			t.Errorf("the second registry's manifest: status %d, want 200 with it; body %s", r.status, r.body)
+		}
+		if line := f.lastRequest(t); line["repository"] != onSecond.repo {
+			t.Errorf("the request's log line names the repository %v, want %s", line["repository"], onSecond.repo)
+		}
+		expectBlob(t, "the second registry's layer", f.blob(t, deviceA, "acme/app", onSecond.layer1, nil), onSecond.layer1)
+	})
 	t.Run("the failure of the first in byte order, without asking the other", func(t *testing.T) {
 		first, second := twoRegistries(t)
 		inFirst, inSecond := addApp(first, "acme/app", "both"), addApp(second, "acme/app", "both")

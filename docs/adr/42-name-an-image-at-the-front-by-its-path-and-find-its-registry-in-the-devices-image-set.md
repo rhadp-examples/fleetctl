@@ -34,8 +34,12 @@ set whose path is the requested one are the candidates. A manifest is
 fetched from the first of them, in ascending byte order, whose set entry
 names the digest or that holds an index of the set listing it; a blob from
 the first that holds a manifest of the set, or one an index lists, naming
-it. The first that qualifies is asked and no other: its failure is the
-answer, as any upstream failure is. Two devices may name the same path in
+it. The manifest or blob is fetched from the first that qualifies and no
+other: its failure is the answer, as any upstream failure is. A registry
+whose manifests of the set cannot be read while the front looks for an
+index is passed over, and its failure is the answer only when no other
+qualifies, so that a registry that is down does not keep another from
+serving what its own entry names. Two devices may name the same path in
 different registries; each is served from its own set's. The old form,
 `<upstream host>/<path>`, is a path no set names and is refused.
 

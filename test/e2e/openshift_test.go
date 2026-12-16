@@ -939,23 +939,83 @@ const internalSourceImage = "quay.io/libpod/alpine:latest"
 func TestADeviceIsServedAnImageOfTheInternalRegistryThroughTheRegistryFront(t *testing.T) {
 	d := onCluster(t)
 
-	// The operator imports an image into an ImageStream of the namespace.
+	// The operator imports an image into an ImageStream of the namespace,
+	// and gives the front a token that may pull it from the internal
+	// registry.
 	stream := "e2e-" + randomHex(t, 4)
 	d.oc(t, "import-image", stream+":latest", "--from="+internalSourceImage, "--confirm", "--reference-policy=local")
 	digest := strings.TrimSpace(d.oc(t, "get", "istag", stream+":latest", "-o", "jsonpath={.image.metadata.name}"))
 	if !strings.HasPrefix(digest, "sha256:") {
 		t.Fatalf("the image stream tag %s:latest names the image %q, want a sha256 digest", stream, digest)
 	}
-	image := internalRegistry + "/" + d.Namespace + "/" + stream + "@" + digest
+	d.giveFrontAnInternalRegistryPuller(t)
 
-	// It gives the front a service account's token that may pull from the
-	// namespace, for the internal registry, and starts the front anew to
-	// read it.
+	// A device is enrolled, and its fleet's release names the image by the
+	// internal registry's address.
+	did, key, deviceType := d.approveNewDeviceOfType(t)
+	state, certificate, _ := d.enrollmentOutcome(t, key, did)
+	if state != "approved" {
+		t.Fatalf("the device's outcome is %q, want Approved", state)
+	}
+	block, _ := pem.Decode([]byte(certificate))
+	if block == nil {
+		t.Fatalf("the device's outcome holds no certificate: %q", certificate)
+	}
+	device := tls.Certificate{Certificate: [][]byte{block.Bytes}, PrivateKey: key}
+	release, fleet := "e2e-"+randomHex(t, 4), "e2e-"+randomHex(t, 4)
+	d.mustFleetctl(t, d.AdminToken, "release", "create", writeJSON(t, map[string]any{
+		"name": release, "device_type": deviceType, "os_image_digest": "sha256:" + strings.Repeat("a", 64),
+		"apps": []map[string]any{{"name": "app", "class": "independent", "activation": "restart",
+			"image":        internalRegistry + "/" + d.Namespace + "/" + stream + "@" + digest,
+			"config_files": []map[string]any{{"path": "/etc/app/config.toml", "content": "x = 1\n"}}}},
+	}))
+	d.mustFleetctl(t, d.AdminToken, "fleet", "create", writeJSON(t, map[string]any{"name": fleet, "device_type": deviceType, "release": release}))
+
+	// The device is given the image by the front's registry route and its
+	// path alone.
+	registryHost := d.Values[registryRouteHostEnv]
+	if got, want := d.deliveredAppImage(t, did, device), registryHost+"/"+d.Namespace+"/"+stream+"@"+digest; got != want {
+		t.Errorf("the device's desired state names the app's image %q, want %q", got, want)
+	}
+
+	// It fetches the image's manifest through the registry route, by its
+	// path, with the pull credential it asks the front for.
+	username, password := d.pullCredential(t, device)
+	path := "/v2/" + d.Namespace + "/" + stream + "/manifests/" + digest
+	status, manifest := d.throughFront(t, path, username, password)
+	if status != http.StatusOK {
+		t.Fatalf("GET %s through the front: status %d, body %s; want 200", path, status, manifest)
+	}
+	if got := fmt.Sprintf("sha256:%x", sha256.Sum256(manifest)); got != digest {
+		t.Errorf("the front answered a manifest of the digest %s, want %s", got, digest)
+	}
+}
+
+// writeJSON writes object as JSON into a file of its own and returns its
+// path.
+func writeJSON(t *testing.T, object any) string {
+	t.Helper()
+	raw, err := json.Marshal(object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "object.json")
+	if err := os.WriteFile(file, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+// giveFrontAnInternalRegistryPuller has a new service account of the
+// namespace pull images from it, puts its token into the upstream credential
+// file of the front for the internal registry, and starts the front anew to
+// read it.
+func (d *deployment) giveFrontAnInternalRegistryPuller(t *testing.T) {
+	t.Helper()
 	puller := "fleetreg-puller-" + randomHex(t, 4)
 	d.oc(t, "create", "serviceaccount", puller)
 	d.oc(t, "policy", "add-role-to-user", "system:image-puller", "-z", puller)
-	dir := t.TempDir()
-	tokenSecret := filepath.Join(dir, "token-secret.yaml")
+	tokenSecret := filepath.Join(t.TempDir(), "token-secret.yaml")
 	if err := os.WriteFile(tokenSecret, []byte("apiVersion: v1\nkind: Secret\nmetadata:\n  name: "+puller+"\n  annotations:\n    kubernetes.io/service-account.name: "+puller+"\ntype: kubernetes.io/service-account-token\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -971,65 +1031,23 @@ func TestADeviceIsServedAnImageOfTheInternalRegistryThroughTheRegistryFront(t *t
 	if err != nil {
 		t.Fatalf("decode the token of the Secret %s: %v", puller, err)
 	}
-	credentials, err := json.Marshal(map[string]any{"registries": map[string]any{
+	credentials := writeJSON(t, map[string]any{"registries": map[string]any{
 		internalRegistry: map[string]string{"username": puller, "password": string(password)},
 	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	credentialsFile := filepath.Join(dir, "credentials.json")
-	if err := os.WriteFile(credentialsFile, credentials, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	d.oc(t, "set", "data", "secret/"+registryUpstreamSecret, "--from-file=credentials.json="+credentialsFile)
+	d.oc(t, "set", "data", "secret/"+registryUpstreamSecret, "--from-file=credentials.json="+credentials)
 	d.oc(t, "rollout", "restart", "deployment/"+registryName)
 	d.oc(t, "rollout", "status", "deployment/"+registryName, "--timeout="+readyWithin.String())
+}
 
-	// A device is enrolled, and its fleet's release names the image by the
-	// internal registry's address.
-	did, key, deviceType := d.approveNewDeviceOfType(t)
-	state, certificate, _ := d.enrollmentOutcome(t, key, did)
-	if state != "approved" {
-		t.Fatalf("the device's outcome is %q, want Approved", state)
-	}
-	block, _ := pem.Decode([]byte(certificate))
-	if block == nil {
-		t.Fatalf("the device's outcome holds no certificate: %q", certificate)
-	}
-	device := tls.Certificate{Certificate: [][]byte{block.Bytes}, PrivateKey: key}
-	write := func(name string, object map[string]any) string {
-		raw, err := json.Marshal(object)
-		if err != nil {
-			t.Fatal(err)
-		}
-		file := filepath.Join(dir, name+".json")
-		if err := os.WriteFile(file, raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return file
-	}
-	release, fleet := "e2e-"+randomHex(t, 4), "e2e-"+randomHex(t, 4)
-	d.mustFleetctl(t, d.AdminToken, "release", "create", write("release", map[string]any{
-		"name": release, "device_type": deviceType, "os_image_digest": "sha256:" + strings.Repeat("a", 64),
-		"apps": []map[string]any{{"name": "app", "class": "independent", "activation": "restart", "image": image,
-			"config_files": []map[string]any{{"path": "/etc/app/config.toml", "content": "x = 1\n"}}}},
-	}))
-	d.mustFleetctl(t, d.AdminToken, "fleet", "create", write("fleet", map[string]any{"name": fleet, "device_type": deviceType, "release": release}))
-
-	// The device is given the image by the front's registry route and its
-	// path alone.
-	registryHost := d.Values[registryRouteHostEnv]
-	if got, want := d.deliveredAppImage(t, did, device), registryHost+"/"+d.Namespace+"/"+stream+"@"+digest; got != want {
-		t.Errorf("the device's desired state names the app's image %q, want %q", got, want)
-	}
-
-	// It asks the front for a pull credential with its certificate, and
-	// fetches the image's manifest through the registry route with it.
-	credentialHost := d.Values[registryCredentialRouteHostEnv]
-	credentialClient := &http.Client{Timeout: httpTimeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{
-		RootCAs: pool(t, d.CAPEM), ServerName: credentialHost, Certificates: []tls.Certificate{device},
+// pullCredential asks the front's credential route for a pull credential
+// with the device's certificate, and returns it.
+func (d *deployment) pullCredential(t *testing.T, device tls.Certificate) (username, password string) {
+	t.Helper()
+	host := d.Values[registryCredentialRouteHostEnv]
+	client := &http.Client{Timeout: httpTimeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		RootCAs: pool(t, d.CAPEM), ServerName: host, Certificates: []tls.Certificate{device},
 	}}}
-	resp, err := credentialClient.Post("https://"+credentialHost+"/credential", "application/json", nil)
+	resp, err := client.Post("https://"+host+"/credential", "application/json", nil)
 	if err != nil {
 		t.Fatalf("POST /credential: %v", err)
 	}
@@ -1042,34 +1060,35 @@ func TestADeviceIsServedAnImageOfTheInternalRegistryThroughTheRegistryFront(t *t
 	if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &issued) != nil || issued.Password == "" {
 		t.Fatalf("POST /credential: status %d, body %s; want 200 with a credential", resp.StatusCode, body)
 	}
-	registryClient := &http.Client{Timeout: httpTimeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{
-		RootCAs: d.routerRoots(t), ServerName: registryHost,
+	return issued.Username, issued.Password
+}
+
+// throughFront sends GET path to the front's registry route with the pull
+// credential, until it answers 200 or readyWithin has passed: the front
+// reads the device's images from the broker once the fleet service has
+// worked the fleet out. It returns the last status and body.
+func (d *deployment) throughFront(t *testing.T, path, username, password string) (int, []byte) {
+	t.Helper()
+	host := d.Values[registryRouteHostEnv]
+	client := &http.Client{Timeout: httpTimeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		RootCAs: d.routerRoots(t), ServerName: host,
 	}}}
-	path := "/v2/" + d.Namespace + "/" + stream + "/manifests/" + digest
 	var status int
-	var manifest []byte
-	// The front reads the device's images from the broker after the fleet
-	// service has worked the fleet out.
+	var body []byte
 	for deadline := time.Now().Add(readyWithin); ; time.Sleep(2 * time.Second) {
-		req, err := http.NewRequest(http.MethodGet, "https://"+registryHost+path, nil)
+		req, err := http.NewRequest(http.MethodGet, "https://"+host+path, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		req.SetBasicAuth(issued.Username, issued.Password)
-		if resp, err := registryClient.Do(req); err == nil {
+		req.SetBasicAuth(username, password)
+		if resp, err := client.Do(req); err == nil {
 			status = resp.StatusCode
-			manifest, _ = io.ReadAll(resp.Body)
+			body, _ = io.ReadAll(resp.Body)
 			resp.Body.Close()
 		}
 		if status == http.StatusOK || time.Now().After(deadline) {
-			break
+			return status, body
 		}
-	}
-	if status != http.StatusOK {
-		t.Fatalf("GET %s through the front: status %d, body %s; want 200", path, status, manifest)
-	}
-	if got := fmt.Sprintf("sha256:%x", sha256.Sum256(manifest)); got != digest {
-		t.Errorf("the front answered a manifest of the digest %s, want %s", got, digest)
 	}
 }
 
