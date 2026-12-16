@@ -32,6 +32,8 @@ name=${1:-}
 shift
 need jq
 where >/dev/null
+# Before anything is created: a private release needs its front.
+need_front
 
 os=
 empty=

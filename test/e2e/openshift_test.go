@@ -726,6 +726,14 @@ func assertOverlayValues(t *testing.T, objs []object, want map[string]string) {
 	if names := spec[certificateSpec](t, named(t, objs, "Certificate", registryCredentialName)).DNSNames; !slices.Equal(names, []string{credentialRoute.Host}) {
 		t.Errorf("the certificate of the front's credential endpoint names %v, want the host of its route, %s", names, credentialRoute.Host)
 	}
+	// The fleet service names the front to the devices by the hosts of the
+	// front's two routes, each set once, at the route.
+	if got, want := expandedEnv(deployment, "FLEETD_REGISTRY_PUBLIC_URL"), "https://"+registryRoute.Host; got != want {
+		t.Errorf("FLEETD_REGISTRY_PUBLIC_URL = %q, want %q", got, want)
+	}
+	if got, want := expandedEnv(deployment, "FLEETD_REGISTRY_CREDENTIAL_URL"), "https://"+credentialRoute.Host+":443"; got != want {
+		t.Errorf("FLEETD_REGISTRY_CREDENTIAL_URL = %q, want %q", got, want)
+	}
 	if got, want := env(front, "FLEETREG_BROKER_URL"), "tls://"+brokerName+":8883"; got != want {
 		t.Errorf("FLEETREG_BROKER_URL = %q, want %q", got, want)
 	}

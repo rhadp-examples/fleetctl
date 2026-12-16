@@ -3,7 +3,7 @@
   "spec_id": "21",
   "spec_name": "pulls_through_registry_front",
   "schema_version": 3,
-  "updated_at": "2026-12-16T11:07:24Z",
+  "updated_at": "2026-12-16T11:11:42Z",
   "tasks": [
     {
       "id": 1,
@@ -457,7 +457,73 @@
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.7",
+          "tests": [
+            {
+              "test": "./test/e2e:TestOverlaysSetTheNamespaceImageAdminEmailAndRouteHost",
+              "failed": {
+                "at": "2026-12-16T11:09:10Z",
+                "tree": "b7cd111017e75cf9d86a690fc39b9fb3b85a9cf2"
+              },
+              "passed": {
+                "at": "2026-12-16T11:11:40Z",
+                "tree": "2778106486004e8fe1c27e9a33795983a43460b5"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "./test/check:TestTheExamplesRefuseAPrivateReleaseWithoutARegistryFrontThatAnswers",
+              "failed": {
+                "at": "2026-12-16T11:09:10Z",
+                "tree": "b7cd111017e75cf9d86a690fc39b9fb3b85a9cf2"
+              },
+              "passed": {
+                "at": "2026-12-16T11:11:40Z",
+                "tree": "2778106486004e8fe1c27e9a33795983a43460b5"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "tests": [
+            {
+              "test": "./test/check:TestTheExamplesCreateTheSameReleaseWithPrivatePackagesAsWithPublicOnes",
+              "failed": {
+                "at": "2026-12-16T11:09:10Z",
+                "tree": "b7cd111017e75cf9d86a690fc39b9fb3b85a9cf2"
+              },
+              "passed": {
+                "at": "2026-12-16T11:11:40Z",
+                "tree": "2778106486004e8fe1c27e9a33795983a43460b5"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.3",
+          "tests": [
+            {
+              "test": "./test/check:TestTheExamplesRefuseAValueOfPrivateThatIsNeitherOnNorOff",
+              "failed": {
+                "at": "2026-12-16T11:09:10Z",
+                "tree": "b7cd111017e75cf9d86a690fc39b9fb3b85a9cf2"
+              },
+              "passed": {
+                "at": "2026-12-16T11:11:40Z",
+                "tree": "2778106486004e8fe1c27e9a33795983a43460b5"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 6,

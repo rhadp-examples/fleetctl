@@ -7,7 +7,8 @@
 #
 #   ROOT      the repository's root
 #   EXAMPLES  examples/
-#   BUILD     examples/build, where everything the examples make is kept
+#   BUILD     examples/build, where everything the examples make is kept;
+#             EXAMPLES_BUILD names another directory
 #   ARCH      the device's architecture by the image builder's names
 #             (aarch64, x86_64), PLATFORM_ARCH by the registry's (arm64, amd64)
 #   KIND      what tells the devices without QM apart (QM=off): "-noqm",
@@ -22,7 +23,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 EXAMPLES=$ROOT/examples
-BUILD=$EXAMPLES/build
+BUILD=${EXAMPLES_BUILD:-$EXAMPLES/build}
 
 # shellcheck source=../config.env
 . "$EXAMPLES/config.env"
@@ -35,6 +36,10 @@ case $QM in
     on) KIND= SSH_BASE=2221 ;;
     off) KIND=-noqm SSH_BASE=2231 ;;
     *) printf 'QM is "%s": it is on or off\n' "$QM" >&2; exit 1 ;;
+esac
+case $PRIVATE in
+    on | off) ;;
+    *) printf 'PRIVATE is "%s": it is on or off\n' "$PRIVATE" >&2; exit 1 ;;
 esac
 
 ARCH=$(uname -m | sed -e 's/^arm64$/aarch64/' -e 's/^amd64$/x86_64/')
@@ -59,9 +64,24 @@ where() {
     printf '%s\n' "$EXAMPLES_ENV"
 }
 
+# need_front: with PRIVATE=on, dies unless the registry front answers at
+# REGISTRY_URL. Devices of a private fleet pull through the front, so a
+# release made without one would leave them with images they cannot pull.
+# With PRIVATE=off it asks nothing.
+need_front() {
+    [ "$PRIVATE" = on ] || return 0
+    local needs='PRIVATE=on needs a fleet service started with FLEETD_REGISTRY_PUBLIC_URL and FLEETD_REGISTRY_CREDENTIAL_URL, and REGISTRY_URL set to the registry endpoint of its registry front (https://<host>)'
+    [ -n "$REGISTRY_URL" ] || die "$needs: REGISTRY_URL is not set"
+    need curl
+    local status
+    status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$REGISTRY_URL/healthz") || status=${status:-none}
+    [ "$status" = 200 ] || die "$needs: GET $REGISTRY_URL/healthz answered $status, not 200"
+}
+
 # fleetctl, built from this checkout into examples/build/bin with the token
 # prefix that makes it read FLEETCTL_* (as the root Makefile builds it).
-FLEETCTL=$BUILD/bin/fleetctl
+# FLEETCTL names another program to run in its place.
+FLEETCTL=${FLEETCTL:-$BUILD/bin/fleetctl}
 fleetctl() {
     if [ ! -x "$FLEETCTL" ]; then
         need go
