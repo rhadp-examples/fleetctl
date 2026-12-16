@@ -11,7 +11,9 @@
 #   local      a QEMU VM on this machine, booted by the root Makefile's
 #              `make vm-run` from the disk examples/bin/os-image built
 #              (examples/build/os/<version>/disk.qcow2), as VM example-<n>
-#              with SSH on port 2221+<n>. `start` runs it in the
+#              with SSH on port 2221+<n>; with QM=off from
+#              examples/build/os-noqm/<version>/disk.qcow2, as VM
+#              example-noqm-<n> with SSH on port 2231+<n>. `start` runs it in the
 #              foreground, its serial console on the terminal: Ctrl-A X
 #              ends it, so `stop` has nothing to do.
 #   openshift  a Jumpstarter virtual device, a QEMU VM in the cluster: `start`
@@ -27,7 +29,7 @@
 #   run <n> <command>  runs <command> as root on the device's host and
 #                      prints what it wrote: over SSH locally, on the serial
 #                      console on OpenShift. `qmc exec -- <command>` runs a
-#                      command in QM.
+#                      command in QM, on a device with QM.
 #   did <n>            prints the device's DID, its machine id
 #   console <n>        OpenShift: a shell of the lease, in which
 #                      `j console start` shows the serial console
@@ -41,9 +43,9 @@ case "$n" in
 esac
 shift 2
 env=$(where)
-dir=$BUILD/devices/$n
+dir=$BUILD/devices$KIND/$n
 mkdir -p "$dir"
-ssh_port=$((2221 + n))
+ssh_port=$((SSH_BASE + n))
 
 # The Python that the Jumpstarter client runs with: the one beside jmp.
 jmp_python() {
@@ -81,9 +83,9 @@ case $action in
         case $env in
             local)
                 disk=$(jq -r .disk <<<"$os")
-                say "device $n: booting $disk as VM example-$n, SSH on port $ssh_port; Ctrl-A X ends it"
+                say "device $n: booting $disk as VM example$KIND-$n, SSH on port $ssh_port; Ctrl-A X ends it"
                 cd "$ROOT"
-                exec make --no-print-directory vm-run DEVICE_TYPE="$DEVICE_TYPE" VM="example-$n" \
+                exec make --no-print-directory vm-run DEVICE_TYPE="$DEVICE_TYPE" VM="example$KIND-$n" \
                     SSH_PORT="$ssh_port" DISK="$disk"
                 ;;
             openshift)
