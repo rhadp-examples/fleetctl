@@ -6,8 +6,8 @@ status: "active"
 created_at: "2026-12-16T07:47:52Z"
 intent_hash: "f596432a788e932c60b94aefddb1d3f607813bb64d2277f70ee430110ff7907e"
 contract_hash:
-  requirements.json: "fd48c4b176dd2b619d900f407c3daf0e73cea32ac79eadd937e6d7882af8484f"
-  tasks.json: "939677e9118cce51553deaf53c316917ecdfcd83fbb50c37bf5e58537c227514"
+  requirements.json: "fa267f4f62751a3ada2225682ab47ebc7a29a5f5927641cba3e46dccf97e3b4a"
+  tasks.json: "f366fb855f5709b48e94f4ab1767605f5dad7afe50d05b906f232dbf71e4b3fc"
 schema_version: 3
 source: ".specs/prd/04-registry-front.prd.json"
 ---
@@ -146,7 +146,7 @@ The upstream's `404` is passed on as `404` (`MANIFEST_UNKNOWN`, `BLOB_UNKNOWN`).
 Settled while this package was written, from the code:
 
 1. **Scope** This package is the first part of the split of `.specs/prd/04-registry-front.prd.json`: `fleetreg` itself. Why: the person confirmed the split, and the second part builds on this one.
-2. **Topics** `fleetreg` reads the list of enrolled devices and the CAs from the existing retained `fleet/broker`, and each device's images from a new retained topic `registry/images/<did>`, payload `{"images": ["<repository>@sha256:<hex>", …]}`; an empty retained payload removes a device's set. Why: the list already holds what the front needs, and one message per device stays far below the broker's 1 MiB packet limit at 29 000 devices.
+2. **Topics** `fleetreg` reads the list of enrolled devices and the CAs from the existing retained `fleet/broker`, and the devices' images from 4096 new retained topics `registry/images/<shard>`, where a device's shard is the first three characters of its DID; the payload is `{"devices": {"<did>": ["<repository>@sha256:<hex>", …]}}` for every device of the shard, and an empty retained payload for a shard without devices. Why: the list already holds what the front needs; the broker sends a new subscriber at most 8192 retained messages, so one message per device would not reach the front at 29 000 devices, while 4096 shards of about 7 devices each stay far below that and below the 1 MiB packet limit.
 3. **Images of a device** are its desired state's `os_image`, the image of every entry of `apps`, and the image of every entry of `features`. Why: those are the references the device is ever told to pull.
 4. **Not ready** A replica that has not received the list, and a request of an enrolled device whose image set has not arrived, are answered `503` with `Retry-After: 10`, never `403`. Why: retained messages arrive one by one, and a refusal that is only a delay must not fail an update.
 5. **Settings** come from the environment alone, as the broker's do (`FLEETREG_…`); an unset required one exits 2 and names it, an unusable file exits 1. Why: `fleetd broker` set the convention.
@@ -157,6 +157,20 @@ Settled while this package was written, from the code:
 10. **Health** `GET /healthz` on the registry endpoint answers `200` once the list was read, else `503`; it needs no credential. Why: rolling updates of two replicas need a readiness probe.
 11. **Too many requests** The 1001st request is answered `503` with error code `UNAVAILABLE`. Why: the distribution specification has no code for it, and clients retry a `503`.
 12. **Local** Nothing in the Makefile starts `fleetreg`; `make build` builds `bin/fleetreg`. Why: the PRD keeps the front out of local fleets.
+
+13. **Upstream host with a port** `fleetreg` accepts an upstream host with a port (`registry.example:5000`) as the first part of a request path and in an image set. Why: the limit on ports is in the references the fleet service rewrites for devices, which is the next package's; the front's own tests reach their registry at `127.0.0.1:<port>`.
+14. **A deleted device's set** leaves with the next publication of its shard, which the fleet service makes when the devices of the shard change; `fleetreg` serves only DIDs of the list, whatever a shard still names, and keeps what a shard says of a DID the list does not name yet. Why: retained messages arrive in any order, and a deletion made while the fleet service was disconnected is repaired when it publishes every shard on connecting.
+15. **A DID** is 32 lowercase hexadecimal characters, in topics, lists and user names. Why: it is the fleet service's own rule.
+16. **Files that are renewed** The credential endpoint's certificate and key and the CA file are read for each connection, and the broker client certificate for each connection attempt, as the broker does; the signing key and the upstream credential file are read once. Why: cert-manager renews the first three.
+17. **The log** has one `request` line for every request under `/v2/`, with `kind` `ping` for `/v2/` itself, and none for `/healthz`.
+18. **Authorizing needs manifests** When a manifest of the device's set cannot be fetched to decide on an index entry or a blob: an upstream failure is answered `502`, and a manifest the upstream does not have names nothing. Manifests are kept in memory, least recently used first out, at most 1000, each at most 4 MiB.
+
+19. **A reference without a registry host** (`acme/app@sha256:…`, which a release may name) is `docker.io/acme/app@sha256:…` to the front, and one of a single part (`nginx@sha256:…`) is `docker.io/library/nginx@sha256:…`; the fleet service publishes them in that form: a first part with no `.`, no `:` and other than `localhost` is no host. Why: it is the convention of the tools that pull.
+20. **Manifests in memory are served from memory** A manifest request for a digest the front holds verified is answered without the upstream, and a `HEAD` is answered from a verified `GET`. Why: a digest names its bytes for good.
+21. **Error codes beyond the distribution specification's** `UNAVAILABLE` for every `503` and `UPSTREAM` for every `502`.
+
+22. **What the fleet service publishes of a reference** is host, path and digest: a tag a release names beside the digest is left out, and a reference that is not in the grammar of a release's image (a device type's OS image repository is not checked when it is created) is left out of the set and logged. Why: a device asks for a manifest by digest alone, and one bad repository must not cost a whole shard its images.
+23. **The log's `detail`** names what `upstream` stands for: the upstream's status, or `timeout`, `connect`, `redirects`, `stalled` or `broken`.
 
 ## Dependencies
 - 04 `enrollment` (draft, every task done): the device certificate and the list of enrolled devices.
