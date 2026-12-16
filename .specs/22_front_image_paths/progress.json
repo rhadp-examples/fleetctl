@@ -3,7 +3,7 @@
   "spec_id": "22",
   "spec_name": "front_image_paths",
   "schema_version": 3,
-  "updated_at": "2026-12-16T21:23:50Z",
+  "updated_at": "2026-12-16T21:29:17Z",
   "tasks": [
     {
       "id": 1,
@@ -208,7 +208,52 @@
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "./internal/fleets:TestWorkOutTakesAChangeNamingAnImageOfARegistryWithAPortBehindAFront",
+              "failed": {
+                "at": "2026-12-16T21:24:59Z",
+                "tree": "dd38011ae25416dd819f9e6708846abd48e974f5"
+              },
+              "passed": {
+                "at": "2026-12-16T21:29:16Z",
+                "tree": "36f774f212c2ff573fe4c70179daa27d789e22f2"
+              }
+            },
+            {
+              "test": "./internal/fleets:TestADeviceTakesAChangeNamingAnOSImageOfARegistryWithAPortBehindAFront",
+              "failed": {
+                "at": "2026-12-16T21:24:59Z",
+                "tree": "dd38011ae25416dd819f9e6708846abd48e974f5"
+              },
+              "passed": {
+                "at": "2026-12-16T21:29:16Z",
+                "tree": "36f774f212c2ff573fe4c70179daa27d789e22f2"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "./internal/fleets:TestWorkOutDropsTheConditionUpstreamPortAnEarlierVersionGaveWithTheNextChange",
+              "failed": {
+                "at": "2026-12-16T21:24:59Z",
+                "tree": "dd38011ae25416dd819f9e6708846abd48e974f5"
+              },
+              "passed": {
+                "at": "2026-12-16T21:29:16Z",
+                "tree": "36f774f212c2ff573fe4c70179daa27d789e22f2"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,

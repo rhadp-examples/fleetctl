@@ -154,8 +154,6 @@ type Inputs struct {
 	Fleets       []Fleet
 	FeatureAdds  []FeatureAdd
 	Entitlements []FeatureEntitlement
-	// Registry is the registry front devices pull through, when one is set.
-	Registry Registry
 }
 
 // Registry is the two public addresses of the registry front: the registry
@@ -197,13 +195,6 @@ func through(host, reference string) string {
 		rest = "library/" + rest
 	}
 	return host + "/" + rest
-}
-
-// portOf returns whether the image reference names a registry with a port,
-// which no front serves.
-func portOf(reference string) bool {
-	upstream, _, _, _, ok := catalog.SplitReference(reference)
-	return ok && strings.Contains(upstream, ":")
 }
 
 // FeatureAdd is a feature an operator added to a fleet, for its members, or
@@ -260,10 +251,9 @@ func WorkOut(d Device, in Inputs, change int64) Device {
 	}
 
 	var defaultRelease *string
-	repository := ""
 	for _, dt := range in.DeviceTypes {
 		if dt.Name == d.DeviceType {
-			defaultRelease, repository = dt.DefaultRelease, dt.OSImageRepository
+			defaultRelease = dt.DefaultRelease
 			break
 		}
 	}
@@ -313,30 +303,6 @@ func WorkOut(d Device, in Inputs, change int64) Device {
 				})
 			}
 			return d
-		}
-		if in.Registry.Set() {
-			// Behind a front every image is pulled as <front>/<registry>/…,
-			// which a registry with a port cannot be written as.
-			images := []string{repository + "@" + release.OSImageDigest}
-			for _, a := range apps {
-				if a.Image != nil {
-					images = append(images, *a.Image)
-				}
-			}
-			held := false
-			for _, image := range images {
-				if portOf(image) {
-					held = true
-					d.Conditions = append(d.Conditions, Condition{
-						Type: ConditionUpstreamPort,
-						Message: fmt.Sprintf("release %q: image %s names a registry with a port, which a registry front cannot serve; the previous desired state stays in force",
-							*desired.Release, image),
-					})
-				}
-			}
-			if held {
-				return d
-			}
 		}
 		for _, a := range apps {
 			if a.Class != catalog.ClassFeatureOnDemand {

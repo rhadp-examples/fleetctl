@@ -627,7 +627,7 @@ func TestFleetsAndDevicesStoredBeforeMetricsReadAsOffAtTenWithoutAnOverrideAndKe
 	}
 }
 
-func TestADeviceKeepsItsDesiredStateWhenAChangeNamesAnOSImageOfARegistryWithAPortBehindAFront(t *testing.T) {
+func TestADeviceTakesAChangeNamingAnOSImageOfARegistryWithAPortBehindAFront(t *testing.T) {
 	svc := fleetdtest.StartWith(t, fleetdtest.Config{RegistryPublicURL: front.PublicURL, RegistryCredentialURL: front.CredentialURL})
 	status, raw := svc.Do(t, http.MethodPost, "/api/v1/device-types", svc.AdminToken, map[string]any{
 		"name": "ported", "os_image_repository": "registry.example:5000/os", "architecture": "aarch64",
@@ -635,26 +635,15 @@ func TestADeviceKeepsItsDesiredStateWhenAChangeNamesAnOSImageOfARegistryWithAPor
 	if status != http.StatusCreated {
 		t.Fatalf("create the device type: status %d: %s", status, raw)
 	}
-	mustCreateDeviceType(t, svc, "demo-a")
 	mustCreateRelease(t, svc, "rp", "ported")
-	mustCreateRelease(t, svc, "r1", "demo-a")
-	before := mustAddDevice(t, svc, didOf(1), "ported", nil)
-	mustAddDevice(t, svc, didOf(2), "demo-a", nil)
+	mustAddDevice(t, svc, didOf(1), "ported", nil)
 
 	mustCreateFleet(t, svc, map[string]any{"name": "ported", "device_type": "ported", "release": "rp"})
-	mustCreateFleet(t, svc, map[string]any{"name": "plain", "device_type": "demo-a", "release": "r1"})
 
-	d := waitForDevice(t, svc, didOf(1), "shown with the condition upstream-port", func(d fleets.Device) bool {
-		return len(conditionsOf(d, fleets.ConditionUpstreamPort)) > 0
-	})
-	if message := conditionsOf(d, fleets.ConditionUpstreamPort)[0].Message; !strings.Contains(message, "registry.example:5000/os@sha256:") {
-		t.Errorf("the condition's message %q does not name the image", message)
+	d := waitForDevice(t, svc, didOf(1), "on rp", func(d fleets.Device) bool { return releaseOf(d) == "rp" })
+	if held := conditionsOf(d, "upstream-port"); len(held) != 0 {
+		t.Errorf("the device is shown with the conditions %+v, want none of the type upstream-port", held)
 	}
-	if releaseOf(d) != "" || d.Desired.Change != before.Desired.Change {
-		t.Errorf("the desired state is %+v, want the one from before the change, %+v", d.Desired, before.Desired)
-	}
-	// A device the change gives no such image takes it.
-	waitForDevice(t, svc, didOf(2), "on r1", func(d fleets.Device) bool { return releaseOf(d) == "r1" })
 }
 
 func TestAStartWithOtherRegistrySettingsGivesEveryDeviceOneNewChangeNumber(t *testing.T) {
