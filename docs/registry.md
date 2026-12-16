@@ -49,12 +49,12 @@ sequenceDiagram
     B-->>F: the enrolled devices, and each device's images (retained)
     D->>F: POST /credential, with the device certificate (credential endpoint)
     F-->>D: username, password, expires_at
-    D->>F: GET /v2/<upstream host>/<path>/manifests/sha256:… (registry endpoint, Basic)
-    Note over F: credential signed by the front and not expired?<br/>device enrolled? image in its desired state?
+    D->>F: GET /v2/<path>/manifests/sha256:… (registry endpoint, Basic)
+    Note over F: credential signed by the front and not expired?<br/>device enrolled? which registry of its images has the path and the digest?
     F->>U: the same manifest, with the upstream's credential
     U-->>F: manifest
     F-->>D: manifest
-    D->>F: GET /v2/<upstream host>/<path>/blobs/sha256:…
+    D->>F: GET /v2/<path>/blobs/sha256:…
     F->>U: the blob
     U-->>F: bytes
     F-->>D: the same bytes, as they arrive
@@ -74,9 +74,19 @@ the client certificate says the client is, which only the program that ends
 the TLS connection can read
 ([ADR 40](adr/40-run-the-registry-front-as-a-program-of-its-own.md)).
 
-A repository of the front is named `<upstream host>/<path>`: the image
-`ghcr.io/acme/app@sha256:…` is `<front host>/ghcr.io/acme/app@sha256:…`
-there.
+A repository of the front is named by the image's path alone: the image
+`ghcr.io/acme/app@sha256:…` is `<front host>/acme/app@sha256:…` there. The
+front finds the registry in the requesting device's images, as the fleet
+service publishes them: of the images whose path is the one asked for, it
+asks the registry of the first, in ascending byte order of
+`<host>/<path>`, that names the digest, or that holds an index of the
+device's images listing it; for a blob, the first that holds a manifest of
+the device's images, or one such an index lists, naming the blob. It asks
+that registry alone, and answers its failure as any upstream failure. Two
+devices that name the same path in different registries are each served
+from their own. A path none of the device's images has, the form
+`<upstream host>/<path>` included, is refused (`not-in-desired-state`)
+without asking any registry.
 
 `GET /healthz` of the registry endpoint answers 200 once the front has read
 the list of enrolled devices from the broker, and 503 before.
@@ -98,12 +108,16 @@ With both set, the desired state **as a device is given it** differs from
 the stored one in this way and no other
 ([desired-state.md](desired-state.md#delivering-it-to-the-device)):
 
-- `os_image` and each app's and feature's `image` name the front:
-  `ghcr.io/acme/app@sha256:…` becomes
-  `<front host>/ghcr.io/acme/app@sha256:…`. A reference without a registry
-  is Docker Hub's: `acme/app@…` becomes `<front host>/docker.io/acme/app@…`
-  and `app@…` becomes `<front host>/docker.io/library/app@…`. An app
-  without an image keeps none.
+- `os_image` and each app's and feature's `image` name the front in place
+  of the registry, with the reference's path, tag and digest:
+  `ghcr.io/acme/app@sha256:…` and
+  `registry.example.com:5000/acme/app@sha256:…` both become
+  `<front host>/acme/app@sha256:…`, and `quay.io/acme/lane:1.2@sha256:…`
+  becomes `<front host>/acme/lane:1.2@sha256:…`. A reference without a
+  registry is Docker Hub's: `acme/app@…` becomes `<front host>/acme/app@…`
+  and `app@…` becomes `<front host>/library/app@…`. A device is not told
+  which registry an image is in. An app without an image keeps none, and
+  what is no image reference is given as it is stored.
 - `registry_host` is the front's host (with its port, when the URL has
   one), and `registry_credential_url` the credential endpoint's URL.
 - Each `revision` is the one of the upstream reference: it does not change
@@ -119,12 +133,12 @@ service has connected to the broker, so that each device asks for its
 desired state again. A further start with the same settings changes
 nothing and nudges nobody.
 
-**A registry with a port** has no repository name at the front. A change
-that would give a device an image of such a registry
-(`registry.example.com:5000/acme/app@…`) is not taken while the settings
-are set: the device keeps its previous desired state and gets the
-condition `upstream-port`
-([desired-state.md](desired-state.md#conditions)).
+**A registry with a port**, such as OpenShift's internal registry
+`image-registry.openshift-image-registry.svc:5000`, is served like any
+other. A device that shows the condition `upstream-port`, which an earlier
+version gave for such a change, keeps it until its desired state is next
+worked out, for a change of any kind, and then takes that change
+([ADR 42](adr/42-name-an-image-at-the-front-by-its-path-and-find-its-registry-in-the-devices-image-set.md)).
 
 **On the device**, the agents treat an image under `registry_host` as one
 to pull with a credential, and every other image as before
@@ -148,7 +162,7 @@ image and the app agent first, then set the settings.
 
 **An image whose reference alone changed is not pulled again.** A device
 that runs `ghcr.io/acme/app@sha256:…` and is then given
-`<front host>/ghcr.io/acme/app@sha256:…` at the same revision keeps what it
+`<front host>/acme/app@sha256:…` at the same revision keeps what it
 runs: no pull, no restart, and its unit keeps the reference it was written
 with
 ([ADR 41](adr/41-rewrite-image-references-for-the-front-when-a-device-is-given-its-desired-state.md)).
@@ -302,7 +316,7 @@ The front writes one JSON object per line to standard error, with `time`,
 | `not-serving` | An endpoint stopped accepting connections by itself, with `error`. |
 | `invalid-front-data` | A payload of the broker it could not read, with `topic`. What it held stays. |
 | `credential` | A request at the credential endpoint, with `status`, `did` and, when refused, `reason`. |
-| `request` | A request under `/v2/`, with `kind` (`ping`, `manifest`, `blob`, `other`), `status`, `did`, `repository`, `digest` and, when not served, `reason` and `detail`. |
+| `request` | A request under `/v2/`, with `kind` (`ping`, `manifest`, `blob`, `other`), `status`, `did`, `repository`, `digest` and, when not served, `reason` and `detail`. `repository` is the registry's repository the path was found in, `<host>/<path>` (`registry.example.com:5000/acme/app`), and the path as the device asked for it when it was found in none. |
 | `certificate-unreadable` | The server certificate's files cannot be used. The front shows the certificate it last read. |
 | `ca-unreadable` | The CA file cannot be read. The CAs of the fleet service's list still count. |
 
@@ -349,6 +363,7 @@ and the broker ([openshift.md](openshift.md)):
 | `Route` | `fleetreg-credential` | Passthrough TLS to the credential endpoint. |
 | `Certificate`, `Secret` | `fleetreg-credential`, `fleetreg-credential-tls` | The credential endpoint's server certificate, for that route's host. |
 | `Certificate`, `Secret` | `fleetreg-broker-client` | The front's client certificate for the broker, common name `fleet-registry`. |
+| `ConfigMap` | `fleetreg-service-ca` | Annotated `service.beta.openshift.io/inject-cabundle: "true"`: the cluster's service CA operator writes its CA into the key `service-ca.crt`, which the front reads as `FLEETREG_UPSTREAM_CA_FILE`. The pods start once it is there. |
 
 The registry route has no certificate of the fleet's CA on purpose: a
 device's container tools pull through it, and they trust what the device's
@@ -367,6 +382,17 @@ oc create secret generic fleetreg-signing-key -n <namespace> --from-file=key=sig
 
 The front reads both when it starts: restart its pods after changing either
 (`oc rollout restart deployment/fleetreg`).
+
+**OpenShift's internal registry** can be an upstream: the front trusts the
+cluster's service CA, which its certificate is under. Give the front a
+token that may pull from the namespaces of the images, such as a service
+account's with the role `system:image-puller`, under the registry's
+address in the upstream credential file, and name the images by that
+address in releases:
+
+```json
+{"registries": {"image-registry.openshift-image-registry.svc:5000": {"username": "<service account>", "password": "<its token>"}}}
+```
 
 The fleet service's Deployment carries the front's two addresses, made
 from the hosts of the two routes, which an overlay sets once, at the
