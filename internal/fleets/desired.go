@@ -154,8 +154,6 @@ type Inputs struct {
 	Fleets       []Fleet
 	FeatureAdds  []FeatureAdd
 	Entitlements []FeatureEntitlement
-	// Registry is the registry front devices pull through, when one is set.
-	Registry Registry
 }
 
 // Registry is the two public addresses of the registry front: the registry
@@ -181,30 +179,22 @@ func (r Registry) Host() string {
 }
 
 // through returns the image reference as a device pulls it through the
-// front whose host is host: the reference with the host and, for one that
-// names no registry, docker.io before it, as the front reads the first part
-// of a repository as the upstream registry. A reference of a registry with a
-// port has no such form and is returned as it is, as is what is no reference
-// in the grammar of a release's image.
+// front whose host is host: the host, then the reference's repository path
+// without its registry, then its tag and digest. The device is not told the
+// registry; the front finds it in the device's image set. A path of one part
+// names no registry and is Docker Hub's, whose path gains library/. What is
+// no reference in the grammar of a release's image is returned as it is.
 func through(host, reference string) string {
 	upstream, path, _, _, ok := catalog.SplitReference(reference)
-	switch {
-	case !ok || strings.Contains(upstream, ":"):
+	if !ok {
 		return reference
-	case upstream != "":
-		return host + "/" + reference
-	case strings.Contains(path, "/"):
-		return host + "/docker.io/" + reference
-	default:
-		return host + "/docker.io/library/" + reference
 	}
-}
-
-// portOf returns whether the image reference names a registry with a port,
-// which no front serves.
-func portOf(reference string) bool {
-	upstream, _, _, _, ok := catalog.SplitReference(reference)
-	return ok && strings.Contains(upstream, ":")
+	rest := strings.TrimPrefix(reference, upstream)
+	rest = strings.TrimPrefix(rest, "/")
+	if upstream == "" && !strings.Contains(path, "/") {
+		rest = "library/" + rest
+	}
+	return host + "/" + rest
 }
 
 // FeatureAdd is a feature an operator added to a fleet, for its members, or
@@ -261,10 +251,9 @@ func WorkOut(d Device, in Inputs, change int64) Device {
 	}
 
 	var defaultRelease *string
-	repository := ""
 	for _, dt := range in.DeviceTypes {
 		if dt.Name == d.DeviceType {
-			defaultRelease, repository = dt.DefaultRelease, dt.OSImageRepository
+			defaultRelease = dt.DefaultRelease
 			break
 		}
 	}
@@ -314,30 +303,6 @@ func WorkOut(d Device, in Inputs, change int64) Device {
 				})
 			}
 			return d
-		}
-		if in.Registry.Set() {
-			// Behind a front every image is pulled as <front>/<registry>/…,
-			// which a registry with a port cannot be written as.
-			images := []string{repository + "@" + release.OSImageDigest}
-			for _, a := range apps {
-				if a.Image != nil {
-					images = append(images, *a.Image)
-				}
-			}
-			held := false
-			for _, image := range images {
-				if portOf(image) {
-					held = true
-					d.Conditions = append(d.Conditions, Condition{
-						Type: ConditionUpstreamPort,
-						Message: fmt.Sprintf("release %q: image %s names a registry with a port, which a registry front cannot serve; the previous desired state stays in force",
-							*desired.Release, image),
-					})
-				}
-			}
-			if held {
-				return d
-			}
 		}
 		for _, a := range apps {
 			if a.Class != catalog.ClassFeatureOnDemand {

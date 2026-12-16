@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -180,9 +181,12 @@ const (
 // v2Request is what a request under /v2/ asks for.
 type v2Request struct {
 	kind string
-	// name is the repository as the path names it, <upstream host>/<path>,
+	// name is the repository as the path names it, the image's path alone,
 	// and reference what follows manifests/ or blobs/.
 	name, reference string
+	// upstream is the repository, <upstream host>/<path>, that the device's
+	// image set resolved name to, "" until it did.
+	upstream string
 }
 
 // parseV2 reads what a request under /v2/ asks for. Everything that is no
@@ -224,7 +228,7 @@ func (f *Front) logRequest(req v2Request, a answer) {
 		level = levelWarn
 	}
 	f.log.write(entry{Level: level, Event: "request", Kind: req.kind, Status: a.status, DID: a.did,
-		Repository: req.name, Digest: req.reference, Reason: a.reason, Detail: a.detail})
+		Repository: cmp.Or(req.upstream, req.name), Digest: req.reference, Reason: a.reason, Detail: a.detail})
 }
 
 // fail answers a request under /v2/ of the device did with the failure, and

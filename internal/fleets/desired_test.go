@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -904,16 +905,17 @@ func TestADeviceIsGivenEveryImageThroughTheRegistryFrontWhenOneIsSet(t *testing.
 	got := fleets.Deliver(desired, "ghcr.io/acme/os", digest, front)
 	plain := fleets.Deliver(desired, "ghcr.io/acme/os", digest, fleets.Registry{})
 
-	if got.OSImage == nil || *got.OSImage != "reg.example.com/ghcr.io/acme/os@"+digest {
-		t.Errorf("the OS image is %v, want it under the front", deref(got.OSImage))
+	// The front's host stands in place of the registry, which the device is
+	// not told.
+	if got.OSImage == nil || *got.OSImage != "reg.example.com/acme/os@"+digest {
+		t.Errorf("the OS image is %v, want it under the front by its path", deref(got.OSImage))
 	}
 	for i, want := range []string{
-		"reg.example.com/quay.io/acme/app@" + digest,
+		"reg.example.com/acme/app@" + digest,
 		"",
-		"reg.example.com/docker.io/acme/app@" + digest,
-		"reg.example.com/docker.io/library/nginx@" + digest,
-		// A registry with a port has no place in the front's form.
-		"localhost:5000/app@" + digest,
+		"reg.example.com/acme/app@" + digest,
+		"reg.example.com/library/nginx@" + digest,
+		"reg.example.com/app@" + digest,
 	} {
 		if image := got.Apps[i].Image; (want == "") != (image == nil) || (image != nil && *image != want) {
 			t.Errorf("the image of %s is %q, want %q", got.Apps[i].Name, deref(image), want)
@@ -923,7 +925,7 @@ func TestADeviceIsGivenEveryImageThroughTheRegistryFrontWhenOneIsSet(t *testing.
 				got.Apps[i].Name, got.Apps[i].Revision, got.Apps[i].ConfigDigest, plain.Apps[i].Revision, plain.Apps[i].ConfigDigest)
 		}
 	}
-	if f := got.Features[0]; deref(f.Image) != "reg.example.com/quay.io/acme/lane:1.2@"+digest || f.Revision != featureRevision || f.ConfigDigest != featureConfig {
+	if f := got.Features[0]; deref(f.Image) != "reg.example.com/acme/lane:1.2@"+digest || f.Revision != featureRevision || f.ConfigDigest != featureConfig {
 		t.Errorf("the feature is given with the image %q and the revision %s, want it under the front, tag kept, with the revision %s", deref(f.Image), f.Revision, featureRevision)
 	}
 	if got.RegistryHost != "reg.example.com" || got.RegistryCredentialURL != "https://cred.example.com" {
@@ -945,7 +947,7 @@ func TestADeviceIsGivenEveryImageThroughTheRegistryFrontWhenOneIsSet(t *testing.
 	// A front on a port of its own is named with it, and an OS image
 	// repository that is no reference is left as it is.
 	ported := fleets.Deliver(desired, "ghcr.io/acme/os", digest, fleets.Registry{PublicURL: "https://reg.example.com:8443", CredentialURL: "https://cred.example.com"})
-	if deref(ported.OSImage) != "reg.example.com:8443/ghcr.io/acme/os@"+digest || ported.RegistryHost != "reg.example.com:8443" {
+	if deref(ported.OSImage) != "reg.example.com:8443/acme/os@"+digest || ported.RegistryHost != "reg.example.com:8443" {
 		t.Errorf("with a front on port 8443 the OS image is %q and registry_host %q", deref(ported.OSImage), ported.RegistryHost)
 	}
 	if odd := fleets.Deliver(desired, "Not A Repository", digest, front); deref(odd.OSImage) != "Not A Repository@"+digest {
@@ -978,7 +980,27 @@ func TestADeviceIsGivenTheReleasesOwnReferencesWithoutARegistryFront(t *testing.
 	}
 }
 
-func TestWorkOutKeepsThePreviousDesiredStateForAnImageOfARegistryWithAPortBehindAFront(t *testing.T) {
+// upstreamPort is the type of the condition an earlier version gave a
+// device whose change named an image of a registry with a port behind a
+// front, and held back.
+const upstreamPort = "upstream-port"
+
+// imagesOf returns the images of the apps and the features of d's desired
+// state.
+func imagesOf(d fleets.Device) []string {
+	var images []string
+	for _, a := range d.Desired.Apps {
+		images = append(images, deref(a.Image))
+	}
+	for _, f := range d.Desired.Features {
+		images = append(images, deref(f.Image))
+	}
+	return images
+}
+
+// The work-out does not depend on a front: a device behind one is given
+// every image by its path, which a registry with a port has too.
+func TestWorkOutTakesAChangeNamingAnImageOfARegistryWithAPortBehindAFront(t *testing.T) {
 	t.Parallel()
 	feature := imageApp("lane", "registry.example:5000/lane@"+digest)
 	feature.Class = catalog.ClassFeatureOnDemand
@@ -987,10 +1009,12 @@ func TestWorkOutKeepsThePreviousDesiredStateForAnImageOfARegistryWithAPortBehind
 		repository string
 		apps       []catalog.App
 		adds       []fleets.FeatureAdd
-		image      string
+		// image is the app's or feature's image, "" when the OS image is
+		// the one with a port.
+		image string
 	}{
 		{"an app's image", "ghcr.io/ns/os", []catalog.App{imageApp("app", "localhost:5000/app@"+digest)}, nil, "localhost:5000/app@" + digest},
-		{"the device type's OS image repository", "registry.example:5000/os", nil, nil, "registry.example:5000/os@" + digest},
+		{"the device type's OS image repository", "registry.example:5000/os", nil, nil, ""},
 		{"a feature's image", "ghcr.io/ns/os", []catalog.App{feature}, []fleets.FeatureAdd{{DID: "d1", Feature: "lane"}}, "registry.example:5000/lane@" + digest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1000,26 +1024,44 @@ func TestWorkOutKeepsThePreviousDesiredStateForAnImageOfARegistryWithAPortBehind
 				DeviceTypes: []catalog.DeviceType{{Name: "demo-a", OSImageRepository: tc.repository, DefaultRelease: &after}},
 				Releases:    []catalog.Release{{Name: "r1", DeviceType: "demo-a", OSImageDigest: digest, Apps: tc.apps}},
 				FeatureAdds: tc.adds,
-				Registry:    front,
 			}
 			d := fleets.Device{DID: "d1", DeviceType: "demo-a", Desired: fleets.Desired{Release: &before, UpdateMode: fleets.UpdateModeAutomatic, Change: 4}}
 
 			got := fleets.WorkOut(d, in, 9)
 
-			if !reflect.DeepEqual(got.Desired, d.Desired) {
-				t.Errorf("the desired state is %+v, want the previous one, %+v", got.Desired, d.Desired)
+			if releaseOf(got) != "r1" || got.Desired.Change != 9 {
+				t.Errorf("the device is on %q under change %d, want r1 under 9", releaseOf(got), got.Desired.Change)
 			}
-			held := conditionsOf(got, fleets.ConditionUpstreamPort)
-			if len(held) != 1 || !strings.Contains(held[0].Message, tc.image) || !strings.Contains(held[0].Message, "the previous desired state stays in force") {
-				t.Fatalf("the conditions are %+v, want one of the type upstream-port that names %s and says the previous desired state stays", got.Conditions, tc.image)
+			if tc.image != "" && !slices.Contains(imagesOf(got), tc.image) {
+				t.Errorf("the desired state's images are %v, want %s among them", imagesOf(got), tc.image)
 			}
-
-			// Without a front the same change is taken.
-			in.Registry = fleets.Registry{}
-			taken := fleets.WorkOut(d, in, 9)
-			if releaseOf(taken) != "r1" || taken.Desired.Change != 9 || len(conditionsOf(taken, fleets.ConditionUpstreamPort)) != 0 {
-				t.Errorf("without a front the device is on %q under change %d with the conditions %+v, want r1 under 9 and none", releaseOf(taken), taken.Desired.Change, taken.Conditions)
+			if held := conditionsOf(got, upstreamPort); len(held) != 0 {
+				t.Errorf("the device has the conditions %+v, want none of the type upstream-port", held)
 			}
 		})
+	}
+}
+
+func TestWorkOutDropsTheConditionUpstreamPortAnEarlierVersionGaveWithTheNextChange(t *testing.T) {
+	t.Parallel()
+	before, after := "r0", "r1"
+	in := fleets.Inputs{
+		DeviceTypes: []catalog.DeviceType{{Name: "demo-a", OSImageRepository: "ghcr.io/ns/os", DefaultRelease: &after}},
+		Releases:    []catalog.Release{{Name: "r1", DeviceType: "demo-a", OSImageDigest: digest, Apps: []catalog.App{imageApp("app", "localhost:5000/app@"+digest)}}},
+	}
+	// The device was held back from r1 by an earlier version.
+	d := fleets.Device{DID: "d1", DeviceType: "demo-a", Labels: map[string]string{"zone": "a"},
+		Conditions: []fleets.Condition{{Type: upstreamPort, Message: "release \"r1\": image localhost:5000/app@" + digest + " names a registry with a port"}},
+		Desired:    fleets.Desired{Release: &before, UpdateMode: fleets.UpdateModeAutomatic, Change: 4}}
+
+	// A change of its labels works its desired state out anew.
+	d.Labels["zone"] = "b"
+	got := fleets.WorkOut(d, in, 10)
+
+	if releaseOf(got) != "r1" || got.Desired.Change != 10 {
+		t.Errorf("the device is on %q under change %d, want r1 under 10", releaseOf(got), got.Desired.Change)
+	}
+	if held := conditionsOf(got, upstreamPort); len(held) != 0 {
+		t.Errorf("the device has the conditions %+v, want none of the type upstream-port", held)
 	}
 }

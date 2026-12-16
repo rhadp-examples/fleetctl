@@ -94,8 +94,10 @@ registries the images are in, and serves a device the images of its own
 desired state for a pull credential the device gets with its certificate.
 It learns who is enrolled and what each device may pull from the broker,
 where the fleet service publishes both. A fleet service that is given the
-front's two addresses puts the front before every image reference of the
-desired state it gives a device, and the device's agents pull through it:
+front's two addresses names every image of the desired state it gives a
+device by the front's host and the image's path, in place of the registry
+the image is in, which the front finds among the device's own images; the
+device's agents pull through it:
 the app agent asks the front for a credential, pulls app and feature images
 with it, and hands it to the host agent to stage the OS image.
 [registry.md](registry.md) describes it.
@@ -250,8 +252,8 @@ sequenceDiagram
     Note over Op,FS: --wait returns once every device of the fleet<br/>reports that change and nothing is still on its way
 ```
 
-With a registry front, the desired state names the front before every image,
-and both pulls above go through it: the app agent asks the front for a pull
+With a registry front, the desired state names every image by the front's
+host and the image's path, and both pulls above go through it: the app agent asks the front for a pull
 credential, pulls with it, and passes it on with the stage request
 ([registry.md](registry.md#how-devices-use-it)).
 

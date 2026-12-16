@@ -216,7 +216,7 @@ func pullThroughTheFront(t *testing.T) *pull {
 	// And serves the device's images once the broker has delivered its shard.
 	var manifest response
 	waitUntil(t, "the front serves the manifest of the device's app image", func() bool {
-		manifest = p.get(t, "/v2/"+p.own.repo+"/manifests/"+p.own.digest)
+		manifest = p.get(t, "/v2/"+p.own.path+"/manifests/"+p.own.digest)
 		return manifest.status == http.StatusOK
 	})
 	if registrytest.Digest(manifest.body) != p.own.digest {
@@ -241,7 +241,7 @@ func pullThroughTheFront(t *testing.T) *pull {
 		t.Fatalf("the manifest names %d blobs, want the config and two layers", len(blobs))
 	}
 	for _, blob := range blobs {
-		expectBlob(t, "the blob "+blob, p.get(t, "/v2/"+p.own.repo+"/blobs/"+blob), blob)
+		expectBlob(t, "the blob "+blob, p.get(t, "/v2/"+p.own.path+"/blobs/"+blob), blob)
 	}
 	return p
 }
@@ -252,8 +252,8 @@ func TestADevicePullsAnImageOfItsDesiredStateThroughTheFront(t *testing.T) {
 
 	// What is another device's is not this one's to pull.
 	for what, path := range map[string]string{
-		"the manifest of another device's image": "/v2/" + p.others.repo + "/manifests/" + p.others.digest,
-		"a layer of another device's image":      "/v2/" + p.others.repo + "/blobs/" + p.others.layer1,
+		"the manifest of another device's image": "/v2/" + p.others.path + "/manifests/" + p.others.digest,
+		"a layer of another device's image":      "/v2/" + p.others.path + "/blobs/" + p.others.layer1,
 	} {
 		if r := p.get(t, path); r.status != http.StatusForbidden || errorCode(t, r) != "DENIED" {
 			t.Errorf("%s: status %d, want 403 DENIED", what, r.status)
@@ -295,7 +295,7 @@ func TestADevicePullsAnImageOfItsDesiredStateThroughTheFront(t *testing.T) {
 func TestADeletedDeviceIsRefusedWithACredentialThatHasNotExpired(t *testing.T) {
 	p := pullThroughTheFront(t)
 	w := p.w
-	manifest := "/v2/" + p.own.repo + "/manifests/" + p.own.digest
+	manifest := "/v2/" + p.own.path + "/manifests/" + p.own.digest
 
 	w.do(t, http.MethodDelete, "/api/v1/devices/"+deviceA, nil, http.StatusNoContent)
 	deleted := time.Now()
@@ -320,7 +320,7 @@ func TestADeletedDeviceIsRefusedWithACredentialThatHasNotExpired(t *testing.T) {
 
 	// The device that is still enrolled is served as before.
 	other := w.front.as(deviceB)
-	if r := w.front.request(t, http.MethodGet, "/v2/"+p.others.repo+"/manifests/"+p.others.digest, other); r.status != http.StatusOK {
+	if r := w.front.request(t, http.MethodGet, "/v2/"+p.others.path+"/manifests/"+p.others.digest, other); r.status != http.StatusOK {
 		t.Errorf("the manifest of the device that is still enrolled: status %d, want 200", r.status)
 	}
 }

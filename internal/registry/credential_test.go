@@ -473,7 +473,7 @@ func TestRefusesADeviceThatLeftTheListAndCutsItsTransfers(t *testing.T) {
 
 	downloads := map[string]chan response{deviceA: make(chan response, 1), deviceB: make(chan response, 1)}
 	for did, done := range downloads {
-		go func() { done <- f.blob(t, did, up.Host+"/acme/app", layer, nil) }()
+		go func() { done <- f.blob(t, did, "acme/app", layer, nil) }()
 	}
 	waitUntil(t, "both downloads reach the upstream", func() bool { return len(up.BlobRequests()) == 2 })
 	time.Sleep(200 * time.Millisecond)

@@ -122,7 +122,7 @@ func TestServesFromWhatItLastReceivedWhileTheBrokerIsGoneAndReadsItAgainWhenItIs
 		}))
 	}
 	served := func(f *testFront, a app) bool {
-		return f.manifest(t, deviceA, a.repo, a.digest).status == http.StatusOK
+		return f.manifest(t, deviceA, a.path, a.digest).status == http.StatusOK
 	}
 	for i, f := range fronts {
 		waitUntil(t, fmt.Sprintf("front %d serves the manifest of the set the broker retained", i), func() bool { return served(f, first) })

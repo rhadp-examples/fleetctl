@@ -104,6 +104,13 @@ type manifestPod struct {
 				Path string `yaml:"path"`
 			} `yaml:"items"`
 		} `yaml:"secret"`
+		ConfigMap *struct {
+			Name  string `yaml:"name"`
+			Items []struct {
+				Key  string `yaml:"key"`
+				Path string `yaml:"path"`
+			} `yaml:"items"`
+		} `yaml:"configMap"`
 	} `yaml:"volumes"`
 }
 
@@ -688,5 +695,73 @@ func TestTheBaseManifestsMountTheOperatorsTwoSecretsInTheRegistryFrontAndCreateN
 				t.Errorf("the front mounts the Secret %s as optional: it must not start without it", want.secret)
 			}
 		}
+	}
+}
+
+func TestTheBaseManifestsGiveTheRegistryFrontTheClustersServiceCAAsItsUpstreamCA(t *testing.T) {
+	f := frontOf(t)
+	// The service CA operator fills a ConfigMap so annotated with the CA
+	// of the cluster's services, the internal registry's among them.
+	var injected []string
+	for _, o := range f.objs {
+		if o.Kind == "ConfigMap" && o.Metadata.Annotations["service.beta.openshift.io/inject-cabundle"] == "true" {
+			injected = append(injected, o.Metadata.Name)
+		}
+	}
+	if len(injected) != 1 {
+		t.Fatalf("the base holds the ConfigMaps %v annotated for the service CA, want one", injected)
+	}
+
+	file := setting(f.container, "FLEETREG_UPSTREAM_CA_FILE")
+	if file == "" {
+		t.Fatal("the front has no FLEETREG_UPSTREAM_CA_FILE")
+	}
+	found := false
+	for _, m := range f.container.VolumeMounts {
+		if path.Clean(m.MountPath) != path.Dir(file) {
+			continue
+		}
+		for _, v := range f.pod.Volumes {
+			if v.Name != m.Name {
+				continue
+			}
+			if v.ConfigMap == nil || v.ConfigMap.Name != injected[0] {
+				t.Fatalf("FLEETREG_UPSTREAM_CA_FILE %s is on the volume %s, which is not the ConfigMap %s", file, v.Name, injected[0])
+			}
+			if !m.ReadOnly {
+				t.Errorf("the front mounts the ConfigMap %s writable", injected[0])
+			}
+			for _, item := range v.ConfigMap.Items {
+				found = found || item.Key == "service-ca.crt" && item.Path == path.Base(file)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("FLEETREG_UPSTREAM_CA_FILE %s is not the key service-ca.crt of a mounted ConfigMap %s", file, injected[0])
+	}
+
+	// The operator still creates two Secrets for the front and no more:
+	// every other volume is made by the base or by cert-manager for it.
+	made := map[string]bool{}
+	for _, o := range f.objs {
+		switch o.Kind {
+		case "Secret", "ConfigMap":
+			made[o.Metadata.Name] = true
+		case "Certificate":
+			made[o.Spec.SecretName] = true
+		}
+	}
+	var operators []string
+	for _, v := range f.pod.Volumes {
+		switch {
+		case v.Secret != nil && !made[v.Secret.SecretName]:
+			operators = append(operators, v.Secret.SecretName)
+		case v.ConfigMap != nil && !made[v.ConfigMap.Name]:
+			operators = append(operators, v.ConfigMap.Name)
+		}
+	}
+	slices.Sort(operators)
+	if want := []string{"fleetreg-signing-key", "fleetreg-upstream"}; !slices.Equal(operators, want) {
+		t.Errorf("the front mounts %v that no manifest makes, want %v alone", operators, want)
 	}
 }

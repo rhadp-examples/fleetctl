@@ -304,10 +304,7 @@ both approve ([Approvals](#approvals)).
 A device whose labels match two or more fleets of its type is in no fleet
 and shows the condition `fleet-conflict`, keeping its desired state until
 only one matches; a match with a fleet of another type shows
-`type-mismatch` ([desired-state.md](desired-state.md#conditions)). With a
-[registry front](registry.md), a change that would give a device an image of
-a registry with a port is not applied to it, and the device shows
-`upstream-port`.
+`type-mismatch` ([desired-state.md](desired-state.md#conditions)).
 
 ### Fleets
 

@@ -36,8 +36,9 @@ type entry struct {
 	Status int `json:"status,omitempty"`
 	// DID is the device a request or a credential is of.
 	DID string `json:"did,omitempty"`
-	// Repository is <upstream host>/<path>, and Digest the reference as it
-	// was asked for.
+	// Repository is the upstream repository, <upstream host>/<path>, that
+	// the requested path was found in, or the path as it was asked for when
+	// it was found in none; Digest is the reference as it was asked for.
 	Repository string `json:"repository,omitempty"`
 	Digest     string `json:"digest,omitempty"`
 	// Reason is why a request was not served, and Detail what an upstream

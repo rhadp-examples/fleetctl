@@ -1,6 +1,10 @@
 # 41. Rewrite image references for the front when a device is given its desired state
 
-Status: accepted (2026-12-16)
+Status: accepted (2026-12-16). The form of the references and the port
+parts are replaced by
+[ADR 42](42-name-an-image-at-the-front-by-its-path-and-find-its-registry-in-the-devices-image-set.md):
+a device is given `<front host>/<path>`, and a registry with a port is
+served.
 
 ## Context
 

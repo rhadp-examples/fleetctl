@@ -21,10 +21,6 @@ const (
 	// ConditionRenderError is a device a config file of whose desired
 	// release cannot be rendered; it keeps its last desired state.
 	ConditionRenderError = "render-error"
-	// ConditionUpstreamPort is a device whose desired state would name an
-	// image of a registry with a port, which a registry front cannot serve:
-	// the device keeps the desired state it had.
-	ConditionUpstreamPort = "upstream-port"
 	// ConditionUnknownFeature is a device that a feature was added to, or to
 	// whose fleet, which its desired release does not list; the feature is
 	// left out of its desired state.

@@ -279,7 +279,7 @@ func readDevices(ctx context.Context, tx *sql.Tx, now time.Time, where string, a
 // and, from a store with features, the feature adds and the entitlements
 // that are stored.
 func (s *Store) readInputs(ctx context.Context, tx *sql.Tx, devices []Device) (Inputs, error) {
-	in := Inputs{Registry: s.registry}
+	var in Inputs
 	if s.features != nil {
 		var err error
 		if in.FeatureAdds, in.Entitlements, err = s.features(ctx, tx); err != nil {

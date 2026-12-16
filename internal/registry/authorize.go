@@ -23,7 +23,7 @@ func notReady() *failure {
 		message: "the device's images were not read yet"}
 }
 
-// held returns the verified manifest digest of the repository repo,
+// held returns the verified manifest digest of the upstream repository repo,
 // <upstream host>/<path>, when the front has it in memory.
 func (f *Front) held(repo, digest string) (*manifest, bool) {
 	return f.manifests.get(repo + "@" + digest)
@@ -44,17 +44,36 @@ func (f *Front) load(ctx context.Context, repo, digest string) (*manifest, *fail
 	return m, nil
 }
 
-// own returns the digests of the images of set in the repository repo, in
-// ascending order.
-func own(set []string, repo string) []string {
-	var digests []string
+// holder is an upstream repository, <upstream host>/<path>, of a device's
+// image set, with the digests the set names in it.
+type holder struct {
+	repo    string
+	digests []string
+}
+
+// holders returns the upstream repositories of the images of set whose
+// path is path, in ascending byte order, each with its digests in
+// ascending order. A device asks the front for an image by its path alone;
+// its set says which upstream holds it.
+func holders(set []string, path string) []holder {
+	var found []holder
 	for _, image := range set {
-		if digest, ok := strings.CutPrefix(image, repo+"@"); ok {
-			digests = append(digests, digest)
+		repo, digest, _ := strings.Cut(image, "@")
+		if _, p, ok := strings.Cut(repo, "/"); !ok || p != path {
+			continue
 		}
+		i := slices.IndexFunc(found, func(h holder) bool { return h.repo == repo })
+		if i < 0 {
+			i = len(found)
+			found = append(found, holder{repo: repo})
+		}
+		found[i].digests = append(found[i].digests, digest)
 	}
-	slices.Sort(digests)
-	return digests
+	slices.SortFunc(found, func(a, b holder) int { return strings.Compare(a.repo, b.repo) })
+	for _, h := range found {
+		slices.Sort(h.digests)
+	}
+	return found
 }
 
 // listing looks, among the manifests digests of the repository repo, for
@@ -89,28 +108,41 @@ func (f *Front) listing(ctx context.Context, repo string, digests []string, want
 func lists(m *manifest) []string { return m.lists }
 
 // mayFetch decides whether a device whose image set is set may have the
-// manifest digest of the repository repo: the set names it there, or an
-// index of the set in that repository lists it. The upstream is asked for
-// manifests of the device's own set alone, never for the digest asked for.
-func (f *Front) mayFetch(ctx context.Context, set []string, repo, digest string) *failure {
-	if host, path, ok := strings.Cut(repo, "/"); !ok || host == "" || path == "" {
-		return denied()
+// manifest digest of the path, and returns the upstream repository to fetch
+// it from: the first, in byte order, of the set's repositories of that path
+// that names the digest or holds an index that lists it. The upstream is
+// asked for manifests of the device's own set alone, never for the digest
+// asked for. A repository whose manifests cannot be read is passed over,
+// and its failure is the answer only when no other qualifies.
+func (f *Front) mayFetch(ctx context.Context, set []string, path, digest string) (string, *failure) {
+	return firstHolding(set, path, func(h holder) (bool, *failure) {
+		if slices.Contains(h.digests, digest) {
+			return true, nil
+		}
+		return f.listing(ctx, h.repo, h.digests, digest, lists)
+	})
+}
+
+// firstHolding returns the first, in byte order, of the repositories of set
+// whose path is path that holds what it is asked for: what holds says.
+// Without one it returns the first failure of holds, with its repository,
+// and otherwise the refusal of what the set does not name.
+func firstHolding(set []string, path string, holds func(holder) (bool, *failure)) (string, *failure) {
+	var failedRepo string
+	var failed *failure
+	for _, h := range holders(set, path) {
+		held, err := holds(h)
+		switch {
+		case held:
+			return h.repo, nil
+		case err != nil && failed == nil:
+			failedRepo, failed = h.repo, err
+		}
 	}
-	digests := own(set, repo)
-	if len(digests) == 0 {
-		return denied()
-	}
-	if slices.Contains(digests, digest) {
-		return nil
-	}
-	listed, failed := f.listing(ctx, repo, digests, digest, lists)
 	if failed != nil {
-		return failed
+		return failedRepo, failed
 	}
-	if !listed {
-		return denied()
-	}
-	return nil
+	return "", denied()
 }
 
 // serveManifest answers a GET or HEAD of a manifest for the device did.
@@ -125,11 +157,11 @@ func (f *Front) serveManifest(w http.ResponseWriter, r *http.Request, req v2Requ
 			return &failure{status: http.StatusForbidden, code: codeDenied, reason: reasonTag,
 				message: "the front serves manifests by digest alone"}
 		}
-		if failed := f.mayFetch(r.Context(), set, req.name, req.reference); failed != nil {
+		var failed *failure
+		if req.upstream, failed = f.mayFetch(r.Context(), set, req.name, req.reference); failed != nil {
 			return failed
 		}
-		var failed *failure
-		m, failed = f.load(r.Context(), req.name, req.reference)
+		m, failed = f.load(r.Context(), req.upstream, req.reference)
 		return failed
 	}()
 	if failed != nil {
@@ -152,20 +184,24 @@ func (f *Front) serveManifest(w http.ResponseWriter, r *http.Request, req v2Requ
 func blobs(m *manifest) []string { return m.blobs }
 
 // mayFetchBlob decides whether a device whose image set is set may have
-// the blob digest of the repository repo: it is the config or a layer of a
-// manifest the device may fetch there, one of its set or one an index of
-// its set lists. The upstream is asked for manifests alone.
-func (f *Front) mayFetchBlob(ctx context.Context, set []string, repo, digest string) *failure {
-	if host, path, ok := strings.Cut(repo, "/"); !ok || host == "" || path == "" {
-		return denied()
-	}
-	digests := own(set, repo)
-	if len(digests) == 0 {
-		return denied()
-	}
+// the blob digest of the path, and returns the upstream repository to fetch
+// it from: the first, in byte order, of the set's repositories of that path
+// where it is the config or a layer of a manifest the device may fetch, one
+// of its set or one an index of its set lists. The upstream is asked for
+// manifests alone; a repository whose manifests cannot be read is passed
+// over, as mayFetch does.
+func (f *Front) mayFetchBlob(ctx context.Context, set []string, path, digest string) (string, *failure) {
+	return firstHolding(set, path, func(h holder) (bool, *failure) {
+		return f.names(ctx, h.repo, h.digests, digest)
+	})
+}
+
+// names says whether a manifest the digests of the repository repo name,
+// or one an index of them lists, names the blob digest.
+func (f *Front) names(ctx context.Context, repo string, digests []string, digest string) (bool, *failure) {
 	named, failed := f.listing(ctx, repo, digests, digest, blobs)
 	if failed != nil || named {
-		return failed
+		return named, failed
 	}
 	// Not of an image of the set itself: of one an index of the set lists.
 	var listed []string
@@ -174,20 +210,13 @@ func (f *Front) mayFetchBlob(ctx context.Context, set []string, repo, digest str
 		switch {
 		case failed != nil && failed.reason == reasonNotFound:
 		case failed != nil:
-			return failed
+			return false, failed
 		default:
 			listed = append(listed, m.lists...)
 		}
 	}
 	slices.Sort(listed)
-	named, failed = f.listing(ctx, repo, slices.Compact(listed), digest, blobs)
-	if failed != nil {
-		return failed
-	}
-	if !named {
-		return denied()
-	}
-	return nil
+	return f.listing(ctx, repo, slices.Compact(listed), digest, blobs)
 }
 
 // serveBlob answers a GET or HEAD of a blob for the device did: the blob
@@ -205,7 +234,8 @@ func (f *Front) serveBlob(w http.ResponseWriter, r *http.Request, req v2Request,
 		if !catalog.ValidDigest(req.reference) {
 			return denied()
 		}
-		if failed := f.mayFetchBlob(ctx, set, req.name, req.reference); failed != nil {
+		var failed *failure
+		if req.upstream, failed = f.mayFetchBlob(ctx, set, req.name, req.reference); failed != nil {
 			return failed
 		}
 		header := http.Header{}
@@ -214,8 +244,7 @@ func (f *Front) serveBlob(w http.ResponseWriter, r *http.Request, req v2Request,
 				header[name] = values
 			}
 		}
-		host, path, _ := strings.Cut(req.name, "/")
-		var failed *failure
+		host, path, _ := strings.Cut(req.upstream, "/")
 		if resp, failed = f.upstream.fetch(ctx, r.Method, host, path, "blobs/"+req.reference, header); failed != nil {
 			return failed
 		}

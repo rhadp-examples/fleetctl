@@ -260,7 +260,7 @@ is not, or not only, what its fleet says. It is `[]` when all is well.
 | `fleet-conflict` | two or more fleets of the device's type match it | kept as it was |
 | `type-mismatch` | a fleet of another type with a non-empty selector matches it | worked out as usual |
 | `render-error` | a config file of an app, or of a feature the device gets, cannot be rendered, or the desired release no longer exists | kept as it was |
-| `upstream-port` | the fleet service names a registry front, and the change would give the device an image of a registry with a port, which no front serves ([registry.md](registry.md#how-devices-use-it)) | kept as it was |
+| `upstream-port` | given by an earlier version, which held back a change naming an image of a registry with a port behind a registry front; no longer given, and dropped when the device's desired state is next worked out ([registry.md](registry.md#how-devices-use-it)) | kept as it was until then |
 | `UnknownFeature` | a feature was added to the device or its fleet that the desired release does not list, or there is no release | worked out as usual, without that feature |
 
 "Kept as it was" means the device keeps its old change number too: it gets no

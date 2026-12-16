@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +31,10 @@ import (
 // upstreamLogin what it serves them for: the credential the front holds and
 // no device does.
 const upstreamHost = "ghcr.io"
+
+// osPath is the path of osRepository, by which a device names the OS image
+// at the front.
+const osPath = "ns/os"
 
 var upstreamLogin = registrytest.Credential{Username: "front", Password: "upstream-pass-5512"}
 
@@ -79,6 +84,9 @@ type frontedCloud struct {
 	// without upstreamLogin. Its certificate names upstreamHost, and the
 	// front connects to it for that name.
 	Upstream *registrytest.Registry
+	// PortHost is the same registry by an address of its own, a host with
+	// a port: localhost:<port>, which its certificate names too.
+	PortHost string
 }
 
 // startFrontedCloud starts a cloud whose fleet service is given the two
@@ -93,7 +101,12 @@ func startFrontedCloud(t *testing.T) *frontedCloud {
 		RegistryPublicURL:     "https://" + registryAddr,
 		RegistryCredentialURL: "https://" + credentialAddr,
 	})
-	up := registrytest.Start(t, registrytest.Options{Names: []string{upstreamHost}, Basic: &upstreamLogin})
+	up := registrytest.Start(t, registrytest.Options{Names: []string{upstreamHost, "localhost"}, Basic: &upstreamLogin})
+	_, port, err := net.SplitHostPort(up.Host)
+	if err != nil {
+		t.Fatalf("the registry's address %s: %v", up.Host, err)
+	}
+	portHost := net.JoinHostPort("localhost", port)
 
 	dir := t.TempDir()
 	file := func(name string, content []byte) string {
@@ -119,6 +132,7 @@ func startFrontedCloud(t *testing.T) *frontedCloud {
 	}
 	credentials, err := json.Marshal(map[string]any{"registries": map[string]any{
 		upstreamHost: map[string]string{"username": upstreamLogin.Username, "password": upstreamLogin.Password},
+		portHost:     map[string]string{"username": upstreamLogin.Username, "password": upstreamLogin.Password},
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -143,7 +157,7 @@ func startFrontedCloud(t *testing.T) *frontedCloud {
 		t.Fatalf("start the registry front: %v", err)
 	}
 	t.Cleanup(func() { _ = front.Close() })
-	return &frontedCloud{cloud: c, Front: front, Host: registryAddr, Log: log, Upstream: up}
+	return &frontedCloud{cloud: c, Front: front, Host: registryAddr, Log: log, Upstream: up, PortHost: portHost}
 }
 
 // AddImage stores an image in the repository repo of the registry behind
@@ -252,17 +266,14 @@ func (d *device) authFilesLeft(t *testing.T) []string {
 	return left
 }
 
-func TestADevicePullsItsAppAndStagesItsOSThroughTheRegistryFrontWithACredentialOfItsOwn(t *testing.T) {
-	const app = "gateway"
-	c := startFrontedCloud(t)
-	appDigest := c.AddImage("ns/"+app, "the app")
-	osDigest := c.AddImage("ns/os", "the OS")
-	appImage := upstreamHost + "/ns/" + app + "@" + appDigest
-	frontApp := c.Host + "/" + appImage
-	frontOS := c.Host + "/" + osRepository + "@" + osDigest
-
-	// A device that runs the release r1, which asks for nothing, in a fleet
-	// in safe mode.
+// rollOut has the operator run a device on the release r1, which asks for
+// nothing, in a fleet in safe mode, and then roll out r2, whose app app is
+// appImage and whose OS image is osDigest's. It returns once the device has
+// pulled the app through the front by its path and staged the OS, held for
+// approval, with the device and its app agent.
+func (c *frontedCloud) rollOut(t *testing.T, app, appImage, appDigest, osDigest string) (*device, *process) {
+	t.Helper()
+	frontApp := c.Host + "/ns/" + app + "@" + appDigest
 	release := func(name, digest string, apps ...map[string]any) {
 		if apps == nil {
 			apps = []map[string]any{}
@@ -272,11 +283,10 @@ func TestADevicePullsItsAppAndStagesItsOSThroughTheRegistryFrontWithACredentialO
 	release("r1", bootedDigest)
 	c.CreateFleet(t, "r1")
 	d, qm, _ := connectedDevice(t, c.cloud, "--ask-again-seconds", "1", "--health-timeout-seconds", "3")
-	host := d.HostAgent
 	d.slotFile(t, "booted", bootcSlot(bootedImage, bootedDigest, bootedVersion))
 	d.slotFile(t, "rollback", bootcSlot(rollbackImage, rollbackDigest, rollbackVersion))
 	d.slotFile(t, "staged", nil)
-	d.slotFile(t, "incoming", bootcSlot(c.Host+"/"+osRepository, osDigest, "3.0"))
+	d.slotFile(t, "incoming", bootcSlot(c.Host+"/"+osPath, osDigest, "3.0"))
 	d.PullThroughRegistries(t)
 	d.AnswerHostStandIn(t, "skopeo inspect", 0, `{"Labels":{"device.type":"`+deviceType+`"}}`)
 	d.AnswerStandIn(t, inspectCall(frontApp), 0, appDigest+" 1f0e9d2")
@@ -284,24 +294,38 @@ func TestADevicePullsItsAppAndStagesItsOSThroughTheRegistryFrontWithACredentialO
 	c.Fleetctl(t, "fleet", "set", fleetName, "--update-mode", "safe")
 	takenIn(t, c.cloud, d.DID, reconcileLimit)
 
-	// The operator rolls out a release with a private app image and a
-	// private OS image: the device pulls the one and stages the other, and
-	// the reboot into the new OS is held for approval.
 	release("r2", osDigest, independentApp(app, appImage, "message = \"one\"\n"))
 	c.Fleetctl(t, "fleet", "set", fleetName, "--release", "r2")
-	diagnosis := func() string {
-		return fmt.Sprintf("the app agent's log:\n%s\nthe host agent's log:\n%s\nthe front's log: %v", qm.Log(), host.Log(), c.Log.Lines(t))
-	}
 	eventually(t, 60*time.Second, func() string {
+		diagnosis := fmt.Sprintf("the app agent's log:\n%s\nthe host agent's log:\n%s\nthe front's log: %v", qm.Log(), d.HostAgent.Log(), c.Log.Lines(t))
 		update := c.ShowOS(t, d.DID).Actual.OSUpdate
 		if update == nil || update.State != "awaiting-approval" || text(update.Digest) != osDigest {
-			return fmt.Sprintf("fleetctl device show prints the OS update %+v, want awaiting-approval for %s; %s", update, osDigest, diagnosis())
+			return fmt.Sprintf("fleetctl device show prints the OS update %+v, want awaiting-approval for %s; %s", update, osDigest, diagnosis)
 		}
 		if count(d.StandInCalls(t), "podman pull "+frontApp) == 0 {
-			return fmt.Sprintf("the stand-in for podman recorded no pull of %s: %v; %s", frontApp, d.StandInCalls(t), diagnosis())
+			return fmt.Sprintf("the stand-in for podman recorded no pull of %s: %v; %s", frontApp, d.StandInCalls(t), diagnosis)
 		}
 		return ""
 	})
+	return d, qm
+}
+
+func TestADevicePullsItsAppAndStagesItsOSThroughTheRegistryFrontWithACredentialOfItsOwn(t *testing.T) {
+	const app = "gateway"
+	c := startFrontedCloud(t)
+	appDigest := c.AddImage("ns/"+app, "the app")
+	osDigest := c.AddImage("ns/os", "the OS")
+	appImage := upstreamHost + "/ns/" + app + "@" + appDigest
+	// The device names each image by the front and its path alone, and is
+	// not told the registry it is in.
+	frontApp := c.Host + "/ns/" + app + "@" + appDigest
+	frontOS := c.Host + "/" + osPath + "@" + osDigest
+
+	// The operator rolls out a release with a private app image and a
+	// private OS image: the device pulls the one and stages the other, and
+	// the reboot into the new OS is held for approval.
+	d, qm := c.rollOut(t, app, appImage, appDigest, osDigest)
+	host := d.HostAgent
 
 	// Each program was given a reference of the front, and its arguments
 	// carry no credential.
@@ -384,6 +408,61 @@ func TestADevicePullsItsAppAndStagesItsOSThroughTheRegistryFrontWithACredentialO
 	}
 }
 
+func TestADevicePullsAnAppOfARegistryWithAPortThroughTheRegistryFront(t *testing.T) {
+	const app = "gateway"
+	c := startFrontedCloud(t)
+	appDigest := c.AddImage("ns/"+app, "the app")
+	osDigest := c.AddImage("ns/os", "the OS")
+	// The release names the app by the registry's address with its port.
+	appImage := c.PortHost + "/ns/" + app + "@" + appDigest
+	frontOS := c.Host + "/" + osPath + "@" + osDigest
+
+	// The operator rolls out a release whose app is in the registry with a
+	// port: the device pulls it and stages its OS, held for approval.
+	d, _ := c.rollOut(t, app, appImage, appDigest, osDigest)
+
+	// The fleet service holds nothing back.
+	status, raw := c.Service.Do(t, http.MethodGet, "/api/v1/devices/"+d.DID, c.Service.AdminToken, nil)
+	var shown struct {
+		Conditions []struct {
+			Type string `json:"type"`
+		} `json:"conditions"`
+	}
+	if fleetdtest.Decode(t, raw, &shown); status != http.StatusOK || len(shown.Conditions) != 0 {
+		t.Errorf("the device is shown with status %d and the conditions %+v, want none: %s", status, shown.Conditions, raw)
+	}
+
+	// Every program was given the front and the path alone: no recorded
+	// reference names the registry the image is in.
+	calls := append(d.StandInCalls(t), d.hostChanges(t)...)
+	for _, call := range calls {
+		if strings.Contains(call, c.PortHost) || strings.Contains(call, upstreamHost) {
+			t.Errorf("a stand-in recorded %q, which names the upstream registry", call)
+		}
+	}
+	wantHost := []string{
+		"skopeo inspect --authfile " + d.hostAuthFile() + " docker://" + frontOS,
+		"bootc switch " + frontOS,
+	}
+	if got := d.hostChanges(t); strings.Join(got, "\n") != strings.Join(wantHost, "\n") {
+		t.Errorf("the host's stand-ins' record holds %v, want %v", got, wantHost)
+	}
+
+	// The front's log names the registry with the port as the app's
+	// repository, and served both manifests to the device.
+	served := map[string]bool{}
+	for _, line := range c.Log.Lines(t) {
+		if line["event"] == "request" && line["kind"] == "manifest" && line["status"] == float64(200) && line["did"] == d.DID {
+			served[fmt.Sprint(line["repository"], "@", line["digest"])] = true
+		}
+	}
+	for _, image := range []string{appImage, osRepository + "@" + osDigest} {
+		if !served[image] {
+			t.Errorf("the front's log has no manifest request line with status 200 for %s under %s: %v", image, d.DID, c.Log.Lines(t))
+		}
+	}
+}
+
 func TestAnAgentStoppedDuringAPullThroughTheRegistryFrontLeavesNoAuthFile(t *testing.T) {
 	const app = "gateway"
 	c := startFrontedCloud(t)
@@ -398,7 +477,7 @@ func TestAnAgentStoppedDuringAPullThroughTheRegistryFrontLeavesNoAuthFile(t *tes
 	d.slotFile(t, "booted", bootcSlot(bootedImage, bootedDigest, bootedVersion))
 	d.slotFile(t, "rollback", bootcSlot(rollbackImage, rollbackDigest, rollbackVersion))
 	d.slotFile(t, "staged", nil)
-	d.slotFile(t, "incoming", bootcSlot(c.Host+"/"+osRepository, osDigest, "3.0"))
+	d.slotFile(t, "incoming", bootcSlot(c.Host+"/"+osPath, osDigest, "3.0"))
 	d.PullThroughRegistries(t)
 	d.AnswerHostStandIn(t, "skopeo inspect", 0, `{"Labels":{"device.type":"`+deviceType+`"}}`)
 	takenIn(t, c.cloud, d.DID, reconcileLimit)
