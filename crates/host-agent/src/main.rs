@@ -6,6 +6,7 @@
 //!            [--bootc <program>] [--systemctl <program>]
 //!            [--skopeo <program>] [--state-dir <path>] [--boot-id-file <path>]
 //!            [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]
+//!            [--auth-file <path>]
 //! ```
 //!
 //! With every status it tells the OS images of the host, the booted, the
@@ -118,6 +119,11 @@ const STATE_DIR: &str = "/var/lib/host-agent";
 /// names another: the kernel makes a new id with every boot.
 const BOOT_ID_FILE: &str = "/proc/sys/kernel/random/boot_id";
 
+/// The file the credential of a stage is written into unless `--auth-file`
+/// names another: the first place `bootc` looks for registry credentials
+/// when it pulls an image as root.
+const AUTH_FILE: &str = "/run/ostree/auth.json";
+
 /// How many seconds the host agent waits before it tries again to read an
 /// image's label or to stage the image, unless `--pull-retry-seconds` says
 /// otherwise.
@@ -132,7 +138,8 @@ const USAGE: &str = "usage: host-agent [--socket <path>] [--device-state-socket 
 [--machine-id-file <path>] [--device-type-file <path>] [--host-metrics-file <path>] \
 [--qm-file <path>] \
 [--bootc <program>] [--systemctl <program>] [--skopeo <program>] [--state-dir <path>] \
-[--boot-id-file <path>] [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]";
+[--boot-id-file <path>] [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>] \
+[--auth-file <path>]";
 
 /// What the command line names.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -150,6 +157,7 @@ struct Call {
     boot_id_file: Option<String>,
     pull_retry_seconds: Option<String>,
     post_boot_timeout_seconds: Option<String>,
+    auth_file: Option<String>,
 }
 
 impl Call {
@@ -207,6 +215,7 @@ fn parse_args(args: &[String]) -> Result<Call, String> {
             "--skopeo" => &mut call.skopeo,
             "--state-dir" => &mut call.state_dir,
             "--boot-id-file" => &mut call.boot_id_file,
+            "--auth-file" => &mut call.auth_file,
             "--pull-retry-seconds" => &mut call.pull_retry_seconds,
             "--post-boot-timeout-seconds" => &mut call.post_boot_timeout_seconds,
             other => return Err(format!("unexpected argument {other:?}")),
@@ -322,6 +331,16 @@ async fn main() -> ExitCode {
         read_qm(Path::new(call.qm_file.as_deref().unwrap_or(QM_FILE))),
     ));
     let state_dir = PathBuf::from(call.state_dir.as_deref().unwrap_or(STATE_DIR));
+    // A stage that was cut short, as by the host agent's stop, left its
+    // credential behind: nothing answers before it is gone.
+    let auth_file = PathBuf::from(call.auth_file.as_deref().unwrap_or(AUTH_FILE));
+    if std::fs::remove_file(&auth_file).is_ok() {
+        hostlink::log(
+            "info",
+            "auth-file-removed",
+            serde_json::json!({"file": auth_file.display().to_string()}),
+        );
+    }
     let updates = update::Updates::new(
         host.clone(),
         update::Settings {
@@ -331,6 +350,7 @@ async fn main() -> ExitCode {
             post_boot,
             state_dir: state_dir.clone(),
             boot_id_file: PathBuf::from(call.boot_id_file.as_deref().unwrap_or(BOOT_ID_FILE)),
+            auth_file,
         },
     );
     // Before the first request is answered: what the host agent was about
@@ -447,6 +467,8 @@ mod tests {
             "/v",
             "--boot-id-file",
             "/i",
+            "--auth-file",
+            "/a",
             "--pull-retry-seconds",
             "7",
             "--post-boot-timeout-seconds",
@@ -461,6 +483,7 @@ mod tests {
         assert_eq!(call.skopeo.as_deref(), Some("/k"));
         assert_eq!(call.state_dir.as_deref(), Some("/v"));
         assert_eq!(call.boot_id_file.as_deref(), Some("/i"));
+        assert_eq!(call.auth_file.as_deref(), Some("/a"));
         assert_eq!(call.pull_retry(), Ok(Duration::from_secs(7)));
         assert_eq!(Call::default().pull_retry(), Ok(Duration::from_secs(5)));
         for bad in ["0", "-1", "1.5", "soon", ""] {

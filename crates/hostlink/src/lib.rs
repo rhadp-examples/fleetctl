@@ -62,6 +62,38 @@ pub const OS_NOT_REPORTED: &str = "not-reported";
 /// by digest, `<repository>@sha256:<64 hex>`.
 pub const NOT_PINNED: &str = "not-pinned";
 
+/// The message of the refusal of a stage request whose `credential` is
+/// neither left out, nor null, nor a [`Credential`] that
+/// [`Credential::fits`].
+pub const BAD_CREDENTIAL: &str = "bad-credential";
+
+/// The credential a stage request carries for an image of a registry that
+/// asks for one: the host agent logs in with it while it stages that image,
+/// and keeps it no longer.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Credential {
+    pub username: String,
+    pub password: String,
+}
+
+impl Credential {
+    /// Whether the credential fits an auth file: a user name and a
+    /// password that are not empty and hold no line break, and a user name
+    /// without a colon, which separates the two there.
+    #[must_use]
+    pub fn fits(&self) -> bool {
+        let whole = |text: &str| !text.is_empty() && !text.contains(['\n', '\r']);
+        whole(&self.username) && whole(&self.password) && !self.username.contains(':')
+    }
+}
+
+impl std::fmt::Debug for Credential {
+    /// Names the type and nothing a credential holds.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Credential(..)")
+    }
+}
+
 /// The message of the refusal of a stage request for another image while
 /// one is being staged.
 pub const BUSY: &str = "busy";
@@ -122,7 +154,9 @@ pub enum Operation {
     /// The device's DID, architecture and device type, its OS images and
     /// whether QM runs. Its payload, when it has one, is a [`ReadStatus`].
     ReadStatus,
-    /// Stage an OS image: the payload is `{"image": "<reference>"}`.
+    /// Stage an OS image: the payload is `{"image": "<reference>"}`, with
+    /// `"credential": {"username": "…", "password": "…"}` beside it when
+    /// the image's registry asks for one (see [`Credential`]).
     Stage,
     /// Reboot into the OS image that is ready to activate: the payload is
     /// `{"digest": "<digest>"}`.

@@ -3,7 +3,7 @@
   "spec_id": "21",
   "spec_name": "pulls_through_registry_front",
   "schema_version": 3,
-  "updated_at": "2026-12-16T10:53:37Z",
+  "updated_at": "2026-12-16T11:07:24Z",
   "tasks": [
     {
       "id": 1,
@@ -320,7 +320,140 @@
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-3.1",
+          "tests": [
+            {
+              "test": "cargo:app-agent:os:asks_to_stage_an_image_of_the_registry_front_with_the_credential_it_asked_for",
+              "failed": {
+                "at": "2026-12-16T10:57:16Z",
+                "tree": "824b6e23af47124762e2fce79f02578075d5ef1e"
+              },
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.2",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:stages_with_the_requests_credential_in_an_auth_file_that_is_gone_when_the_stage_ends",
+              "failed": {
+                "at": "2026-12-16T10:57:16Z",
+                "tree": "824b6e23af47124762e2fce79f02578075d5ef1e"
+              },
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.3",
+          "no_red": "a stage without a credential is what the host agent did before this package; the test pins it and passes before and after",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:stages_without_an_auth_file_when_the_request_carries_no_credential",
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.4",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:refuses_a_stage_request_whose_credential_is_none_and_runs_nothing",
+              "failed": {
+                "at": "2026-12-16T10:57:16Z",
+                "tree": "824b6e23af47124762e2fce79f02578075d5ef1e"
+              },
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.5",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:deletes_an_auth_file_it_finds_when_it_starts",
+              "failed": {
+                "at": "2026-12-16T10:57:16Z",
+                "tree": "824b6e23af47124762e2fce79f02578075d5ef1e"
+              },
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.6",
+          "tests": [
+            {
+              "test": "cargo:host-agent:os:stages_with_the_requests_credential_in_an_auth_file_that_is_gone_when_the_stage_ends",
+              "failed": {
+                "at": "2026-12-16T10:57:16Z",
+                "tree": "824b6e23af47124762e2fce79f02578075d5ef1e"
+              },
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.7",
+          "tests": [
+            {
+              "test": "cargo:app-agent:os:waits_as_staging_for_a_credential_endpoint_that_gives_none_and_asks_it_every_ten_seconds",
+              "failed": {
+                "at": "2026-12-16T10:57:16Z",
+                "tree": "824b6e23af47124762e2fce79f02578075d5ef1e"
+              },
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            },
+            {
+              "test": "cargo:app-agent:os:a_credential_the_front_refuses_fails_the_os_update_and_no_stage_is_asked_for",
+              "failed": {
+                "at": "2026-12-16T10:57:16Z",
+                "tree": "824b6e23af47124762e2fce79f02578075d5ef1e"
+              },
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            },
+            {
+              "test": "cargo:app-agent:os:a_stage_that_failed_to_pull_with_a_credential_is_asked_for_again_with_a_new_one",
+              "failed": {
+                "at": "2026-12-16T10:57:16Z",
+                "tree": "824b6e23af47124762e2fce79f02578075d5ef1e"
+              },
+              "passed": {
+                "at": "2026-12-16T11:06:47Z",
+                "tree": "663efbc62446c13de6eae22349e7457381f125ce"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,

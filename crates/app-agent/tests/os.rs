@@ -30,7 +30,8 @@ use up_rust::{UCode, UListener, UMessage, UMessageBuilder, UPayloadFormat, UStat
 use up_transport_zenoh::UPTransportZenoh;
 
 mod common;
-use common::keep;
+use app_agent::registry::{self, Credentials};
+use common::{issued, keep, now, CredentialServer, Pki, FRONT};
 
 /// How often a wait looks again.
 const POLL: Duration = Duration::from_millis(50);
@@ -1214,4 +1215,188 @@ async fn tells_the_host_agent_the_platform_bound_apps_and_their_health_with_ever
     read_statuses(&host, before + 3).await;
     assert_eq!(host.read_statuses().last(), Some(&told(false)));
     assert_eq!(host.asked(), []);
+}
+
+const DAY: i64 = 24 * 60 * 60;
+
+/// The image of `of` as a device behind the registry front is given it.
+fn fronted(of: char) -> String {
+    format!("{FRONT}/{}", pinned(of))
+}
+
+/// A desired state that names this OS image and the registry front whose
+/// credential endpoint is at `url`.
+fn behind(change: u64, url: &str, os_image: &str) -> DesiredState {
+    let mut answer = kept(change, "safe", Some(os_image), &[]);
+    answer["registry_host"] = json!(FRONT);
+    answer["registry_credential_url"] = json!(url);
+    desired::parse(answer.to_string().as_bytes()).expect("a desired state")
+}
+
+/// A driver on a device enrolled under `pki`, which asks for pull
+/// credentials with the device's certificate, and its state directory.
+fn enrolled_driver(pki: &Pki) -> (Driver, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("a directory");
+    pki.enroll(dir.path());
+    let credentials = Credentials::new(dir.path(), registry::system_clock());
+    (
+        Driver::keeping(dir.path()).with_credentials(credentials),
+        dir,
+    )
+}
+
+/// The payload of a stage request for `image` with the credential the
+/// tests' device is issued with `password`.
+fn staged_with(image: &str, password: &str) -> (Operation, Value) {
+    (
+        Operation::Stage,
+        json!({"image": image, "credential": {"username": common::DID, "password": password}}),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_to_stage_an_image_of_the_registry_front_with_the_credential_it_asked_for() {
+    let pki = Pki::new();
+    let server = CredentialServer::start(&pki);
+    server.answer(200, &issued("S3cr3t-marker", now() + DAY));
+    let host = RecordingHost::start().await;
+    let link = host.link().await;
+    let (mut driver, dir) = enrolled_driver(&pki);
+
+    let wanted = behind(1, &server.url, &fronted('b'));
+    let first = round(&mut driver, &link, Some(&wanted)).await;
+
+    assert_eq!(shown(&first), update("staging", &digest('b')));
+    assert_eq!(host.asked(), [staged_with(&fronted('b'), "S3cr3t-marker")]);
+    assert_eq!(server.asked().len(), 1);
+    // The password is in no file the agent keeps.
+    for entry in std::fs::read_dir(dir.path()).expect("the state directory") {
+        let path = entry.expect("an entry").path();
+        let content = std::fs::read(&path).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&content).contains("S3cr3t-marker"),
+            "{}",
+            path.display()
+        );
+    }
+
+    // An image of another registry, and any image of a desired state that
+    // names no credential endpoint, is asked for as it always was.
+    let elsewhere = behind(2, &server.url, &pinned('c'));
+    host.tell_update(None);
+    driver.taken_in();
+    round(&mut driver, &link, Some(&elsewhere)).await;
+    let unfronted = desired(3, "safe", Some(&fronted('d')));
+    host.tell_update(None);
+    driver.taken_in();
+    round(&mut driver, &link, Some(&unfronted)).await;
+    assert_eq!(
+        host.asked()[1..],
+        [
+            (Operation::Stage, json!({"image": pinned('c')})),
+            (Operation::Stage, json!({"image": fronted('d')})),
+        ]
+    );
+    assert_eq!(server.asked().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_the_front_refuses_fails_the_os_update_and_no_stage_is_asked_for() {
+    let pki = Pki::new();
+    let server = CredentialServer::start(&pki);
+    server.answer(401, &json!({"error": "not-enrolled"}));
+    let host = RecordingHost::start().await;
+    let link = host.link().await;
+    let (mut driver, _dir) = enrolled_driver(&pki);
+    let wanted = behind(1, &server.url, &fronted('b'));
+
+    for _ in 0..3 {
+        let report = round(&mut driver, &link, Some(&wanted)).await;
+        let said = shown(&report);
+        assert_eq!(said["state"], "failed", "{said}");
+        assert_eq!(said["reason"], "registry-not-enrolled", "{said}");
+    }
+    assert_eq!(host.asked(), []);
+    // Asked once: only a desired state that is taken in gives it another
+    // try.
+    assert_eq!(server.asked().len(), 1);
+    driver.taken_in();
+    server.answer(200, &issued("issued-then", now() + DAY));
+    let report = round(&mut driver, &link, Some(&wanted)).await;
+    assert_eq!(shown(&report), update("staging", &digest('b')));
+    assert_eq!(host.asked(), [staged_with(&fronted('b'), "issued-then")]);
+    assert_eq!(server.asked().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waits_as_staging_for_a_credential_endpoint_that_gives_none_and_asks_it_every_ten_seconds()
+{
+    let pki = Pki::new();
+    let server = CredentialServer::start(&pki);
+    server.answer(503, &json!({"error": "not-ready"}));
+    let host = RecordingHost::start().await;
+    let link = host.link().await;
+    let (mut driver, _dir) = enrolled_driver(&pki);
+    let wanted = behind(1, &server.url, &fronted('b'));
+
+    // Twelve seconds of looks: the endpoint is asked at the first and ten
+    // seconds later, and the update is on its way all the while.
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(12) {
+        let report = round(&mut driver, &link, Some(&wanted)).await;
+        assert_eq!(shown(&report), update("staging", &digest('b')));
+        tokio::time::sleep(POLL).await;
+    }
+    assert_eq!(host.asked(), []);
+    assert_eq!(server.asked().len(), 2);
+
+    // Once it gives one, the next time it is asked, the stage is asked for.
+    server.answer(200, &issued("issued-late", now() + DAY));
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while host.asked().is_empty() {
+        assert!(Instant::now() < deadline, "no stage request in 12 s");
+        round(&mut driver, &link, Some(&wanted)).await;
+        tokio::time::sleep(POLL).await;
+    }
+    assert_eq!(host.asked(), [staged_with(&fronted('b'), "issued-late")]);
+    assert_eq!(server.asked().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stage_that_failed_to_pull_with_a_credential_is_asked_for_again_with_a_new_one() {
+    let pki = Pki::new();
+    let server = CredentialServer::start(&pki);
+    server.answer_next(200, &issued("first", now() + DAY));
+    server.answer(200, &issued("second", now() + DAY));
+    let host = RecordingHost::start().await;
+    let link = host.link().await;
+    let (mut driver, _dir) = enrolled_driver(&pki);
+    let wanted = behind(1, &server.url, &fronted('b'));
+
+    round(&mut driver, &link, Some(&wanted)).await;
+    host.tell_update(Some(OsUpdate::failed(&digest('b'), "pull-failed")));
+    for _ in 0..2 {
+        let failed = round(&mut driver, &link, Some(&wanted)).await;
+        assert_eq!(shown(&failed)["state"], "failed");
+    }
+    driver.taken_in();
+    round(&mut driver, &link, Some(&wanted)).await;
+
+    assert_eq!(
+        host.asked(),
+        [
+            staged_with(&fronted('b'), "first"),
+            staged_with(&fronted('b'), "second"),
+        ]
+    );
+    assert_eq!(server.asked().len(), 2);
+
+    // An update that failed for another reason leaves the credential held.
+    host.tell_update(Some(OsUpdate::failed(&digest('b'), "type-mismatch")));
+    round(&mut driver, &link, Some(&wanted)).await;
+    driver.taken_in();
+    round(&mut driver, &link, Some(&wanted)).await;
+    assert_eq!(host.asked().len(), 3);
+    assert_eq!(host.asked()[2], staged_with(&fronted('b'), "second"));
+    assert_eq!(server.asked().len(), 2);
 }

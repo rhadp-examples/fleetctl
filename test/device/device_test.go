@@ -409,6 +409,7 @@ func (d *device) StartHostAgent(t *testing.T, args ...string) *process {
 		"--skopeo", filepath.Join(d.HostStandIns, "skopeo"),
 		"--state-dir", d.HostStateDir,
 		"--boot-id-file", d.path("boot-id"),
+		"--auth-file", filepath.Join(d.path("ostree"), "auth.json"),
 	}, args...)...)
 	d.HostAgent.Wait(t, startLimit, "started", nil)
 	return d.HostAgent

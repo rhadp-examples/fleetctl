@@ -403,19 +403,19 @@ pub async fn run(socket: &Path, options: &Options) {
     let collection = collector.reports();
     let metrics_wanted = apps_wanted.clone();
     make_private(&options.runtime_dir);
-    // The one credential the agent holds: a pull asks for it when it needs
-    // one.
+    // The one credential the agent holds: a pull of an app's image and a
+    // request to stage the OS image ask for it when they need one.
     let credentials = Credentials::new(&options.state_dir, registry::system_clock());
     let config = apps::Config {
         health_timeout: options.health_timeout,
         pull_retry: options.pull_retry,
-        credentials: Some(credentials),
+        credentials: Some(credentials.clone()),
         runtime_dir: options.runtime_dir.clone(),
         ..apps::Config::new(&options.state_dir, &options.units_dir)
     };
     let observer = apps::Observer::new(config.clone());
     let reconciler = apps::Reconciler::new(config);
-    let driver = os::Driver::keeping(&options.state_dir);
+    let driver = os::Driver::keeping(&options.state_dir).with_credentials(credentials);
     let (told_apps, platform_apps) = watch::channel(Vec::new());
     let fleet = Fleet {
         host,

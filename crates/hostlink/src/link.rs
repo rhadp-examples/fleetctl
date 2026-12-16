@@ -11,8 +11,8 @@ use up_rust::{UPayloadFormat, UStatus};
 use up_transport_zenoh::UPTransportZenoh;
 
 use crate::{
-    config, host_resource, qm, Dropped, Operation, OsUpdate, PlatformApp, ReadStatus, Signals,
-    Status, QM_AUTHORITY,
+    config, host_resource, qm, Credential, Dropped, Operation, OsUpdate, PlatformApp, ReadStatus,
+    Signals, Status, QM_AUTHORITY,
 };
 
 /// How long the host agent has to answer a request, in milliseconds.
@@ -119,7 +119,28 @@ impl Link {
     /// `FailedPrecondition` with [`crate::ROLLED_BACK`], and an `RpcError`
     /// of the code `ABORTED` with [`crate::BUSY`].
     pub async fn stage(&self, image: &str) -> Result<OsUpdate, ServiceInvocationError> {
-        let named = serde_json::json!({"image": image});
+        self.stage_with(image, None).await
+    }
+
+    /// As [`Link::stage`], with the credential the host agent logs in at
+    /// the image's registry with while it stages the image, if there is
+    /// one: the payload names it as `credential` then, and is that of
+    /// [`Link::stage`] without one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Link::stage`], and `InvalidArgument` with
+    /// [`crate::BAD_CREDENTIAL`] for a credential that does not
+    /// [`Credential::fits`].
+    pub async fn stage_with(
+        &self,
+        image: &str,
+        credential: Option<&Credential>,
+    ) -> Result<OsUpdate, ServiceInvocationError> {
+        let named = match credential {
+            Some(credential) => serde_json::json!({"image": image, "credential": credential}),
+            None => serde_json::json!({"image": image}),
+        };
         self.ask(Operation::Stage, Some(&named)).await
     }
 

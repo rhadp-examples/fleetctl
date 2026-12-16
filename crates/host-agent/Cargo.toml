@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+# The auth file of a stage with a credential holds it as base64.
+base64.workspace = true
 device-state = { path = "../device-state" }
 hostlink = { path = "../hostlink" }
 serde.workspace = true

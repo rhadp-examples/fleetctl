@@ -226,6 +226,13 @@ impl Device {
         self.path("host-state")
     }
 
+    /// The file the host agent writes the credential of a stage into, as
+    /// `/run/ostree/auth.json` on a device; the agent makes its directory.
+    #[must_use]
+    pub fn auth_file(&self) -> PathBuf {
+        self.path("ostree/auth.json")
+    }
+
     /// The file that holds the id of the host's boot, as the kernel's
     /// `/proc/sys/kernel/random/boot_id` does on a device.
     #[must_use]
@@ -488,6 +495,8 @@ impl Device {
             self.host_state_dir().into(),
             "--boot-id-file".into(),
             self.boot_id_file().into(),
+            "--auth-file".into(),
+            self.auth_file().into(),
         ]
     }
 
