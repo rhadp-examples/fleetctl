@@ -3,7 +3,7 @@
   "spec_id": "20",
   "spec_name": "registry_front_service",
   "schema_version": 3,
-  "updated_at": "2026-12-16T09:37:55Z",
+  "updated_at": "2026-12-16T09:46:22Z",
   "tasks": [
     {
       "id": 1,
@@ -514,7 +514,180 @@
     },
     {
       "id": 5,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.4",
+          "tests": [
+            {
+              "test": "./cmd/fleetreg:TestExitsZeroInsideTenSecondsOfSIGTERMAndCutsABlobTransferInProgress",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.6",
+          "tests": [
+            {
+              "test": "./internal/registry:TestAnswersBusyPastItsLimitOfRequestsInProgress",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.7",
+          "tests": [
+            {
+              "test": "./internal/registry:TestKeepsEverySecretOutOfItsAnswersAndItsLog",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-3.7",
+          "tests": [
+            {
+              "test": "./internal/registry:TestRefusesADeviceThatLeftTheListAndCutsItsTransfers",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.5",
+          "tests": [
+            {
+              "test": "./internal/registry:TestServesTheConfigAndTheLayersOfAManifestTheDeviceMayFetch",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.6",
+          "tests": [
+            {
+              "test": "./internal/registry:TestRefusesABlobNoManifestOfTheDeviceNamesWithoutFetchingIt",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.8",
+          "tests": [
+            {
+              "test": "./internal/registry:TestWritesOneLogLineForEachRequestUnderV2",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.3",
+          "tests": [
+            {
+              "test": "./internal/registry:TestStreamsABlobFollowingTheUpstreamsRedirectsItself",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            },
+            {
+              "test": "./internal/registry:TestStreamsALargeBlobWithoutHoldingIt",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.4",
+          "tests": [
+            {
+              "test": "./internal/registry:TestPassesOnThatTheUpstreamDoesNotHaveIt",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.6",
+          "tests": [
+            {
+              "test": "./internal/registry:TestEndsABlobTransferTheUpstreamStallsOrBreaks",
+              "failed": {
+                "at": "2026-12-16T09:41:16Z",
+                "tree": "560de5009ea8558dd99016d991522d9c4640a1d4"
+              },
+              "passed": {
+                "at": "2026-12-16T09:46:14Z",
+                "tree": "139ec743145c32fb01184cb41eedb5466be1dbe7"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 6,

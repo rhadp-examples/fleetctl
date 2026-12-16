@@ -51,6 +51,8 @@ const (
 	codeDenied          = "DENIED"
 	codeUpstream        = "UPSTREAM"
 	codeManifestUnknown = "MANIFEST_UNKNOWN"
+	codeBlobUnknown     = "BLOB_UNKNOWN"
+	codeRangeInvalid    = "RANGE_INVALID"
 	codeTooManyRequests = "TOOMANYREQUESTS"
 
 	reasonTag            = "tag"
@@ -59,12 +61,14 @@ const (
 	reasonDigestMismatch = "digest-mismatch"
 	reasonTooLarge       = "manifest-too-large"
 	reasonRateLimited    = "rate-limited"
+	reasonRange          = "range"
 	reasonUpstream       = "upstream"
 
 	detailTimeout   = "timeout"
 	detailConnect   = "connect"
 	detailRedirects = "redirects"
 	detailBroken    = "broken"
+	detailStalled   = "stalled"
 )
 
 // errRedirects ends a request whose upstream redirects once more than the
@@ -94,10 +98,13 @@ func upstreamFailed(detail string) *failure {
 
 // transportFailed is the failure of a request to an upstream that got no
 // response.
-func transportFailed(err error) *failure {
+func transportFailed(ctx context.Context, err error) *failure {
 	var dial *net.OpError
 	var timeout net.Error
 	switch {
+	case errors.Is(context.Cause(ctx), errLeft):
+		// The front ended the request itself, for a device that left.
+		return notEnrolled()
 	case errors.Is(err, errRedirects):
 		return upstreamFailed(detailRedirects)
 	case errors.As(err, &dial) && dial.Op == "dial":
@@ -258,7 +265,7 @@ func (u *upstream) fetch(ctx context.Context, method, host, path, rest string, h
 	key := host + "\x00" + path
 	resp, err := u.send(ctx, method, target, header, u.token(key))
 	if err != nil {
-		return nil, transportFailed(err)
+		return nil, transportFailed(ctx, err)
 	}
 	if resp.StatusCode != http.StatusUnauthorized {
 		return resp, nil
@@ -273,7 +280,7 @@ func (u *upstream) fetch(ctx context.Context, method, host, path, rest string, h
 		return nil, failed
 	}
 	if resp, err = u.send(ctx, method, target, header, authorization); err != nil {
-		return nil, transportFailed(err)
+		return nil, transportFailed(ctx, err)
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		discard(resp)
@@ -331,7 +338,7 @@ func (u *upstream) askRealm(ctx context.Context, path, key string, params map[st
 	asked := u.now()
 	resp, err := u.send(ctx, http.MethodGet, realm.String(), nil, basic)
 	if err != nil {
-		return "", transportFailed(err)
+		return "", transportFailed(ctx, err)
 	}
 	defer discard(resp)
 	if resp.StatusCode != http.StatusOK {
@@ -520,5 +527,46 @@ func (c *manifestCache) put(key string, m *manifest) {
 		last := c.order.Back()
 		c.order.Remove(last)
 		delete(c.held, last.Value.(*cached).key)
+	}
+}
+
+// copyBuffers are the buffers blobs are passed on through: a blob is never
+// held, whatever its size.
+var copyBuffers = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
+
+// passOn copies the blob body to the device, and ends the request to the
+// upstream through stop when that sends nothing for as long as idle. It
+// returns whether every byte was passed on, and for a transfer the front
+// or the upstream ended, why, as the log names it.
+func passOn(ctx context.Context, stop context.CancelCauseFunc, w http.ResponseWriter, body io.Reader, idle time.Duration) (complete bool, reason, detail string) {
+	buf := copyBuffers.Get().(*[]byte)
+	defer copyBuffers.Put(buf)
+	out := http.NewResponseController(w)
+	quiet := time.AfterFunc(idle, func() { stop(errStalled) })
+	defer quiet.Stop()
+	for {
+		n, err := body.Read(*buf)
+		if n > 0 {
+			quiet.Reset(idle)
+			if _, err := w.Write((*buf)[:n]); err != nil {
+				// The device is gone.
+				return false, "", ""
+			}
+			_ = out.Flush()
+		}
+		switch cause := context.Cause(ctx); {
+		case err == nil:
+		case err == io.EOF:
+			return true, "", ""
+		case errors.Is(cause, errStalled):
+			return false, reasonUpstream, detailStalled
+		case errors.Is(cause, errLeft):
+			return false, reasonNotEnrolled, ""
+		case cause != nil:
+			// The device is gone, or the front is stopping.
+			return false, "", ""
+		default:
+			return false, reasonUpstream, detailBroken
+		}
 	}
 }

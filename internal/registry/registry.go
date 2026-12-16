@@ -17,6 +17,7 @@
 package registry
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -29,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rhadp/fleetctl/internal/pki"
@@ -41,6 +43,12 @@ const (
 	DefaultCredentialAddr = ":8885"
 	// MinSigningKey is the fewest bytes a signing key holds.
 	MinSigningKey = 32
+	// DefaultMaxRequests is how many requests under /v2/ are in progress in
+	// one front at most.
+	DefaultMaxRequests = 1000
+	// DefaultUpstreamIdleTimeout is how long an upstream may send nothing
+	// of a blob before the front ends the transfer.
+	DefaultUpstreamIdleTimeout = 30 * time.Second
 	// retryAfter is the Retry-After of every answer that says the front is
 	// not ready or busy, in seconds.
 	retryAfter = "10"
@@ -96,6 +104,11 @@ type Options struct {
 	BrokerRetryCap        time.Duration
 	UpstreamHeaderTimeout time.Duration
 	UpstreamDial          map[string]string
+	// Still for tests: how long an upstream may send nothing of a blob
+	// (DefaultUpstreamIdleTimeout when 0), and how many requests under /v2/
+	// are in progress at most (DefaultMaxRequests when 0).
+	UpstreamIdleTimeout time.Duration
+	MaxRequests         int
 }
 
 // FileError says which setting of the Options a front cannot be started
@@ -134,6 +147,14 @@ type Front struct {
 	upstream  *upstream
 	manifests *manifestCache
 
+	// inProgress counts the requests under /v2/ in progress, of which there
+	// are maxRequests at most; requests holds how to end each of them, and
+	// idle is how long an upstream may send nothing of a blob.
+	inProgress  atomic.Int64
+	maxRequests int64
+	requests    *tracked
+	idle        time.Duration
+
 	registry   net.Listener
 	credential net.Listener
 	servers    []*http.Server
@@ -169,9 +190,16 @@ func readUpstreamCredentials(file string) (map[string]upstreamCredential, error)
 // Start starts a front that serves until Close. A setting of opts that
 // cannot be used is a *FileError, and nothing listens then.
 func Start(opts Options) (*Front, error) {
-	f := &Front{opts: opts, log: &logger{w: opts.Log}, now: opts.Now, data: &data{}}
+	f := &Front{opts: opts, log: &logger{w: opts.Log}, now: opts.Now, data: &data{}, requests: &tracked{},
+		maxRequests: int64(opts.MaxRequests), idle: opts.UpstreamIdleTimeout}
 	if f.now == nil {
 		f.now = time.Now
+	}
+	if f.maxRequests <= 0 {
+		f.maxRequests = DefaultMaxRequests
+	}
+	if f.idle <= 0 {
+		f.idle = DefaultUpstreamIdleTimeout
 	}
 	cert, err := loadServerCert(opts.CertFile, opts.KeyFile)
 	if err != nil {
@@ -267,6 +295,7 @@ func (f *Front) CredentialAddr() string { return f.credential.Addr().String() }
 // connection to the broker.
 func (f *Front) Close() error {
 	f.closeOnce.Do(func() {
+		f.requests.cancelAll(errClosing)
 		for _, server := range f.servers {
 			if err := server.Close(); err != nil && f.closeErr == nil {
 				f.closeErr = err
@@ -281,8 +310,78 @@ func (f *Front) Close() error {
 	return f.closeErr
 }
 
-// left is told the DIDs a list no longer names.
-func (f *Front) left([]string) {}
+// left is told the DIDs a list no longer names: what the front is doing
+// for them ends, a blob transfer before its last byte.
+func (f *Front) left(dids []string) {
+	for _, did := range dids {
+		f.requests.cancel(did, errLeft)
+	}
+}
+
+// Why the front ends a request in progress.
+var (
+	errLeft    = errors.New("the device left the list of enrolled devices")
+	errClosing = errors.New("the front is stopping")
+	errStalled = errors.New("the upstream sent nothing in time")
+)
+
+// tracked holds, for each request under /v2/ in progress, how to end it,
+// by the device it is of.
+type tracked struct {
+	mu     sync.Mutex
+	next   uint64
+	byDID  map[string]map[uint64]context.CancelCauseFunc
+	closed bool
+}
+
+// add keeps cancel for a request of did until the function it returns is
+// called. A request that comes while the front stops is ended at once.
+func (t *tracked) add(did string, cancel context.CancelCauseFunc) (remove func()) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		cancel(errClosing)
+		return func() {}
+	}
+	if t.byDID == nil {
+		t.byDID = map[string]map[uint64]context.CancelCauseFunc{}
+	}
+	if t.byDID[did] == nil {
+		t.byDID[did] = map[uint64]context.CancelCauseFunc{}
+	}
+	id := t.next
+	t.next++
+	t.byDID[did][id] = cancel
+	return func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		delete(t.byDID[did], id)
+		if len(t.byDID[did]) == 0 {
+			delete(t.byDID, did)
+		}
+	}
+}
+
+// cancel ends the requests of did with cause.
+func (t *tracked) cancel(did string, cause error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, cancel := range t.byDID[did] {
+		cancel(cause)
+	}
+}
+
+// cancelAll ends every request with cause, and every later one.
+func (t *tracked) cancelAll(cause error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.closed = true
+	for _, requests := range t.byDID {
+		for _, cancel := range requests {
+			cancel(cause)
+		}
+	}
+}
 
 // loadServerCert reads the credential endpoint's certificate and its key.
 func loadServerCert(certFile, keyFile string) (tls.Certificate, error) {

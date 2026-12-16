@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -151,4 +152,121 @@ func (f *Front) serveManifest(w http.ResponseWriter, r *http.Request, req v2Requ
 		_, _ = w.Write(m.body)
 	}
 	f.logRequest(req, answer{status: http.StatusOK, did: did})
+}
+
+// blobs are the config and the layers an image manifest names.
+func blobs(m *manifest) []string { return m.blobs }
+
+// mayFetchBlob decides whether a device whose image set is set may have
+// the blob digest of the repository repo: it is the config or a layer of a
+// manifest the device may fetch there, one of its set or one an index of
+// its set lists. The upstream is asked for manifests alone.
+func (f *Front) mayFetchBlob(ctx context.Context, set []string, repo, digest string) *failure {
+	if host, path, ok := strings.Cut(repo, "/"); !ok || host == "" || path == "" {
+		return denied()
+	}
+	digests := own(set, repo)
+	if len(digests) == 0 {
+		return denied()
+	}
+	named, failed := f.listing(ctx, repo, digests, digest, blobs)
+	if failed != nil || named {
+		return failed
+	}
+	// Not of an image of the set itself: of one an index of the set lists.
+	var listed []string
+	for _, index := range digests {
+		m, failed := f.load(ctx, repo, index)
+		switch {
+		case failed != nil && failed.reason == reasonNotFound:
+		case failed != nil:
+			return failed
+		default:
+			listed = append(listed, m.lists...)
+		}
+	}
+	slices.Sort(listed)
+	named, failed = f.listing(ctx, repo, slices.Compact(listed), digest, blobs)
+	if failed != nil {
+		return failed
+	}
+	if !named {
+		return denied()
+	}
+	return nil
+}
+
+// serveBlob answers a GET or HEAD of a blob for the device did: the blob
+// is passed on from the upstream as it comes, a range of it when the
+// request asks for one.
+func (f *Front) serveBlob(w http.ResponseWriter, r *http.Request, req v2Request, did string) {
+	ctx, stop := context.WithCancelCause(r.Context())
+	defer stop(nil)
+	set, known := f.data.images(did)
+	var resp *http.Response
+	failed := func() *failure {
+		if !known {
+			return notReady()
+		}
+		if !isDigest(req.reference) {
+			return denied()
+		}
+		if failed := f.mayFetchBlob(ctx, set, req.name, req.reference); failed != nil {
+			return failed
+		}
+		header := http.Header{}
+		for _, name := range []string{"Range", "If-Range"} {
+			if values := r.Header.Values(name); len(values) > 0 {
+				header[name] = values
+			}
+		}
+		host, path, _ := strings.Cut(req.name, "/")
+		var failed *failure
+		if resp, failed = f.upstream.fetch(ctx, r.Method, host, path, "blobs/"+req.reference, header); failed != nil {
+			return failed
+		}
+		switch resp.StatusCode {
+		case http.StatusOK, http.StatusPartialContent:
+			return nil
+		case http.StatusNotFound:
+			failed = &failure{status: http.StatusNotFound, code: codeBlobUnknown, reason: reasonNotFound,
+				message: "the upstream registry does not have the blob"}
+		case http.StatusRequestedRangeNotSatisfiable:
+			if size := resp.Header.Get("Content-Range"); size != "" {
+				w.Header().Set("Content-Range", size)
+			}
+			failed = &failure{status: http.StatusRequestedRangeNotSatisfiable, code: codeRangeInvalid, reason: reasonRange,
+				message: "the blob has no such range"}
+		default:
+			failed = statusFailed(resp)
+		}
+		discard(resp)
+		return failed
+	}()
+	if failed != nil {
+		f.fail(w, req, did, failed)
+		return
+	}
+	defer resp.Body.Close()
+	for _, name := range []string{"Content-Type", "Content-Range", "Accept-Ranges"} {
+		if value := resp.Header.Get(name); value != "" {
+			w.Header().Set(name, value)
+		}
+	}
+	if resp.ContentLength >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
+	}
+	w.Header().Set("Docker-Content-Digest", req.reference)
+	w.WriteHeader(resp.StatusCode)
+	if r.Method == http.MethodHead {
+		f.logRequest(req, answer{status: resp.StatusCode, did: did})
+		return
+	}
+	complete, reason, detail := passOn(ctx, stop, w, resp.Body, f.idle)
+	f.logRequest(req, answer{status: resp.StatusCode, did: did, reason: reason, detail: detail})
+	if !complete {
+		// The connection is closed, so that the device sees fewer bytes
+		// than were announced and not a blob that ends early.
+		panic(http.ErrAbortHandler)
+	}
 }

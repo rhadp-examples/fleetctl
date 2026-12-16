@@ -187,10 +187,15 @@ func (r *Registry) AddBlob(repo string, content []byte) string {
 }
 
 // Respond makes h answer every request for the manifest or the blob digest
-// of repo, after the registry's check of the credential.
+// of repo, after the registry's check of the credential; with nil the
+// registry answers as it does without.
 func (r *Registry) Respond(repo, digest string, h http.HandlerFunc) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if h == nil {
+		delete(r.responses, repo+"@"+digest)
+		return
+	}
 	r.responses[repo+"@"+digest] = h
 }
 
@@ -359,4 +364,100 @@ func (r *Registry) serveToken(w http.ResponseWriter, req *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(answer)
+}
+
+// announce writes the header of a blob of size bytes whose body follows
+// piece by piece.
+func announce(w http.ResponseWriter, size int) {
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", fmt.Sprint(size))
+	w.WriteHeader(http.StatusOK)
+}
+
+// flush sends what was written so far.
+func flush(w http.ResponseWriter) { _ = http.NewResponseController(w).Flush() }
+
+// Slowly answers with content in pieces of chunk bytes, pause apart.
+func Slowly(content []byte, chunk int, pause time.Duration) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		announce(w, len(content))
+		for sent := 0; sent < len(content); sent += chunk {
+			if _, err := w.Write(content[sent:min(sent+chunk, len(content))]); err != nil {
+				return
+			}
+			flush(w)
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(pause):
+			}
+		}
+	}
+}
+
+// Until answers with the first half of content, waits until release is
+// closed or the client is gone, and sends the rest.
+func Until(release <-chan struct{}, content []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		announce(w, len(content))
+		_, _ = w.Write(content[:len(content)/2])
+		flush(w)
+		select {
+		case <-r.Context().Done():
+			return
+		case <-release:
+		}
+		_, _ = w.Write(content[len(content)/2:])
+	}
+}
+
+// StallAfter answers with the first sent bytes of content and then sends
+// nothing more, until the client is gone.
+func StallAfter(content []byte, sent int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		announce(w, len(content))
+		_, _ = w.Write(content[:sent])
+		flush(w)
+		<-r.Context().Done()
+	}
+}
+
+// BreakAfter answers with the first sent bytes of content and then closes
+// the connection.
+func BreakAfter(content []byte, sent int) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		announce(w, len(content))
+		_, _ = w.Write(content[:sent])
+		flush(w)
+		panic(http.ErrAbortHandler)
+	}
+}
+
+// RedirectTo answers with a 307 to target.
+func RedirectTo(target string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+	}
+}
+
+// Pattern answers with size bytes that Fill makes, without holding them.
+func Pattern(size int) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		announce(w, size)
+		buf := make([]byte, 64<<10)
+		for sent := 0; sent < size; sent += len(buf) {
+			n := min(len(buf), size-sent)
+			Fill(buf[:n], sent)
+			if _, err := w.Write(buf[:n]); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// Fill writes to buf the bytes of Pattern from offset on.
+func Fill(buf []byte, offset int) {
+	for i := range buf {
+		buf[i] = byte((offset + i) * 31 >> 3)
+	}
 }

@@ -18,6 +18,7 @@ import (
 
 	"github.com/rhadp/fleetctl/internal/pki"
 	"github.com/rhadp/fleetctl/internal/registry"
+	"github.com/rhadp/fleetctl/internal/registry/registrytest"
 )
 
 // clock is a time the tests set.
@@ -95,8 +96,8 @@ func (f *testFront) credentialRequest(t *testing.T, method, path string, cert *p
 		t.Fatalf("%s %s at the credential endpoint: %v", method, path, err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	return response{resp.StatusCode, resp.Header, body}
+	body, readErr := io.ReadAll(resp.Body)
+	return response{resp.StatusCode, resp.Header, body, readErr}
 }
 
 // credential is a pull credential as the credential endpoint answers it.
@@ -457,4 +458,46 @@ func TestAdmitsADeviceCertificateUnderACAOfTheListBesideTheCAsOfItsFile(t *testi
 	if r := f.credentialRequest(t, http.MethodPost, "/credential", certFor(t, f.ca, time.Now(), deviceA)); r.status != http.StatusOK {
 		t.Errorf("a certificate under the CA of the file, after a list without CAs: status %d, want 200", r.status)
 	}
+}
+
+func TestRefusesADeviceThatLeftTheListAndCutsItsTransfers(t *testing.T) {
+	up := registrytest.Start(t, registrytest.Options{})
+	own := addApp(up, "acme/app", "own")
+	// A layer the upstream sends over two seconds.
+	content := bytes.Repeat([]byte("slow"), 10_000)
+	layer := up.AddBlob("acme/app", content)
+	up.Respond("acme/app", layer, registrytest.Slowly(content, len(content)/40, 50*time.Millisecond))
+	image := up.Host + "/acme/app@" + up.AddManifest("acme/app", registrytest.ManifestType, registrytest.Manifest(own.config, layer))
+	f := frontOf(t, up)
+	f.tell(t, map[string][]string{deviceA: {image}, deviceB: {image}})
+
+	downloads := map[string]chan response{deviceA: make(chan response, 1), deviceB: make(chan response, 1)}
+	for did, done := range downloads {
+		go func() { done <- f.blob(t, did, up.Host+"/acme/app", layer, nil) }()
+	}
+	waitUntil(t, "both downloads reach the upstream", func() bool { return len(up.BlobRequests()) == 2 })
+	time.Sleep(200 * time.Millisecond)
+
+	left := time.Now()
+	f.Deliver("fleet/broker", list(t, "", deviceB))
+
+	select {
+	case r := <-downloads[deviceA]:
+		if r.status != http.StatusOK || r.readErr == nil || len(r.body) >= len(content) {
+			t.Errorf("the download of the device that left the list ended with %d of %d bytes and %v, want fewer bytes and an error", len(r.body), len(content), r.readErr)
+		}
+		if took := time.Since(left); took > time.Second {
+			t.Errorf("the download was cut %s after the list, want at once", took)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the download of the device that left the list is still running after 10 s")
+	}
+	r := f.request(t, http.MethodGet, "/v2/", f.as(deviceA))
+	f.expectRefused(t, r, http.StatusUnauthorized, "UNAUTHORIZED", "not-enrolled")
+	if lines := f.log.with(t, map[string]any{"event": "request", "kind": "blob", "did": deviceA, "reason": "not-enrolled"}); len(lines) != 1 {
+		t.Errorf("the log holds %d lines of a blob request of the device with the reason not-enrolled, want 1: %s", len(lines), f.log)
+	}
+
+	// The device that is still listed is not disturbed.
+	expectBlob(t, "the download of the device that is still listed", <-downloads[deviceB], layer)
 }

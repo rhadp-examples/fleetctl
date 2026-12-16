@@ -3,6 +3,8 @@ package registry_test
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
@@ -181,6 +183,8 @@ type response struct {
 	status int
 	header http.Header
 	body   []byte
+	// readErr is why the body ended, nil when it was read to its end.
+	readErr error
 }
 
 // request sends method to path of the registry endpoint with header.
@@ -199,8 +203,8 @@ func (f *testFront) request(t *testing.T, method, path string, header http.Heade
 		t.Fatalf("%s %s: %v", method, path, err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	return response{resp.StatusCode, resp.Header, body}
+	body, readErr := io.ReadAll(resp.Body)
+	return response{resp.StatusCode, resp.Header, body, readErr}
 }
 
 func (f *testFront) get(t *testing.T, path string) response {
@@ -250,5 +254,114 @@ func TestRefusesWhatIsNoPullWithoutAskingTheUpstream(t *testing.T) {
 	}
 	if asked := up.Requests(); len(asked) != 0 {
 		t.Errorf("the upstream was asked %d times, want never: %+v", len(asked), asked)
+	}
+}
+
+func TestAnswersBusyPastItsLimitOfRequestsInProgress(t *testing.T) {
+	up := registrytest.Start(t, registrytest.Options{})
+	own := addApp(up, "acme/app", "own")
+	content := bytes.Repeat([]byte("held"), 1000)
+	layer := up.AddBlob("acme/app", content)
+	release := make(chan struct{})
+	up.Respond("acme/app", layer, registrytest.Until(release, content))
+	image := up.Host + "/acme/app@" + up.AddManifest("acme/app", registrytest.ManifestType, registrytest.Manifest(own.config, layer))
+	f := startFront(t, func(o *registry.Options) {
+		withUpstreams(t, nil, up)(o)
+		o.MaxRequests = 2
+	})
+	f.tell(t, map[string][]string{deviceA: {image}})
+
+	held := make(chan response, 2)
+	for range 2 {
+		go func() { held <- f.blob(t, deviceA, up.Host+"/acme/app", layer, nil) }()
+	}
+	waitUntil(t, "two requests are in progress", func() bool { return len(up.BlobRequests()) == 2 })
+
+	// The request past the limit is refused before anything else is looked
+	// at: with a credential, and without one.
+	for what, header := range map[string]http.Header{"with a credential": f.as(deviceA), "without a credential": nil} {
+		r := f.request(t, http.MethodGet, "/v2/", header)
+		f.expectRefused(t, r, http.StatusServiceUnavailable, "UNAVAILABLE", "busy")
+		if got := r.header.Get("Retry-After"); got != "10" {
+			t.Errorf("a third request %s: Retry-After %q, want 10", what, got)
+		}
+	}
+	if r := f.get(t, "/healthz"); r.status != http.StatusOK {
+		t.Errorf("/healthz while the limit is reached: status %d, want 200", r.status)
+	}
+
+	close(release)
+	for range 2 {
+		expectBlob(t, "a request that was in progress", <-held, layer)
+	}
+	// And there is room again.
+	if r := f.request(t, http.MethodGet, "/v2/", f.as(deviceA)); r.status != http.StatusOK {
+		t.Errorf("a request after the two ended: status %d, want 200", r.status)
+	}
+}
+
+func TestKeepsEverySecretOutOfItsAnswersAndItsLog(t *testing.T) {
+	const upstreamPassword = "upstream-password-58213"
+	held := registrytest.Credential{Username: "front", Password: upstreamPassword}
+	up := registrytest.Start(t, registrytest.Options{Bearer: &registrytest.Bearer{Service: "registry.test", Credential: &held}})
+	// refusing takes another password than the one the front has for it.
+	refusing := registrytest.Start(t, registrytest.Options{Basic: &registrytest.Credential{Username: "front", Password: "another"}})
+	own, others, unreachable := addApp(up, "acme/app", "own"), addApp(up, "acme/app", "others"), addApp(refusing, "acme/app", "refused")
+	f := startFront(t, withUpstreams(t, map[string]registrytest.Credential{up.Host: held, refusing.Host: held}, up, refusing))
+	f.tell(t, map[string][]string{deviceA: {own.image(), unreachable.image()}})
+
+	issuing := f.credentialRequest(t, http.MethodPost, "/credential", certFor(t, f.ca, time.Now(), deviceA))
+	var issued credential
+	if err := json.Unmarshal(issuing.body, &issued); err != nil || issuing.status != http.StatusOK {
+		t.Fatalf("POST /credential: status %d, body %s (%v)", issuing.status, issuing.body, err)
+	}
+	header := basic(issued.Username, issued.Password)
+	path := func(a app, kind, reference string) string { return "/v2/" + a.repo + "/" + kind + "/" + reference }
+	answers := map[string]response{
+		"a ping":                     f.request(t, http.MethodGet, "/v2/", header),
+		"a served manifest":          f.request(t, http.MethodGet, path(own, "manifests", own.digest), header),
+		"a served blob":              f.request(t, http.MethodGet, path(own, "blobs", own.layer1), header),
+		"a refused manifest":         f.request(t, http.MethodGet, path(own, "manifests", others.digest), header),
+		"an upstream that refuses":   f.request(t, http.MethodGet, path(unreachable, "manifests", unreachable.digest), header),
+		"a request without a header": f.request(t, http.MethodGet, path(own, "manifests", own.digest), nil),
+		"a bad password":             f.request(t, http.MethodGet, "/v2/", basic(deviceA, issued.Password+"x")),
+		"a refused credential":       f.credentialRequest(t, http.MethodPost, "/credential", certFor(t, f.ca, time.Now(), deviceB)),
+	}
+	for what, status := range map[string]int{"a ping": 200, "a served manifest": 200, "a served blob": 200, "a refused manifest": 403,
+		"an upstream that refuses": 502, "a request without a header": 401, "a bad password": 401, "a refused credential": 401} {
+		if answers[what].status != status {
+			t.Fatalf("%s: status %d, want %d; body %s", what, answers[what].status, status, answers[what].body)
+		}
+	}
+
+	secrets := map[string]string{
+		"the upstream password":              upstreamPassword,
+		"the upstream credential as Basic":   base64.StdEncoding.EncodeToString([]byte("front:" + upstreamPassword)),
+		"an upstream token":                  "test-token-",
+		"the signing key":                    string(f.signingKey),
+		"the signing key in base64":          base64.StdEncoding.EncodeToString(f.signingKey),
+		"the signing key in URL base64":      base64.RawURLEncoding.EncodeToString(f.signingKey),
+		"the signing key in hexadecimal":     hex.EncodeToString(f.signingKey),
+		"the pull credential's password":     issued.Password,
+		"the pull credential as Basic":       strings.TrimPrefix(header.Get("Authorization"), "Basic "),
+		"the pull credential's signature":    issued.Password[11:],
+		"the password that was not accepted": issued.Password + "x",
+	}
+	for name, secret := range secrets {
+		for what, r := range answers {
+			var whole bytes.Buffer
+			_ = r.header.Write(&whole)
+			whole.Write(r.body)
+			if strings.Contains(whole.String(), secret) {
+				t.Errorf("the answer to %s holds %s", what, name)
+			}
+		}
+		if strings.Contains(f.log.String(), secret) {
+			t.Errorf("the log holds %s: %s", name, f.log)
+		}
+	}
+	// The password is in the answer that issues it, and nowhere else.
+	if !bytes.Contains(issuing.body, []byte(issued.Password)) {
+		t.Errorf("the issuing answer does not hold the password")
 	}
 }

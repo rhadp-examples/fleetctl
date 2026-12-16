@@ -2,6 +2,7 @@ package registry_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -324,5 +325,145 @@ func TestAnswersNotReadyForADeviceNoShardNamesYet(t *testing.T) {
 	f.Deliver("registry/images/abc", shard(t, map[string][]string{other: {}, deviceA: {own.image()}}))
 	if r := f.manifest(t, deviceA, own.repo, own.digest); r.status != http.StatusOK {
 		t.Errorf("after its shard names it: status %d, want 200; body %s", r.status, r.body)
+	}
+}
+
+// blob asks the front, as did, for the blob digest of the repository repo,
+// with the headers of extra beside the credential.
+func (f *testFront) blob(t *testing.T, did, repo, digest string, extra http.Header) response {
+	t.Helper()
+	header := f.as(did)
+	for name, values := range extra {
+		header[name] = values
+	}
+	return f.request(t, http.MethodGet, "/v2/"+repo+"/blobs/"+digest, header)
+}
+
+// expectBlob checks that r is the whole blob of the digest.
+func expectBlob(t *testing.T, what string, r response, digest string) {
+	t.Helper()
+	if r.status != http.StatusOK || r.readErr != nil || registrytest.Digest(r.body) != digest {
+		t.Errorf("%s: status %d with %d bytes (%v), want 200 with the blob %s", what, r.status, len(r.body), r.readErr, digest)
+	}
+	if got := r.header.Get("Docker-Content-Digest"); r.status == http.StatusOK && got != digest {
+		t.Errorf("%s: Docker-Content-Digest %q, want %q", what, got, digest)
+	}
+}
+
+func TestServesTheConfigAndTheLayersOfAManifestTheDeviceMayFetch(t *testing.T) {
+	t.Run("of an image of its set, without having served the manifest", func(t *testing.T) {
+		up := registrytest.Start(t, registrytest.Options{})
+		own := addApp(up, "acme/app", "own")
+		f := frontOf(t, up)
+		f.tell(t, map[string][]string{deviceA: {own.image()}})
+
+		for what, blob := range map[string]string{"the config": own.config, "the first layer": own.layer1, "the second layer": own.lay2} {
+			expectBlob(t, what, f.blob(t, deviceA, own.repo, blob, nil), blob)
+		}
+		head := f.request(t, http.MethodHead, "/v2/"+own.repo+"/blobs/"+own.layer1, f.as(deviceA))
+		if head.status != http.StatusOK || len(head.body) != 0 || head.header.Get("Content-Length") == "" {
+			t.Errorf("HEAD of a layer: status %d with %d bytes and Content-Length %q, want 200 with the headers alone", head.status, len(head.body), head.header.Get("Content-Length"))
+		}
+	})
+	t.Run("of an image an index of its set lists", func(t *testing.T) {
+		up := registrytest.Start(t, registrytest.Options{})
+		index, arm64, amd64 := multiArch(up)
+		f := frontOf(t, up)
+		f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/os@" + index}})
+
+		expectBlob(t, "a layer of the first image of the index", f.blob(t, deviceA, arm64.repo, arm64.lay2, nil), arm64.lay2)
+		expectBlob(t, "the config of the second image of the index", f.blob(t, deviceA, amd64.repo, amd64.config, nil), amd64.config)
+	})
+	t.Run("when the upstream fails for its manifest", func(t *testing.T) {
+		up := registrytest.Start(t, registrytest.Options{})
+		own := addApp(up, "acme/app", "own")
+		up.Respond("acme/app", own.digest, registrytest.Status(http.StatusInternalServerError, "broken"))
+		f := frontOf(t, up)
+		f.tell(t, map[string][]string{deviceA: {own.image()}})
+
+		f.expectRefused(t, f.blob(t, deviceA, own.repo, own.layer1, nil), http.StatusBadGateway, "UPSTREAM", "upstream")
+		if asked := up.BlobRequests(); len(asked) != 0 {
+			t.Errorf("the upstream was asked for a blob: %+v", asked)
+		}
+	})
+}
+
+func TestRefusesABlobNoManifestOfTheDeviceNamesWithoutFetchingIt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// ask returns the repository and the digest that are asked for.
+		ask func(up *registrytest.Registry, own, others app) (repo, digest string)
+	}{
+		{"a digest no manifest names", func(up *registrytest.Registry, own, _ app) (string, string) {
+			return own.repo, up.AddBlob("acme/app", []byte("named by nothing"))
+		}},
+		{"a layer of another device's image", func(_ *registrytest.Registry, own, others app) (string, string) {
+			return own.repo, others.layer1
+		}},
+		{"a layer of its image in another repository", func(up *registrytest.Registry, own, _ app) (string, string) {
+			up.AddBlob("acme/other", []byte("first layer of own"))
+			return up.Host + "/acme/other", own.layer1
+		}},
+		{"the digest of its manifest", func(_ *registrytest.Registry, own, _ app) (string, string) {
+			return own.repo, own.digest
+		}},
+		{"what is no digest", func(_ *registrytest.Registry, own, _ app) (string, string) {
+			return own.repo, "latest"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := registrytest.Start(t, registrytest.Options{})
+			own, others := addApp(up, "acme/app", "own"), addApp(up, "acme/app", "others")
+			f := frontOf(t, up)
+			f.tell(t, map[string][]string{deviceA: {own.image()}, deviceB: {others.image()}})
+			repo, asked := tc.ask(up, own, others)
+
+			r := f.blob(t, deviceA, repo, asked, nil)
+
+			f.expectRefused(t, r, http.StatusForbidden, "DENIED", "not-in-desired-state")
+			if blobs := up.BlobRequests(); len(blobs) != 0 {
+				t.Errorf("the upstream was asked for a blob: %+v", blobs)
+			}
+		})
+	}
+}
+
+func TestWritesOneLogLineForEachRequestUnderV2(t *testing.T) {
+	up := registrytest.Start(t, registrytest.Options{})
+	own, others := addApp(up, "acme/app", "own"), addApp(up, "acme/app", "others")
+	f := frontOf(t, up)
+	f.tell(t, map[string][]string{deviceA: {own.image()}})
+
+	f.request(t, http.MethodGet, "/v2/", f.as(deviceA))
+	f.manifest(t, deviceA, own.repo, own.digest)
+	f.blob(t, deviceA, own.repo, own.layer1, nil)
+	f.manifest(t, deviceA, own.repo, others.digest)
+	f.request(t, http.MethodGet, "/v2/"+own.repo+"/manifests/"+own.digest, nil)
+	f.request(t, http.MethodGet, "/v2/"+own.repo+"/blobs/"+own.layer1, basic(deviceA, "x"))
+	f.manifest(t, deviceA, own.repo, "latest")
+	f.get(t, "/healthz")
+
+	want := []map[string]any{
+		{"kind": "ping", "status": 200.0, "did": deviceA},
+		{"kind": "manifest", "status": 200.0, "did": deviceA, "repository": own.repo, "digest": own.digest},
+		{"kind": "blob", "status": 200.0, "did": deviceA, "repository": own.repo, "digest": own.layer1},
+		{"kind": "manifest", "status": 403.0, "did": deviceA, "repository": own.repo, "digest": others.digest, "reason": "not-in-desired-state"},
+		{"kind": "manifest", "status": 401.0, "repository": own.repo, "digest": own.digest, "reason": "no-credential"},
+		{"kind": "blob", "status": 401.0, "did": deviceA, "repository": own.repo, "digest": own.layer1, "reason": "bad-credential"},
+		{"kind": "manifest", "status": 403.0, "did": deviceA, "repository": own.repo, "digest": "latest", "reason": "tag"},
+	}
+	lines := f.requestLines(t)
+	if len(lines) != len(want) {
+		t.Fatalf("the log holds %d lines of requests, want %d: %s", len(lines), len(want), f.log)
+	}
+	for i, line := range lines {
+		if _, err := time.Parse(time.RFC3339Nano, fmt.Sprint(line["time"])); err != nil {
+			t.Errorf("line %d has the time %v: %v", i, line["time"], err)
+		}
+		for _, field := range []string{"kind", "status", "did", "repository", "digest", "reason", "detail"} {
+			if got, expected := line[field], want[i][field]; got != expected {
+				t.Errorf("line %d has the %s %v, want %v: %v", i, field, got, expected, line)
+			}
+		}
 	}
 }

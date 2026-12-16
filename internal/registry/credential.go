@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/x509"
@@ -23,6 +24,7 @@ const CredentialLifetime = 24 * time.Hour
 // answers name it.
 const (
 	reasonNotReady      = "not-ready"
+	reasonBusy          = "busy"
 	reasonUnsupported   = "unsupported"
 	reasonNoCredential  = "no-credential"
 	reasonBadCredential = "bad-credential"
@@ -245,6 +247,13 @@ func (f *Front) fail(w http.ResponseWriter, req v2Request, did string, failed *f
 // whose credential the request carries, then what it asks for.
 func (f *Front) serveV2(w http.ResponseWriter, r *http.Request) {
 	req := parseV2(r.Method, r.URL.Path)
+	// The limit comes first of all: a front that is busy looks at nothing.
+	defer f.inProgress.Add(-1)
+	if f.inProgress.Add(1) > f.maxRequests {
+		f.fail(w, req, "", &failure{status: http.StatusServiceUnavailable, code: codeUnavailable, reason: reasonBusy,
+			message: "the front has as many requests in progress as it takes"})
+		return
+	}
 	if !f.data.ready() {
 		f.fail(w, req, "", &failure{status: http.StatusServiceUnavailable, code: codeUnavailable, reason: reasonNotReady,
 			message: "the list of enrolled devices was not read yet"})
@@ -259,6 +268,16 @@ func (f *Front) serveV2(w http.ResponseWriter, r *http.Request) {
 		f.fail(w, req, did, &failure{status: http.StatusUnauthorized, code: codeUnauthorized, reason: reason, message: message})
 		return
 	}
+	// The request ends when its device leaves the list or the front stops.
+	ctx, cancel := context.WithCancelCause(r.Context())
+	defer cancel(nil)
+	defer f.requests.add(did, cancel)()
+	r = r.WithContext(ctx)
+	// A list that came between the check above and here did not end it.
+	if !f.data.enrolled(did) {
+		f.fail(w, req, did, notEnrolled())
+		return
+	}
 	switch req.kind {
 	case kindPing:
 		w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
@@ -271,9 +290,17 @@ func (f *Front) serveV2(w http.ResponseWriter, r *http.Request) {
 		f.logRequest(req, answer{status: http.StatusOK, did: did})
 	case kindManifest:
 		f.serveManifest(w, r, req, did)
+	case kindBlob:
+		f.serveBlob(w, r, req, did)
 	default:
 		// Devices pull, and nothing else: no push, no tag list, no catalog.
 		f.fail(w, req, did, &failure{status: http.StatusMethodNotAllowed, code: codeUnsupported, reason: reasonUnsupported,
 			message: "the front serves pulls of manifests and blobs alone"})
 	}
+}
+
+// notEnrolled is the refusal of a device the list does not name.
+func notEnrolled() *failure {
+	return &failure{status: http.StatusUnauthorized, code: codeUnauthorized, reason: reasonNotEnrolled,
+		message: "the pull credential is not accepted: " + reasonNotEnrolled}
 }

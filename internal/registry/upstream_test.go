@@ -2,9 +2,14 @@ package registry_test
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -275,5 +280,176 @@ func TestPassesTheUpstreamsRateLimitOn(t *testing.T) {
 	up.Respond("acme/app", own.digest, registrytest.Status(http.StatusTooManyRequests, ""))
 	if r := f.manifest(t, deviceA, own.repo, own.digest); r.status != http.StatusTooManyRequests || r.header.Get("Retry-After") != "" {
 		t.Errorf("status %d with Retry-After %q, want 429 without one", r.status, r.header.Get("Retry-After"))
+	}
+}
+
+func TestStreamsABlobFollowingTheUpstreamsRedirectsItself(t *testing.T) {
+	// The registry wants a credential and redirects blobs to a store that
+	// wants none, as registries with a CDN do.
+	up := registrytest.Start(t, registrytest.Options{Basic: &upstreamCredential})
+	store := registrytest.Start(t, registrytest.Options{})
+	own := addApp(up, "acme/app", "own")
+	content := []byte("the bytes of a layer that the store holds, thirty and more of them")
+	layer := store.AddBlob("store", content)
+	up.Respond("acme/app", layer, registrytest.RedirectTo(store.URL+"/v2/store/blobs/"+layer))
+	image := up.AddManifest("acme/app", registrytest.ManifestType, registrytest.Manifest(own.config, layer))
+	f := startFront(t, withUpstreams(t, map[string]registrytest.Credential{up.Host: upstreamCredential}, up, store))
+	f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/app@" + image}})
+
+	r := f.blob(t, deviceA, up.Host+"/acme/app", layer, nil)
+	expectBlob(t, "a blob the upstream redirects", r, layer)
+	if got := r.header.Get("Content-Length"); got != strconv.Itoa(len(content)) {
+		t.Errorf("Content-Length %q, want %d", got, len(content))
+	}
+	if r.header.Get("Location") != "" {
+		t.Errorf("the device is answered a redirect to %q", r.header.Get("Location"))
+	}
+	asked := store.Requests()
+	if len(asked) != 1 {
+		t.Fatalf("the store was asked %d times, want once", len(asked))
+	}
+	for _, req := range asked {
+		if req.Authorization != "" {
+			t.Errorf("the store was shown a credential: %q", req.Authorization)
+		}
+	}
+
+	partial := f.blob(t, deviceA, up.Host+"/acme/app", layer, http.Header{"Range": {"bytes=10-19"}})
+	if partial.status != http.StatusPartialContent || !bytes.Equal(partial.body, content[10:20]) {
+		t.Errorf("with a Range: status %d with the body %q, want 206 with %q", partial.status, partial.body, content[10:20])
+	}
+	if got, want := partial.header.Get("Content-Range"), fmt.Sprintf("bytes 10-19/%d", len(content)); got != want {
+		t.Errorf("with a Range: Content-Range %q, want %q", got, want)
+	}
+	if line := f.lastRequest(t); line["status"] != 206.0 || line["reason"] != nil {
+		t.Errorf("the log line of the partial answer is %v, want status 206 without a reason", line)
+	}
+
+	beyond := f.blob(t, deviceA, up.Host+"/acme/app", layer, http.Header{"Range": {"bytes=5000-"}})
+	f.expectRefused(t, beyond, http.StatusRequestedRangeNotSatisfiable, "RANGE_INVALID", "range")
+}
+
+func TestStreamsALargeBlobWithoutHoldingIt(t *testing.T) {
+	const size = 64 << 20
+	up := registrytest.Start(t, registrytest.Options{})
+	own := addApp(up, "acme/app", "own")
+	// The digest of the bytes the upstream makes as it sends them.
+	hash, buf := sha256.New(), make([]byte, 1<<20)
+	for sent := 0; sent < size; sent += len(buf) {
+		registrytest.Fill(buf, sent)
+		hash.Write(buf)
+	}
+	layer := "sha256:" + hex.EncodeToString(hash.Sum(nil))
+	up.Respond("acme/app", layer, registrytest.Pattern(size))
+	image := up.AddManifest("acme/app", registrytest.ManifestType, registrytest.Manifest(own.config, layer))
+	f := frontOf(t, up)
+	f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/app@" + image}})
+
+	req, err := http.NewRequest(http.MethodGet, "http://"+f.RegistryAddr()+"/v2/"+up.Host+"/acme/app/blobs/"+layer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header = f.as(deviceA)
+
+	// The largest heap during the transfer, beside the one before it.
+	var before, now runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	largest, done, sampled := before.HeapAlloc, make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(sampled)
+		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(5 * time.Millisecond):
+				runtime.ReadMemStats(&now)
+				largest = max(largest, now.HeapAlloc)
+			}
+		}
+	}()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET of the blob: %v", err)
+	}
+	defer resp.Body.Close()
+	received := sha256.New()
+	n, err := io.Copy(received, resp.Body)
+	close(done)
+	<-sampled
+
+	if resp.StatusCode != http.StatusOK || err != nil || n != size {
+		t.Fatalf("status %d with %d bytes (%v), want 200 with %d", resp.StatusCode, n, err, size)
+	}
+	if got := "sha256:" + hex.EncodeToString(received.Sum(nil)); got != layer {
+		t.Errorf("the bytes received hash to %s, want %s", got, layer)
+	}
+	if grown := int64(largest) - int64(before.HeapAlloc); grown >= 16<<20 {
+		t.Errorf("the heap grew by %d MiB during the transfer of 64 MiB, want less than 16", grown>>20)
+	}
+}
+
+func TestPassesOnThatTheUpstreamDoesNotHaveIt(t *testing.T) {
+	up := registrytest.Start(t, registrytest.Options{})
+	own := addApp(up, "acme/app", "own")
+	f := frontOf(t, up)
+	missing := digest("7")
+	lost := registrytest.Digest([]byte("a layer the upstream lost"))
+	image := up.AddManifest("acme/app", registrytest.ManifestType, registrytest.Manifest(own.config, lost))
+	f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/app@" + missing, up.Host + "/acme/app@" + image}})
+
+	f.expectRefused(t, f.manifest(t, deviceA, own.repo, missing), http.StatusNotFound, "MANIFEST_UNKNOWN", "not-found")
+	f.expectRefused(t, f.blob(t, deviceA, own.repo, lost, nil), http.StatusNotFound, "BLOB_UNKNOWN", "not-found")
+}
+
+func TestEndsABlobTransferTheUpstreamStallsOrBreaks(t *testing.T) {
+	content := bytes.Repeat([]byte("0123456789abcdef"), 4096)
+	for _, tc := range []struct {
+		name    string
+		respond http.HandlerFunc
+		detail  string
+	}{
+		{"an upstream that sends nothing more", registrytest.StallAfter(content, len(content)/2), "stalled"},
+		{"an upstream that closes early", registrytest.BreakAfter(content, len(content)/2), "broken"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := registrytest.Start(t, registrytest.Options{})
+			own := addApp(up, "acme/app", "own")
+			layer := up.AddBlob("acme/app", content)
+			image := up.AddManifest("acme/app", registrytest.ManifestType, registrytest.Manifest(own.config, layer))
+			up.Respond("acme/app", layer, tc.respond)
+			f := startFront(t, func(o *registry.Options) {
+				withUpstreams(t, nil, up)(o)
+				o.UpstreamIdleTimeout = 100 * time.Millisecond
+			})
+			f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/app@" + image}})
+
+			started := time.Now()
+			r := f.blob(t, deviceA, own.repo, layer, nil)
+
+			if r.status != http.StatusOK || r.header.Get("Content-Length") != strconv.Itoa(len(content)) {
+				t.Fatalf("status %d announcing %q bytes, want 200 announcing %d", r.status, r.header.Get("Content-Length"), len(content))
+			}
+			if !errors.Is(r.readErr, io.ErrUnexpectedEOF) || len(r.body) >= len(content) {
+				t.Errorf("the body ended after %d of %d bytes with %v, want fewer bytes and an unexpected EOF", len(r.body), len(content), r.readErr)
+			}
+			if !bytes.Equal(r.body, content[:len(r.body)]) {
+				t.Errorf("the %d bytes received are not the blob's first", len(r.body))
+			}
+			if took := time.Since(started); took > 5*time.Second {
+				t.Errorf("the transfer was ended after %s, want soon after the limit of 100 ms", took)
+			}
+			waitUntil(t, "the request's log line", func() bool { return len(f.log.with(t, map[string]any{"event": "request", "kind": "blob"})) == 1 })
+			if line := f.lastRequest(t); line["reason"] != "upstream" || line["detail"] != tc.detail {
+				t.Errorf("the request's log line has the reason %v and the detail %v, want upstream and %s", line["reason"], line["detail"], tc.detail)
+			}
+
+			// The rest is served to a request that asks for it.
+			up.Respond("acme/app", layer, nil)
+			rest := f.blob(t, deviceA, own.repo, layer, http.Header{"Range": {fmt.Sprintf("bytes=%d-", len(r.body))}})
+			if rest.status != http.StatusPartialContent || !bytes.Equal(rest.body, content[len(r.body):]) {
+				t.Errorf("a request for the rest: status %d with %d bytes, want 206 with the %d that were missing", rest.status, len(rest.body), len(content)-len(r.body))
+			}
+		})
 	}
 }

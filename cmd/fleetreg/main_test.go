@@ -21,6 +21,7 @@ import (
 	"github.com/rhadp/fleetctl/internal/broker"
 	"github.com/rhadp/fleetctl/internal/fleetd/fleetdtest"
 	"github.com/rhadp/fleetctl/internal/pki"
+	"github.com/rhadp/fleetctl/internal/registry/registrytest"
 	"github.com/rhadp/fleetctl/internal/testutil"
 )
 
@@ -343,5 +344,106 @@ func TestExitsTwoOnAFlagAnArgumentOrAnUnsetSettingAndPrintsItsUsageForHelp(t *te
 				}
 			}
 		})
+	}
+}
+
+func TestExitsZeroInsideTenSecondsOfSIGTERMAndCutsABlobTransferInProgress(t *testing.T) {
+	const did = "abc00000000000000000000000000001"
+	b := fleetdtest.StartBroker(t)
+	s := useSettings(t, b)
+	up := registrytest.Start(t, registrytest.Options{})
+	caFile := filepath.Join(s.dir, "upstream-ca.crt")
+	if err := os.WriteFile(caFile, up.CAPEM(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(upstreamCASetting, caFile)
+	// A layer the upstream sends over a minute.
+	content := bytes.Repeat([]byte("slow"), 10_000)
+	layer := up.AddBlob("acme/app", content)
+	up.Respond("acme/app", layer, registrytest.Slowly(content, len(content)/600, 100*time.Millisecond))
+	image := up.Host + "/acme/app@" + up.AddManifest("acme/app", registrytest.ManifestType,
+		registrytest.Manifest(up.AddBlob("acme/app", []byte("config")), layer))
+
+	fleet := b.Connect(t, broker.FleetService)
+	fleet.Publish(t, &paho.Publish{Topic: broker.ListTopic, QoS: 1, Retain: true, Payload: []byte(`{"devices":["` + did + `"]}`)})
+	fleet.Publish(t, &paho.Publish{Topic: broker.ImagesTopicPrefix + did[:3], QoS: 1, Retain: true,
+		Payload: []byte(`{"devices":{"` + did + `":["` + image + `"]}}`)})
+
+	r := startCommand()
+	r.started(t)
+
+	// The device's pull credential, for its certificate.
+	device := b.ClientCert(t, did)
+	roots := x509.NewCertPool()
+	roots.AddCert(s.ca.Cert)
+	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "127.0.0.1",
+		Certificates: []tls.Certificate{{Certificate: [][]byte{device.Cert.Raw}, PrivateKey: device.Key}}}}
+	defer transport.CloseIdleConnections()
+	var issued struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		resp, err := (&http.Client{Transport: transport, Timeout: 5 * time.Second}).Post("https://"+s.credential+"/credential", "", nil)
+		if err != nil {
+			t.Fatalf("POST /credential: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			if err := json.Unmarshal(body, &issued); err != nil {
+				t.Fatalf("the credential %s is no JSON: %v", body, err)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("POST /credential: status %d, body %s; stderr: %s", resp.StatusCode, body, r.stderr)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "http://"+s.registry+"/v2/"+up.Host+"/acme/app/blobs/"+layer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth(issued.Username, issued.Password)
+	// The device's images arrive a moment after the list.
+	var resp *http.Response
+	for {
+		if resp, err = http.DefaultClient.Do(req); err != nil {
+			t.Fatalf("GET of the blob: %v", err)
+		}
+		if resp.StatusCode == http.StatusOK {
+			break
+		}
+		resp.Body.Close()
+		if time.Now().After(deadline) {
+			t.Fatalf("GET of the blob: status %d; stderr: %s", resp.StatusCode, r.stderr)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	defer resp.Body.Close()
+	first := make([]byte, 16)
+	if _, err := io.ReadFull(resp.Body, first); err != nil {
+		t.Fatalf("read the blob's first bytes: %v", err)
+	}
+
+	stopped := time.Now()
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+	if exit := r.wait(t, 10*time.Second); exit != 0 {
+		t.Errorf("exit code after SIGTERM = %d, want 0; stderr: %s", exit, r.stderr)
+	}
+	rest, err := io.ReadAll(resp.Body)
+	if err == nil || len(first)+len(rest) >= len(content) {
+		t.Errorf("the download ended with %d of %d bytes and %v, want fewer bytes and an error", len(first)+len(rest), len(content), err)
+	}
+	if took := time.Since(stopped); took > 10*time.Second {
+		t.Errorf("the command and the download ended %s after SIGTERM, want inside 10 s", took)
+	}
+	if listensOn(s.registry) || listensOn(s.credential) {
+		t.Errorf("something still listens on %s or %s", s.registry, s.credential)
 	}
 }
