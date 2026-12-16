@@ -147,7 +147,7 @@ requests and refuses anything else (`PERMISSION_DENIED`,
 host-agent [--socket <path>] [--device-state-socket <path>] [--machine-id-file <path>]
            [--device-type-file <path>] [--host-metrics-file <path>] [--qm-file <path>]
            [--bootc <program>] [--systemctl <program>] [--skopeo <program>]
-           [--state-dir <path>] [--boot-id-file <path>]
+           [--state-dir <path>] [--boot-id-file <path>] [--auth-file <path>]
            [--pull-retry-seconds <n>] [--post-boot-timeout-seconds <n>]
 ```
 
@@ -155,8 +155,8 @@ The defaults are what a device uses: the socket `$HOSTLINK_SOCKET`, else
 `/run/hostlink/hostlink.sock`; the files named above and
 `/usr/lib/fleet/host-metrics`; `/usr/lib/fleet/qm`; `bootc`, `systemctl` and `skopeo` from
 `PATH`; the state directory `/var/lib/host-agent`; the boot id from
-`/proc/sys/kernel/random/boot_id`; a pull retry wait of 5 s and a post-boot
-check of 300 s.
+`/proc/sys/kernel/random/boot_id`; the auth file `/run/ostree/auth.json`; a
+pull retry wait of 5 s and a post-boot check of 300 s.
 
 ### The OS update
 
@@ -237,6 +237,27 @@ read or a `bootc switch` that fails is tried 3 times, 5 s and 10 s apart,
 then the update is `failed`, `pull-failed`. The booted image is never
 touched. `bootc switch` has 1800 s.
 
+**Stage with a credential.** A stage request for an image of the registry
+front carries a credential ([hostlink.md](hostlink.md#the-requests)). The
+host agent writes it into its auth file, `/run/ostree/auth.json`, as
+`{"auths": {"<registry host>": {"auth": "<base64 of username:password>"}}}`,
+mode 0600, in a directory it makes with mode 0700 when there is none. It
+reads the label with `skopeo inspect --authfile <file> docker://<image>`
+and runs `bootc switch <image>` as without a credential: bootc reads that
+file by itself. The file is deleted when the stage ends, however it ends,
+and the credential is kept in memory for that stage alone, its retries
+included. An auth file the agent finds when it starts, left by an agent
+that was stopped during a stage, is deleted before the socket answers
+(`auth-file-removed`). A request without a credential writes no file and
+passes no `--authfile`.
+
+That bootc reads the file was read in bootc's source, at the tag `v1.17.5`:
+`get_global_authfile` in `crates/ostree-ext/src/globals.rs` opens, as root,
+`/run/ostree/auth.json` first, then `/etc/ostree/auth.json` and
+`/usr/lib/ostree/auth.json`, and `merge_default_container_proxy_opts` in
+`crates/ostree-ext/src/container/mod.rs` gives the file it found to every
+pull that names no credentials of its own.
+
 **Activate.** The host agent records the digest, the booted digest and the
 boot id in `os-update.json`, answers `activating`, and runs `systemctl
 reboot`. When the reboot fails, the update is `ready-to-activate` again and
@@ -283,6 +304,7 @@ reason.
 | `not-pinned` | `INVALID_ARGUMENT` | stage with an image not pinned by digest |
 | `busy` | `ABORTED` | an image is `staging` or `activating`, or a drop is in progress |
 | `not-staged` | `FAILED_PRECONDITION` | activate for a digest that is not `ready-to-activate` |
+| `bad-credential` | `INVALID_ARGUMENT` | stage with a credential that fits no auth file; nothing was run |
 | `rolled-back` | `FAILED_PRECONDITION` | stage or roll back to the image the host left |
 | `no-rollback-image` | `FAILED_PRECONDITION` | roll back or drop without a rollback image |
 | `bootc-unavailable` | `UNAVAILABLE` | activate or roll back while `bootc status` fails |
@@ -320,6 +342,7 @@ broker.
 | `--seed-dir` | `/etc/fleet/seed` | the seed: `endpoint`, `ca.crt`, `token` |
 | `--state-dir` | `/var/lib/app-agent` | key, certificate, desired state, app state |
 | `--units-dir` | `/etc/containers/systemd` | QM's quadlet units |
+| `--runtime-dir` | `/run/app-agent` | where the auth file of a pull through the registry front is while the pull runs; made with mode 0700 |
 | `--poll-interval-seconds`, `--answer-limit-seconds`, `--ask-again-seconds` | 2, 5, 10 | how often it asks the host agent, how long it waits, and the wait after no answer |
 | `--outcome-interval-seconds`, `--rejected-interval-seconds` | 10, 300 | how often it asks for the enrollment outcome, and after a rejection |
 | `--retry-cap-seconds` | 300 | the longest back-off for the fleet service, the broker and renewals |
@@ -537,6 +560,16 @@ sent again later; after a refused stage or roll back, or a failed image, the
 agent waits for a new desired state. An activation by force shows as
 `"forced": true` in `os_update`, also after the reboot.
 
+An `os_image` under the desired state's `registry_host` is staged with a
+credential of the registry front
+([Pulling through the registry front](#pulling-through-the-registry-front)):
+the agent gets it before it asks for the stage and sends it with the
+request. A front that refuses the device makes the update `failed`,
+`registry-<error>`, and no stage is asked for. While the credential
+endpoint gives none, the update is `staging` and the endpoint is asked
+again at most every 10 s. After a stage that ended `failed`, `pull-failed`,
+the credential is forgotten, so that the next stage asks for a new one.
+
 The agent logs `os-stage`, `os-roll-back`, `os-activate` and `os-drop` when
 it sends a request, `os-request-refused` and `os-request-unanswered` when
 one fails, and `os-update` when the reported state changes.
@@ -606,6 +639,15 @@ stateDiagram-v2
     activating --> failed: health-check-failed, activation-failed
 ```
 
+**The same revision with another image reference.** The revision is a
+fingerprint of the image as the release names it, so the desired state can
+name a revision the agent holds with another reference: after the fleet
+service is given a registry front, or loses it. The agent then keeps what
+it holds, for the running revision, a staged one and the one before: it
+pulls nothing, restarts nothing, and its state and the unit keep the
+reference they have. A unit that is lost is written again with that
+reference.
+
 The agent keeps the running revision and the one before, and deletes older
 images and config. An independent app that leaves the desired state is
 stopped and its unit, config, images and volume `<name>-data` deleted; a
@@ -652,6 +694,41 @@ apps at revision `baked`.
 | `app-call-failed`, `app-call-timed-out` | warn | a `podman` or `systemctl` call failed, or was killed at its limit (1800 s per pull) | `program`, `args` |
 | `app-not-staged`, `app-not-activated`, `app-not-restored` | warn | a revision could not be staged, activated or put back | `app`, `revision`, `reason` |
 | `apps-not-reconciled`, `apps-not-listed`, `features-not-listed` | error | a reconcile or an inventory listing ended abnormally | `reason` |
+
+### Pulling through the registry front
+
+A desired state from a fleet service that names a registry front carries
+`registry_host` and `registry_credential_url`
+([registry.md](registry.md#how-devices-use-it)). An image whose reference
+begins with `registry_host` and a `/` is pulled with a credential; any
+other image, and every image of a desired state without the two fields, is
+pulled as before, with no request and no auth file.
+
+**The credential.** The agent sends `POST <registry_credential_url>/credential`
+with its device certificate, trusting the fleet's CA (`ca.crt`, and
+`ca.crt.next` during a CA replacement), and waits at most 30 s. It keeps
+the answer in memory, never on disk, and uses it for every pull until less
+than an hour of it is left; then it asks again. Pulls that need one at the
+same time share one request.
+
+| The endpoint… | An app or feature update | The OS update |
+|---|---|---|
+| answers with a credential | goes on | goes on |
+| refuses the device (401 with `error`) | `failed`, `registry-<error>`: `registry-not-enrolled`, `registry-expired`, `registry-untrusted`, `registry-no-certificate`; nothing is pulled | the same reason; no stage is asked for |
+| gives none (unreachable, 503, any other answer) | a failed pull attempt: 3 attempts, then `failed`, `pull-failed` | stays `staging`; asked again at most every 10 s |
+
+The agent logs `registry-credential-not-given` (warn) with `reason` when it
+is given none. No log line holds a credential.
+
+**The pull.** The agent writes
+`{"auths": {"<registry_host>": {"auth": "<base64 of username:password>"}}}`
+to `auth.json` in its runtime directory, mode 0600, and runs `podman pull
+<image>` with `REGISTRY_AUTH_FILE` naming the file: the arguments are those
+of a pull without a credential. The file is deleted when the pull ends. A
+pull that fails makes the agent forget the credential, so that the next
+attempt is preceded by a new request; one that succeeds leaves it kept. The
+agent removes an auth file it finds in the runtime directory when it
+starts.
 
 ### Features
 
@@ -1117,6 +1194,8 @@ cloud side, `fleetctl device show <did>` shows the last inventory as
 | the device never shows up as a pending enrollment | `not-enrolled` or `fleet-service-unreachable` in the app agent's log |
 | enrolled, but never online | `broker-unreachable`, `broker-refused` or `broker-unknown` |
 | an OS update ends `failed`, `pull-failed` | `program-failed` for `bootc switch` in the host agent's log; its `stderr` says why |
+| an update ends `failed`, `registry-…` | the registry front refused the device a credential: `registry-not-enrolled` for a device the fleet does not know, `registry-expired` or `registry-untrusted` for its certificate ([registry.md](registry.md#the-pull-credential)) |
+| pulls through the front fail and the agent logs `registry-credential-not-given` | the device does not reach `registry_credential_url`, or the front is not ready; `reason` says which |
 | an OS update ends `rolled-back` | `failed_checks` in `os_update`, and `post-boot-check-failed` in the boot before |
 | a change stays `awaiting-approval` | the change's `reason` in `changes`: `device-not-safe` means `safe-to-update` is not `true` |
 | metrics `failed` | `metrics.qm.reason`, and `metrics-failed` with its `output` |

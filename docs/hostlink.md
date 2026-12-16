@@ -142,12 +142,22 @@ is not listening yet counts as one that has not answered yet.
 | Resource id | Request | Payload | Answer | Refusals specific to it |
 |---|---|---|---|---|
 | 1 | read status | none, or `{"platform_apps": [{"name": "<app>", "healthy": true}]}` | the status: `did`, `architecture`, `device_type`, `os`, `qm`, `os_update`, `rolled_back_digest`, `metrics` | none |
-| 2 | stage | `{"image": "<repository>@sha256:<64 hex>"}` | the OS update, usually `staging` | `not-pinned`, `rolled-back`, `busy` |
+| 2 | stage | `{"image": "<repository>@sha256:<64 hex>"}`, and for an image of the registry front also `"credential": {"username": "…", "password": "…"}` | the OS update, usually `staging` | `not-pinned`, `bad-credential`, `rolled-back`, `busy` |
 | 3 | activate | `{"digest": "sha256:<64 hex>"}` | the OS update, `activating`; the host reboots after answering | `not-staged`, `bootc-unavailable`, `state-not-written`, `busy` |
 | 4 | roll back | none | the OS update to the rollback image, `ready-to-activate` | `no-rollback-image`, `rolled-back`, `bootc-unavailable`, `busy` |
 | 5 | read signals | none | `{"signals": {"<name>": "<value>", ...}}` | `device-state-unavailable` (`UNAVAILABLE`) when the device-state service does not answer within 2 s |
 | 6 | drop | none | `{"digest": "sha256:..."}` of what was queued for the next boot, or `{"digest": null}` | `no-rollback-image`, `drop-failed`, `bootc-unavailable`, `busy` |
 | any other | | | | `operation-not-allowed` (`PERMISSION_DENIED`) |
+
+A stage request's `credential` is what the host agent pulls the image
+with: it writes it into its auth file for the registry host of `image` (the
+part before the first `/`), for that stage alone, and deletes the file when
+the stage ends ([device.md](device.md#the-os-update)). A `credential` that
+is no object of a `username` and a `password`, both non-empty strings
+without a line break, the user name without `:`, is refused with
+`bad-credential`
+(`INVALID_ARGUMENT`) before anything runs. A request without the key is
+staged without a credential. The host agent never logs the credential.
 
 A status, as read status answers it:
 

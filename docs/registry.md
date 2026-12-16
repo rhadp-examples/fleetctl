@@ -12,15 +12,19 @@ device reads it; of manifests, which are small, it keeps the 1000 it used
 last in memory, and no more than 64 MiB of them, each checked against its
 digest.
 
-Nothing points a device at the front yet. The fleet service publishes what
-each device may pull, and the front serves it to whoever asks with a valid
-credential; the desired state a device is given still names the upstream
-registries.
+A fleet service that is given the front's two addresses sends its devices
+there: every image reference of the desired state a device is given names
+the front, and the device's agents ask the front for the credential they
+pull with ([How devices use it](#how-devices-use-it)). Without the two
+settings the desired state names the upstream registries, as before, and
+the front serves whoever asks it with a valid credential.
 
 ## Contents
 
 - [How a pull goes](#how-a-pull-goes): the two endpoints and what happens
   at each.
+- [How devices use it](#how-devices-use-it): the fleet service's two
+  settings, the rewritten references, and what each agent does.
 - [Running it](#running-it): the settings and the two Secrets an operator
   creates.
 - [The pull credential](#the-pull-credential): how a device gets one and
@@ -76,6 +80,78 @@ there.
 
 `GET /healthz` of the registry endpoint answers 200 once the front has read
 the list of enrolled devices from the broker, and 503 before.
+
+## How devices use it
+
+The fleet service has two settings, set together or not at all:
+
+| Setting | Value | Meaning |
+|---|---|---|
+| `FLEETD_REGISTRY_PUBLIC_URL` | `https://<host>` or `https://<host>:<port>` | the front's registry endpoint as devices reach it |
+| `FLEETD_REGISTRY_CREDENTIAL_URL` | the same form | the front's credential endpoint as devices reach it |
+
+One without the other, or a value of another form (another scheme, a path,
+a query, user information), stops `fleetd serve` at start with one line
+that names the variable, and nothing listens.
+
+With both set, the desired state **as a device is given it** differs from
+the stored one in this way and no other
+([desired-state.md](desired-state.md#delivering-it-to-the-device)):
+
+- `os_image` and each app's and feature's `image` name the front:
+  `ghcr.io/acme/app@sha256:…` becomes
+  `<front host>/ghcr.io/acme/app@sha256:…`. A reference without a registry
+  is Docker Hub's: `acme/app@…` becomes `<front host>/docker.io/acme/app@…`
+  and `app@…` becomes `<front host>/docker.io/library/app@…`. An app
+  without an image keeps none.
+- `registry_host` is the front's host (with its port, when the URL has
+  one), and `registry_credential_url` the credential endpoint's URL.
+- Each `revision` is the one of the upstream reference: it does not change
+  when the settings are set, changed or removed.
+
+What `fleetctl device show` prints as `desired`, what a release holds and
+what the fleet service publishes for the front keep the upstream
+references.
+
+**Setting, changing or removing the settings** gives every device a new
+change number at the fleet service's next start, and one nudge once the
+service has connected to the broker, so that each device asks for its
+desired state again. A further start with the same settings changes
+nothing and nudges nobody.
+
+**A registry with a port** has no repository name at the front. A change
+that would give a device an image of such a registry
+(`registry.example.com:5000/acme/app@…`) is not taken while the settings
+are set: the device keeps its previous desired state and gets the
+condition `upstream-port`
+([desired-state.md](desired-state.md#conditions)).
+
+**On the device**, the agents treat an image under `registry_host` as one
+to pull with a credential, and every other image as before
+([device.md](device.md#pulling-through-the-registry-front)):
+
+- The app agent asks `registry_credential_url` for a credential with its
+  device certificate, keeps it in memory, and asks again once less than an
+  hour of it is left. For a pull it writes the credential into an auth file
+  of its own, which Podman reads through `REGISTRY_AUTH_FILE`, and deletes
+  the file when the pull ends.
+- For the OS image it sends the credential to the host agent with the stage
+  request. The host agent writes it into the auth file bootc reads, gives
+  the same file to `skopeo inspect`, and deletes it when the stage ends.
+
+No program's arguments or log hold the credential.
+
+**Before the settings are set, every device must run agents that know the
+front.** An older app agent does not ask for a credential: it would pull
+the front's references without one and be refused. Update the fleet's OS
+image and the app agent first, then set the settings.
+
+**An image whose reference alone changed is not pulled again.** A device
+that runs `ghcr.io/acme/app@sha256:…` and is then given
+`<front host>/ghcr.io/acme/app@sha256:…` at the same revision keeps what it
+runs: no pull, no restart, and its unit keeps the reference it was written
+with
+([ADR 41](adr/41-rewrite-image-references-for-the-front-when-a-device-is-given-its-desired-state.md)).
 
 ## Running it
 
@@ -283,6 +359,13 @@ oc create secret generic fleetreg-signing-key -n <namespace> --from-file=key=sig
 
 The front reads both when it starts: restart its pods after changing either
 (`oc rollout restart deployment/fleetreg`).
+
+The fleet service's Deployment carries the front's two addresses, made
+from the hosts of the two routes, which an overlay sets once, at the
+routes: `FLEETD_REGISTRY_PUBLIC_URL` is `https://<host of the Route
+fleetreg>` and `FLEETD_REGISTRY_CREDENTIAL_URL` is `https://<host of the
+Route fleetreg-credential>:443`. A fleet service deployed from these
+manifests therefore sends its devices through the front.
 
 The front's image is `ghcr.io/rhadp/fleetreg`. It holds `fleetreg` alone, runs
 as any user id in group 0 and has no writable path. GitHub Actions builds it
