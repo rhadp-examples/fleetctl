@@ -41,6 +41,9 @@ flowchart LR
         API --- DB
     end
 
+    Front["registry front<br/>(fleetreg)"]
+    Registries[("image registries")]
+
     subgraph Device["AutoSD device"]
         subgraph Host["Host"]
             HostAgent["host-agent"]
@@ -58,6 +61,10 @@ flowchart LR
     API -- "MQTT over mutual TLS" --> Broker
     AppAgent -- "HTTPS, only to enroll" --> API
     AppAgent -- "MQTT over mutual TLS" --> Broker
+    Broker -- "enrolled devices, their images" --> Front
+    AppAgent -- "HTTPS: credential, app images" --> Front
+    Bootc -- "HTTPS: OS image" --> Front
+    Front -- "HTTPS, the registries' credentials" --> Registries
     AppAgent -- "Unix socket" --> HostAgent
     HostAgent --> DeviceState
     HostAgent --> Bootc
@@ -243,6 +250,11 @@ sequenceDiagram
     Note over Op,FS: --wait returns once every device of the fleet<br/>reports that change and nothing is still on its way
 ```
 
+With a registry front, the desired state names the front before every image,
+and both pulls above go through it: the app agent asks the front for a pull
+credential, pulls with it, and passes it on with the stage request
+([registry.md](registry.md#how-devices-use-it)).
+
 The same flow carries every kind of change: a new release, new config
 values, a feature switched on, metrics collection switched on, or an
 operator's approval. `fleetctl device update --now` and
@@ -277,7 +289,9 @@ What the host agent does in each step:
 1. **Stage.** It reads the image's `device.type` label with `skopeo` and
    refuses an image built for another device type. Then it runs
    `bootc switch` to pull the image and queue it for the next boot. The
-   booted image stays untouched.
+   booted image stays untouched. When the image is pulled through the
+   registry front, both read the pull credential the stage request carried
+   from a file that exists only while the stage runs.
 2. **Activate.** It records what it is about to do in its state file, then
    reboots.
 3. **Check.** After the reboot it checks, for up to 5 minutes, that QM

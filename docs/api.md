@@ -304,7 +304,10 @@ both approve ([Approvals](#approvals)).
 A device whose labels match two or more fleets of its type is in no fleet
 and shows the condition `fleet-conflict`, keeping its desired state until
 only one matches; a match with a fleet of another type shows
-`type-mismatch` ([desired-state.md](desired-state.md#conditions)).
+`type-mismatch` ([desired-state.md](desired-state.md#conditions)). With a
+[registry front](registry.md), a change that would give a device an image of
+a registry with a port is not applied to it, and the device shows
+`upstream-port`.
 
 ### Fleets
 
@@ -347,7 +350,7 @@ The fields you will read most:
 |---|---|
 | `state` | `enrolled` (never reported), `online` (reported less than 180 s ago) or `offline` |
 | `fleet`, `override` | where its release and update mode come from |
-| `desired` | its desired state, with the `change` it was worked out under ([desired-state.md](desired-state.md)) |
+| `desired` | its desired state, with the `change` it was worked out under ([desired-state.md](desired-state.md)). Images are as the release names them: the registry front, when there is one, is put before them only in what the device is sent |
 | `actual`, `last_seen` | its last inventory, kept whole as the device sent it ([device.md](device.md#the-inventory)), and when it arrived |
 | `certificate` | expiry and CA (hex SHA-256 of the CA's certificate) of the certificate last issued to it |
 
