@@ -89,6 +89,13 @@ transfer, and so does the device's deletion, also while the front waits for
 the device to read. Otherwise a device that asks and does not read would
 hold one of the front's 1000 requests for as long as it liked.
 
+**A request that ends while an upstream is asked is not the upstream's
+failure.** A device that closes its connection, or a front that stops, while
+the front waits for an upstream is logged with a reason of its own,
+`device-gone` (status 499) or `stopping` (503), and gets no answer. Logged as
+`upstream`, it sent an operator looking for a fault where none was. These
+two reasons are beside the ones the front's specification lists.
+
 **Nothing local starts a front.** `make cloud-up` and `fleetd local up` stay
 as they are. Local devices pull public images from where they are, and a
 front on a developer's machine would need a certificate the devices trust

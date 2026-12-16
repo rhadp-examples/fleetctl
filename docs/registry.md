@@ -318,6 +318,14 @@ The `reason` of a request that was not served:
 | `rate-limited` | 429 |
 | `upstream`, `digest-mismatch`, `manifest-too-large` | 502 |
 | `not-ready`, `busy` | 503 |
+| `stopping` | 503 |
+| `device-gone` | 499 |
+
+`device-gone` and `stopping` are of a request that ended while the front
+waited for an upstream, with nothing wrong at the upstream: the device
+closed its connection, or the front is stopping. Nothing is answered, the
+connection is closed, and the status is in the log alone. A `device-gone`
+line has the level `info`; every other line with a reason has `warn`.
 
 With the reason `upstream`, `detail` says what failed: `connect`, `timeout`,
 `redirects` (a sixth redirect, or one to an address without TLS), the
