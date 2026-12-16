@@ -7,8 +7,9 @@ which it gets for its device certificate, and is served the images of its own
 desired state and no others.
 
 The front is a program and an image of its own, beside the fleet service. It
-stores nothing: every manifest and blob is streamed from the upstream while
-the device reads it.
+writes nothing to disk. A blob is streamed from the upstream while the
+device reads it; of manifests, which are small, it keeps the 1000 it used
+last in memory, each checked against its digest.
 
 Nothing points a device at the front yet. The fleet service publishes what
 each device may pull, and the front serves it to whoever asks with a valid
@@ -82,7 +83,7 @@ environment, most of which name files; `fleetreg --help` lists them. A
 required one that is not set ends the start with one line on standard error
 (`fleetreg: FLEETREG_TLS_CERT_FILE is not set`) and exit code 2. A file that
 cannot be used, or an address that cannot be listened on, ends it with a
-line that names the variable and exit code 1.
+line and exit code 1; for a file, the line names its variable.
 
 | Variable | Meaning |
 |---|---|
@@ -168,7 +169,8 @@ each pinned by digest. A device may fetch:
 Everything is asked for by digest. The front checks that a manifest the
 upstream sent hashes to the digest asked for before it passes it on.
 `Range` requests of a blob are passed to the upstream, so an interrupted
-pull resumes.
+pull resumes. In a manifest, what is not a `sha256:` digest names nothing the
+front serves.
 
 Errors under `/v2/` have the registry API's form,
 `{"errors": [{"code": "…", "message": "…"}]}`:
@@ -191,8 +193,8 @@ asks it to: with the credential of its file for a Basic challenge, or with a
 token of the realm a Bearer challenge names, which it keeps until shortly
 before the token expires. It asks a token realm only over HTTPS, and when an
 upstream redirects a blob to another host, as registries do to their
-storage, it follows without the credential. A device's own credential never
-reaches an upstream.
+storage, it follows without the credential, and only to an `https` address.
+A device's own credential never reaches an upstream.
 
 Its limits:
 
@@ -202,6 +204,7 @@ Its limits:
 | A manifest | 4 MiB; a larger one is answered 502 |
 | Waiting for an upstream's connection, and for its answer to begin | 30 s each |
 | An upstream sending nothing of a blob | 30 s, then the transfer is ended |
+| A device taking nothing of a blob | 30 s, then the transfer is ended |
 | Redirects followed | 5 |
 
 A transfer that cannot be finished (the upstream stalled or broke off, the
@@ -210,14 +213,15 @@ the device sees a short read, and resumes with a `Range` request.
 
 ## The log
 
-The front writes one JSON object per line to standard output, with `time`,
+The front writes one JSON object per line to standard error, with `time`,
 `level` and `event`. No line holds a password, a token or the signing key.
 
 | Event | Meaning |
 |---|---|
 | `started`, `stopped` | The front's start, with `version` and the two addresses, and its end. |
 | `connected`, `disconnected` | Its connection to the broker. It reconnects by itself, waiting up to 30 s between tries. |
-| `not-subscribed` | The broker did not accept its subscriptions; it connects anew. |
+| `not-subscribed` | The broker did not accept its subscriptions; it asks again every second. |
+| `not-serving` | An endpoint stopped accepting connections by itself, with `error`. |
 | `invalid-front-data` | A payload of the broker it could not read, with `topic`. What it held stays. |
 | `credential` | A request at the credential endpoint, with `status`, `did` and, when refused, `reason`. |
 | `request` | A request under `/v2/`, with `kind` (`ping`, `manifest`, `blob`, `other`), `status`, `did`, `repository`, `digest` and, when not served, `reason` and `detail`. |
@@ -238,8 +242,8 @@ The `reason` of a request that was not served:
 | `not-ready`, `busy` | 503 |
 
 With the reason `upstream`, `detail` says what failed: `connect`, `timeout`,
-`redirects`, the upstream's status, or for a blob that was cut `broken` or
-`stalled`.
+`redirects` (a sixth redirect, or one to an address without TLS), the
+upstream's status, or for a blob that was cut `broken` or `stalled`.
 
 When a device cannot pull, find its lines by `did`. `not-enrolled` with a
 device you expect to be enrolled, or `not-ready` that does not pass, means

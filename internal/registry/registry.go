@@ -271,7 +271,13 @@ func Start(opts Options) (*Front, error) {
 	} {
 		server := &http.Server{Handler: s.handler, ReadHeaderTimeout: 10 * time.Second, ErrorLog: nil}
 		f.servers = append(f.servers, server)
-		go func() { _ = server.Serve(s.listener) }()
+		go func() {
+			// Serve ends when the front is closed; an endpoint that ends
+			// by itself is said.
+			if err := server.Serve(s.listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				f.log.write(entry{Level: levelError, Event: "not-serving", Error: err.Error()})
+			}
+		}()
 	}
 	if brokerURL != "" {
 		u, _ := parseBrokerURL(brokerURL)

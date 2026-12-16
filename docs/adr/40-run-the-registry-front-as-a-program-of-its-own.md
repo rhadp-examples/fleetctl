@@ -71,9 +71,17 @@ front refuses a device the list does not name whatever a shard says.
 checked against the digest asked for before any of it is passed on; a blob is
 served when it is the config or a layer of a manifest the device may have,
 which the front finds by asking the upstream for manifests alone. It asks a
-Bearer realm for a token only over HTTPS, and follows a redirect to another
-host or scheme without its credential, so an upstream's credential goes to
-that upstream and nowhere else.
+Bearer realm for a token only over HTTPS, follows a redirect to another host
+without its credential and none to an address without TLS, so an upstream's
+credential goes to that upstream and nowhere else. In a manifest, only a
+SHA-256 digest names something: nothing else an upstream wrote there becomes
+part of a request.
+
+**A transfer nobody moves is ended, from either side.** An upstream that
+sends nothing for 30 s and a device that takes nothing for 30 s both end the
+transfer, and so does the device's deletion, also while the front waits for
+the device to read. Otherwise a device that asks and does not read would
+hold one of the front's 1000 requests for as long as it liked.
 
 **Nothing local starts a front.** `make cloud-up` and `fleetd local up` stay
 as they are. Local devices pull public images from where they are, and a

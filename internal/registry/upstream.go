@@ -191,7 +191,9 @@ func newUpstream(opts Options, cas []*x509.Certificate, credentials map[string]u
 		client: &http.Client{
 			Transport: transport,
 			CheckRedirect: func(r *http.Request, via []*http.Request) error {
-				if len(via) > maxRedirects {
+				// A registry sends the front to its store over TLS, never to
+				// a server without it.
+				if len(via) > maxRedirects || r.URL.Scheme != "https" {
 					return errRedirects
 				}
 				// What the front shows the upstream it shows no other
@@ -434,14 +436,20 @@ func readManifest(mediaType string, body []byte) *manifest {
 	if m.mediaType == "" {
 		m.mediaType = read.MediaType
 	}
+	// What is no SHA-256 digest names nothing the front serves or asks an
+	// upstream for.
 	for _, listed := range read.Manifests {
-		m.lists = append(m.lists, listed.Digest)
+		if isDigest(listed.Digest) {
+			m.lists = append(m.lists, listed.Digest)
+		}
 	}
-	if read.Config.Digest != "" {
+	if isDigest(read.Config.Digest) {
 		m.blobs = append(m.blobs, read.Config.Digest)
 	}
 	for _, layer := range read.Layers {
-		m.blobs = append(m.blobs, layer.Digest)
+		if isDigest(layer.Digest) {
+			m.blobs = append(m.blobs, layer.Digest)
+		}
 	}
 	return m
 }
@@ -535,28 +543,48 @@ func (c *manifestCache) put(key string, m *manifest) {
 var copyBuffers = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
 
 // passOn copies the blob body to the device, and ends the request to the
-// upstream through stop when that sends nothing for as long as idle. It
-// returns whether every byte was passed on, and for a transfer the front
-// or the upstream ended, why, as the log names it.
+// upstream through stop when that sends nothing for as long as idle. A
+// device that takes nothing for as long as idle is given up as well, and at
+// once when the request is ended: a device that does not read holds no
+// request open. It returns whether every byte was passed on, and for a
+// transfer the front or the upstream ended, why, as the log names it.
 func passOn(ctx context.Context, stop context.CancelCauseFunc, w http.ResponseWriter, body io.Reader, idle time.Duration) (complete bool, reason, detail string) {
 	buf := copyBuffers.Get().(*[]byte)
 	defer copyBuffers.Put(buf)
 	out := http.NewResponseController(w)
+	// Ending the request ends a write the device does not take, too.
+	ended := context.AfterFunc(ctx, func() { _ = out.SetWriteDeadline(time.Now()) })
+	defer ended()
 	quiet := time.AfterFunc(idle, func() { stop(errStalled) })
 	defer quiet.Stop()
 	for {
 		n, err := body.Read(*buf)
 		if n > 0 {
-			quiet.Reset(idle)
-			if _, err := w.Write((*buf)[:n]); err != nil {
-				// The device is gone.
+			// The upstream is not what stands still while the device is
+			// written to.
+			quiet.Stop()
+			if ctx.Err() == nil {
+				_ = out.SetWriteDeadline(time.Now().Add(idle))
+			}
+			_, failed := w.Write((*buf)[:n])
+			if failed == nil {
+				failed = out.Flush()
+			}
+			if failed != nil {
+				if errors.Is(context.Cause(ctx), errLeft) {
+					return false, reasonNotEnrolled, ""
+				}
+				// The device is gone, or takes nothing.
 				return false, "", ""
 			}
-			_ = out.Flush()
+			quiet.Reset(idle)
 		}
 		switch cause := context.Cause(ctx); {
 		case err == nil:
 		case err == io.EOF:
+			// The connection serves the device's next request without a
+			// limit of this one.
+			_ = out.SetWriteDeadline(time.Time{})
 			return true, "", ""
 		case errors.Is(cause, errStalled):
 			return false, reasonUpstream, detailStalled

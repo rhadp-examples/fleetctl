@@ -9,9 +9,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -451,5 +453,179 @@ func TestEndsABlobTransferTheUpstreamStallsOrBreaks(t *testing.T) {
 				t.Errorf("a request for the rest: status %d with %d bytes, want 206 with the %d that were missing", rest.status, len(rest.body), len(content)-len(r.body))
 			}
 		})
+	}
+}
+
+func TestEndsABlobTransferTheDeviceDoesNotRead(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// leaves says that the device leaves the list during the transfer;
+		// otherwise the front's limit on a transfer that does not move ends
+		// it.
+		leaves bool
+		reason any
+	}{
+		{"when the device leaves the list", true, "not-enrolled"},
+		{"when nothing was taken for as long as a transfer may stand still", false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const size = 64 << 20
+			up := registrytest.Start(t, registrytest.Options{})
+			own := addApp(up, "acme/app", "own")
+			layer := digest("b")
+			up.Respond("acme/app", layer, registrytest.Pattern(size))
+			image := up.AddManifest("acme/app", registrytest.ManifestType, registrytest.Manifest(own.config, layer))
+			f := startFront(t, func(o *registry.Options) {
+				withUpstreams(t, nil, up)(o)
+				if !tc.leaves {
+					o.UpstreamIdleTimeout = 300 * time.Millisecond
+				}
+			})
+			f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/app@" + image}})
+
+			// A device that asks for the blob and then reads nothing of it.
+			conn, err := net.Dial("tcp", f.RegistryAddr())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, err := fmt.Fprintf(conn, "GET /v2/%s/blobs/%s HTTP/1.1\r\nHost: front\r\nAuthorization: %s\r\n\r\n",
+				own.repo, layer, f.as(deviceA).Get("Authorization")); err != nil {
+				t.Fatal(err)
+			}
+			waitUntil(t, "the transfer reaches the upstream", func() bool { return len(up.BlobRequests()) == 1 })
+			time.Sleep(300 * time.Millisecond)
+			if tc.leaves {
+				f.Deliver("fleet/broker", list(t, ""))
+			}
+
+			ended := func() []map[string]any { return f.log.with(t, map[string]any{"event": "request", "kind": "blob"}) }
+			for start := time.Now(); len(ended()) == 0; time.Sleep(20 * time.Millisecond) {
+				if time.Since(start) > 5*time.Second {
+					t.Fatalf("the transfer is still in progress after 5 s; log: %s", f.log)
+				}
+			}
+			if line := ended()[0]; line["reason"] != tc.reason {
+				t.Errorf("the transfer's log line has the reason %v, want %v", line["reason"], tc.reason)
+			}
+		})
+	}
+}
+
+func TestFollowsNoRedirectToAServerWithoutTLS(t *testing.T) {
+	asked := make(chan string, 8)
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked <- r.URL.Path
+		_, _ = io.WriteString(w, "what another server holds")
+	}))
+	t.Cleanup(plain.Close)
+	up := registrytest.Start(t, registrytest.Options{})
+	own := addApp(up, "acme/app", "own")
+	layer := digest("c")
+	up.Respond("acme/app", layer, registrytest.RedirectTo(plain.URL+"/internal"))
+	image := up.AddManifest("acme/app", registrytest.ManifestType, registrytest.Manifest(own.config, layer))
+	f := frontOf(t, up)
+	f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/app@" + image}})
+
+	r := f.blob(t, deviceA, own.repo, layer, nil)
+
+	f.expectRefused(t, r, http.StatusBadGateway, "UPSTREAM", "upstream")
+	if line := f.lastRequest(t); line["detail"] != "redirects" {
+		t.Errorf("the log line has the detail %v, want redirects", line["detail"])
+	}
+	if bytes.Contains(r.body, []byte("another server")) {
+		t.Error("the device was sent what the other server holds")
+	}
+	select {
+	case path := <-asked:
+		t.Errorf("the server without TLS was asked for %s", path)
+	default:
+	}
+}
+
+func TestAsksTheUpstreamOnlyForManifestsAnIndexNamesByASHA256Digest(t *testing.T) {
+	up := registrytest.Start(t, registrytest.Options{})
+	arm64 := addApp(up, "acme/app", "arm64")
+	odd := []string{"sha512:" + strings.Repeat("a", 128), "../../v2/other/app/manifests/latest", "latest"}
+	index := up.AddManifest("acme/app", registrytest.IndexType, registrytest.Index(append(odd, arm64.digest)...))
+	f := frontOf(t, up)
+	f.tell(t, map[string][]string{deviceA: {up.Host + "/acme/app@" + index}})
+
+	// A layer the front finds only by reading every manifest the index
+	// lists.
+	expectBlob(t, "a layer of the manifest the index lists", f.blob(t, deviceA, arm64.repo, arm64.lay2, nil), arm64.lay2)
+	for _, req := range up.Requests() {
+		for _, part := range []string{"sha512", "latest", "other"} {
+			if strings.Contains(req.Path, part) {
+				t.Errorf("the upstream was asked for %s, which no SHA-256 digest of the index names", req.Path)
+			}
+		}
+	}
+	if r := f.manifest(t, deviceA, arm64.repo, odd[0]); r.status != http.StatusForbidden {
+		t.Errorf("the manifest of the index's other digest: status %d, want 403", r.status)
+	}
+}
+
+func TestKeepsAnUpstreamsTokenForItsLifetimeLessTenSeconds(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		expiresIn int
+		kept      time.Duration
+	}{
+		{"a token of 300 s", 300, 290 * time.Second},
+		{"a token whose realm names no lifetime", 0, 50 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := registrytest.Start(t, registrytest.Options{Bearer: &registrytest.Bearer{Service: "registry.test", Credential: &upstreamCredential, ExpiresIn: tc.expiresIn}})
+			apps := []app{addApp(up, "acme/app", "one"), addApp(up, "acme/app", "two"), addApp(up, "acme/app", "three")}
+			var mu sync.Mutex
+			passed := time.Duration(0)
+			f := startFront(t, func(o *registry.Options) {
+				withUpstreams(t, map[string]registrytest.Credential{up.Host: upstreamCredential}, up)(o)
+				o.Now = func() time.Time {
+					mu.Lock()
+					defer mu.Unlock()
+					return time.Now().Add(passed)
+				}
+			})
+			f.tell(t, map[string][]string{deviceA: {apps[0].image(), apps[1].image(), apps[2].image()}})
+			fetch := func(a app, after time.Duration) {
+				t.Helper()
+				mu.Lock()
+				passed = after
+				mu.Unlock()
+				header := basic(deviceA, passwordOf(f.signingKey, deviceA, time.Now().Add(time.Hour)))
+				if r := f.request(t, http.MethodGet, "/v2/"+a.repo+"/manifests/"+a.digest, header); r.status != http.StatusOK {
+					t.Fatalf("the manifest after %s: status %d; log: %s", after, r.status, f.log)
+				}
+			}
+
+			fetch(apps[0], 0)
+			fetch(apps[1], tc.kept-2*time.Second)
+			if got := len(up.TokenRequests()); got != 1 {
+				t.Errorf("the realm was asked %d times while the token counted, want once", got)
+			}
+			fetch(apps[2], tc.kept+2*time.Second)
+			if got := len(up.TokenRequests()); got != 2 {
+				t.Errorf("the realm was asked %d times once the token no longer counted, want twice", got)
+			}
+		})
+	}
+}
+
+func TestFetchesAnImageOfDockerIOFromItsRegistryHost(t *testing.T) {
+	up := registrytest.Start(t, registrytest.Options{Names: []string{"registry-1.docker.io"}})
+	body := registrytest.Manifest(digest("1"), digest("2"))
+	image := up.AddManifest("library/app", registrytest.ManifestType, body)
+	f := startFront(t, func(o *registry.Options) {
+		withUpstreams(t, nil, up)(o)
+		o.UpstreamDial = map[string]string{"registry-1.docker.io": up.Host}
+	})
+	f.tell(t, map[string][]string{deviceA: {"docker.io/library/app@" + image}})
+
+	r := f.manifest(t, deviceA, "docker.io/library/app", image)
+
+	if r.status != http.StatusOK || !bytes.Equal(r.body, body) {
+		t.Errorf("status %d with %d bytes, want 200 with the manifest; log: %s", r.status, len(r.body), f.log)
 	}
 }
