@@ -3,7 +3,7 @@
   "spec_id": "20",
   "spec_name": "registry_front_service",
   "schema_version": 3,
-  "updated_at": "2026-12-16T09:28:31Z",
+  "updated_at": "2026-12-16T09:37:55Z",
   "tasks": [
     {
       "id": 1,
@@ -332,7 +332,185 @@
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.5",
+          "tests": [
+            {
+              "test": "./internal/registry:TestRefusesWhatIsNoPullWithoutAskingTheUpstream",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.8",
+          "tests": [
+            {
+              "test": "./internal/registry:TestServesFromWhatItLastReceivedWhileTheBrokerIsGoneAndReadsItAgainWhenItIsBack",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.1",
+          "tests": [
+            {
+              "test": "./internal/registry:TestServesAManifestOfTheDevicesImageSetAndNoLongerOneThatLeftIt",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.2",
+          "tests": [
+            {
+              "test": "./internal/registry:TestRefusesAManifestOutsideTheDevicesImageSetWithoutAskingTheUpstreamForIt",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.3",
+          "tests": [
+            {
+              "test": "./internal/registry:TestRefusesAManifestByTagWithoutAskingTheUpstream",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.4",
+          "tests": [
+            {
+              "test": "./internal/registry:TestServesAManifestAnIndexOfTheDevicesImageSetLists",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-4.7",
+          "tests": [
+            {
+              "test": "./internal/registry:TestAnswersNotReadyForADeviceNoShardNamesYet",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.1",
+          "tests": [
+            {
+              "test": "./internal/registry:TestFetchesAManifestWithTheCredentialTheUpstreamAsksFor",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.2",
+          "tests": [
+            {
+              "test": "./internal/registry:TestSendsNothingOfAManifestThatIsNotWhatWasAskedForOrTooLarge",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.5",
+          "tests": [
+            {
+              "test": "./internal/registry:TestAnswersThatTheUpstreamFailed",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-5.7",
+          "tests": [
+            {
+              "test": "./internal/registry:TestPassesTheUpstreamsRateLimitOn",
+              "failed": {
+                "at": "2026-12-16T09:33:03Z",
+                "tree": "7406dc7079f7597ab3a841ff5eb434e6ec688f1a"
+              },
+              "passed": {
+                "at": "2026-12-16T09:37:49Z",
+                "tree": "d5e4baa31e5130e365dd27e565ec63271df8f535"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 5,

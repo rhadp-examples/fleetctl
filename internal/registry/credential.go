@@ -181,8 +181,12 @@ type v2Request struct {
 	name, reference string
 }
 
-// parseV2 reads the path of a request under /v2/.
-func parseV2(path string) v2Request {
+// parseV2 reads what a request under /v2/ asks for. Everything that is no
+// GET or HEAD of /v2/, of a manifest or of a blob is of the kind other.
+func parseV2(method, path string) v2Request {
+	if method != http.MethodGet && method != http.MethodHead {
+		return v2Request{kind: kindOther}
+	}
 	rest := strings.TrimPrefix(path, "/v2")
 	if rest == "" || rest == "/" {
 		return v2Request{kind: kindPing}
@@ -218,24 +222,32 @@ func (f *Front) logRequest(req v2Request, a answer) {
 		Repository: req.name, Digest: req.reference, Reason: a.reason, Detail: a.detail})
 }
 
-// refuse answers a request under /v2/ with status and one error, and logs
-// it.
-func (f *Front) refuse(w http.ResponseWriter, req v2Request, a answer, code, message string) {
-	switch a.status {
+// fail answers a request under /v2/ of the device did with the failure, and
+// logs it.
+func (f *Front) fail(w http.ResponseWriter, req v2Request, did string, failed *failure) {
+	switch failed.status {
 	case http.StatusUnauthorized:
 		w.Header().Set("WWW-Authenticate", challenge)
-	case http.StatusServiceUnavailable, http.StatusTooManyRequests:
+	case http.StatusServiceUnavailable:
 		w.Header().Set("Retry-After", retryAfter)
+	case http.StatusTooManyRequests:
+		if failed.retryAfter != "" {
+			w.Header().Set("Retry-After", failed.retryAfter)
+		}
+	case http.StatusMethodNotAllowed:
+		w.Header().Set("Allow", "GET, HEAD")
 	}
-	writeError(w, a.status, code, message)
-	f.logRequest(req, a)
+	writeError(w, failed.status, failed.code, failed.message)
+	f.logRequest(req, answer{status: failed.status, did: did, reason: failed.reason, detail: failed.detail})
 }
 
-// serveV2 answers a request under /v2/.
+// serveV2 answers a request under /v2/: whether the front is ready, then
+// whose credential the request carries, then what it asks for.
 func (f *Front) serveV2(w http.ResponseWriter, r *http.Request) {
-	req := parseV2(r.URL.Path)
+	req := parseV2(r.Method, r.URL.Path)
 	if !f.data.ready() {
-		f.refuse(w, req, answer{status: http.StatusServiceUnavailable, reason: reasonNotReady}, codeUnavailable, "the list of enrolled devices was not read yet")
+		f.fail(w, req, "", &failure{status: http.StatusServiceUnavailable, code: codeUnavailable, reason: reasonNotReady,
+			message: "the list of enrolled devices was not read yet"})
 		return
 	}
 	did, reason := f.authenticate(r)
@@ -244,12 +256,11 @@ func (f *Front) serveV2(w http.ResponseWriter, r *http.Request) {
 		if reason == reasonNoCredential {
 			message = "a pull credential is needed"
 		}
-		f.refuse(w, req, answer{status: http.StatusUnauthorized, did: did, reason: reason}, codeUnauthorized, message)
+		f.fail(w, req, did, &failure{status: http.StatusUnauthorized, code: codeUnauthorized, reason: reason, message: message})
 		return
 	}
-	read := r.Method == http.MethodGet || r.Method == http.MethodHead
-	switch {
-	case req.kind == kindPing && read:
+	switch req.kind {
+	case kindPing:
 		w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Length", "2")
@@ -258,8 +269,11 @@ func (f *Front) serveV2(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte("{}"))
 		}
 		f.logRequest(req, answer{status: http.StatusOK, did: did})
+	case kindManifest:
+		f.serveManifest(w, r, req, did)
 	default:
-		w.Header().Set("Allow", "GET, HEAD")
-		f.refuse(w, req, answer{status: http.StatusMethodNotAllowed, did: did, reason: reasonUnsupported}, codeUnsupported, "the front serves pulls alone")
+		// Devices pull, and nothing else: no push, no tag list, no catalog.
+		f.fail(w, req, did, &failure{status: http.StatusMethodNotAllowed, code: codeUnsupported, reason: reasonUnsupported,
+			message: "the front serves pulls of manifests and blobs alone"})
 	}
 }

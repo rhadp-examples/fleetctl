@@ -87,9 +87,15 @@ type Options struct {
 	Log io.Writer
 
 	// What follows is for tests: the time, the longest wait between two
-	// attempts to connect to the broker.
-	Now            func() time.Time
-	BrokerRetryCap time.Duration
+	// attempts to connect to the broker, how long the front waits for an
+	// upstream's response header (DefaultUpstreamHeaderTimeout when 0), and
+	// the address to connect to in place of an upstream host's, by host
+	// name, so that a test registry can stand under a name of its own; the
+	// certificate is still verified for the upstream host's name.
+	Now                   func() time.Time
+	BrokerRetryCap        time.Duration
+	UpstreamHeaderTimeout time.Duration
+	UpstreamDial          map[string]string
 }
 
 // FileError says which setting of the Options a front cannot be started
@@ -118,10 +124,15 @@ type Front struct {
 	now  func() time.Time
 	data *data
 
-	signingKey []byte
-	upstream   map[string]upstreamCredential
+	signingKey  []byte
+	credentials map[string]upstreamCredential
 	// upstreamCAs are the CA certificates of the upstream CA file.
 	upstreamCAs []*x509.Certificate
+
+	// upstream fetches from the upstream registries, and manifests keeps
+	// the manifests it verified.
+	upstream  *upstream
+	manifests *manifestCache
 
 	registry   net.Listener
 	credential net.Listener
@@ -178,7 +189,7 @@ func Start(opts Options) (*Front, error) {
 		return nil, &FileError{Field: "SigningKeyFile", Path: opts.SigningKeyFile,
 			Err: fmt.Errorf("the signing key holds %d bytes, fewer than %d", len(f.signingKey), MinSigningKey)}
 	}
-	if f.upstream, err = readUpstreamCredentials(opts.UpstreamCredentialsFile); err != nil {
+	if f.credentials, err = readUpstreamCredentials(opts.UpstreamCredentialsFile); err != nil {
 		return nil, &FileError{Field: "UpstreamCredentialsFile", Path: opts.UpstreamCredentialsFile, Err: err}
 	}
 	if opts.UpstreamCAFile != "" {
@@ -186,6 +197,8 @@ func Start(opts Options) (*Front, error) {
 			return nil, &FileError{Field: "UpstreamCAFile", Path: opts.UpstreamCAFile, Err: err}
 		}
 	}
+	f.upstream = newUpstream(opts, f.upstreamCAs, f.credentials, f.now)
+	f.manifests = newManifestCache(maxManifests)
 	var brokerURL = opts.BrokerURL
 	if brokerURL != "" {
 		if _, err := parseBrokerURL(brokerURL); err != nil {
@@ -262,6 +275,7 @@ func (f *Front) Close() error {
 		if f.broker != nil {
 			f.broker.stop()
 		}
+		f.upstream.close()
 		f.log.write(entry{Level: levelInfo, Event: "stopped"})
 	})
 	return f.closeErr

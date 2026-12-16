@@ -16,6 +16,7 @@ import (
 
 	"github.com/rhadp/fleetctl/internal/pki"
 	"github.com/rhadp/fleetctl/internal/registry"
+	"github.com/rhadp/fleetctl/internal/registry/registrytest"
 )
 
 // The DIDs of the tests' devices, each in a shard of its own.
@@ -215,5 +216,39 @@ func TestSaysOnHealthzWhetherItHasReadTheListOfEnrolledDevices(t *testing.T) {
 	f.Deliver("fleet/broker", list(t, "", deviceA))
 	if r := f.get(t, "/healthz"); r.status != http.StatusOK {
 		t.Errorf("/healthz after the list: status %d, want 200", r.status)
+	}
+}
+
+func TestRefusesWhatIsNoPullWithoutAskingTheUpstream(t *testing.T) {
+	up := registrytest.Start(t, registrytest.Options{})
+	own := addApp(up, "acme/app", "own")
+	f := frontOf(t, up)
+	f.tell(t, map[string][]string{deviceA: {own.image()}})
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/v2/" + own.repo + "/blobs/uploads/"},
+		{http.MethodPut, "/v2/" + own.repo + "/manifests/" + own.digest},
+		{http.MethodPatch, "/v2/" + own.repo + "/blobs/" + own.layer1},
+		{http.MethodDelete, "/v2/" + own.repo + "/blobs/" + own.layer1},
+		{http.MethodDelete, "/v2/" + own.repo + "/manifests/" + own.digest},
+		{http.MethodGet, "/v2/" + own.repo + "/tags/list"},
+		{http.MethodGet, "/v2/_catalog"},
+		{http.MethodGet, "/v2/" + own.repo + "/referrers/" + own.digest},
+		{http.MethodPost, "/v2/"},
+	} {
+		r := f.request(t, tc.method, tc.path, f.as(deviceA))
+		if r.status != http.StatusMethodNotAllowed || errorCode(t, r) != "UNSUPPORTED" {
+			t.Errorf("%s %s: status %d with the code %q, want 405 with UNSUPPORTED", tc.method, tc.path, r.status, errorCode(t, r))
+		}
+		line := f.lastRequest(t)
+		if line["kind"] != "other" || line["reason"] != "unsupported" || line["status"] != float64(405) || line["did"] != deviceA {
+			t.Errorf("%s %s: the log line is %v, want kind other, reason unsupported, status 405 and the DID", tc.method, tc.path, line)
+		}
+		// Readiness and the credential come first.
+		if r := f.request(t, tc.method, tc.path, nil); r.status != http.StatusUnauthorized {
+			t.Errorf("%s %s without a credential: status %d, want 401", tc.method, tc.path, r.status)
+		}
+	}
+	if asked := up.Requests(); len(asked) != 0 {
+		t.Errorf("the upstream was asked %d times, want never: %+v", len(asked), asked)
 	}
 }
