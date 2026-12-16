@@ -53,6 +53,20 @@ const FleetService = "fleet-service"
 // either from the next connection on. A list without cas names none.
 const ListTopic = "fleet/broker"
 
+// FleetRegistry is the common name of the registry front's certificate. A
+// client under it is admitted whether or not the list names it, and may read
+// the list and the images of the devices, and publish nothing.
+const FleetRegistry = "fleet-registry"
+
+// ImagesTopicPrefix is where the fleet service publishes what each device may
+// pull, retained: on ImagesTopicPrefix and a shard, the first three
+// characters of a DID (ImagesShard), the JSON object {"devices": {"<did>":
+// ["<host>/<path>@sha256:<hex>", ...]}} with every device of that shard, and
+// an empty payload for a shard without devices. 4096 shards and the list are
+// fewer retained messages than the library sends a new subscriber, which a
+// message for each device would not be.
+const ImagesTopicPrefix = "registry/images/"
+
 // DefaultAddr is where the broker listens unless Options.Addr says otherwise.
 const DefaultAddr = ":8883"
 

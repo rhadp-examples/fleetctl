@@ -98,7 +98,7 @@ func commonName(cl *mqtt.Client) (string, bool) {
 // who names a client in a log line: a device by its DID as well.
 func who(e entry, commonName string) entry {
 	e.CommonName = commonName
-	if commonName != FleetService {
+	if !ofTheFleet(commonName) {
 		e.DID = commonName
 	}
 	return e
@@ -106,7 +106,7 @@ func who(e entry, commonName string) entry {
 
 // refusal is why a client with commonName is not admitted, "" when it is.
 func (h *hook) refusal(commonName string) string {
-	if commonName == FleetService {
+	if ofTheFleet(commonName) {
 		return ""
 	}
 	h.mu.Lock()
@@ -196,7 +196,7 @@ func (h *hook) OnConnect(cl *mqtt.Client, _ packets.Packet) error {
 	// The library's own limit on clients is asked before this hook and
 	// holds for every client: the devices could keep the fleet service
 	// out, which is who takes a device off the list.
-	if name != FleetService && atomic.LoadInt64(&h.server.Info.ClientsConnected) >= h.maxClients {
+	if !ofTheFleet(name) && atomic.LoadInt64(&h.server.Info.ClientsConnected) >= h.maxClients {
 		h.log.write(entry{Level: levelWarn, Event: "refused", CommonName: name, Reason: reasonTooManyClients, Remote: cl.Net.Remote})
 		_ = h.server.SendConnack(cl, packets.ErrServerBusy, false, nil)
 		return packets.ErrServerBusy
@@ -210,7 +210,8 @@ func (h *hook) OnConnect(cl *mqtt.Client, _ packets.Packet) error {
 
 	// A will is a publication the broker makes for the client, and the
 	// library does not ask whether the client may publish it.
-	if will := &cl.Properties.Will; name != FleetService && atomic.LoadUint32(&will.Flag) == 1 && will.TopicName != name+"/fleet" {
+	// The registry front publishes nothing, a will included.
+	if will := &cl.Properties.Will; name != FleetService && atomic.LoadUint32(&will.Flag) == 1 && (name == FleetRegistry || will.TopicName != name+"/fleet") {
 		atomic.StoreUint32(&will.Flag, 0)
 		h.log.write(who(entry{Level: levelWarn, Event: "refused", Action: "will", Topic: will.TopicName, Reason: reasonNotYourTopic}, name))
 	}
@@ -235,7 +236,7 @@ func (h *hook) OnSessionEstablished(cl *mqtt.Client, _ packets.Packet) {
 		_ = h.server.DisconnectClient(cl, packets.ErrNotAuthorized)
 		return
 	}
-	if name == FleetService {
+	if ofTheFleet(name) {
 		return
 	}
 	if reason, err := h.distrust(cl); err == nil && reason != "" {
@@ -322,7 +323,12 @@ func (h *hook) OnACLCheck(cl *mqtt.Client, topic string, write bool) bool {
 	if write {
 		own, action = name+"/fleet", "publish"
 	}
-	if topic == own {
+	if name == FleetRegistry {
+		// It reads the list and the devices' images and writes nothing.
+		if !write && (topic == ListTopic || topic == ImagesTopicPrefix+"#" || isShard(strings.TrimPrefix(topic, ImagesTopicPrefix)) && strings.HasPrefix(topic, ImagesTopicPrefix)) {
+			return true
+		}
+	} else if topic == own {
 		return true
 	}
 	h.log.write(who(entry{Level: levelWarn, Event: "refused", Action: action, Topic: topic, Reason: reasonNotYourTopic}, name))
@@ -361,6 +367,41 @@ func refused(pk packets.Packet, reason packets.Code) error {
 	return reason
 }
 
+// ofTheFleet says whether commonName is the fleet service's or the registry
+// front's: a client that is admitted whether or not the list names it, beyond
+// the limit on clients, and whose connection no list closes.
+func ofTheFleet(commonName string) bool {
+	return commonName == FleetService || commonName == FleetRegistry
+}
+
+// ImagesShard is the shard of the device did: the part of ImagesTopicPrefix's
+// topics its images are published under.
+func ImagesShard(did string) string {
+	if len(did) < 3 {
+		return did
+	}
+	return did[:3]
+}
+
+// isShard says whether s is three lowercase hexadecimal characters.
+func isShard(s string) bool {
+	if len(s) != 3 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseList reads a payload of ListTopic as the broker does: the enrolled
+// DIDs and the CA certificates the fleet service trusts.
+func ParseList(payload []byte) (devices map[string]struct{}, cas []*x509.Certificate, err error) {
+	return parseList(payload)
+}
+
 // parseList reads {"devices": ["<did>", ...], "cas": "<PEM>"}: the enrolled
 // DIDs, and the CA certificates the fleet service trusts as one PEM text of
 // certificates and nothing else. A list without cas, or with an empty one,
@@ -381,7 +422,7 @@ func parseList(payload []byte) (map[string]struct{}, []*x509.Certificate, error)
 	devices := make(map[string]struct{}, len(*list.Devices))
 	for _, did := range *list.Devices {
 		// A DID is a level of its device's topics.
-		if did == "" || did == FleetService || strings.ContainsAny(did, "/+#") {
+		if did == "" || ofTheFleet(did) || strings.ContainsAny(did, "/+#") {
 			return nil, nil, errors.New("a device is listed under a name that cannot be a DID")
 		}
 		devices[did] = struct{}{}
@@ -469,7 +510,7 @@ func (h *hook) setList(devices map[string]struct{}, cas []*x509.Certificate) {
 
 	for _, cl := range h.server.Clients.GetAll() {
 		name, ok := commonName(cl)
-		if !ok || name == FleetService {
+		if !ok || ofTheFleet(name) {
 			continue
 		}
 		if _, listed := devices[name]; listed {

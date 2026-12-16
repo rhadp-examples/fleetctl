@@ -3,11 +3,120 @@
   "spec_id": "20",
   "spec_name": "registry_front_service",
   "schema_version": 3,
-  "updated_at": "",
+  "updated_at": "2026-12-16T09:15:09Z",
   "tasks": [
     {
       "id": 1,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-2.1",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestPublishesEachDevicesImagesInItsShardOnEveryConnectionWhileItNudgesNobody",
+              "failed": {
+                "at": "2026-12-16T09:01:29Z",
+                "tree": "44cbee4c6c281e5f272d45ad4e62dd7b4cb00682"
+              },
+              "passed": {
+                "at": "2026-12-16T09:15:02Z",
+                "tree": "16a3cbab9c840d7bfb027659b4bfb8560168e98e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.2",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestPublishesADevicesShardAnewWhenItsDesiredStateChangesOrItIsAdded",
+              "failed": {
+                "at": "2026-12-16T09:01:29Z",
+                "tree": "44cbee4c6c281e5f272d45ad4e62dd7b4cb00682"
+              },
+              "passed": {
+                "at": "2026-12-16T09:15:02Z",
+                "tree": "16a3cbab9c840d7bfb027659b4bfb8560168e98e"
+              }
+            },
+            {
+              "test": "./internal/fleetd:TestPublishesTheShardOfADeviceThatWasDeletedAndEnrolledAgainBetweenTwoLists",
+              "failed": {
+                "at": "2026-12-16T09:01:29Z",
+                "tree": "44cbee4c6c281e5f272d45ad4e62dd7b4cb00682"
+              },
+              "passed": {
+                "at": "2026-12-16T09:15:02Z",
+                "tree": "16a3cbab9c840d7bfb027659b4bfb8560168e98e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.3",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestPublishesADeletedDevicesShardWithoutItAndClearsAShardWhoseDevicesItDoesNotHold",
+              "failed": {
+                "at": "2026-12-16T09:01:29Z",
+                "tree": "44cbee4c6c281e5f272d45ad4e62dd7b4cb00682"
+              },
+              "passed": {
+                "at": "2026-12-16T09:15:02Z",
+                "tree": "16a3cbab9c840d7bfb027659b4bfb8560168e98e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.4",
+          "tests": [
+            {
+              "test": "./internal/fleetd:TestPublishesTheImagesOfAChangeMadeWhileTheBrokerCouldNotBeReached",
+              "failed": {
+                "at": "2026-12-16T09:01:29Z",
+                "tree": "44cbee4c6c281e5f272d45ad4e62dd7b4cb00682"
+              },
+              "passed": {
+                "at": "2026-12-16T09:15:02Z",
+                "tree": "16a3cbab9c840d7bfb027659b4bfb8560168e98e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.5",
+          "tests": [
+            {
+              "test": "./internal/broker:TestAdmitsTheRegistryFrontBeyondTheListAndTheLimitAndSendsItEveryShardAndTheList",
+              "failed": {
+                "at": "2026-12-16T09:01:29Z",
+                "tree": "44cbee4c6c281e5f272d45ad4e62dd7b4cb00682"
+              },
+              "passed": {
+                "at": "2026-12-16T09:15:02Z",
+                "tree": "16a3cbab9c840d7bfb027659b4bfb8560168e98e"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.6",
+          "tests": [
+            {
+              "test": "./internal/broker:TestRefusesTheRegistryFrontsPublicationsAndWhatItMayNotReadAndKeepsADeviceFromTheImages",
+              "failed": {
+                "at": "2026-12-16T09:01:29Z",
+                "tree": "44cbee4c6c281e5f272d45ad4e62dd7b4cb00682"
+              },
+              "passed": {
+                "at": "2026-12-16T09:15:02Z",
+                "tree": "16a3cbab9c840d7bfb027659b4bfb8560168e98e"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 2,

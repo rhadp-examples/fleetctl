@@ -612,3 +612,127 @@ func (s *Store) DesiredChange(ctx context.Context, did string) (int64, error) {
 	}
 	return desired.Change, nil
 }
+
+// LeftOutImage is an image of a device's desired state that ImageSets does
+// not give, because it is no reference in the grammar of a release's image:
+// the OS image of a device type whose repository is none.
+type LeftOutImage struct {
+	DID   string
+	Image string
+}
+
+// PublishedImage writes the image reference of a desired state as the
+// registry front is told it: <host>/<path>@sha256:<hex>, without the tag the
+// reference may name, with docker.io for a reference without a registry host
+// and docker.io/library for one of a single part. ok is false for what is no
+// pinned reference in the grammar of a release's image.
+func PublishedImage(reference string) (image string, ok bool) {
+	host, path, _, digest, ok := catalog.SplitReference(reference)
+	if !ok || digest == "" {
+		return "", false
+	}
+	if host == "" {
+		host = "docker.io"
+		if !strings.Contains(path, "/") {
+			path = "library/" + path
+		}
+	}
+	return host + "/" + path + "@" + digest, true
+}
+
+// ImageSets returns, for every device whose DID begins with prefix, every
+// device for the empty prefix, the images of its desired state as
+// PublishedImage writes them: its OS image, the image of each of its apps and
+// of each of its features, without duplicates, in ascending order, and none
+// for a device whose desired state names no image. leftOut are the images it
+// does not give. It stores nothing.
+func (s *Store) ImageSets(ctx context.Context, prefix string) (sets map[string][]string, leftOut []LeftOutImage, err error) {
+	sets = map[string][]string{}
+	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		// Every DID is lowercase hexadecimal, so "g" is past all that begin
+		// with prefix.
+		rows, err := tx.QueryContext(ctx, `SELECT did, device_type, desired FROM devices WHERE did >= ? AND did < ? ORDER BY did`, prefix, prefix+"g")
+		if err != nil {
+			return fmt.Errorf("reading the devices: %w", err)
+		}
+		type device struct {
+			did, deviceType string
+			desired         struct {
+				Release *string `json:"release"`
+				Apps    []struct {
+					Image *string `json:"image"`
+				} `json:"apps"`
+				Features []struct {
+					Image *string `json:"image"`
+				} `json:"features"`
+			}
+		}
+		var devices []device
+		for rows.Next() {
+			var d device
+			var stored string
+			if err := rows.Scan(&d.did, &d.deviceType, &stored); err != nil {
+				rows.Close()
+				return fmt.Errorf("reading the devices: %w", err)
+			}
+			if err := json.Unmarshal([]byte(stored), &d.desired); err != nil {
+				rows.Close()
+				return fmt.Errorf("decoding the desired state of device %s: %w", d.did, err)
+			}
+			devices = append(devices, d)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("reading the devices: %w", err)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("reading the devices: %w", err)
+		}
+		repositories, digests := map[string]string{}, map[string]string{}
+		for _, d := range devices {
+			var references []string
+			if d.desired.Release != nil {
+				repository, known := repositories[d.deviceType]
+				if !known {
+					if err := tx.QueryRowContext(ctx, `SELECT os_image_repository FROM device_types WHERE name = ?`, d.deviceType).Scan(&repository); err != nil {
+						return fmt.Errorf("reading the device type of device %s: %w", d.did, err)
+					}
+					repositories[d.deviceType] = repository
+				}
+				digest, known := digests[*d.desired.Release]
+				if !known {
+					if err := tx.QueryRowContext(ctx, `SELECT os_image_digest FROM releases WHERE name = ?`, *d.desired.Release).Scan(&digest); err != nil {
+						return fmt.Errorf("reading the release of device %s: %w", d.did, err)
+					}
+					digests[*d.desired.Release] = digest
+				}
+				references = append(references, repository+"@"+digest)
+			}
+			for _, a := range d.desired.Apps {
+				if a.Image != nil {
+					references = append(references, *a.Image)
+				}
+			}
+			for _, f := range d.desired.Features {
+				if f.Image != nil {
+					references = append(references, *f.Image)
+				}
+			}
+			set := []string{}
+			for _, reference := range references {
+				image, ok := PublishedImage(reference)
+				if !ok {
+					leftOut = append(leftOut, LeftOutImage{DID: d.did, Image: reference})
+					continue
+				}
+				set = append(set, image)
+			}
+			slices.Sort(set)
+			sets[d.did] = slices.Compact(set)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return sets, leftOut, nil
+}
