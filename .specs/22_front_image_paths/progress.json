@@ -3,7 +3,7 @@
   "spec_id": "22",
   "spec_name": "front_image_paths",
   "schema_version": 3,
-  "updated_at": "2026-12-16T21:35:02Z",
+  "updated_at": "2026-12-16T21:38:31Z",
   "tasks": [
     {
       "id": 1,
@@ -292,7 +292,21 @@
     },
     {
       "id": 4,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "tests": [
+            {
+              "test": "./test/device:TestADevicePullsAnAppOfARegistryWithAPortThroughTheRegistryFront",
+              "passed": {
+                "at": "2026-12-16T21:38:24Z",
+                "tree": "005b8330d1b91766881fda86ecb6314e0a5d1e0d"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
