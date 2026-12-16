@@ -931,6 +931,20 @@ impl Revision {
         }
     }
 
+    /// Whether `other` is this revision but for where its image is pulled
+    /// from: the same revision, config digest, config paths and kind of
+    /// unit, each with an image. The fleet service names one revision under
+    /// another reference when the registry the device pulls through
+    /// changes, and nothing of what runs is new then.
+    fn same_but_image(&self, other: &Revision) -> bool {
+        self.image.is_some()
+            && other.image.is_some()
+            && self.revision == other.revision
+            && self.config_digest == other.config_digest
+            && self.paths == other.paths
+            && self.by_signal == other.by_signal
+    }
+
     /// The name of the revision's directory under [`REVISIONS`].
     fn id(&self) -> String {
         self.revision
@@ -1006,6 +1020,23 @@ impl Kept {
             revision: &running.revision,
             started: !self.stopped,
         })
+    }
+
+    /// The revision `wanted` as the agent holds it: with the image
+    /// reference of the kept revision, running, staged or the one before,
+    /// that it is but for its image reference, and as it is when there is
+    /// none. So the reference an image was pulled under stays the one in
+    /// the unit and in what is kept, and nothing is pulled for a revision
+    /// only because the desired state names it somewhere else.
+    fn held(&self, wanted: Revision) -> Revision {
+        let kept = [&self.running, &self.staged, &self.previous]
+            .into_iter()
+            .flatten()
+            .find(|kept| kept.same_but_image(&wanted));
+        match kept {
+            Some(kept) => kept.clone(),
+            None => wanted,
+        }
     }
 
     /// Whether a revision the agent keeps runs this image, so that QM's
@@ -2252,7 +2283,7 @@ impl Reconciler {
         hold: &Hold,
         kept: &Kept,
     ) -> Option<Change> {
-        let wanted = Revision::of(app, class, manner.by_signal);
+        let wanted = kept.held(Revision::of(app, class, manner.by_signal));
         if kept.staged.as_ref() != Some(&wanted) || kept.activating.is_some() {
             return None;
         }
@@ -2316,7 +2347,7 @@ impl Reconciler {
                 json!({"app": app.name, "revision": app.revision, "reason": reason}),
             );
         };
-        let wanted = Revision::of(app, class, manner.by_signal);
+        let wanted = kept.held(Revision::of(app, class, manner.by_signal));
         // What runs is put back without the approval of a restart: an app
         // and a feature without a signal are started as they ran, and a
         // feature with one is put in place for its signal to start it.

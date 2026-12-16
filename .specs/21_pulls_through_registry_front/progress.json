@@ -3,7 +3,7 @@
   "spec_id": "21",
   "spec_name": "pulls_through_registry_front",
   "schema_version": 3,
-  "updated_at": "2026-12-16T10:36:47Z",
+  "updated_at": "2026-12-16T10:40:09Z",
   "tasks": [
     {
       "id": 1,
@@ -128,7 +128,47 @@
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-2.8",
+          "tests": [
+            {
+              "test": "cargo:app-agent:apps:a_revision_named_with_another_image_reference_is_the_one_the_agent_holds",
+              "failed": {
+                "at": "2026-12-16T10:37:52Z",
+                "tree": "b29a0b59996d9127a6398fcc0cbdd52ec7d8efae"
+              },
+              "passed": {
+                "at": "2026-12-16T10:40:08Z",
+                "tree": "651b214c705b91b6605c744e627780d9713de5a1"
+              }
+            },
+            {
+              "test": "cargo:app-agent:apps:a_staged_or_previous_revision_named_with_another_image_reference_is_not_pulled_again",
+              "failed": {
+                "at": "2026-12-16T10:37:52Z",
+                "tree": "b29a0b59996d9127a6398fcc0cbdd52ec7d8efae"
+              },
+              "passed": {
+                "at": "2026-12-16T10:40:08Z",
+                "tree": "651b214c705b91b6605c744e627780d9713de5a1"
+              }
+            },
+            {
+              "test": "cargo:app-agent:features:a_features_revision_named_with_another_image_reference_is_the_one_the_agent_holds",
+              "failed": {
+                "at": "2026-12-16T10:37:52Z",
+                "tree": "b29a0b59996d9127a6398fcc0cbdd52ec7d8efae"
+              },
+              "passed": {
+                "at": "2026-12-16T10:40:08Z",
+                "tree": "651b214c705b91b6605c744e627780d9713de5a1"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,

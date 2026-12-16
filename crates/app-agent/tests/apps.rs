@@ -2126,3 +2126,105 @@ fn a_unit_that_is_there_with_another_content_is_not_put_back() {
     assert_eq!(read(&qm.unit("ticker-extra")), changed);
     assert_eq!(qm.changes(), [""; 0]);
 }
+
+/// The reference a device is given for `image` behind a registry front.
+fn through_the_front(image: &str) -> String {
+    format!("reg.example.com/{image}")
+}
+
+#[test]
+fn a_revision_named_with_another_image_reference_is_the_one_the_agent_holds() {
+    let mut qm = Qm::quick();
+    let extra = image("ticker-extra", 'a');
+    let apps = [app("ticker-extra", Some(&extra), "one\n", '1')];
+    let entries = qm.reconcile(&automatic(&apps));
+    let unit = read(&qm.unit("ticker-extra"));
+    let state = qm.app_dir("ticker-extra").join("state.json");
+    let kept = read(&state);
+    qm.stand_ins.forget_calls();
+
+    // The same revision and config, pulled from somewhere else from now
+    // on: nothing of it is new, in safe mode either.
+    let moved = [app(
+        "ticker-extra",
+        Some(&through_the_front(&extra)),
+        "one\n",
+        '1',
+    )];
+    let again = qm.reconcile(&desired("safe", &moved));
+
+    assert_eq!(qm.calls("podman pull"), [""; 0]);
+    assert_eq!(qm.changes(), [""; 0]);
+    assert_eq!(again, entries);
+    assert_eq!(entry(&again, "ticker-extra").update, updated('1'));
+    assert_eq!(read(&qm.unit("ticker-extra")), unit);
+    assert_eq!(read(&state), kept);
+    assert!(unit.contains(&format!("Image={extra}\n")), "{unit}");
+
+    // The device restarts and loses the unit: it is put back with the
+    // reference the agent holds, and nothing is asked of a registry.
+    std::fs::remove_file(qm.unit("ticker-extra")).expect("the unit removed");
+    qm.restart();
+    qm.stand_ins.forget_calls();
+
+    let back = qm.reconcile(&desired("safe", &moved));
+
+    assert_eq!(read(&qm.unit("ticker-extra")), unit);
+    assert_eq!(
+        qm.changes(),
+        [
+            "systemctl daemon-reload",
+            "systemctl restart ticker-extra.service",
+        ]
+    );
+    assert_eq!(qm.calls("podman pull"), [""; 0]);
+    assert_eq!(qm.calls("podman image exists"), [""; 0]);
+    assert_eq!(entry(&back, "ticker-extra").update, updated('1'));
+    assert_eq!(read(&state), kept);
+}
+
+#[test]
+fn a_staged_or_previous_revision_named_with_another_image_reference_is_not_pulled_again() {
+    let mut qm = Qm::quick();
+    let (first_image, second_image) = (image("ticker-extra", 'a'), image("ticker-extra", 'b'));
+    let one = app("ticker-extra", Some(&first_image), "one\n", '1');
+    let two = app("ticker-extra", Some(&second_image), "two\n", '2');
+    qm.reconcile(&automatic(&[one]));
+    // The next revision is staged, and its restart held.
+    let held = qm.reconcile(&desired("safe", &[two]));
+    assert_eq!(entry(&held, "ticker-extra").update, awaiting('2'));
+    qm.stand_ins.forget_calls();
+
+    let two_moved = app(
+        "ticker-extra",
+        Some(&through_the_front(&second_image)),
+        "two\n",
+        '2',
+    );
+    let still = qm.reconcile(&desired("safe", std::slice::from_ref(&two_moved)));
+
+    assert_eq!(qm.calls("podman pull"), [""; 0]);
+    assert_eq!(qm.changes(), [""; 0]);
+    assert_eq!(still, held);
+
+    // Activated, it runs the image that was pulled for it.
+    qm.reconcile(&automatic(&[two_moved]));
+    assert_eq!(qm.calls("podman pull"), [""; 0]);
+    let unit = read(&qm.unit("ticker-extra"));
+    assert!(unit.contains(&format!("Image={second_image}\n")), "{unit}");
+
+    // The revision that ran before is held too.
+    qm.stand_ins.forget_calls();
+    let one_moved = app(
+        "ticker-extra",
+        Some(&through_the_front(&first_image)),
+        "one\n",
+        '1',
+    );
+    let returned = qm.reconcile(&automatic(&[one_moved]));
+
+    assert_eq!(qm.calls("podman pull"), [""; 0]);
+    assert_eq!(entry(&returned, "ticker-extra").update, updated('1'));
+    let unit = read(&qm.unit("ticker-extra"));
+    assert!(unit.contains(&format!("Image={first_image}\n")), "{unit}");
+}
