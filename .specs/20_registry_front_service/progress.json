@@ -3,7 +3,7 @@
   "spec_id": "20",
   "spec_name": "registry_front_service",
   "schema_version": 3,
-  "updated_at": "2026-12-16T09:53:32Z",
+  "updated_at": "2026-12-16T09:56:53Z",
   "tasks": [
     {
       "id": 1,
@@ -810,7 +810,33 @@
     },
     {
       "id": 7,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "PATH-1",
+          "tests": [
+            {
+              "test": "./internal/registry:TestADevicePullsAnImageOfItsDesiredStateThroughTheFront",
+              "passed": {
+                "at": "2026-12-16T09:56:51Z",
+                "tree": "18a8bca17660d19efa46f03d8838256f6f41b22c"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "PATH-2",
+          "tests": [
+            {
+              "test": "./internal/registry:TestADeletedDeviceIsRefusedWithACredentialThatHasNotExpired",
+              "passed": {
+                "at": "2026-12-16T09:56:51Z",
+                "tree": "18a8bca17660d19efa46f03d8838256f6f41b22c"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
