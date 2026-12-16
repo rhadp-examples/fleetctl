@@ -192,41 +192,9 @@ func (cfg *brokerConfig) tlsConfig() *tls.Config {
 		// and its name in its place, against the trusted CAs as they are now.
 		InsecureSkipVerify: true,
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			return verifyBroker(cs, host, cfg.trusted)
+			return broker.VerifyServer(cs, host, cfg.trusted)
 		},
 	}
-}
-
-// verifyBroker checks that the certificate the broker showed is for host and
-// under one of the CA certificates trusted gives, which are those the fleet
-// service trusts: the certificates of the file FLEETD_CA_CERT_FILE names
-// unless the fleet service was started with another.
-func verifyBroker(cs tls.ConnectionState, host string, trusted func() ([]*x509.Certificate, error)) error {
-	if len(cs.PeerCertificates) == 0 {
-		return errors.New("the broker showed no certificate")
-	}
-	if trusted == nil {
-		return errors.New("the CA certificates the broker is verified under are not set")
-	}
-	cas, err := trusted()
-	if err != nil {
-		return err
-	}
-	roots := x509.NewCertPool()
-	for _, ca := range cas {
-		roots.AddCert(ca)
-	}
-	intermediates := x509.NewCertPool()
-	for _, cert := range cs.PeerCertificates[1:] {
-		intermediates.AddCert(cert)
-	}
-	_, err = cs.PeerCertificates[0].Verify(x509.VerifyOptions{
-		Roots:         roots,
-		Intermediates: intermediates,
-		DNSName:       host,
-		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	})
-	return err
 }
 
 // brokerBackoff is the wait before each attempt to connect: none before the

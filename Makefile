@@ -21,9 +21,10 @@ help: ## Show this help
 	@grep -hE '^[a-zA-Z0-9_-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*##"}; {printf "  %-14s %s\n", $$1, $$2}'
 
 .PHONY: build
-build: ## Build bin/fleetd and bin/fleetctl, and the device programs under target/release; install fleetctl in GOBIN too
+build: ## Build bin/fleetd, bin/fleetctl and bin/fleetreg, and the device programs under target/release; install fleetctl in GOBIN too
 	go build -ldflags "$(FLEETD_LDFLAGS)" -o bin/fleetd ./cmd/fleetd
 	go build -ldflags "$(FLEETCTL_LDFLAGS)" -o bin/fleetctl ./cmd/fleetctl
+	go build -ldflags "-X main.version=$(VERSION)" -o bin/fleetreg ./cmd/fleetreg
 	go install -ldflags "$(FLEETCTL_LDFLAGS)" ./cmd/fleetctl
 	cargo build --workspace --release
 

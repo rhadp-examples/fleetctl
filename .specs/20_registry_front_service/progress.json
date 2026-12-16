@@ -3,7 +3,7 @@
   "spec_id": "20",
   "spec_name": "registry_front_service",
   "schema_version": 3,
-  "updated_at": "2026-12-16T09:15:09Z",
+  "updated_at": "2026-12-16T09:22:03Z",
   "tasks": [
     {
       "id": 1,
@@ -120,7 +120,100 @@
     },
     {
       "id": 2,
-      "state": "pending"
+      "state": "done",
+      "evidence": [
+        {
+          "covers": "REQ-1.1",
+          "tests": [
+            {
+              "test": "./cmd/fleetreg:TestServesBothEndpointsReadsTheListFromTheBrokerAndShowsTheCertificateOfItsFiles",
+              "failed": {
+                "at": "2026-12-16T09:17:33Z",
+                "tree": "9ca6d7802f8586b7ef9d963921810b2e33e1b358"
+              },
+              "passed": {
+                "at": "2026-12-16T09:22:01Z",
+                "tree": "8fa35eb95cb1824d848db8f90d26e7719a61241c"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.2",
+          "tests": [
+            {
+              "test": "./cmd/fleetreg:TestRefusesToStartOnSettingsItCannotUse",
+              "failed": {
+                "at": "2026-12-16T09:17:33Z",
+                "tree": "9ca6d7802f8586b7ef9d963921810b2e33e1b358"
+              },
+              "passed": {
+                "at": "2026-12-16T09:22:01Z",
+                "tree": "8fa35eb95cb1824d848db8f90d26e7719a61241c"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.3",
+          "tests": [
+            {
+              "test": "./cmd/fleetreg:TestExitsTwoOnAFlagAnArgumentOrAnUnsetSettingAndPrintsItsUsageForHelp",
+              "failed": {
+                "at": "2026-12-16T09:17:33Z",
+                "tree": "9ca6d7802f8586b7ef9d963921810b2e33e1b358"
+              },
+              "passed": {
+                "at": "2026-12-16T09:22:01Z",
+                "tree": "8fa35eb95cb1824d848db8f90d26e7719a61241c"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-1.8",
+          "tests": [
+            {
+              "test": "./internal/registry:TestSaysOnHealthzWhetherItHasReadTheListOfEnrolledDevices",
+              "failed": {
+                "at": "2026-12-16T09:17:33Z",
+                "tree": "9ca6d7802f8586b7ef9d963921810b2e33e1b358"
+              },
+              "passed": {
+                "at": "2026-12-16T09:22:01Z",
+                "tree": "8fa35eb95cb1824d848db8f90d26e7719a61241c"
+              }
+            }
+          ]
+        },
+        {
+          "covers": "REQ-2.7",
+          "tests": [
+            {
+              "test": "./internal/registry:TestIgnoresAPayloadOfTheBrokerItCannotReadAndKeepsWhatItHad",
+              "failed": {
+                "at": "2026-12-16T09:17:33Z",
+                "tree": "9ca6d7802f8586b7ef9d963921810b2e33e1b358"
+              },
+              "passed": {
+                "at": "2026-12-16T09:22:01Z",
+                "tree": "8fa35eb95cb1824d848db8f90d26e7719a61241c"
+              }
+            },
+            {
+              "test": "./internal/registry:TestKeepsAShardThatArrivesBeforeItsListAndForgetsOneThatIsPublishedEmpty",
+              "failed": {
+                "at": "2026-12-16T09:17:33Z",
+                "tree": "9ca6d7802f8586b7ef9d963921810b2e33e1b358"
+              },
+              "passed": {
+                "at": "2026-12-16T09:22:01Z",
+                "tree": "8fa35eb95cb1824d848db8f90d26e7719a61241c"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "id": 3,

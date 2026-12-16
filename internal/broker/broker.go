@@ -327,3 +327,36 @@ func verifyClient(cs tls.ConnectionState, roots *x509.CertPool, now time.Time) (
 	}
 	return leaf.Subject.CommonName, reasonUntrusted
 }
+
+// VerifyServer checks that the certificate the broker showed a client is for
+// host and under one of the CA certificates trusted gives, as they are at
+// this connection. It is what a client of the broker sets as its TLS
+// configuration's VerifyConnection, in place of roots that are fixed when
+// the configuration is made.
+func VerifyServer(cs tls.ConnectionState, host string, trusted func() ([]*x509.Certificate, error)) error {
+	if len(cs.PeerCertificates) == 0 {
+		return errors.New("the broker showed no certificate")
+	}
+	if trusted == nil {
+		return errors.New("the CA certificates the broker is verified under are not set")
+	}
+	cas, err := trusted()
+	if err != nil {
+		return err
+	}
+	roots := x509.NewCertPool()
+	for _, ca := range cas {
+		roots.AddCert(ca)
+	}
+	intermediates := x509.NewCertPool()
+	for _, cert := range cs.PeerCertificates[1:] {
+		intermediates.AddCert(cert)
+	}
+	_, err = cs.PeerCertificates[0].Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: intermediates,
+		DNSName:       host,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	})
+	return err
+}
