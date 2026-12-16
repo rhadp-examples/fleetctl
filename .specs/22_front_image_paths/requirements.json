@@ -1,0 +1,281 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/requirements.v3.json",
+  "spec_id": "22",
+  "spec_name": "front_image_paths",
+  "schema_version": 3,
+  "requirements": [
+    {
+      "id": "REQ-1",
+      "title": "Deliver image references without the upstream host",
+      "rationale": "A reference that names no upstream registry has a form for every registry, one with a port included, and tells the device nothing about where its images are kept.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-1.1",
+          "pattern": "event_driven",
+          "condition": "the fleet service gives a device its desired state while FLEETD_REGISTRY_PUBLIC_URL and FLEETD_REGISTRY_CREDENTIAL_URL are set",
+          "action": "write the OS image and the image of every app and feature as the front's host, then the reference's repository path without its registry host, then the reference's tag and digest as the release names them; a reference that names no registry is Docker Hub's, whose path of one part gains library/",
+          "contract": "os_image and each image of the answer: ghcr.io/acme/app@sha256:X → <front host>/acme/app@sha256:X; registry.example.com:5000/acme/app@sha256:X → <front host>/acme/app@sha256:X; acme/app@sha256:X → <front host>/acme/app@sha256:X; nginx@sha256:X → <front host>/library/nginx@sha256:X; quay.io/acme/lane:1.2@sha256:X → <front host>/acme/lane:1.2@sha256:X",
+          "check": {
+            "kind": "unit",
+            "setup": [
+              "a desired state with an OS image repository, apps of each reference form of the contract, an app without an image, and a feature whose reference carries a tag"
+            ],
+            "pseudocode": "in internal/fleets/desired_test.go, extend TestADeviceIsGivenEveryImageThroughTheRegistryFrontWhenOneIsSet: got = fleets.Deliver(desired, 'ghcr.io/acme/os', digest, front); assert *got.OSImage == 'reg.example.com/acme/os@' + digest; for each app, the table of want images of the contract (the port app now 'reg.example.com/app@' + digest, the app without an image still nil); assert the feature is 'reg.example.com/acme/lane:1.2@' + digest; with a front on port 8443, assert the OS image is 'reg.example.com:8443/acme/os@' + digest"
+          }
+        },
+        {
+          "id": "REQ-1.2",
+          "pattern": "ubiquitous",
+          "action": "for any desired state it gives a device through the front, keep every app's and feature's revision and config digest, registry_host and registry_credential_url as they are without the rewrite, and leave the stored desired state's references unchanged",
+          "check": {
+            "same_as": "REQ-1.1"
+          }
+        },
+        {
+          "id": "REQ-1.3",
+          "pattern": "unwanted",
+          "condition": "an image of the desired state is no reference in the grammar of a release's image",
+          "action": "give it to the device as it is stored",
+          "contract": "the answer's image is the stored string, byte for byte (an OS image repository 'Not A Repository' is given as 'Not A Repository@<digest>')",
+          "check": {
+            "same_as": "REQ-1.1"
+          }
+        },
+        {
+          "id": "REQ-1.4",
+          "pattern": "state_driven",
+          "condition": "FLEETD_REGISTRY_PUBLIC_URL and FLEETD_REGISTRY_CREDENTIAL_URL are not set",
+          "action": "give the device every image reference as the release names it, without registry_host or registry_credential_url",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/fleets/desired_test.go, TestADeviceIsGivenTheReleasesOwnReferencesWithoutARegistryFront stays as it is and keeps passing: Deliver with fleets.Registry{} gives 'quay.io/acme/app@' + digest and no front fields"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-2",
+      "title": "Give a device images of a registry with a port",
+      "rationale": "With the path as the front's name, a registry with a port, such as OpenShift's internal registry, can be served, so a change that names one no longer has to be held back.",
+      "system": "fleet service",
+      "criteria": [
+        {
+          "id": "REQ-2.1",
+          "pattern": "event_driven",
+          "condition": "a change gives a device of a fleet service with the two registry settings set an OS image, app image or feature image whose reference names a registry with a port",
+          "action": "work out the device's desired state with the change, its image included, under a new change number, and give the device no condition upstream-port",
+          "contract": "the device's desired state names the new release and the image; its conditions hold no entry of the type upstream-port",
+          "check": {
+            "kind": "unit",
+            "setup": [
+              "fleets.Inputs with the registry settings set and a device whose previous desired state names release r0"
+            ],
+            "pseudocode": "in internal/fleets/desired_test.go, turn TestWorkOutKeepsThePreviousDesiredStateForAnImageOfARegistryWithAPortBehindAFront into a test that a change naming such an image is taken, over its table {an app's image localhost:5000/app, the device type's OS image repository registry.example:5000/os, a feature's image registry.example:5000/lane}: assert releaseOf(worked) == 'r1'; assert the image is in the desired state; assert conditionsOf(worked, 'upstream-port') is empty. In internal/fleets/fleets_test.go, TestADeviceKeepsItsDesiredStateWhenAChangeNamesAnOSImageOfARegistryWithAPortBehindAFront becomes the test that the device is shown with the new release and no such condition"
+          }
+        },
+        {
+          "id": "REQ-2.2",
+          "pattern": "state_driven",
+          "condition": "a device carries a condition of the type upstream-port that an earlier version gave it",
+          "action": "keep that condition and the device's desired state until its desired state is next worked out for a change of any kind, and drop the condition then, taking the change",
+          "contract": "before the next work-out the device's desired state and conditions are as stored; after it, the desired state names the change and the conditions hold no upstream-port",
+          "check": {
+            "kind": "unit",
+            "setup": [
+              "fleets.Inputs in which the device's stored conditions hold an upstream-port entry and its desired state names r0, and the fleet's release is r1"
+            ],
+            "pseudocode": "in internal/fleets/desired_test.go: worked = fleets.WorkOut(device, inputs, 10) for a label change; assert releaseOf(worked) == 'r1'; assert conditionsOf(worked, 'upstream-port') is empty"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-3",
+      "title": "Resolve a requested path through the requesting device's image set",
+      "rationale": "The front knows each device's images by their upstream references, so a path alone names the upstream for that device without a setting of its own.",
+      "system": "fleetreg",
+      "criteria": [
+        {
+          "id": "REQ-3.1",
+          "pattern": "event_driven",
+          "condition": "a device requests GET or HEAD /v2/<path>/manifests/<digest> with its pull credential and its image set names <host>/<path>@<digest>, or names under <host>/<path> an index that lists the digest",
+          "action": "read the whole repository of the request as the path, fetch the manifest from <host> with the upstream credential, and answer with it",
+          "contract": "HTTP 200 with the manifest's bytes, its Content-Type and Docker-Content-Digest: <digest>; the upstream registry at <host> saw the request for <path>",
+          "check": {
+            "kind": "unit",
+            "setup": [
+              "a test registry (registrytest, reached at 127.0.0.1:<port>, a registry with a port) holding an image and an index; the front told a set of the device naming them"
+            ],
+            "pseudocode": "in internal/registry/authorize_test.go, extend TestServesAManifestOfTheDevicesImageSetAndNoLongerOneThatLeftIt and TestServesAManifestAnIndexOfTheDevicesImageSetLists to ask by the path alone: r = f.manifest(t, deviceA, 'acme/app', own.digest); assert r.status == 200 and r.body == own.manifest; same for a manifest the index lists. The helpers of internal/registry's tests (manifest, blob, app.repo) ask by path from here on"
+          }
+        },
+        {
+          "id": "REQ-3.2",
+          "pattern": "event_driven",
+          "condition": "a device requests GET or HEAD /v2/<path>/blobs/<digest> with its pull credential and a manifest of its image set under <path>, or one an index of its set there lists, names the digest as its config or a layer",
+          "action": "fetch the blob from the host of that manifest and pass it on",
+          "contract": "HTTP 200 (206 for a range) with the blob's bytes and Docker-Content-Digest: <digest>",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/authorize_test.go, extend TestServesTheConfigAndTheLayersOfAManifestTheDeviceMayFetch to ask by path: for b in {config, layer1, layer2}: expectBlob(t, f.blob(t, deviceA, 'acme/app', b, nil), b)"
+          }
+        },
+        {
+          "id": "REQ-3.3",
+          "pattern": "unwanted",
+          "condition": "the requested path, or the requested digest under it, is named by no entry of the requesting device's image set, the old form <upstream host>/<path> included",
+          "action": "refuse the request without asking any upstream registry",
+          "contract": "HTTP 403 with error code DENIED and log reason not-in-desired-state; the test registries received no request",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/authorize_test.go, extend TestRefusesAManifestOutsideTheDevicesImageSetWithoutAskingTheUpstreamForIt and TestRefusesABlobNoManifestOfTheDeviceNamesWithoutFetchingIt with a table {another device's path, a path of no set, the device's own image asked as '<upstream host>/acme/app', a digest the set names under another path}: f.expectRefused(t, r, 403, 'DENIED', 'not-in-desired-state'); assert len(up.Requests()) == 0"
+          }
+        },
+        {
+          "id": "REQ-3.4",
+          "pattern": "event_driven",
+          "condition": "the requesting device's image set names the same path under two upstream hosts",
+          "action": "fetch a manifest from the host whose entry, or whose index, names its digest, and a blob from the host of the manifest of the set that names it; when both hosts qualify, fetch from the first of them in ascending byte order, and answer that host's failure as any upstream failure without asking the other",
+          "contract": "HTTP 200 with the bytes of the host that names the digest; when both qualify, the request reached only the first host in byte order; with that host answering 500, HTTP 502 with log reason upstream and detail 500, and the other host received no request",
+          "check": {
+            "kind": "unit",
+            "setup": [
+              "two test registries a and b, each holding a different image under acme/app, and a third image held by both; the device's set names a/acme/app@d1, b/acme/app@d2 and both hosts' copy of d3"
+            ],
+            "pseudocode": "in internal/registry/authorize_test.go: assert manifest('acme/app', d1) came from a and manifest('acme/app', d2) from b (each registry's Requests()); assert each blob of d2's manifest came from b; for d3 assert only the host first in byte order was asked; make that host answer 500 for d3 and assert 502 with detail '500' and no request at the other"
+          }
+        },
+        {
+          "id": "REQ-3.5",
+          "pattern": "ubiquitous",
+          "action": "for any two devices whose image sets name the same path under different upstream hosts, serve each device's request for that path from the host of its own set",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/authorize_test.go beside the test above: deviceA's set names a/acme/app@d1, deviceB's b/acme/app@d2; assert each gets 200 for its own digest from its own registry and 403 not-in-desired-state for the other's"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-4",
+      "title": "Log the upstream repository a request resolved to",
+      "rationale": "An operator reading the front's log needs to know which registry an image came from, which the device's request no longer says.",
+      "system": "fleetreg",
+      "criteria": [
+        {
+          "id": "REQ-4.1",
+          "pattern": "event_driven",
+          "condition": "the front writes the request line of a request under /v2/ whose path it resolved to an upstream repository",
+          "action": "write that upstream repository, <host>/<path>, as the line's repository",
+          "contract": "a log line with event request whose repository is <host>/<path> (for a registry with a port, 127.0.0.1:<port>/acme/app), the other fields as before",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in internal/registry/authorize_test.go, extend TestWritesOneLogLineForEachRequestUnderV2: the served manifest's and blob's lines have repository == up.Host + '/acme/app' while the requests asked for 'acme/app'; the refused 403 line and the tag request's line have repository == the path as asked"
+          }
+        },
+        {
+          "id": "REQ-4.2",
+          "pattern": "event_driven",
+          "condition": "the front writes the request line of a request under /v2/ whose path it resolved to no upstream repository",
+          "action": "write the path as the device asked for it as the line's repository",
+          "contract": "a log line with event request whose repository is the requested path",
+          "check": {
+            "same_as": "REQ-4.1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "REQ-5",
+      "title": "Trust OpenShift's internal registry from the front on OpenShift",
+      "rationale": "The internal registry is the registry with a port an OpenShift operator has at hand, and its certificate is under the cluster's service CA, which the front does not trust by itself.",
+      "system": "OpenShift manifests",
+      "criteria": [
+        {
+          "id": "REQ-5.1",
+          "pattern": "ubiquitous",
+          "action": "give the front's Deployment the cluster's service CA as its upstream CA file: a ConfigMap (new) annotated service.beta.openshift.io/inject-cabundle: \"true\", whose key service-ca.crt the front's pod mounts read-only, and FLEETREG_UPSTREAM_CA_FILE naming the mounted file",
+          "contract": "kustomize build of deploy/openshift/base holds the annotated ConfigMap; the fleetreg container's FLEETREG_UPSTREAM_CA_FILE is the path at which a volume of that ConfigMap, item service-ca.crt, is mounted read-only; the pod mounts no further file the operator must create",
+          "check": {
+            "kind": "unit",
+            "pseudocode": "in test/check/manifests_test.go, beside TestTheBaseManifestsMountTheOperatorsTwoSecretsInTheRegistryFrontAndCreateNeither: render the base; find the ConfigMap with annotation service.beta.openshift.io/inject-cabundle == 'true'; assert the front's volume of it carries item service-ca.crt, is mounted read-only, and env FLEETREG_UPSTREAM_CA_FILE == mountPath + '/service-ca.crt'; assert the operator's Secrets are still only fleetreg-upstream and fleetreg-signing-key"
+          }
+        },
+        {
+          "id": "REQ-5.2",
+          "pattern": "event_driven",
+          "condition": "on a cluster with the manifests applied, an operator has put an image into the internal registry, given the front a credential for image-registry.openshift-image-registry.svc:5000 in the fleetreg-upstream Secret, and set a release naming image-registry.openshift-image-registry.svc:5000/<namespace>/<name>@<digest> for a device's fleet",
+          "action": "serve the device that image's manifest through the front's registry route",
+          "contract": "GET https://<front route host>/v2/<namespace>/<name>/manifests/<digest> with the device's pull credential answers 200 with bytes that hash to <digest>",
+          "check": {
+            "kind": "integration",
+            "setup": [
+              "the cluster of test/e2e's onCluster with the manifests applied",
+              "an ImageStream of the test's namespace with an image imported into it (oc import-image from a public image), whose digest the test reads",
+              "a service account with the role system:image-puller in the namespace, its token from a kubernetes.io/service-account-token Secret, and the fleetreg-upstream Secret holding it for image-registry.openshift-image-registry.svc:5000"
+            ],
+            "pseudocode": "in test/e2e/openshift_test.go, a cluster check (onCluster): enroll a device as the cluster checks do; create the release with the svc:5000 reference and set it for the device's fleet; cred = POST https://<credential route>/credential with the device certificate; r = GET https://<registry route>/v2/<ns>/<name>/manifests/<digest> with cred; assert r.status == 200 and sha256(r.body) == digest; assert the device's desired state names it as <registry route host>/<ns>/<name>@<digest>"
+          }
+        }
+      ]
+    }
+  ],
+  "execution_paths": [
+    {
+      "id": "PATH-1",
+      "title": "A device pulls an app from a registry with a port through the front",
+      "steps": [
+        {
+          "actor": "operator",
+          "action": "starts the fleet service with the two registry settings, the broker and fleetreg with a credential for a registry with a port, and sets a release whose app image is in that registry for the device's fleet in update mode safe"
+        },
+        {
+          "actor": "fleet service",
+          "action": "works out the device's desired state with the release, publishes its images for the front with the registry's host and port, and gives the device the app image and the OS image as <front host>/<path>@<digest>"
+        },
+        {
+          "actor": "app agent",
+          "action": "asks the front for a pull credential and pulls the app image with it, then asks the host agent to stage the OS image with the credential"
+        },
+        {
+          "actor": "fleetreg",
+          "action": "resolves each requested path through the device's image set and fetches the manifests and blobs from the registry with the port"
+        },
+        {
+          "actor": "upstream registry",
+          "action": "serves the front with the credential the front holds for it"
+        },
+        {
+          "actor": "host agent",
+          "action": "checks the OS image's label and stages it through the front"
+        },
+        {
+          "actor": "operator",
+          "action": "sees with fleetctl device show <did> the OS update held for approval, no condition upstream-port, and in the front's log the registry with the port as the repository"
+        }
+      ],
+      "smoke": {
+        "real_components": [
+          "fleet service (internal/fleetd through fleetdtest, as test/device/cloud_test.go starts it)",
+          "broker",
+          "fleetreg (registry.Start)",
+          "the registrytest registry, which requires a credential and is reached at a host with a port",
+          "app agent",
+          "host agent"
+        ],
+        "setup": [
+          "the registrytest registry with a certificate for localhost, its app image named localhost:<its port>/ns/app@sha256:… in the release",
+          "the device of test/device with the stand-ins of podman, skopeo and bootc that fetch the manifest from the front over plain HTTP with the credential of the auth file they are given, and fail unless it answers 200",
+          "an enrolled, approved device in a fleet in update mode safe"
+        ],
+        "end_state": [
+          "the fleet service shows the device's OS update as awaiting-approval and no condition upstream-port",
+          "the stand-ins recorded podman pull <front host>/ns/app@sha256:…, and skopeo inspect and bootc switch of <front host>/<path of the OS image>@sha256:…: no recorded reference names the upstream registry",
+          "the front's log has request lines with status 200 for both manifests under the device's DID, the app's with repository localhost:<port>/ns/app"
+        ],
+        "pseudocode": "in test/device/registry_test.go, beside TestADevicePullsItsAppAndStagesItsOSThroughTheRegistryFrontWithACredentialOfItsOwn and on startFrontedCloud: put the app image in a registry reached as localhost:<port>; release create; fleet set in safe mode; assert eventually device show names the OS update awaiting-approval and no upstream-port; assert the stand-ins' recorded references begin with the front's host followed by the path; assert the front's log lines"
+      }
+    }
+  ]
+}

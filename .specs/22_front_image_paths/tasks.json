@@ -1,0 +1,99 @@
+{
+  "$schema": "https://agent-fox.dev/schemas/tasks.v3.json",
+  "spec_id": "22",
+  "spec_name": "front_image_paths",
+  "schema_version": 3,
+  "test_commands": {
+    "all_tests": "make check",
+    "linter": "go vet ./...",
+    "spec_tests": "go test ./internal/fleets/... ./internal/fleetd/... ./internal/registry/... ./cmd/fleetreg/... ./test/check/... ./test/device/... -count=1",
+    "evidence_tests": "go run ./internal/evidencetests {tests}"
+  },
+  "dependencies": [
+    {
+      "spec": "20",
+      "reason": "changes how the registry front reads a requested repository and what it logs as one"
+    },
+    {
+      "spec": "21",
+      "reason": "changes the form of the image references the fleet service gives a device behind the front, and drops the condition upstream-port"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "title": "Name an image by its path at both ends of the front",
+      "criteria": [
+        "REQ-1",
+        "REQ-3",
+        "REQ-4"
+      ],
+      "steps": [
+        "Add the behaviours to internal/fleets/desired_test.go and internal/registry/authorize_test.go and confirm they fail: references delivered as <front host>/<path>, manifests and blobs served for a path through the device's own set, the old form and paths of no set refused, a path two registries share, two devices with the same path in different registries, and the request line naming the resolved repository",
+        "Change the rewrite in internal/fleets/desired.go (through) to put the front's host before the reference's path, tag and digest, with library/ for a Docker Hub path of one part; a reference of a registry with a port is rewritten like any other, and what is no reference stays as it is",
+        "In internal/registry, read the whole repository of a request under /v2/ as a path and resolve it through the requesting device's image set to the upstream hosts whose entries name that path",
+        "Authorize and fetch a manifest from the host whose entry, or whose index, names the digest; authorize and fetch a blob from the host of the manifest of the set that names it; with two hosts that qualify, take the first in ascending byte order and answer its failure as an upstream failure without asking the other",
+        "Refuse a path or digest no entry of the set names with 403 DENIED, reason not-in-desired-state, without asking any upstream, as today",
+        "Key the manifests the front keeps in memory by the upstream repository, <host>/<path>, so that two devices whose sets name the same path in two registries never share one",
+        "Write the resolved upstream repository as the repository of a request line, and the path as asked when the request resolved to none",
+        "Move the tests of internal/registry (their manifest and blob helpers, smoke_test.go, upstream_test.go, credential_test.go) to ask by path, and test/device/registry_test.go to expect references that begin with the front's host followed by the path"
+      ],
+      "touches": [
+        "internal/fleets/desired.go",
+        "internal/fleets/desired_test.go",
+        "internal/registry/authorize.go",
+        "internal/registry/credential.go",
+        "internal/registry/upstream.go",
+        "internal/registry/log.go",
+        "internal/registry/authorize_test.go",
+        "internal/registry/upstream_test.go",
+        "internal/registry/credential_test.go",
+        "internal/registry/smoke_test.go",
+        "internal/registry/registry_test.go",
+        "test/device/registry_test.go"
+      ],
+      "done_when": [
+        "`go test ./internal/fleets/... ./internal/registry/... ./test/device/... -count=1` passes"
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Give a device images of a registry with a port",
+      "criteria": [
+        "REQ-2"
+      ],
+      "steps": [
+        "Add the behaviours to internal/fleets/desired_test.go and internal/fleets/fleets_test.go and confirm they fail: a change naming an OS, app or feature image of a registry with a port is taken with no condition upstream-port, and a device that carries the condition from before takes its next change and loses it",
+        "Remove from the work-out in internal/fleets/desired.go the check that held such a change back with the condition upstream-port, and what only it used",
+        "Keep reading a stored condition of the type upstream-port as any condition, so that a device that carries one keeps it until its desired state is next worked out"
+      ],
+      "touches": [
+        "internal/fleets/desired.go",
+        "internal/fleets/membership.go",
+        "internal/fleets/desired_test.go",
+        "internal/fleets/fleets_test.go"
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Trust OpenShift's internal registry from the front on OpenShift",
+      "criteria": [
+        "REQ-5"
+      ],
+      "steps": [
+        "Add the behaviours to test/check/manifests_test.go and test/e2e/openshift_test.go and confirm the offline one fails: the base manifests give the front the cluster's service CA as its upstream CA file, and on a cluster a device is served an image of the internal registry through the front",
+        "Add to deploy/openshift/base/registry.yaml a ConfigMap annotated service.beta.openshift.io/inject-cabundle: \"true\", a read-only volume of its key service-ca.crt in the front's pod, and FLEETREG_UPSTREAM_CA_FILE naming the mounted file",
+        "In the cluster check, import an image into an ImageStream of the test's namespace, give the front a service account's image-puller token for the internal registry's service address in fleetreg-upstream, set a release naming the image by that address, and fetch its manifest through the registry route with a device's pull credential",
+        "Keep the render checks of test/e2e/openshift_test.go (pod templates, restricted security context) passing with the new ConfigMap and volume"
+      ],
+      "touches": [
+        "deploy/openshift/base/registry.yaml",
+        "test/check/manifests_test.go",
+        "test/e2e/openshift_test.go"
+      ],
+      "done_when": [
+        "`go test ./test/check/... ./test/e2e/... -count=1` passes without a cluster; the cluster check runs with `make e2e-openshift` where a cluster is at hand"
+      ]
+    }
+  ]
+}
