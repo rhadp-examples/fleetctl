@@ -1042,6 +1042,92 @@ func TestWorkOutTakesAChangeNamingAnImageOfARegistryWithAPortBehindAFront(t *tes
 	}
 }
 
+// heldBackByAnEarlierVersion stores the device did of demo-a as an earlier
+// version left one it held back from r2: its desired state on r1, as it was
+// before r2 became the default release, and the condition upstream-port. It
+// returns the device as the fleet service then shows it. The device is added
+// on r1 and r2 made the default, which the fleet service works out; the
+// earlier version's state is written into the database after that, past the
+// store, as only an earlier version writes it.
+func heldBackByAnEarlierVersion(t *testing.T, svc *fleetdtest.Service, did string) fleets.Device {
+	t.Helper()
+	db := svc.Server.DB().SqlDB
+	waitForDevice(t, svc, did, "on r1", func(d fleets.Device) bool { return releaseOf(d) == "r1" })
+	var onR1 string
+	if err := db.QueryRow(`SELECT desired FROM devices WHERE did = ?`, did).Scan(&onR1); err != nil {
+		t.Fatalf("read the desired state of %s: %v", did, err)
+	}
+	setDefaultRelease(t, svc, "demo-a", "r2")
+	waitForDevice(t, svc, did, "on r2", func(d fleets.Device) bool { return releaseOf(d) == "r2" })
+	conditions, err := json.Marshal([]fleets.Condition{{Type: upstreamPort,
+		Message: "release \"r2\": image localhost:5000/app@" + digest + " names a registry with a port"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE devices SET desired = ?, conditions = ? WHERE did = ?`, onR1, string(conditions), did); err != nil {
+		t.Fatalf("store %s as an earlier version left it: %v", did, err)
+	}
+	stored := showDeviceObject(t, svc, did)
+	if releaseOf(stored) != "r1" || len(conditionsOf(stored, upstreamPort)) != 1 {
+		t.Fatalf("the device stored as an earlier version left it shows %+v, want r1 and the condition upstream-port", stored)
+	}
+	return stored
+}
+
+func TestADeviceKeepsTheConditionUpstreamPortAnEarlierVersionGaveAndItsDesiredStateUntilAChangeWorksItOut(t *testing.T) {
+	svc := startWithCatalog(t)
+	setDefaultRelease(t, svc, "demo-a", "r1")
+	d1, d2 := didOf(1), didOf(2)
+	mustAddDevice(t, svc, d1, "demo-a", map[string]string{"zone": "a"})
+	mustAddDevice(t, svc, d2, "demo-a", map[string]string{"zone": "a"})
+	stored := heldBackByAnEarlierVersion(t, svc, d1)
+
+	// Reading it, and a change that works out another device alone, leave
+	// it as stored.
+	before := lastChange(t, svc)
+	changeDevice(t, svc, http.MethodPatch, d2, "/labels", map[string]any{"zone": "b"})
+	if lastChange(t, svc) <= before {
+		t.Fatalf("the change of %s's labels took no change number", d2)
+	}
+	for range 3 {
+		if got := showDeviceObject(t, svc, d1); !reflect.DeepEqual(got.Desired, stored.Desired) || !reflect.DeepEqual(got.Conditions, stored.Conditions) {
+			t.Fatalf("before a change worked it out the device shows the desired state %+v and the conditions %+v, want as stored: %+v and %+v",
+				got.Desired, got.Conditions, stored.Desired, stored.Conditions)
+		}
+	}
+
+	// A change of the device works it out: it takes r2 under that change,
+	// and the condition is gone.
+	changeDevice(t, svc, http.MethodPatch, d1, "/labels", map[string]any{"zone": "b"})
+	got := showDeviceObject(t, svc, d1)
+	if releaseOf(got) != "r2" || got.Desired.Change != lastChange(t, svc) || got.Desired.Change <= stored.Desired.Change {
+		t.Errorf("after the change the device is on %q under change %d, want r2 under the last change %d", releaseOf(got), got.Desired.Change, lastChange(t, svc))
+	}
+	if held := conditionsOf(got, upstreamPort); len(held) != 0 {
+		t.Errorf("after the change the device has the conditions %+v, want none of the type upstream-port", held)
+	}
+}
+
+func TestAStartWorksOutADeviceAnEarlierVersionLeftWithTheConditionUpstreamPort(t *testing.T) {
+	svc := startWithCatalog(t)
+	setDefaultRelease(t, svc, "demo-a", "r1")
+	d1 := didOf(1)
+	mustAddDevice(t, svc, d1, "demo-a", nil)
+	stored := heldBackByAnEarlierVersion(t, svc, d1)
+
+	// The fleet service starts on the database the earlier version left,
+	// which works out every device that comes out other than stored.
+	svc.Stop(t)
+	again := fleetdtest.StartWith(t, fleetdtest.Config{Dir: svc.Dir, AdminToken: svc.AdminToken})
+	got := showDeviceObject(t, again, d1)
+	if releaseOf(got) != "r2" || got.Desired.Change != lastChange(t, again) || got.Desired.Change <= stored.Desired.Change {
+		t.Errorf("after the start the device is on %q under change %d, want r2 under the last change %d", releaseOf(got), got.Desired.Change, lastChange(t, again))
+	}
+	if held := conditionsOf(got, upstreamPort); len(held) != 0 {
+		t.Errorf("after the start the device has the conditions %+v, want none of the type upstream-port", held)
+	}
+}
+
 func TestWorkOutDropsTheConditionUpstreamPortAnEarlierVersionGaveWithTheNextChange(t *testing.T) {
 	t.Parallel()
 	before, after := "r0", "r1"
