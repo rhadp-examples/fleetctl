@@ -4,6 +4,14 @@ VERSION    ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo d
 COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
+# Fork of Jumstarter with some patches not yet on upstream
+JUMPSTARTER_REPO ?= https://github.com/mickume/jumpstarter
+JUMPSTARTER_VERSION ?= develop
+
+# Custom jumpstarter drivers used for this demo
+QEMU_EXPORTER_REPO=https://github.com/rhadp/qemu-exporter
+QEMU_EXPORTER_VERSION=main
+
 # fleetctl is apikit's CLI with the token prefix fleetctl: FLEETCTL_* and
 # ~/.fleetctl hold only in a binary linked with these flags. Tests that build
 # fleetctl use the same ones.
@@ -19,6 +27,15 @@ FLEETD_LDFLAGS = -X github.com/txsvc/apikit.Version=$(VERSION) \
 .PHONY: help
 help: ## Show this help
 	@grep -hE '^[a-zA-Z0-9_-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*##"}; {printf "  %-14s %s\n", $$1, $$2}'
+
+.PHONY: local-venv
+local-venv: ## Create a local virtual environment with the required packages
+	uv venv --clear venv
+	source venv/bin/activate && \
+	uv pip install "git+${JUMPSTARTER_REPO}@${JUMPSTARTER_VERSION}#subdirectory=python/packages/jumpstarter-all" \
+	"git+${QEMU_EXPORTER_REPO}@${QEMU_EXPORTER_VERSION}#subdirectory=packages/rhas-driver-qemu" \
+	"git+${QEMU_EXPORTER_REPO}@${QEMU_EXPORTER_VERSION}#subdirectory=packages/rhas-driver-opendal" \
+	"git+${QEMU_EXPORTER_REPO}@${QEMU_EXPORTER_VERSION}#subdirectory=packages/rhas-driver-power"
 
 .PHONY: build
 build: ## Build bin/fleetd, bin/fleetctl and bin/fleetreg, and the device programs under target/release; install fleetctl in GOBIN too

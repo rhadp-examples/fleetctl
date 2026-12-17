@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+JUMPSTARTER_NAMESPACE=auto-jumpstarter
+
+USER_NAME=$1
+JUMPSTARTER_LOGIN_ENDPOINT=$2
+
+# generate location for the jumpstarter config
+JMP_CONFIG_LOCATION=~/.config/jumpstarter/clients
+mkdir -p $JMP_CONFIG_LOCATION
+
+# generate location for the caib config
+CAIB_CONFIG_LOCATION=~/.config/caib
+rm -rf $CAIB_CONFIG_LOCATION && mkdir -p $CAIB_CONFIG_LOCATION
+
+# CLIENT_NAME normalization for used in jumpstarter/kubernetes
+CLIENT_NAME=$(echo "$USER_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-zA-Z0-9-]/-/g; s/-\+/-/g; s/^-//; s/-$//' | cut -c1-63)
+if oc get client "$CLIENT_NAME" -n $JUMPSTARTER_NAMESPACE &>/dev/null; then
+  oc delete client "$CLIENT_NAME" -n $JUMPSTARTER_NAMESPACE &>/dev/null || true
+fi
+JMP_CONFIG_FILE=$JMP_CONFIG_LOCATION/$CLIENT_NAME.yaml
+
+# create the jumpstarter client config
+jmp admin create client $CLIENT_NAME --insecure-tls --unsafe --nointeractive -n $JUMPSTARTER_NAMESPACE --oidc-username keycloak:$USER_NAME &>/dev/null
+
+# login to jumpstarter
+jmp login --device-flow --nointeractive --insecure-tls --unsafe $CLIENT_NAME@$JUMPSTARTER_LOGIN_ENDPOINT
+
+# create the caib client config
+caib login $CAIB_SERVER
