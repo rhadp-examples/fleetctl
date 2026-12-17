@@ -28,7 +28,11 @@ type manifest struct {
 		// A Deployment's and a Job's.
 		Replicas *int `yaml:"replicas"`
 		Strategy struct {
-			Type string `yaml:"type"`
+			Type          string `yaml:"type"`
+			RollingUpdate *struct {
+				MaxSurge       any `yaml:"maxSurge"`
+				MaxUnavailable any `yaml:"maxUnavailable"`
+			} `yaml:"rollingUpdate"`
 		} `yaml:"strategy"`
 		Selector struct {
 			MatchLabels map[string]string `yaml:"matchLabels"`
@@ -500,6 +504,12 @@ func TestTheBaseManifestsRunTheRegistryFrontAsTwoRestrictedReplicas(t *testing.T
 	}
 	if got := f.deployment.Spec.Strategy.Type; got != "RollingUpdate" {
 		t.Errorf("the front's strategy is %q, want RollingUpdate", got)
+	}
+	// The cluster fills in a rolling update the manifest leaves out, and oc
+	// apply then reports the Deployment configured each time it is applied
+	// unchanged.
+	if u := f.deployment.Spec.Strategy.RollingUpdate; u == nil || u.MaxSurge == nil || u.MaxUnavailable == nil {
+		t.Errorf("the front's rolling update is %+v, want its maxSurge and maxUnavailable given", u)
 	}
 	if !subsetOf(f.deployment.Spec.Selector.MatchLabels, f.deployment.Spec.Template.Metadata.Labels) {
 		t.Errorf("the front's selector %v does not select its pod (%v)", f.deployment.Spec.Selector.MatchLabels, f.deployment.Spec.Template.Metadata.Labels)
