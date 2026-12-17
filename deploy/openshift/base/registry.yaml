@@ -50,8 +50,14 @@ spec:
   # enrolled devices and their images from the broker, and every one accepts
   # the credentials any of them issued, since all have the signing key.
   replicas: 2
+  # A new pod starts before an old one stops, so a rollout keeps two serving.
+  # Both values are given: the cluster fills in what is left out, and oc apply
+  # would report the Deployment configured each time it is applied unchanged.
   strategy:
     type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app.kubernetes.io/name: fleetd
