@@ -2,10 +2,14 @@
 # only.
 
 # The fleet service: asks cert-manager for device certificates, and, when an
-# overlap ends after the CA was replaced, to issue the broker's certificate
-# and its own as the broker's client anew, as `cmctl renew` does: it reads
-# each of the two Certificates and updates its status. Nothing else, and no
-# other Certificate: not the CA's own.
+# overlap ends after the CA was replaced, to issue the broker's certificate,
+# its own as the broker's client and its route's anew, as `cmctl renew` does:
+# it reads each of the three Certificates and updates its status. The
+# route's, fleetd-cert, is the one cert-manager's openshift-routes controller
+# keeps for the route fleetd. Once that one is issued anew, the fleet service
+# reads the route and updates it without its certificate and key, for the
+# controller to fill it anew. Nothing else, no other Certificate (not the
+# CA's own) and no other route.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -25,12 +29,16 @@ rules:
     verbs: ["create", "get", "delete"]
   - apiGroups: ["cert-manager.io"]
     resources: ["certificates"]
-    resourceNames: ["fleetd-broker", "fleetd-broker-client"]
+    resourceNames: ["fleetd-broker", "fleetd-broker-client", "fleetd-cert"]
     verbs: ["get"]
   - apiGroups: ["cert-manager.io"]
     resources: ["certificates/status"]
-    resourceNames: ["fleetd-broker", "fleetd-broker-client"]
+    resourceNames: ["fleetd-broker", "fleetd-broker-client", "fleetd-cert"]
     verbs: ["update"]
+  - apiGroups: ["route.openshift.io"]
+    resources: ["routes"]
+    resourceNames: ["fleetd"]
+    verbs: ["get", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

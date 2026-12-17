@@ -134,7 +134,8 @@ to ask is kept in the database. That mark is cleared when a new overlap
 starts, and nothing is asked while one runs: the server certificates stay
 under the old CA during an overlap, and its end marks them again. Where no
 cert-manager is configured the mark is cleared at the end at once. Nothing
-issues the route's certificate anew.
+issues the route's certificate anew; [ADR 43](43-empty-the-route-for-its-certificate-to-be-filled-anew-when-an-overlap-ends.md)
+changes that.
 
 **The broker reads its server certificate for each connection,** so one
 issued anew is shown without a restart. When the CAs of its file and of a
@@ -152,7 +153,9 @@ package before, the checks run the built `fleetctl`.
 
 - The route's certificate stays under the old CA after an overlap until the
   openshift-routes controller issues it again. This is a deviation from the
-  package, tracked as an open item.
+  package, tracked as an open item;
+  [ADR 43](43-empty-the-route-for-its-certificate-to-be-filled-anew-when-an-overlap-ends.md)
+  closes it.
 - After a restart of the broker during an overlap, its file holds the new CA
   alone, the fleet service's client certificate is under the old one, and
   the fleet service is refused: no list, no device admitted, until

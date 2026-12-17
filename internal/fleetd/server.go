@@ -119,6 +119,11 @@ type Options struct {
 	// ends; else those FLEETD_SERVER_CERTIFICATES names, separated by
 	// commas, else DefaultServerCertificates.
 	ServerCertificates []string
+	// Route is the name of the fleet service's Route, whose certificate
+	// cert-manager's openshift-routes controller writes: when an overlap
+	// ends, its Certificate is issued anew with the others, and the Route is
+	// then filled anew; else the one FLEETD_ROUTE names, else DefaultRoute.
+	Route string
 	// BrokerClientCertificate is the name of the cert-manager Certificate of
 	// the fleet service's certificate as the broker's client, which is
 	// issued anew when the broker refuses the fleet service during an
@@ -254,7 +259,7 @@ func New(opts Options) (*Server, error) {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
 
-	srv, err := newServer(cfg, db, cmp.Or(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, settings, opts.Extensions, opts.Commands, brokerCfg, opts.EntitlementPassInterval, overlapLength, opts.CAPollInterval, certManagerOf(opts), serverCertificatesOf(opts), brokerClientCertificateOf(opts), registry)
+	srv, err := newServer(cfg, db, cmp.Or(opts.AdminEmail, os.Getenv("ADMIN_EMAIL")), opts.Now, signer, opts.SignTimeout, settings, opts.Extensions, opts.Commands, brokerCfg, opts.EntitlementPassInterval, overlapLength, opts.CAPollInterval, certManagerOf(opts), serverCertificatesOf(opts), routeOf(opts), brokerClientCertificateOf(opts), registry)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -262,7 +267,7 @@ func New(opts Options) (*Server, error) {
 	return srv, nil
 }
 
-func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration, settings enrollment.Settings, extensions []Extension, commands []string, brokerCfg *brokerConfig, entitlementPassInterval, overlapLength, caPollInterval time.Duration, certManager *kube.Client, serverCertificates []string, brokerClientCertificate string, registry fleets.Registry) (*Server, error) {
+func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() time.Time, signer enrollment.Signer, signTimeout time.Duration, settings enrollment.Settings, extensions []Extension, commands []string, brokerCfg *brokerConfig, entitlementPassInterval, overlapLength, caPollInterval time.Duration, certManager *kube.Client, serverCertificates []string, route, brokerClientCertificate string, registry fleets.Registry) (*Server, error) {
 	err := apikit.Bootstrap(context.Background(), db, apikit.BootstrapOptions{AdminEmail: adminEmail})
 	if errors.Is(err, apikit.ErrBootstrapComplete) {
 		return nil, &BootstrapCompleteError{TokenFile: tokenFile()}
@@ -347,7 +352,7 @@ func newServer(cfg *apikit.Config, db *apikit.DB, adminEmail string, now func() 
 	// cert-manager, the server certificates are issued anew when an overlap
 	// ends, and the fleet service's own as the broker's client when the
 	// broker refuses it during one.
-	overlap := newOverlapPass(enroll, fl, broker, now, overlapLength, caPollInterval, certManager, serverCertificates, brokerClientCertificate)
+	overlap := newOverlapPass(enroll, fl, broker, now, overlapLength, caPollInterval, certManager, serverCertificates, route, brokerClientCertificate)
 	// A certificate that tells of a CA not seen in the file yet has the file
 	// looked at at once, not at the next poll.
 	enroll.OnUnseenCA(overlap.pass)

@@ -366,8 +366,8 @@ under the CA in between are no longer trusted.
 trusted nowhere. `GET /api/v1/ca`, renewals and enrollments answer the new CA
 alone; the broker is told the new CA alone, closes the connection of every
 device still under the old one and refuses it from then on. With cert-manager,
-the fleet service then has its server certificates issued anew under the new
-CA ([openshift.md](openshift.md#replacing-the-ca)). During the overlap they
+the fleet service then has its server certificates and its route's issued
+anew under the new CA ([openshift.md](openshift.md#replacing-the-ca)). During the overlap they
 stay under the old CA. The one exception is the fleet service's own client
 certificate for the broker, which it has reissued as soon as the broker
 refuses it during an overlap, as a restarted broker does

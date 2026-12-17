@@ -507,7 +507,8 @@ The rest of its settings are environment variables:
 | `FLEETD_SIGNER` | who signs device certificates: `local` (default) or `cert-manager` |
 | `FLEETD_CA_KEY_FILE` | the CA key the `local` signer signs with |
 | `FLEETD_SIGNER_ISSUER` | the cert-manager `Issuer` the `cert-manager` signer asks (required with it) |
-| `FLEETD_SERVER_CERTIFICATES` | the cert-manager Certificates issued anew when an overlap ends (default `fleetd-broker,fleetd-broker-client`) |
+| `FLEETD_SERVER_CERTIFICATES` | the cert-manager Certificates issued anew when an overlap ends (default `fleetd-broker,fleetd-broker-client`), beside the route's |
+| `FLEETD_ROUTE` | the service's OpenShift Route: its Certificate `<route>-cert` is issued anew when an overlap ends, and the route then filled anew (default `fleetd`) |
 | `FLEETD_BROKER_CLIENT_CERTIFICATE` | the Certificate issued anew when the broker refuses the service during an overlap (default `fleetd-broker-client`) |
 | `FLEETD_BROKER_URL` | the broker to connect to, `tls://host:port`; unset means no broker |
 | `FLEETD_BROKER_CLIENT_CERT_FILE`, `FLEETD_BROKER_CLIENT_KEY_FILE` | the service's client certificate for the broker |

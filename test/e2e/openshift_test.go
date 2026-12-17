@@ -127,6 +127,9 @@ const (
 	// serverSecret is where cert-manager's openshift-routes controller keeps
 	// the route's server certificate: the route's name and "-tls".
 	serverSecret = "fleetd-tls"
+	// routeCertificateName is the Certificate that controller keeps for the
+	// route, which writes serverSecret: the route's name and "-cert".
+	routeCertificateName = "fleetd-cert"
 	// issuerNameAnnotation and issuerKindAnnotation, on a Route, ask that
 	// controller for the route's certificate.
 	issuerNameAnnotation = "cert-manager.io/issuer-name"
@@ -354,7 +357,7 @@ func TestTheBrokerIsPublishedThroughAPassthroughRouteUnderACertificateForItsHost
 	})
 }
 
-func TestTheFleetServiceMayOnlyAskForDeviceCertificatesAndForItsTwoCertificatesAnew(t *testing.T) {
+func TestTheFleetServiceMayOnlyAskForDeviceCertificatesAndForItsCertificatesAndItsRouteAnew(t *testing.T) {
 	forEachOverlay(t, func(t *testing.T, objs []object) {
 		if bindings := ofKind(objs, "ClusterRoleBinding"); len(bindings) > 0 {
 			t.Errorf("the manifests bind cluster-wide roles: %v", names(bindings))
@@ -366,23 +369,34 @@ func TestTheFleetServiceMayOnlyAskForDeviceCertificatesAndForItsTwoCertificatesA
 		if fleetdSA == "" || fleetdSA == "default" {
 			t.Fatalf("the fleet service runs as service account %q, want one of its own", fleetdSA)
 		}
-		// Device certificates are CertificateRequests. Its own two Certificates,
-		// the broker's and its own as the broker's client, it may read and
-		// have issued anew, which is an update of their status, by name: not
-		// the CA's own Certificate, and no other.
-		certManager, own := []string{"cert-manager.io"}, []string{brokerName, brokerClientCertificate}
+		// Device certificates are CertificateRequests. Its own Certificates,
+		// the broker's, its own as the broker's client and its route's, it may
+		// read and have issued anew, which is an update of their status, by
+		// name: not the CA's own Certificate, and no other. Its route it may
+		// read and update, for the route's certificate to be filled anew.
+		certManager, own := []string{"cert-manager.io"}, []string{brokerName, brokerClientCertificate, routeCertificateName}
 		want := []policyRule{
 			{APIGroups: certManager, Resources: []string{"certificaterequests"}, Verbs: []string{"create", "delete", "get"}},
 			{APIGroups: certManager, Resources: []string{"certificates"}, ResourceNames: own, Verbs: []string{"get"}},
 			{APIGroups: certManager, Resources: []string{"certificates/status"}, ResourceNames: own, Verbs: []string{"update"}},
+			{APIGroups: []string{"route.openshift.io"}, Resources: []string{"routes"}, ResourceNames: []string{routeName}, Verbs: []string{"get", "update"}},
 		}
 		if got := rulesOf(t, objs, fleetdSA, ""); !sameRules(got, want) {
 			t.Errorf("the fleet service's service account may %v, want %v", got, want)
 		}
-		for _, name := range own {
+		// The route's Certificate is not in the manifests: cert-manager's
+		// openshift-routes controller makes it for the route its annotations
+		// name an issuer for.
+		for _, name := range own[:2] {
 			if find(objs, "Certificate", name) == nil {
 				t.Errorf("the fleet service may have the Certificate %s issued anew, which the manifests do not hold", name)
 			}
+		}
+		if find(objs, "Certificate", routeCertificateName) != nil {
+			t.Errorf("the manifests hold a Certificate %s, which is the openshift-routes controller's to make", routeCertificateName)
+		}
+		if r := named(t, objs, "Route", routeName); r.Metadata.Annotations["cert-manager.io/issuer-name"] != caCertificateName {
+			t.Errorf("the route %s asks the openshift-routes controller for no certificate of the issuer %s: its annotations are %v", routeName, caCertificateName, r.Metadata.Annotations)
 		}
 
 		jobSA := job.Template.Spec.ServiceAccountName
@@ -1215,7 +1229,7 @@ func TestTheFleetServiceIsPublishedOnlyThroughItsServiceAndAnEdgeRouteOnTheClust
 	}
 }
 
-func TestTheServiceAccountMayOnlyAskForDeviceCertificatesAndForItsTwoCertificatesAnewOnTheCluster(t *testing.T) {
+func TestTheServiceAccountMayOnlyAskForDeviceCertificatesAndForItsCertificatesAndItsRouteAnewOnTheCluster(t *testing.T) {
 	d := onCluster(t)
 	as := "system:serviceaccount:" + d.Namespace + ":" + serviceAccountName
 	other := "default"
@@ -1241,12 +1255,21 @@ func TestTheServiceAccountMayOnlyAskForDeviceCertificatesAndForItsTwoCertificate
 		{"get", "issuers.cert-manager.io", d.Namespace, "", false},
 		{"create", certificates, d.Namespace, "", false},
 		{"list", certificates, d.Namespace, "", false},
-		// Its own two Certificates it may read and have issued anew, which is
-		// an update of their status, and nothing else of any Certificate.
+		// Its own three Certificates it may read and have issued anew, which
+		// is an update of their status, and nothing else of any Certificate.
 		{"get", certificates + "/" + brokerName, d.Namespace, "", true},
 		{"get", certificates + "/" + brokerClientCertificate, d.Namespace, "", true},
+		{"get", certificates + "/" + routeCertificateName, d.Namespace, "", true},
 		{"update", certificates + "/" + brokerName, d.Namespace, "status", true},
 		{"update", certificates + "/" + brokerClientCertificate, d.Namespace, "status", true},
+		{"update", certificates + "/" + routeCertificateName, d.Namespace, "status", true},
+		// Its route it may read and update, and no other route.
+		{"get", "routes.route.openshift.io/" + routeName, d.Namespace, "", true},
+		{"update", "routes.route.openshift.io/" + routeName, d.Namespace, "", true},
+		{"patch", "routes.route.openshift.io/" + routeName, d.Namespace, "", false},
+		{"delete", "routes.route.openshift.io/" + routeName, d.Namespace, "", false},
+		{"update", "routes.route.openshift.io/" + brokerName, d.Namespace, "", false},
+		{"list", "routes.route.openshift.io", d.Namespace, "", false},
 		{"update", certificates + "/" + brokerName, d.Namespace, "", false},
 		{"patch", certificates + "/" + brokerName, d.Namespace, "status", false},
 		{"delete", certificates + "/" + brokerName, d.Namespace, "", false},
@@ -1475,8 +1498,7 @@ func TestADeletedPodComesBackWithItsStateAndCA(t *testing.T) {
 // replaces the CA on the cluster and waits out an overlap of two minutes. It
 // is the last check on the shared deployment: after it the CA of the
 // deployment is another than the one the checks before it read, and the
-// route still shows a certificate under the old one, which nothing issues
-// anew.
+// route shows a certificate under the new one.
 func TestAfterTheCAIsReplacedAndTheOverlapEndedTheBrokerShowsAndAdmitsTheNewCAAlone(t *testing.T) {
 	d := onCluster(t)
 	const (
@@ -1498,8 +1520,7 @@ func TestAfterTheCAIsReplacedAndTheOverlapEndedTheBrokerShowsAndAdmitsTheNewCAAl
 			}
 		}
 	}
-	// shownCA is what fleetctl ca show prints. The operator's CA file is the
-	// old CA's throughout: the route's certificate stays under it.
+	// shownCA is what fleetctl ca show prints.
 	type shownCA struct {
 		Certificates []struct {
 			PEM string `json:"pem"`
@@ -1559,6 +1580,13 @@ func TestAfterTheCAIsReplacedAndTheOverlapEndedTheBrokerShowsAndAdmitsTheNewCAAl
 		}
 		return ""
 	})
+	// The operator trusts the new CA beside the old one, as the overlap is
+	// for: the route's certificate is issued anew under it once the overlap
+	// ends.
+	d.CAPEM = append(append([]byte{}, d.CAPEM...), newCAPEM...)
+	if err := os.WriteFile(d.CAFile, d.CAPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	// Within five minutes the fleet service runs the overlap: both CAs, the
 	// new one current, for as long as it was started with.
@@ -1635,16 +1663,18 @@ func TestAfterTheCAIsReplacedAndTheOverlapEndedTheBrokerShowsAndAdmitsTheNewCAAl
 		return ""
 	})
 
-	// Nothing issues the route's certificate anew: which CA it is under is
-	// recorded, not asserted.
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: httpTimeout}, "tcp", net.JoinHostPort(d.Host, "443"),
-		&tls.Config{RootCAs: roots, ServerName: d.Host})
-	if err != nil {
-		t.Logf("after the overlap the route's certificate does not verify under the new CA: %v", err)
-	} else {
+	// The fleet service has the route's Certificate issued anew and empties
+	// the route, which the openshift-routes controller then fills from it:
+	// the router presents a certificate under the new CA.
+	eventually(readyWithin, func() string {
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: httpTimeout}, "tcp", net.JoinHostPort(d.Host, "443"),
+			&tls.Config{RootCAs: roots, ServerName: d.Host})
+		if err != nil {
+			return fmt.Sprintf("after the overlap the route's certificate does not verify under the new CA: %v", err)
+		}
 		_ = conn.Close()
-		t.Logf("after the overlap the route's certificate verifies under the new CA")
-	}
+		return ""
+	})
 }
 
 func TestWithoutCertManagerTheApplyFailsAndTheFleetServiceDoesNotStart(t *testing.T) {
