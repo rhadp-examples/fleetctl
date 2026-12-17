@@ -3,15 +3,17 @@
 //! **Staging.** A stage request names an image. The host agent takes it only
 //! when it is pinned by digest, `<repository>@sha256:<64 hex>`, and answers
 //! at once; what follows runs beside the requests and shows in every status.
-//! It reads the image's label `device.type` with
-//! `skopeo inspect docker://<image>`, and only an image built for the device
-//! type of the booted one is staged, with `bootc switch <image>`, which
-//! pulls it and queues it for the next boot without touching what runs. A
-//! label that cannot be read and a switch that fails are each tried
-//! [`ATTEMPTS`] times in all, with a wait before the second attempt and
-//! twice that before the third. A roll back request queues the rollback
-//! image instead, with `bootc rollback`, and nothing is pulled. Either way
-//! the state file then names the image as queued: see below.
+//! It reads the image's label `device.type` with `skopeo inspect --no-tags
+//! docker://<image>`: without `--no-tags` skopeo also lists the repository's
+//! tags, which a registry that serves pulls alone, as the registry front
+//! does, refuses. Only an image built for the device type of the booted one
+//! is staged, with `bootc switch <image>`, which pulls it and queues it for
+//! the next boot without touching what runs. A label that cannot be read and
+//! a switch that fails are each tried [`ATTEMPTS`] times in all, with a wait
+//! before the second attempt and twice that before the third. A roll back
+//! request queues the rollback image instead, with `bootc rollback`, and
+//! nothing is pulled. Either way the state file then names the image as
+//! queued: see below.
 //!
 //! **Dropping.** A drop request takes back what is queued for the next
 //! boot, so that the host boots the image it runs. `bootc` has no command
@@ -1081,9 +1083,11 @@ impl Inner {
         };
         let source = format!("docker://{image}");
         let auth_path = auth.as_ref().map(|file| file.0.to_string_lossy());
+        // No tag list: the label is all that is read, and a registry that
+        // serves pulls alone refuses to list tags.
         let inspect: Vec<&str> = match auth_path.as_deref() {
-            Some(path) => vec!["inspect", "--authfile", path, &source],
-            None => vec!["inspect", &source],
+            Some(path) => vec!["inspect", "--no-tags", "--authfile", path, &source],
+            None => vec!["inspect", "--no-tags", &source],
         };
         let read = self
             .attempts("read-label", digest, || async {

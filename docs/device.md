@@ -230,8 +230,10 @@ stateDiagram-v2
 ([Approvals](#approvals)).
 
 **Stage.** The image must be pinned, `<repository>@sha256:<64 lowercase
-hex>`. The host agent reads its label `device.type` with `skopeo inspect`
-and stages only an image whose label is its own device type (else
+hex>`. The host agent reads its label `device.type` with `skopeo inspect
+--no-tags`, which asks the registry for the image alone and not for the
+repository's tags (the registry front serves no tag list), and stages only
+an image whose label is its own device type (else
 `failed`, `type-mismatch`, and bootc is not run). A label that cannot be
 read or a `bootc switch` that fails is tried 3 times, 5 s and 10 s apart,
 then the update is `failed`, `pull-failed`. The booted image is never
@@ -242,7 +244,7 @@ front carries a credential ([hostlink.md](hostlink.md#the-requests)). The
 host agent writes it into its auth file, `/run/ostree/auth.json`, as
 `{"auths": {"<registry host>": {"auth": "<base64 of username:password>"}}}`,
 mode 0600, in a directory it makes with mode 0700 when there is none. It
-reads the label with `skopeo inspect --authfile <file> docker://<image>`
+reads the label with `skopeo inspect --no-tags --authfile <file> docker://<image>`
 and runs `bootc switch <image>` as without a credential: bootc reads that
 file by itself. The file is deleted when the stage ends, however it ends,
 and the credential is kept in memory for that stage alone, its retries

@@ -192,10 +192,12 @@ async fn stages_a_pinned_image_of_the_booted_device_type_beside_the_booted_one()
     assert_eq!(read["os"]["staged"]["digest"], digest('b'));
 
     // The label was read once and the image staged once, each with the
-    // reference as it was asked for, and nothing asked for a reboot.
+    // reference as it was asked for, and nothing asked for a reboot. The
+    // label is read without the repository's tags: a registry that serves
+    // pulls alone, as the registry front does, refuses to list them.
     assert_eq!(
         calls(&host, "skopeo"),
-        [format!("skopeo inspect docker://{}", pinned('b'))]
+        [format!("skopeo inspect --no-tags docker://{}", pinned('b'))]
     );
     assert_eq!(
         calls(&host, "bootc switch"),
@@ -2066,7 +2068,7 @@ async fn stages_with_the_requests_credential_in_an_auth_file_that_is_gone_when_t
     assert_eq!(
         calls(&host, "skopeo"),
         [format!(
-            "skopeo inspect --authfile {} docker://{image}",
+            "skopeo inspect --no-tags --authfile {} docker://{image}",
             auth.display()
         )]
     );
@@ -2134,7 +2136,7 @@ async fn stages_without_an_auth_file_when_the_request_carries_no_credential() {
         assert_eq!(ready.digest, digest(of));
         assert_eq!(
             calls(&host, "skopeo").last(),
-            Some(&format!("skopeo inspect docker://{}", pinned(of)))
+            Some(&format!("skopeo inspect --no-tags docker://{}", pinned(of)))
         );
         assert_eq!(
             std::fs::read_to_string(&auth).expect("the file"),

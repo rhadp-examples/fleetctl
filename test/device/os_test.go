@@ -126,7 +126,7 @@ func TestAnOperatorAssignsAReleaseWithANewOSImageAndTheDeviceRebootsIntoItAndRef
 	d.slotFile(t, "incoming", bootcSlot(osRepository, newDigest, "3.0"))
 	d.SetBootc(t, bootcWithSlots)
 	d.AnswerHostStandIn(t, "skopeo inspect", 0, `{"Labels":{"device.type":"`+deviceType+`"}}`)
-	d.AnswerHostStandIn(t, "skopeo inspect docker://"+foreignImage, 0, `{"Labels":{"device.type":"demo-b"}}`)
+	d.AnswerHostStandIn(t, "skopeo inspect --no-tags docker://"+foreignImage, 0, `{"Labels":{"device.type":"demo-b"}}`)
 	takenIn(t, c, d.DID, reconcileLimit)
 
 	// The operator creates a release with a new OS image, sets it and waits.
@@ -185,7 +185,7 @@ func TestAnOperatorAssignsAReleaseWithANewOSImageAndTheDeviceRebootsIntoItAndRef
 		a.OSUpdate == nil || a.OSUpdate.State != "updated" || text(a.OSUpdate.Digest) != newDigest {
 		t.Errorf("fleetctl device show prints the OS %+v with the update %+v, want %s booted, %s as the rollback and Updated", a.OS, a.OSUpdate, newDigest, bootedDigest)
 	}
-	if got, want := d.hostChanges(t), []string{"skopeo inspect docker://" + newImage, "bootc switch " + newImage, "systemctl reboot"}; !reflect.DeepEqual(got, want) {
+	if got, want := d.hostChanges(t), []string{"skopeo inspect --no-tags docker://" + newImage, "bootc switch " + newImage, "systemctl reboot"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("the host's stand-ins' record holds %v, want %v", got, want)
 	}
 
