@@ -40,6 +40,9 @@ what you want to do.
 - [desired-state.md](desired-state.md): how fleet membership and each
   device's desired state are worked out, how they reach the device, and how
   change numbers tell you when a device has caught up.
+- [state.md](state.md): how the fleet service keeps its state. The one SQLite
+  database, every table and column, what is stored and what is worked out,
+  change numbers, and backup.
 - [adr/](adr/): the decisions behind the design, one record each.
 
 ## Run the fleet service
