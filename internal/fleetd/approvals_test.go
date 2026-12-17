@@ -1051,8 +1051,15 @@ func TestAChangeAReportShowsAsForcedIsRecordedOnceForItsDeviceUnlessTheCommandNa
 	worksIn(t, svc, device, "app-marker-000000000001", shows...)
 
 	want := []string{"approvals/" + firstApproved + "/" + apiChange, "approvals/" + firstApproved + "/" + osChange}
+	settled := 0
 	check := func(when string) {
 		t.Helper()
+		// A report's forced changes are recorded after the changes it holds
+		// back are listed, and reports are worked in one at a time: once a
+		// later report's marker is listed, every entry of the reports before
+		// it is in the audit log.
+		settled++
+		worksIn(t, svc, device, fmt.Sprintf("app-settled-%012d", settled))
 		found := []string{}
 		for _, e := range auditedDecisions(t, svc) {
 			if e.Action != "approval.forced" {
