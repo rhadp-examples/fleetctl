@@ -3,10 +3,9 @@
 # root. The image builders take it as an extra repository (ADR 38): caib on
 # the cluster as `--extra-repo oci:<this image>`, and `make image` copies it
 # out to device/build/rpms and gives it to aib as a file:// repository. The
-# packages are noarch: they are built once, on the builder's own platform,
-# and the image of every platform holds the same repository.
+# packages are noarch: the image of every platform holds the same repository.
 
-FROM --platform=$BUILDPLATFORM quay.io/centos/centos:stream10 AS build
+FROM quay.io/centos/centos:stream10 AS build
 RUN dnf install -y rpm-build createrepo_c && dnf clean all
 COPY device/selinux /src/selinux
 RUN rpmbuild --define "_topdir /rpmbuild" --define "_sourcedir /src/selinux" \
