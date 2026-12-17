@@ -110,7 +110,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 // it. When the overlap ends the old CA counts no more, and a fleet service
 // whose FLEETD_SIGNER is cert-manager asks cert-manager to issue the
 // Certificates of FLEETD_SERVER_CERTIFICATES anew, names separated by commas,
-// by default fleetd-broker and fleetd-broker-client. While the overlap runs it
+// by default fleetd-broker and fleetd-broker-client, and the Certificate of the
+// Route FLEETD_ROUTE, by default fleetd: <route>-cert, which cert-manager's
+// openshift-routes controller keeps. Once all are issued it empties the
+// Route's certificate and key for that controller to fill them anew. While
+// the overlap runs it
 // asks for one alone, and only when the broker refuses it: the Certificate of
 // FLEETD_BROKER_CLIENT_CERTIFICATE, by default fleetd-broker-client.
 func serve(args []string, stderr io.Writer) int {

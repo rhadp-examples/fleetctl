@@ -35,9 +35,19 @@ const ServerCertificatesEnv = "FLEETD_SERVER_CERTIFICATES"
 // issued anew when an overlap ends, unless Options.ServerCertificates or
 // FLEETD_SERVER_CERTIFICATES name others: the two of the manifests in
 // deploy/openshift, the broker's server certificate and the fleet service's
-// certificate as the broker's client. The certificate of the fleet service's
-// route is no Certificate of the manifests, and is not among them.
+// certificate as the broker's client. The Certificate of the fleet service's
+// Route is asked for beside them, whatever they are (routeCertificate).
 var DefaultServerCertificates = []string{"fleetd-broker", "fleetd-broker-client"}
+
+// RouteEnv names the environment variable that holds the name of the fleet
+// service's Route, when Options.Route names none.
+const RouteEnv = "FLEETD_ROUTE"
+
+// DefaultRoute is the fleet service's Route when neither Options.Route nor
+// FLEETD_ROUTE names another: the one of the manifests in deploy/openshift,
+// whose certificate cert-manager's openshift-routes controller writes from
+// the Route's annotations.
+const DefaultRoute = "fleetd"
 
 // BrokerClientCertificateEnv names the environment variable that holds the
 // name of the cert-manager Certificate of the fleet service's own certificate
@@ -114,9 +124,17 @@ const (
 	// asked; with not-issued, it was asked before and has not issued.
 	eventServerCertificatesNotRenewed = "server-certificates-not-renewed"
 	// eventServerCertificatesRenewed: every server certificate is issued
-	// since "ca", and nothing more is asked.
+	// since "ca", the Route's among them, and nothing more is asked.
 	eventServerCertificatesRenewed = "server-certificates-renewed"
+	// eventRouteCertificateEmptied: the Route "route" held a certificate
+	// that is not under "ca", and the fleet service took it away, with its
+	// key, for cert-manager's openshift-routes controller to fill the Route
+	// anew.
+	eventRouteCertificateEmptied = "route-certificate-emptied"
 )
+
+// routeAPI is the API group and version of OpenShift's Routes.
+const routeAPI = "route.openshift.io/v1"
 
 // renewPayload is the payload of the notification that tells a device to
 // renew its certificate.
@@ -158,6 +176,19 @@ func serverCertificatesOf(opts Options) []string {
 		return slices.Clone(DefaultServerCertificates)
 	}
 	return found
+}
+
+// routeOf reads the name of the fleet service's Route from opts and the
+// environment: DefaultRoute when neither names one.
+func routeOf(opts Options) string {
+	return cmp.Or(strings.TrimSpace(opts.Route), strings.TrimSpace(os.Getenv(RouteEnv)), DefaultRoute)
+}
+
+// routeCertificate is the name cert-manager's openshift-routes controller
+// gives the Certificate it keeps for the Route route: the Route's name and
+// "-cert". The controller writes that Certificate's Secret into the Route.
+func routeCertificate(route string) string {
+	return route + "-cert"
 }
 
 // brokerClientCertificateOf reads the name of the Certificate of the fleet
@@ -211,6 +242,10 @@ type overlapPass struct {
 	// Certificates it is asked for.
 	kube         *kube.Client
 	certificates []string
+	// route is the name of the fleet service's Route, which holds the
+	// certificate cert-manager's openshift-routes controller writes; its
+	// Certificate is among certificates.
+	route string
 	// clientCertificate is the name of the Certificate of the fleet service's
 	// certificate as the broker's client, which cert-manager is asked for
 	// when the broker refuses the fleet service during an overlap.
@@ -250,19 +285,23 @@ type overlapPass struct {
 // DefaultCAOverlap when it is 0. now is the fleet service's clock, time.Now
 // when nil, and broker its connection to the broker, nil without one. With
 // api, at an overlap's end cert-manager is asked through it to issue the
-// Certificates certificates anew, and to issue clientCertificate among them
-// anew when the broker refuses the fleet service during an overlap; without,
+// Certificates certificates and the Certificate of the Route route anew, and
+// the Route is then filled anew; and to issue clientCertificate among them
+// anew when the broker refuses the fleet service during an overlap. Without,
 // nobody is asked.
-func newOverlapPass(enroll *enrollment.Store, fl *fleets.Store, broker *brokerClient, now func() time.Time, length, interval time.Duration, api *kube.Client, certificates []string, clientCertificate string) *overlapPass {
+func newOverlapPass(enroll *enrollment.Store, fl *fleets.Store, broker *brokerClient, now func() time.Time, length, interval time.Duration, api *kube.Client, certificates []string, route, clientCertificate string) *overlapPass {
 	if now == nil {
 		now = time.Now
 	}
 	if interval <= 0 {
 		interval = DefaultCAPollInterval
 	}
+	if !slices.Contains(certificates, routeCertificate(route)) {
+		certificates = append(slices.Clone(certificates), routeCertificate(route))
+	}
 	return &overlapPass{
 		enrollment: enroll, fleets: fl, broker: broker, now: now, length: length, periodic: newPeriodic(interval),
-		kube: api, certificates: certificates, clientCertificate: clientCertificate,
+		kube: api, certificates: certificates, route: route, clientCertificate: clientCertificate,
 		refused: make(chan struct{}, 1), told: map[string]time.Time{},
 	}
 }
@@ -420,7 +459,8 @@ func fingerprints(cas []*x509.Certificate) string {
 // reissue has cert-manager issue the server certificates anew while an
 // overlap ended and they are not all under the CA that is current since:
 // after the pass that ended the overlap, and every reissueAgain after by the
-// clock, until each Certificate was issued since that CA. It does nothing
+// clock, until each Certificate was issued since that CA and the Route holds
+// a certificate under it (fillRoute). It does nothing
 // without a Kubernetes API and nothing while an overlap runs, in which the
 // server certificates stay under the old CA, and a fleet service that was
 // started again goes on where the one before it stopped: what is due is in
@@ -475,6 +515,21 @@ func (p *overlapPass) reissue() {
 		}
 	}
 	if left > 0 {
+		return
+	}
+	filled, err := p.fillRoute(ctx, ca)
+	line := logrus.Fields{"route": p.route, "ca": under}
+	switch {
+	case err != nil:
+		line["reason"], line["error"] = "not-asked", err.Error()
+		p.log(eventServerCertificatesNotRenewed).WithFields(line).Warn("the Route's certificate was not looked at; looking again in a minute")
+		return
+	case filled == routeEmptied:
+		p.log(eventRouteCertificateEmptied).WithFields(line).Info("the Route's certificate is not under the CA: took it and its key away for cert-manager's openshift-routes controller to fill the Route anew")
+		return
+	case filled == routeNotFilled:
+		line["reason"] = "not-filled"
+		p.log(eventServerCertificatesNotRenewed).WithFields(line).Warn("the Route holds no certificate yet; looking again in a minute")
 		return
 	}
 	if err := p.enrollment.Reissued(ctx, ca); err != nil {
@@ -615,6 +670,55 @@ func (p *overlapPass) issueAnew(ctx context.Context, name string, ca *x509.Certi
 		return 0, err
 	}
 	return did, nil
+}
+
+// What fillRoute found of the Route.
+const (
+	// routeUnderCA: the Route holds a certificate under the CA.
+	routeUnderCA = iota
+	// routeEmptied: it held one that is not, which was taken away.
+	routeEmptied
+	// routeNotFilled: it holds none, and the controller has yet to fill it.
+	routeNotFilled
+)
+
+// fillRoute reads the fleet service's Route and says whether it holds a
+// certificate signed by ca. When it holds one that is not, it takes the
+// certificate and its key out of the Route's tls and writes the Route back,
+// the whole object as it was read, which the API holds to the version that
+// was read: cert-manager's openshift-routes controller fills a Route only
+// when it holds no valid certificate, which one under another CA still is,
+// and fills it from the Secret of the Route's Certificate, which is under ca
+// by the time this is asked. An error is the API's, or says what the Route
+// lacks.
+func (p *overlapPass) fillRoute(ctx context.Context, ca *x509.Certificate) (int, error) {
+	ns, err := p.kube.Namespace()
+	if err != nil {
+		return 0, err
+	}
+	path := "/apis/" + routeAPI + "/namespaces/" + url.PathEscape(ns) + "/routes/" + url.PathEscape(p.route)
+	var route map[string]any
+	if err := p.kube.Get(ctx, path, &route); err != nil {
+		return 0, err
+	}
+	spec, _ := route["spec"].(map[string]any)
+	tls, _ := spec["tls"].(map[string]any)
+	if tls == nil {
+		return 0, fmt.Errorf("the Route %s has no tls", p.route)
+	}
+	held, _ := tls["certificate"].(string)
+	if held == "" {
+		return routeNotFilled, nil
+	}
+	if certs, err := pki.ParseCertificates([]byte(held)); err == nil && len(certs) > 0 && certs[0].CheckSignatureFrom(ca) == nil {
+		return routeUnderCA, nil
+	}
+	delete(tls, "certificate")
+	delete(tls, "key")
+	if err := p.kube.Put(ctx, path, route, nil); err != nil {
+		return 0, err
+	}
+	return routeEmptied, nil
 }
 
 // subscribed tells the Online devices under the old CA to renew when the

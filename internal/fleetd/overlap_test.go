@@ -2,6 +2,7 @@ package fleetd_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/rand"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -49,10 +51,15 @@ const (
 	askAgain = time.Minute
 )
 
-// serverCertificates are the Certificates of the manifests the fleet service
-// has issued anew when an overlap ends: the broker's and its own as the
-// broker's client.
-var serverCertificates = []string{"fleetd-broker", "fleetd-broker-client"}
+// serverCertificates are the Certificates the fleet service has issued anew
+// when an overlap ends: the two of the manifests, the broker's and its own as
+// the broker's client, and the one cert-manager's openshift-routes controller
+// keeps for the fleet service's Route, fleetd.
+var serverCertificates = []string{"fleetd-broker", "fleetd-broker-client", "fleetd-cert"}
+
+// routeName is the Route of the fleet service whose certificate cert-manager's
+// openshift-routes controller writes.
+const routeName = "fleetd"
 
 // shownOverlap is the overlap as GET /api/v1/ca answers it.
 type shownOverlap struct {
@@ -635,13 +642,72 @@ func waitUntil(t *testing.T, check func() string) {
 	}
 }
 
-// certManager starts a fake Kubernetes API with the Certificates names,
-// whose clock is the test's, and returns it with how a fleet service reaches
-// it.
-func certManager(t *testing.T, clock *stepClock, names ...string) (*kubetest.Certificates, *kube.Config) {
+// certManager starts a fake Kubernetes API with the Certificates names and
+// the fleet service's Route, whose clock is the test's, and returns it with
+// how a fleet service reaches it. The Route is filled under the CA of b's
+// files as it is at that moment, as the openshift-routes controller fills it
+// from a Secret cert-manager wrote under the CA its Issuer held.
+func certManager(t *testing.T, clock *stepClock, b *fleetdtest.Broker, names ...string) (*kubetest.Certificates, *kube.Config) {
+	t.Helper()
+	return certManagerWithRoute(t, clock, b, routeName, names...)
+}
+
+// certManagerWithRoute is certManager with the Route route.
+func certManagerWithRoute(t *testing.T, clock *stepClock, b *fleetdtest.Broker, route string, names ...string) (*kubetest.Certificates, *kube.Config) {
 	t.Helper()
 	api := kubetest.NewCertificates(t, "fleet", clock.Now, names...)
+	api.AddRoute(route, func() (string, string) {
+		// The fake fills the Route while it answers the fleet service, where
+		// the test cannot be failed: a CA that cannot be read leaves the Route
+		// without a certificate, which no check takes for one under a CA.
+		ca, err := pki.Load(b.CAFile, b.CAKeyFile)
+		if err != nil {
+			return "", ""
+		}
+		cert, err := pki.NewServerCert(ca, time.Now(), []string{route + ".apps.example.com"}, nil)
+		if err != nil {
+			return "", ""
+		}
+		key, err := cert.KeyPEM()
+		if err != nil {
+			return "", ""
+		}
+		return string(cert.CertPEM()), string(key)
+	})
 	return api, &kube.Config{Host: api.Host, ServiceAccountDir: api.Dir}
+}
+
+// routeUnder says whether the Route route of api holds a certificate signed by
+// ca.
+func routeUnder(api *kubetest.Certificates, route string, ca *pki.KeyPair) bool {
+	certs, err := pki.ParseCertificates([]byte(api.RouteCertificate(route)))
+	return err == nil && len(certs) > 0 && certs[0].CheckSignatureFrom(ca.Cert) == nil
+}
+
+// routeEmptied waits until the fake API has received count updates of the
+// Route route, and fails the test unless the last one took the Route's
+// certificate and key away and kept the rest of its spec: its host, its
+// Service and its termination.
+func routeEmptied(t *testing.T, api *kubetest.Certificates, route string, count int) {
+	t.Helper()
+	var updates []kubetest.RouteUpdate
+	waitUntil(t, func() string {
+		if updates = api.RouteUpdates(route); len(updates) < count {
+			return fmt.Sprintf("the Route %s got %d updates, want %d", route, len(updates), count)
+		}
+		return ""
+	})
+	if len(updates) != count {
+		t.Fatalf("the Route %s got %d updates, want %d: %+v", route, len(updates), count, updates)
+	}
+	last := updates[count-1]
+	tls := last.TLS()
+	if last.Code != http.StatusOK || tls == nil || tls["certificate"] != nil || tls["key"] != nil {
+		t.Errorf("the update of the Route %s was answered %d with the tls %v, want accepted and the certificate and the key taken away", route, last.Code, tls)
+	}
+	if tls["termination"] != "edge" || last.Spec["host"] != route+".apps.example.com" || last.Spec["to"] == nil {
+		t.Errorf("the update of the Route %s sent the spec %v, want its host, its Service and its termination kept", route, last.Spec)
+	}
 }
 
 // updatesOf waits until the fake API has received count status updates of the
@@ -846,10 +912,11 @@ func TestAsksCertManagerToIssueTheBrokersCertificateAndItsOwnAnewWhenTheOverlapE
 	log := b.FollowLog(t)
 	// The CA's own Certificate is in the namespace too, and is none of the
 	// fleet service's to touch.
-	api, reach := certManager(t, clock, append([]string{"fleetd-ca"}, serverCertificates...)...)
+	api, reach := certManager(t, clock, b, append([]string{"fleetd-ca"}, serverCertificates...)...)
 	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, Now: clock.Now, NoNudges: true, CAPollInterval: caPoll, Kube: reach})
 
 	// Nothing is asked while the overlap runs, up to its last second.
+	old := b.CA
 	next := replaceCAUntilASecondBeforeTheEnd(t, svc, b, clock)
 	staysFor(t, func() string {
 		for _, name := range append([]string{"fleetd-ca"}, serverCertificates...) {
@@ -857,8 +924,14 @@ func TestAsksCertManagerToIssueTheBrokersCertificateAndItsOwnAnewWhenTheOverlapE
 				return fmt.Sprintf("before the overlap's end the Certificate %s was read %d times and its status updated %d times, want neither", name, reads, len(updates))
 			}
 		}
+		if reads := api.RouteReads(routeName); reads != 0 {
+			return fmt.Sprintf("before the overlap's end the Route was read %d times, want never", reads)
+		}
 		return ""
 	})
+	if !routeUnder(api, routeName, old) {
+		t.Fatal("the Route's certificate is not under the old CA before the overlap ended")
+	}
 
 	// At the end each Certificate is asked for once, as cmctl renew does.
 	clock.Advance(2 * time.Second)
@@ -875,8 +948,16 @@ func TestAsksCertManagerToIssueTheBrokersCertificateAndItsOwnAnewWhenTheOverlapE
 		}
 	}
 
+	// The Route keeps its certificate under the old CA: the openshift-routes
+	// controller fills a Route anew only when it holds no valid certificate.
+	if updates := api.RouteUpdates(routeName); len(updates) != 0 {
+		t.Fatalf("the Route was updated %d times while its Certificate was not issued since the new CA, want never", len(updates))
+	}
+
 	// cert-manager issues them. At its next look, a minute later, the fleet
-	// service finds each issued since the new CA and asks no more.
+	// service finds each issued since the new CA, and takes the Route's
+	// certificate and key away, for the controller to fill it from the
+	// Certificate issued anew.
 	reads := map[string]int{}
 	for _, name := range serverCertificates {
 		reads[name] = api.Reads(name)
@@ -885,6 +966,28 @@ func TestAsksCertManagerToIssueTheBrokersCertificateAndItsOwnAnewWhenTheOverlapE
 	for _, name := range serverCertificates {
 		readAgain(t, api, name, reads[name])
 	}
+	routeEmptied(t, api, routeName, 1)
+	emptied := log.Wait(t, overlapPatience, map[string]any{"event": "route-certificate-emptied", "route": routeName})
+	if emptied["ca"] != fingerprintOf(next.Cert) || emptied["level"] != "info" {
+		t.Errorf("the fleet service logged %v, want an info line with the new CA %s the Route is to be under", emptied, fingerprintOf(next.Cert))
+	}
+	if !routeUnder(api, routeName, next) {
+		t.Fatal("the controller did not fill the Route under the new CA")
+	}
+	if lines := log.With(map[string]any{"event": "server-certificates-renewed"}); len(lines) != 0 {
+		t.Errorf("the fleet service logged %v before it saw the Route filled anew", lines)
+	}
+
+	// At the look after, the Route is under the new CA, and nothing more is
+	// asked.
+	routeReads := api.RouteReads(routeName)
+	clock.Advance(askAgain)
+	waitUntil(t, func() string {
+		if api.RouteReads(routeName) <= routeReads {
+			return "the Route was not read again"
+		}
+		return ""
+	})
 	renewed := log.Wait(t, overlapPatience, map[string]any{"event": "server-certificates-renewed"})
 	if renewed["ca"] != fingerprintOf(next.Cert) {
 		t.Errorf("the fleet service logged %v, want the new CA %s", renewed, fingerprintOf(next.Cert))
@@ -892,12 +995,16 @@ func TestAsksCertManagerToIssueTheBrokersCertificateAndItsOwnAnewWhenTheOverlapE
 	for _, name := range serverCertificates {
 		reads[name] = api.Reads(name)
 	}
+	routeReads = api.RouteReads(routeName)
 	clock.Advance(askAgain)
 	staysFor(t, func() string {
 		for _, name := range serverCertificates {
 			if got := api.Reads(name); got != reads[name] {
 				return "the Certificate " + name + " was read again after every Certificate was found under the new CA"
 			}
+		}
+		if api.RouteReads(routeName) != routeReads || len(api.RouteUpdates(routeName)) != 1 {
+			return "the Route was read or updated again after it was found under the new CA"
 		}
 		return ""
 	})
@@ -910,7 +1017,7 @@ func TestAsksCertManagerToIssueTheBrokersCertificateAndItsOwnAnewWhenTheOverlapE
 		t.Errorf("the CA's own Certificate was read %d times and its status updated %d times, want neither", reads, len(updates))
 	}
 	if unexpected := api.Unexpected(); len(unexpected) != 0 {
-		t.Errorf("the Kubernetes API got requests other than a read of a Certificate and an update of its status: %v", unexpected)
+		t.Errorf("the Kubernetes API got requests other than a read of a Certificate, an update of its status and a read and an update of the Route: %v", unexpected)
 	}
 	if lines := log.With(map[string]any{"event": "server-certificates-not-renewed"}); len(lines) != 0 {
 		t.Errorf("the fleet service logged %v though cert-manager issued at once", lines)
@@ -1006,22 +1113,27 @@ func TestHasItsClientCertificateIssuedAnewWhenABrokerStartedAgainDuringAnOverlap
 func TestAsksForTheCertificatesItIsStartedWithOrItsSettingNamesWhenTheOverlapEnds(t *testing.T) {
 	for _, tt := range []struct {
 		name string
-		// option is the names the fleet service is started with, and setting
-		// what FLEETD_SERVER_CERTIFICATES holds.
+		// option is the names the fleet service is started with, setting
+		// what FLEETD_SERVER_CERTIFICATES holds, and route what FLEETD_ROUTE
+		// holds. The Certificate of the Route is asked for whatever the names.
 		option  []string
 		setting string
+		route   string
 		want    []string
 	}{
-		{"the names it is started with", []string{"edge"}, "", []string{"edge"}},
-		{"the setting", nil, " edge , fleetd-broker,", []string{"edge", "fleetd-broker"}},
-		{"the names it is started with before the setting", []string{"fleetd-broker-client"}, "edge", []string{"fleetd-broker-client"}},
+		{"the names it is started with", []string{"edge"}, "", "", []string{"edge", "fleetd-cert"}},
+		{"the setting", nil, " edge , fleetd-broker,", "", []string{"edge", "fleetd-broker", "fleetd-cert"}},
+		{"the names it is started with before the setting", []string{"fleetd-broker-client"}, "edge", "", []string{"fleetd-broker-client", "fleetd-cert"}},
+		{"the Route its setting names", nil, "", " front ", []string{"fleetd-broker", "fleetd-broker-client", "front-cert"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv(fleetd.ServerCertificatesEnv, tt.setting)
+			t.Setenv(fleetd.RouteEnv, tt.route)
 			clock := newStepClock()
 			b := fleetdtest.StartBroker(t)
-			all := append([]string{"edge"}, serverCertificates...)
-			api, reach := certManager(t, clock, all...)
+			all := append([]string{"edge", "front-cert"}, serverCertificates...)
+			route := cmp.Or(strings.TrimSpace(tt.route), routeName)
+			api, reach := certManagerWithRoute(t, clock, b, route, all...)
 			svc := fleetdtest.StartWith(t, fleetdtest.Config{
 				Broker: b, Now: clock.Now, NoNudges: true, CAPollInterval: caPoll, Kube: reach, ServerCertificates: tt.option,
 			})
@@ -1046,7 +1158,7 @@ func TestEndsTheOverlapAndAsksAgainEveryMinuteWhileCertManagerCannotBeAsked(t *t
 	b := fleetdtest.StartBroker(t)
 	log := b.FollowLog(t)
 	lists := watchList(t, b)
-	api, reach := certManager(t, clock, serverCertificates...)
+	api, reach := certManager(t, clock, b, serverCertificates...)
 	api.Refuse(2)
 	svc := fleetdtest.StartWith(t, fleetdtest.Config{Broker: b, Now: clock.Now, NoNudges: true, CAPollInterval: caPoll, Kube: reach})
 	lists.expect(t)
@@ -1119,8 +1231,10 @@ func TestEndsTheOverlapAndAsksAgainEveryMinuteWhileCertManagerCannotBeAsked(t *t
 		clock.Advance(time.Second)
 	}
 
-	// Once cert-manager took the request and issued, nothing more is asked
-	// and nothing more is logged.
+	// Once cert-manager took the request and issued, the Route is filled
+	// anew, and nothing more is asked and nothing more is logged.
+	clock.Advance(askAgain)
+	routeEmptied(t, api, routeName, 1)
 	clock.Advance(askAgain)
 	log.Wait(t, overlapPatience, map[string]any{"event": "server-certificates-renewed"})
 	for _, name := range serverCertificates {
@@ -1136,7 +1250,7 @@ func TestAsksCertManagerAgainEveryMinuteWhileACertificateIsNotIssuedSinceTheNewC
 	clock := newStepClock()
 	b := fleetdtest.StartBroker(t)
 	log := b.FollowLog(t)
-	api, reach := certManager(t, clock, serverCertificates...)
+	api, reach := certManager(t, clock, b, serverCertificates...)
 	// cert-manager takes the request and issues nothing.
 	api.Hold(true)
 	cfg := fleetdtest.Config{Broker: b, Now: clock.Now, NoNudges: true, CAPollInterval: caPoll, Kube: reach}
@@ -1169,8 +1283,15 @@ func TestAsksCertManagerAgainEveryMinuteWhileACertificateIsNotIssuedSinceTheNewC
 		}
 	}
 
+	// The Route keeps its certificate until its Certificate is issued: filled
+	// anew before, it would be filled under the old CA again.
+	if updates := api.RouteUpdates(routeName); len(updates) != 0 {
+		t.Errorf("the Route was updated %d times while cert-manager issued nothing, want never", len(updates))
+	}
+
 	// What is left to ask is in the database: a fleet service started again
-	// goes on asking, and stops once cert-manager issued.
+	// goes on asking, and stops once cert-manager issued and the Route was
+	// filled anew.
 	svc.Stop(t)
 	api.Hold(false)
 	cfg.Dir, cfg.AdminToken = svc.Dir, svc.AdminToken
@@ -1178,6 +1299,8 @@ func TestAsksCertManagerAgainEveryMinuteWhileACertificateIsNotIssuedSinceTheNewC
 	for _, name := range serverCertificates {
 		updatesOf(t, api, name, 3)
 	}
+	clock.Advance(askAgain)
+	routeEmptied(t, api, routeName, 1)
 	clock.Advance(askAgain)
 	log.Wait(t, overlapPatience, map[string]any{"event": "server-certificates-renewed"})
 	for _, name := range serverCertificates {
@@ -1361,7 +1484,7 @@ func TestAsksCertManagerForNothingWhileAnOverlapRunsWhateverTheOneBeforeLeftToIs
 	t.Parallel()
 	clock := newStepClock()
 	b := fleetdtest.StartBroker(t)
-	api, reach := certManager(t, clock, serverCertificates...)
+	api, reach := certManager(t, clock, b, serverCertificates...)
 	// cert-manager takes the request and issues nothing: the certificates of
 	// the first overlap are still to be issued when the CA is replaced again.
 	api.Hold(true)
@@ -1411,7 +1534,7 @@ func TestLeavesNothingToAskOfCertManagerWhenAnOverlapEndsWithoutOne(t *testing.T
 
 	// A fleet service that is started with cert-manager later finds nothing
 	// left over from an overlap that ended where nobody could be asked.
-	api, reach := certManager(t, clock, serverCertificates...)
+	api, reach := certManager(t, clock, b, serverCertificates...)
 	cfg.Dir, cfg.AdminToken, cfg.Kube = svc.Dir, svc.AdminToken, reach
 	fleetdtest.StartWith(t, cfg)
 	clock.Advance(2 * askAgain)
@@ -1420,6 +1543,9 @@ func TestLeavesNothingToAskOfCertManagerWhenAnOverlapEndsWithoutOne(t *testing.T
 			if reads, updates := api.Reads(name), len(api.Updates(name)); reads != 0 || updates != 0 {
 				return fmt.Sprintf("the Certificate %s was read %d times and updated %d times for an overlap that ended without cert-manager, want neither", name, reads, updates)
 			}
+		}
+		if reads := api.RouteReads(routeName); reads != 0 {
+			return fmt.Sprintf("the Route was read %d times for an overlap that ended without cert-manager, want never", reads)
 		}
 		return ""
 	})

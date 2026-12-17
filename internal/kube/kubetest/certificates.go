@@ -60,7 +60,8 @@ func (u StatusUpdate) Condition(typ string) (Condition, bool) {
 // status is updated with the condition Issuing "True" is issued anew at
 // once, unless the fake holds that back. It answers a read of a Certificate
 // and an update of its status, with the token of its service account, and
-// nothing else. It is safe for concurrent use.
+// nothing else, but for the Routes added to it (AddRoute). It is safe for
+// concurrent use.
 type Certificates struct {
 	// Host is the fake's host:port and Dir its service account directory:
 	// what a client is configured with.
@@ -81,6 +82,9 @@ type Certificates struct {
 	reads      map[string]int
 	updates    map[string][]StatusUpdate
 	unexpected []string
+	// routes are the Routes added to the fake, each with what fills it, how
+	// often it was read and the updates it received.
+	routes map[string]*route
 }
 
 // NewCertificates starts a fake API with the Certificates names in
@@ -96,6 +100,7 @@ func NewCertificates(t testing.TB, namespace string, now func() time.Time, names
 		Generation: certificateGeneration, namespace: namespace, now: now,
 		objects: map[string]map[string]any{}, refuse: map[string]int{},
 		reads: map[string]int{}, updates: map[string][]StatusUpdate{},
+		routes: map[string]*route{},
 	}
 	issued := time.Now().Add(-48 * time.Hour).UTC()
 	for _, name := range names {
@@ -161,8 +166,9 @@ func (c *Certificates) Reads(name string) int {
 }
 
 // Unexpected returns every request so far that was neither a read of a
-// Certificate nor an update of its status with the service account's token,
-// each as its method and path.
+// Certificate nor an update of its status, nor a read or an update of a Route
+// added to the fake, with the service account's token, each as its method and
+// path.
 func (c *Certificates) Unexpected() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -194,6 +200,11 @@ func (c *Certificates) Status(t testing.TB, name string) map[string]any {
 func (c *Certificates) serve(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if name, ok := strings.CutPrefix(r.URL.Path, "/apis/route.openshift.io/v1/namespaces/"+c.namespace+"/routes/"); ok &&
+		c.routes[name] != nil && r.Header.Get("Authorization") == "Bearer "+certificatesToken {
+		c.serveRoute(w, r, name)
+		return
+	}
 	collection := "/apis/cert-manager.io/v1/namespaces/" + c.namespace + "/certificates/"
 	rest, ok := strings.CutPrefix(r.URL.Path, collection)
 	name, status := strings.TrimSuffix(rest, "/status"), strings.HasSuffix(rest, "/status")

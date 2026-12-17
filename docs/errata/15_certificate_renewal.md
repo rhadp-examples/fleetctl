@@ -7,10 +7,12 @@ records the decisions.
 **The three Certificates.** The package has the fleet service ask
 cert-manager for three Certificates at the overlap's end, `fleetd-tls` among
 them. The manifests hold no such Certificate: the route's certificate is
-written by cert-manager's openshift-routes controller. The fleet service
-asks for `fleetd-broker` and `fleetd-broker-client`
-(`FLEETD_SERVER_CERTIFICATES`), and nothing issues the route's certificate
-anew.
+written by cert-manager's openshift-routes controller, from a Certificate
+`fleetd-cert` that controller keeps. The fleet service asks for
+`fleetd-broker` and `fleetd-broker-client` (`FLEETD_SERVER_CERTIFICATES`) and
+for `fleetd-cert` (the route's name, `FLEETD_ROUTE`, and `-cert`), then
+empties the route's certificate for the controller to fill it anew
+([ADR 43](../adr/43-empty-the-route-for-its-certificate-to-be-filled-anew-when-an-overlap-ends.md)).
 
 **Where a certificate is refused.** The broker refuses an untrusted or
 expired certificate with a CONNACK (0x87), not in the TLS handshake; the

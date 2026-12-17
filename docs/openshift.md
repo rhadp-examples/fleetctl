@@ -182,6 +182,8 @@ fleet service's route. The route's annotations ask cert-manager's
 certificate for the route's host (ECDSA P-256, valid for 90 days), writes it
 and its key into the route, and renews them. For that it keeps a
 `Certificate` `fleetd-cert`, owned by the route, and the Secret `fleetd-tls`.
+After the CA is replaced, the fleet service has that certificate issued anew
+under the new CA when the overlap ends ([Replacing the CA](#replacing-the-ca)).
 Because the manifests set neither field, applying again leaves the
 certificate alone. On a cluster without that controller the route presents
 the router's default certificate, which `fleetctl` refuses as untrusted.
@@ -199,7 +201,7 @@ Each service account has rights in its own namespace only.
 
 | Service account | Rights |
 |---|---|
-| `fleetd` (the fleet service) | `create`, `get` and `delete` on `certificaterequests.cert-manager.io`; `get` on the Certificates `fleetd-broker` and `fleetd-broker-client`, and `update` on their `status`. Nothing else, and not the CA's own Certificate. |
+| `fleetd` (the fleet service) | `create`, `get` and `delete` on `certificaterequests.cert-manager.io`; `get` on the Certificates `fleetd-broker`, `fleetd-broker-client` and `fleetd-cert` (the route's), and `update` on their `status`; `get` and `update` on the route `fleetd`. Nothing else, not the CA's own Certificate and no other route. |
 | `fleetd-bootstrap` (the Job) | `create` on `secrets`, and `get` on the Secret `fleetd-admin-token`. |
 
 The broker's pod gets no service account token: it does not talk to the
@@ -378,8 +380,9 @@ sequenceDiagram
     FS-->>D: new certificate
     Note over FS,D: overlap: 30 days by default (FLEETD_CA_OVERLAP)
     FS->>B: admit the new CA only
-    FS->>CM: issue fleetd-broker and fleetd-broker-client anew
+    FS->>CM: issue fleetd-broker, fleetd-broker-client and fleetd-cert anew
     CM-->>B: new certificates in their Secrets
+    FS->>CM: empty the route fleetd, for openshift-routes to fill it anew
 ```
 
 **How the fleet service notices.** It reads the mounted `ca.crt` once a
@@ -401,12 +404,27 @@ reissue a certificate just because its CA changed.
 **At the overlap's end** the broker admits the new CA only, whether or not
 cert-manager answers, and the fleet service asks cert-manager to issue the
 Certificates `fleetd-broker` and `fleetd-broker-client` anew (the names
-come from `FLEETD_SERVER_CERTIFICATES`). It does this as `cmctl renew` does,
-by setting the condition `Issuing` on each Certificate's status. It asks
-again every minute until each was issued after the new CA. What is left to
-ask is kept in the database until each was issued or the CA is replaced
-again. The broker picks up a reissued certificate at its next connection,
-without a restart.
+come from `FLEETD_SERVER_CERTIFICATES`), and the route's, `fleetd-cert` (the
+route's name and `-cert`; the route is `fleetd`, or `FLEETD_ROUTE`). It does
+this as `cmctl renew` does, by setting the condition `Issuing` on each
+Certificate's status. It asks again every minute until each was issued
+after the new CA. What is left to ask is kept in the database until each
+was issued or the CA is replaced again. The broker picks up a reissued
+certificate at its next connection, without a restart.
+
+**The route** is not filled from its renewed Secret on its own: cert-manager's
+`openshift-routes` controller writes a certificate into a route only when the
+route holds none that is valid, and one under the old CA still is to it. So
+once every Certificate is under the new CA, the fleet service reads the route
+and, when its certificate is not signed by the new CA, writes the route back
+without its certificate and key. The controller then fills it from
+`fleetd-tls` at once, and the router presents the new certificate within
+seconds. The fleet service looks again a minute later, and is done when the
+route's certificate is under the new CA
+([ADR 43](adr/43-empty-the-route-for-its-certificate-to-be-filled-anew-when-an-overlap-ends.md)).
+From then on `fleetctl` needs the new CA: fetch `secrets/ca.crt` again
+([Reaching the fleet service](#reaching-the-fleet-service)) during the
+overlap, or add the new CA that `fleetctl ca show` prints to it.
 
 Log events to watch for:
 
@@ -415,17 +433,18 @@ Log events to watch for:
 | `ca-overlap-started` | `old_ca`, `new_ca`, `ends_at` | The fleet service saw the new CA and started the overlap. |
 | `ca-overlap-ended` | `old_ca`, `new_ca` | The overlap is over; the old CA is no longer trusted. |
 | `server-certificate-renewal-asked` | `certificate`, `ca`, and `reason` `refused-by-broker` when asked during an overlap (below) | The fleet service asked cert-manager to reissue a Certificate under the CA `ca`. |
-| `server-certificates-not-renewed` | `certificate`, `ca`, `reason`, and `error` with `not-asked` | A Certificate is not yet under the new CA. `reason` is `not-asked` (cert-manager could not be asked) or `not-issued` (it was asked and has not issued yet). The fleet service asks again a minute later. |
-| `server-certificates-renewed` | `ca` | Every Certificate is under the new CA; nothing more is asked. |
+| `server-certificates-not-renewed` | `certificate` or `route`, `ca`, `reason`, and `error` with `not-asked` | A Certificate, or the route, is not yet under the new CA. `reason` is `not-asked` (the Kubernetes API could not be asked), `not-issued` (cert-manager was asked and has not issued yet) or `not-filled` (the route holds no certificate yet). The fleet service asks again a minute later. |
+| `route-certificate-emptied` | `route`, `ca` | The route's certificate was not under the new CA; the fleet service took it and its key out of the route for the `openshift-routes` controller to fill it anew. |
+| `server-certificates-renewed` | `ca` | Every Certificate and the route are under the new CA; nothing more is asked. |
 
 What you have to check yourself
 ([ADR 23](adr/23-renew-over-the-one-connection-and-refuse-certificates-at-the-connect.md)):
 
-- **The route's certificate is not reissued by the fleet service.** It is
-  not a Certificate of the manifests; cert-manager's `openshift-routes`
-  controller writes it from the route's annotations. After the overlap,
-  check which CA the route presents, and have that controller issue it
-  again if it is still the old one.
+- **The route's certificate needs the `openshift-routes` controller.** The
+  fleet service empties the route; the controller fills it. Without the
+  controller the route stays empty and the router presents its default
+  certificate, and the fleet service logs `server-certificates-not-renewed`
+  with `reason` `not-filled` every minute.
 - **A broker that restarts during an overlap** reads only the new CA and
   refuses the fleet service, whose client certificate is still under the
   old one. Until that is fixed, no device is admitted. The fleet service
@@ -442,8 +461,9 @@ What you have to check yourself
   the old CA. Delete it and start it again with a new enrollment token and
   the new CA certificate ([enrollment.md](enrollment.md#replacing-the-ca)).
 
-This whole replacement has not run on a real cluster yet. The check in
-[Checks on a cluster](#checks-on-a-cluster) is written and waits for one.
+The last check in [Checks on a cluster](#checks-on-a-cluster) runs this
+whole replacement with an overlap of two minutes, the route's certificate
+included.
 
 ## Removing a deployment
 
