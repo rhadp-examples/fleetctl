@@ -28,6 +28,8 @@ together, see [architecture.md](architecture.md).
   how an approved device gets its certificate.
 - [Replacing the CA](#replacing-the-ca): what happens when cert-manager
   renews the CA, and what you have to check.
+- [Removing a deployment](#removing-a-deployment): deleting everything a
+  deployment made, its data included.
 - [Checks on a cluster](#checks-on-a-cluster): the end-to-end tests
   against a real cluster.
 
@@ -442,6 +444,39 @@ What you have to check yourself
 
 This whole replacement has not run on a real cluster yet. The check in
 [Checks on a cluster](#checks-on-a-cluster) is written and waits for one.
+
+## Removing a deployment
+
+```sh
+make undeploy OPENSHIFT_NAMESPACE=<namespace>            # DRY_RUN=1 deletes nothing
+```
+
+It deletes from the namespace, with the `oc` you are logged in with,
+everything a deployment is made of, by name, whichever copy of the overlay
+applied it:
+
+- what the manifests create ([What the manifests create](#what-the-manifests-create));
+- the Secrets made beside them: `fleetd-admin-token` by the Job, the
+  certificates' Secrets and the route's `fleetd-tls` by cert-manager, and
+  the registry front's `fleetreg-upstream` and `fleetreg-signing-key`;
+- the `CertificateRequest`s whose names start with `fleetd-` or `fleetreg-`,
+  the device certificates' among them.
+
+**The database goes with it:** the volume `fleetd-data` is deleted, and with
+it every fleet, release, device and audit entry. Devices enrolled with the
+deployment's CA do not connect to a new one.
+
+The workloads are deleted first, and each object before what it would
+otherwise make again: the routes before the route's Secret, the
+`Certificate`s before theirs. On a cluster without cert-manager there is no
+`Certificate`, `Issuer` or `CertificateRequest` to delete, and it says so.
+The namespace stays, with whatever else it holds; afterwards it is empty
+as [Checks on a cluster](#checks-on-a-cluster) wants it. It exits non-zero
+when anything of the deployment is still there, naming it, and without
+`OPENSHIFT_NAMESPACE`, which has no default.
+
+`DRY_RUN=1` sends every delete as a server-side dry run: the cluster answers
+what it would delete, and nothing is deleted.
 
 ## Checks on a cluster
 
