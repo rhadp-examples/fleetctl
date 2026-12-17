@@ -44,10 +44,12 @@ jobs:
       id-token: write
       attestations: write
 
-  # The device's own RPMs as a repository in an image (containers/fleet-rpms).
-  # Its packages are noarch, so it is one image for every platform, pushed
-  # as a plain manifest without attestations: its tag then has the one
-  # digest `make device-image` reads and hands caib.
+  # The device's own RPMs as a repository in an image (containers/fleet-rpms),
+  # for arm64 and amd64 as the other images are. Its packages are noarch: they
+  # are built once, on the runner's platform, and both platforms' images hold
+  # the same layer. It is pushed without attestations, so each platform's
+  # manifest is a plain image: Podman pulls its own platform's, and that
+  # digest is the one `make device-image` reads and hands caib.
   build-fleet-rpms:
     runs-on: ubuntu-latest
     permissions:
@@ -74,7 +76,7 @@ jobs:
         with:
           context: .
           file: containers/fleet-rpms/Containerfile
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           tags: |
             ${{ env.IMAGE_NAME }}:${{ github.sha }}
             ${{ github.ref == 'refs/heads/main' && format('{0}:latest', env.IMAGE_NAME) || '' }}

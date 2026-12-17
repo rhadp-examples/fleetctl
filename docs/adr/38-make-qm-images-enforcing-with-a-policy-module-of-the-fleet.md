@@ -42,9 +42,10 @@ directory's type.
 **The package comes from an RPM repository in an image.**
 `containers/fleet-rpms` builds the package and its repodata into an image
 `FROM scratch`; GitHub Actions pushes it as `ghcr.io/rhadp/fleet-rpms` on
-`main`, for one platform and without attestations, so that its tag names
-one manifest and one digest. The manifests list `fleet-selinux` and no
-repository:
+`main`, for arm64 and amd64 and without attestations, so that each
+platform's manifest is a plain image with a digest of its own; Podman pulls
+the one of its own platform, and the repository in both is the same. The
+manifests list `fleet-selinux` and no repository:
 
 - `make device-image` gives caib the image, `--extra-repo
   oci:ghcr.io/rhadp/fleet-rpms:latest@sha256:<digest>`, pinned by the
