@@ -169,8 +169,11 @@ out from it, and what the device last reported, side by side.
 
 `desired` is stored, not recomputed per request: a device asking for its
 desired state is answered from this column, so the answer cannot drift between
-two asks. `actual` is kept verbatim, which means its size is the device's
-report's size — the one column with no bound the service sets.
+two asks. `actual` is kept verbatim, but not unconditionally: an inventory
+over 256 KiB (`maxInventory`) is dropped whole and logged as `too-large`, as
+is one that is not a JSON object or whose `did` is not the DID it was sent
+under. So the column is bounded, and the table's worst case is 256 KiB per
+device.
 
 **`registry_settings`** — one row (`id = 1`), or none on a database never
 started with a front. It is the registry front the devices were last given
@@ -428,7 +431,7 @@ first.
 | `approvals` | ids a device reports | a device's rows that are no longer pending are dropped once it has more than 1024 ids |
 | `approval_forced` | forced changes | the row goes when the force is logged |
 | `enrollment_requests` | one per DID | deleted with the device |
-| `devices.actual` | the size of the device's report | overwritten by each report, never appended |
+| `devices.actual` | the size of the device's report | overwritten by each report, never appended; an inventory over 256 KiB is refused, so at most 256 KiB per device |
 | `enrollment_tokens` | every token issued | **never removed** — see [Open points](#open-points) |
 | `devices`, `fleets`, `device_types`, `releases` | operator action | operator action |
 
@@ -457,15 +460,16 @@ certificates to. Back up all four together.
 
 These are known, and recorded here rather than in the code:
 
-- **No schema version.** Nothing in the database says which `fleetd` wrote it,
-  so nothing can refuse a downgrade or warn about one. Adding a version row to
-  a table of its own would be a small change and would make the forward-only
-  rule enforceable instead of merely documented.
-- **`enrollment_tokens` is never pruned.** Used, revoked and expired tokens
-  stay for ever. They are small and hashed, so this is a tidiness problem
-  rather than a risk, but it is the one table with no bound and no owner.
-- **`devices.actual` has no size limit.** A device that reports a large
-  inventory writes it in full.
+- **No schema version** ([#68](https://github.com/rhadp/fleetctl/issues/68)).
+  Nothing in the database says which `fleetd` wrote it, so nothing can refuse
+  a downgrade or warn about one. Adding a version row to a table of its own
+  would be a small change and would make the forward-only rule enforceable
+  instead of merely documented.
+- **`enrollment_tokens` is never pruned**
+  ([#69](https://github.com/rhadp/fleetctl/issues/69)). Used, revoked and
+  expired tokens stay for ever. They are small and hashed, so this is a
+  tidiness problem rather than a risk, but it is the one table with no bound
+  and no owner.
 - **One writer, one file.** There is no sharding, no read replica and no second
   `fleetd` on the same database. Scale is bounded by what one SQLite writer
   will take, and no measurement of that bound has been recorded.
