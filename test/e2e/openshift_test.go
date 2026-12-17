@@ -943,6 +943,9 @@ func TestADeviceIsServedAnImageOfTheInternalRegistryThroughTheRegistryFront(t *t
 	// and gives the front a token that may pull it from the internal
 	// registry.
 	stream := "e2e-" + randomHex(t, 4)
+	t.Cleanup(func() {
+		_, _, _ = ocRun(t, "", nil, "delete", "imagestream", stream, "-n", d.Namespace, "--ignore-not-found")
+	})
 	d.oc(t, "import-image", stream+":latest", "--from="+internalSourceImage, "--confirm", "--reference-policy=local")
 	digest := strings.TrimSpace(d.oc(t, "get", "istag", stream+":latest", "-o", "jsonpath={.image.metadata.name}"))
 	if !strings.HasPrefix(digest, "sha256:") {
@@ -1009,12 +1012,17 @@ func writeJSON(t *testing.T, object any) string {
 // giveFrontAnInternalRegistryPuller has a new service account of the
 // namespace pull images from it, puts its token into the upstream credential
 // file of the front for the internal registry, and starts the front anew to
-// read it.
+// read it. The service account, its RoleBinding and its token's Secret, all
+// named after it, are deleted when the test ends.
 func (d *deployment) giveFrontAnInternalRegistryPuller(t *testing.T) {
 	t.Helper()
 	puller := "fleetreg-puller-" + randomHex(t, 4)
+	t.Cleanup(func() {
+		_, _, _ = ocRun(t, "", nil, "delete", "rolebinding/"+puller, "secret/"+puller, "serviceaccount/"+puller,
+			"-n", d.Namespace, "--ignore-not-found")
+	})
 	d.oc(t, "create", "serviceaccount", puller)
-	d.oc(t, "policy", "add-role-to-user", "system:image-puller", "-z", puller)
+	d.oc(t, "create", "rolebinding", puller, "--clusterrole=system:image-puller", "--serviceaccount="+d.Namespace+":"+puller)
 	tokenSecret := filepath.Join(t.TempDir(), "token-secret.yaml")
 	if err := os.WriteFile(tokenSecret, []byte("apiVersion: v1\nkind: Secret\nmetadata:\n  name: "+puller+"\n  annotations:\n    kubernetes.io/service-account.name: "+puller+"\ntype: kubernetes.io/service-account-token\n"), 0o600); err != nil {
 		t.Fatal(err)
