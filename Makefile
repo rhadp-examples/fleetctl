@@ -55,6 +55,48 @@ e2e-openshift: ## Run the OpenShift checks in FLEETD_E2E_NAMESPACE (FLEETD_E2E_I
 	FLEETD_E2E_NAMESPACE=$(FLEETD_E2E_NAMESPACE) FLEETD_E2E_FLEETCTL=$(CURDIR)/bin/fleetctl $(strip $(E2E_REGISTRY_SETTINGS)) \
 		go test ./test/e2e/ -count=1 -v -timeout 30m
 
+# `make undeploy OPENSHIFT_NAMESPACE=<namespace>` removes a deployment of
+# deploy/openshift from that namespace of the cluster `oc` is logged in to,
+# whichever overlay applied it: what the manifests create, the Secrets
+# cert-manager, the Job and the operator made beside them, and the
+# CertificateRequests the fleet service left. The database on the volume goes
+# with it. The namespace stays, with whatever else it holds, and is then
+# empty as `make e2e-openshift` wants it. The namespace has no default.
+# Workloads go first, then what would make again what is deleted after it: a
+# Route its certificate, a Certificate its Secret. DRY_RUN=1 asks the cluster
+# what would be deleted and deletes nothing.
+UNDEPLOY_WORKLOADS = deployment/fleetd deployment/fleetd-broker deployment/fleetreg job/fleetd-bootstrap
+UNDEPLOY_ROUTES    = route/fleetd route/fleetd-broker route/fleetreg route/fleetreg-credential
+UNDEPLOY_ISSUING   = certificates.cert-manager.io/fleetd-ca certificates.cert-manager.io/fleetd-broker \
+	certificates.cert-manager.io/fleetd-broker-client certificates.cert-manager.io/fleetreg-credential \
+	certificates.cert-manager.io/fleetreg-broker-client \
+	issuers.cert-manager.io/fleetd-ca issuers.cert-manager.io/fleetd-selfsigned
+UNDEPLOY_REST      = service/fleetd service/fleetd-broker service/fleetreg \
+	configmap/fleetd-bootstrap configmap/fleetreg-service-ca persistentvolumeclaim/fleetd-data \
+	serviceaccount/fleetd serviceaccount/fleetd-bootstrap role/fleetd role/fleetd-bootstrap \
+	rolebinding/fleetd rolebinding/fleetd-bootstrap \
+	secret/fleetd-admin-token secret/fleetd-ca secret/fleetd-tls secret/fleetd-broker-tls \
+	secret/fleetd-broker-client secret/fleetreg-credential-tls secret/fleetreg-broker-client \
+	secret/fleetreg-upstream secret/fleetreg-signing-key
+UNDEPLOY_OC        = oc delete -n $(OPENSHIFT_NAMESPACE) --ignore-not-found --cascade=foreground --timeout=5m $(if $(filter 1,$(DRY_RUN)),--dry-run=server)
+.PHONY: undeploy
+undeploy: ## Remove the fleet service's deployment from OPENSHIFT_NAMESPACE, its data too (DRY_RUN=1 deletes nothing)
+	$(if $(strip $(OPENSHIFT_NAMESPACE)),,$(error OPENSHIFT_NAMESPACE is not set: make undeploy OPENSHIFT_NAMESPACE=<namespace> removes the deployment in that namespace))
+	@command -v oc >/dev/null || { echo "oc is not on PATH: the deployment is removed with oc" >&2; exit 1; }
+	@oc get project $(OPENSHIFT_NAMESPACE) -o name >/dev/null || { echo "oc cannot see the project $(OPENSHIFT_NAMESPACE): is oc logged in to the cluster, and does the namespace exist?" >&2; exit 1; }
+	$(UNDEPLOY_OC) $(UNDEPLOY_WORKLOADS)
+	$(UNDEPLOY_OC) $(UNDEPLOY_ROUTES)
+	@if [ -n "$$(oc api-resources --api-group=cert-manager.io -o name)" ]; then \
+		echo '$(UNDEPLOY_OC) $(UNDEPLOY_ISSUING)'; $(UNDEPLOY_OC) $(UNDEPLOY_ISSUING) || exit 1; \
+		requests=$$(oc get certificaterequests.cert-manager.io -n $(OPENSHIFT_NAMESPACE) -o name | grep -E '/(fleetd|fleetreg)-'); \
+		if [ -n "$$requests" ]; then echo $(UNDEPLOY_OC) $$requests; $(UNDEPLOY_OC) $$requests || exit 1; fi; \
+	else echo "the cluster has no cert-manager: no Certificate, Issuer or CertificateRequest to delete"; fi
+	$(UNDEPLOY_OC) $(UNDEPLOY_REST)
+	@if [ '$(DRY_RUN)' != 1 ]; then \
+		left=$$(oc get $(UNDEPLOY_WORKLOADS) $(UNDEPLOY_ROUTES) $(UNDEPLOY_REST) -n $(OPENSHIFT_NAMESPACE) --ignore-not-found -o name); \
+		if [ -n "$$left" ]; then echo "still in $(OPENSHIFT_NAMESPACE) after the delete:" $$left >&2; exit 1; fi; \
+		echo "nothing of the deployment is left in $(OPENSHIFT_NAMESPACE)"; fi
+
 # The device image. One manifest serves every device type:
 # device/manifests/device.aib.yml, or device-host-metrics.aib.yml, the same
 # with the host's Performance Co-Pilot, with HOST_METRICS=on (off unless
