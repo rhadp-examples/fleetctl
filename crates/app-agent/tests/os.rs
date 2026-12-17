@@ -1134,7 +1134,7 @@ fn the_agent_stages_the_os_image_of_its_desired_state_and_activates_it_in_automa
     assert_eq!(
         changing,
         [
-            format!("skopeo inspect docker://{}", pinned('b')),
+            format!("skopeo inspect --no-tags docker://{}", pinned('b')),
             format!("bootc switch {}", pinned('b')),
             "systemctl reboot".to_string(),
         ]

@@ -191,6 +191,51 @@ fetch() {
 }
 `
 
+// listTagsThroughFront is the part of the skopeo stand-in that lists a
+// repository's tags, as `skopeo inspect` does unless it is given --no-tags:
+// a shell function `list_tags <reference> <auth file>` that asks the
+// registry of the reference for the tags of its repository, with the
+// credential the auth file holds for that registry. It fails unless the
+// answer is 200, as skopeo inspect does.
+const listTagsThroughFront = `
+list_tags() {
+    host=${1%%/*}
+    rest=${1#*/}
+    auth=$(tr -d ' \n' <"$2" | sed -n 's/.*"'"$host"'":{"auth":"\([^"]*\)".*/\1/p')
+    status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+        -H "Authorization: Basic $auth" \
+        "http://$host/v2/${rest%@*}/tags/list")
+    [ "$status" = 200 ]
+}
+`
+
+// inspectingStandIn is the stand-in for skopeo that fetches before it
+// answers `skopeo inspect [--no-tags] [--authfile <file>] docker://<reference>`:
+// it runs `fetch` with the reference and the auth file, and `list_tags`
+// too unless it was given --no-tags, and exits 125 when either fails, with
+// its call recorded, as skopeo fails when the registry serves no tag list.
+// Then it is body, the stand-in it replaces.
+func inspectingStandIn(body string) string {
+	return "#!/bin/sh\n" + fetchThroughFront + listTagsThroughFront + `
+if [ "$1" = inspect ]; then
+    tags=yes auth= reference= previous=
+    for arg in "$@"; do
+        case "$arg" in
+            --no-tags) tags=no ;;
+            docker://*) reference=${arg#docker://} ;;
+        esac
+        [ "$previous" = --authfile ] && auth=$arg
+        previous=$arg
+    done
+    if ! fetch "$reference" "$auth" || { [ "$tags" = yes ] && ! list_tags "$reference" "$auth"; }; then
+        printf 'skopeo %s\n' "$*" >>"$(dirname "$0")/.calls"
+        echo "skopeo inspect: the registry did not serve the image or its tags" >&2
+        exit 125
+    fi
+fi
+` + body
+}
+
 // pullingStandIn is a stand-in that fetches before it answers: when its
 // first argument is verb, it runs `fetch` with what the two expressions name,
 // the reference and the auth file, and exits 125 when that fails, with its
@@ -218,9 +263,8 @@ func (d *device) PullThroughRegistries(t *testing.T) {
 	// podman pull <reference>
 	d.script(t, filepath.Join(d.StandIns, "podman"),
 		pullingStandIn("podman", "pull", "$2", "$REGISTRY_AUTH_FILE", standIn(t)))
-	// skopeo inspect --authfile <file> docker://<reference>
-	d.script(t, filepath.Join(d.HostStandIns, "skopeo"),
-		pullingStandIn("skopeo", "inspect", "${4#docker://}", "$3", standIn(t)))
+	// skopeo inspect [--no-tags] --authfile <file> docker://<reference>
+	d.script(t, filepath.Join(d.HostStandIns, "skopeo"), inspectingStandIn(standIn(t)))
 	// bootc switch <reference>
 	d.script(t, filepath.Join(d.HostStandIns, "bootc"),
 		pullingStandIn("bootc", "switch", "$2", d.hostAuthFile(), bootcWithSlots))
@@ -335,7 +379,7 @@ func TestADevicePullsItsAppAndStagesItsOSThroughTheRegistryFrontWithACredentialO
 		}
 	}
 	wantHost := []string{
-		"skopeo inspect --authfile " + d.hostAuthFile() + " docker://" + frontOS,
+		"skopeo inspect --no-tags --authfile " + d.hostAuthFile() + " docker://" + frontOS,
 		"bootc switch " + frontOS,
 	}
 	if got := d.hostChanges(t); strings.Join(got, "\n") != strings.Join(wantHost, "\n") {
@@ -441,7 +485,7 @@ func TestADevicePullsAnAppOfARegistryWithAPortThroughTheRegistryFront(t *testing
 		}
 	}
 	wantHost := []string{
-		"skopeo inspect --authfile " + d.hostAuthFile() + " docker://" + frontOS,
+		"skopeo inspect --no-tags --authfile " + d.hostAuthFile() + " docker://" + frontOS,
 		"bootc switch " + frontOS,
 	}
 	if got := d.hostChanges(t); strings.Join(got, "\n") != strings.Join(wantHost, "\n") {
