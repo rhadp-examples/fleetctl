@@ -239,6 +239,31 @@ func TestADeviceRefusesABrokerWhoseCertificateDoesNotNameItsAddress(t *testing.T
 	}
 }
 
+func TestADeviceThatCannotLookUpTheBrokersNameSaysTheBrokerIsUnreachableNotThatItRefused(t *testing.T) {
+	c := startCloud(t)
+	d, qm, _ := connectedDevice(t, c)
+	if code := qm.Stop(t); code != 0 {
+		t.Fatalf("the app agent ended on SIGTERM with the exit code %d, want 0", code)
+	}
+
+	// A name under .invalid is looked up in vain everywhere (RFC 6761): the
+	// attempt fails on the device, before anything reaches a broker.
+	if err := os.WriteFile(filepath.Join(d.StateDir, "broker"), []byte("tls://broker.invalid:8883\n"), 0o600); err != nil {
+		t.Fatalf("replace the stored address of the broker: %v", err)
+	}
+
+	wary := d.StartQM(t, "--retry-cap-seconds", "1")
+	failures := wary.WaitCount(t, restartLimit, 2, "broker-unreachable", nil)
+	for _, line := range failures {
+		if reason := line.Fields["reason"]; reason != "connect" {
+			t.Errorf("broker-unreachable has the reason %v, want connect", reason)
+		}
+	}
+	if n := len(wary.Events("broker-refused", nil)); n != 0 {
+		t.Errorf("the device logged broker-refused %d times, when no broker was reached to refuse it", n)
+	}
+}
+
 func TestADeviceRetriesABrokerThatIsAwayAndConnectsAgainOnceItIsBack(t *testing.T) {
 	c := startCloud(t)
 	d, qm, _ := connectedDevice(t, c, "--retry-cap-seconds", "2")
@@ -316,6 +341,11 @@ func TestADeletedDeviceIsDroppedAndRefusedByTheBrokerAndKeepsItsKeyAndCertificat
 	for _, line := range refusals {
 		if line.Fields["level"] != "warn" {
 			t.Errorf("broker-refused has the level %v, want warn", line.Fields["level"])
+		}
+		// Not authorized (0x87), as the broker refuses a device it does not
+		// list.
+		if code := line.Fields["reason_code"]; code != float64(135) {
+			t.Errorf("broker-refused has the reason code %v, want 135", code)
 		}
 	}
 	var after []map[string]any

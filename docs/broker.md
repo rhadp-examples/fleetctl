@@ -99,7 +99,11 @@ The broker logs every refusal with its reason:
 | `too-many-clients` | is a device, and 10 000 clients are connected | CONNACK Server busy (0x89) |
 
 The app agent does not see the reason: any CONNACK that does not admit it is
-`broker-refused` in its log. When the broker cannot read its CA file at a
+`broker-refused` in its log, with the CONNACK's reason code in `reason_code`
+(135 for Not authorized, 137 for Server busy). An attempt that fails on the
+device before any broker answers, such as one whose broker name cannot be
+looked up, is `broker-unreachable`, never `broker-refused`
+([ADR 44](adr/44-tell-a-brokers-refusal-from-a-failure-on-the-device-by-the-clients-code.md)). When the broker cannot read its CA file at a
 CONNECT, it logs `ca-unreadable` and closes the connection without a CONNACK,
 so the client sees a failed connection, not a refusal.
 
@@ -354,13 +358,19 @@ on OpenShift; the fleet service's is `.fleetd/fleetd.log` or
    ([device.md](device.md#the-connection-to-the-broker)):
    - `broker-unreachable` with reason `connect`: the address in `broker_url`
      (from `FLEETD_BROKER_PUBLIC_URL`) is wrong or unreachable from the
-     device, or the broker's certificate is not under the device's CA or does
-     not name that host
-     ([ADR 13](adr/13-build-the-mqtt-transport-from-a-copy-that-checks-the-brokers-name.md));
+     device, the device cannot look up the broker's name, or the broker's
+     certificate is not under the device's CA or does not name that host
+     ([ADR 13](adr/13-build-the-mqtt-transport-from-a-copy-that-checks-the-brokers-name.md)).
+     An `error` of `Failure` means the attempt failed on the device itself,
+     most often at the name: on a device with QM, see whether
+     `qmc exec -- podman exec app-agent getent hosts <broker host>` finds it;
    - `broker-unknown`: the device's approval named no broker, because
      `FLEETD_BROKER_PUBLIC_URL` was not set then. Set it, delete the device and
      enroll it again;
-   - `broker-refused`: the broker refused it; go back to step 3.
+   - `broker-refused`: a broker answered and refused it, with the CONNACK's
+     `reason_code`. The broker it reached logged a `refused` line: if the
+     broker whose log you read has none, compare `broker` in the line with
+     `broker_url`, then go back to step 3.
 
 ## The log
 
