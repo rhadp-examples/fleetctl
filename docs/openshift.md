@@ -102,6 +102,34 @@ If cert-manager is missing, `oc apply -k` exits non-zero naming the unknown
 kinds `Issuer` and `Certificate`, and the fleet service's pod never starts,
 because it mounts Secrets that only cert-manager creates.
 
+**If the registry front's pods stay `Pending`** while the fleet service and
+the broker run, one of the two Secrets of step 3 is missing. This is what
+an apply into a namespace that [`make undeploy`](#removing-a-deployment)
+emptied leads to, since it deletes them too. The pods' most recent events
+name the Secret; older ones may name cert-manager's, which were made later:
+
+```sh
+oc get events -n <namespace> --field-selector reason=FailedMount
+```
+
+Create the missing Secret, or both, as step 3 shows. A new signing key
+is 32 random bytes or more. While the front pulls only public images, the
+upstream credential file may name no registry:
+
+```sh
+head -c 32 /dev/urandom > signing.key
+oc create secret generic fleetreg-signing-key -n <namespace> --from-file=key=signing.key
+rm signing.key
+oc create secret generic fleetreg-upstream -n <namespace> \
+  --from-literal=credentials.json='{"registries": {}}'
+```
+
+The waiting pods mount them at their next try, within about two minutes,
+and start: there is nothing to apply or restart. `oc rollout status
+deployment/fleetreg` cannot show that, because the Deployment's progress
+deadline of ten minutes has passed and it reports that at once; watch
+`oc get deployment fleetreg -n <namespace>` until it shows `2/2` instead.
+
 ## How it works
 
 ### What the manifests create
@@ -481,6 +509,11 @@ applied it:
   the registry front's `fleetreg-upstream` and `fleetreg-signing-key`;
 - the `CertificateRequest`s whose names start with `fleetd-` or `fleetreg-`,
   the device certificates' among them.
+
+**Deploying into the namespace again starts at step 3** of
+[Deploying step by step](#deploying-step-by-step): `fleetreg-upstream` and
+`fleetreg-signing-key` are gone, and no manifest makes them again. An
+apply without them leaves the registry front's pods `Pending`.
 
 **The database goes with it:** the volume `fleetd-data` is deleted, and with
 it every fleet, release, device and audit entry. Devices enrolled with the
