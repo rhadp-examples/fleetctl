@@ -87,6 +87,30 @@ broken behavior before adding new behavior.
 - When you change user-facing behavior, public APIs, configuration, or
   architecture, update the relevant docs in the same session.
 
+## Documentation Freshness
+
+After implementing any spec, you **must** update all affected documentation
+before the session is considered complete. Outdated docs are treated as
+regressions.
+
+**When to update:** Every time a spec implementation adds, changes, or removes
+any of the items listed below, update the corresponding document in the same
+session — not as a follow-up task.
+
+| What changed | Update |
+|---|---|
+| REST endpoints or the public API added/changed/removed | `docs/api.md` and regenerate `api/openapi.yaml` |
+| CLI commands, subcommands, or flags added/changed/removed | `docs/cli.md` |
+| Config keys or env vars added/changed | `docs/configuration.md` |
+| Architecture, package layout, or data flow changed | `docs/architecture.md` and/or relevant ADR |
+| Setup, quickstart, or project overview changed | `README.md` |
+
+Do not write tests that check whether a doc or PRD exists or what it says.
+
+Write the actual content, never "TODO" or "TBD". A doc listed above that does
+not exist yet is created, not skipped; a repository without a REST API or CLI
+keeps the file anyway and says in one line that it has none.
+
 ## Done Means
 
 - The quality commands pass, once any are defined.
