@@ -1,8 +1,8 @@
 # The overlay an operator copies and edits: the namespace, the images, the
-# admin email and the hosts of the four routes. `oc apply -k` on the copy
-# brings the fleet service, its broker and the registry front up. The front
-# starts once the operator has created its two Secrets, fleetreg-upstream
-# and fleetreg-signing-key (docs/registry.md).
+# admin email and the hosts of the four routes. `make deploy OVERLAY=<copy>`
+# brings the fleet service, its broker and the registry front up: it makes
+# the front's two Secrets, fleetreg-upstream and fleetreg-signing-key, where
+# they are missing, and runs `oc apply -k` on the copy (docs/openshift.md).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 

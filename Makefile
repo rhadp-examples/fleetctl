@@ -55,6 +55,19 @@ e2e-openshift: ## Run the OpenShift checks in FLEETD_E2E_NAMESPACE (FLEETD_E2E_I
 	FLEETD_E2E_NAMESPACE=$(FLEETD_E2E_NAMESPACE) FLEETD_E2E_FLEETCTL=$(CURDIR)/bin/fleetctl $(strip $(E2E_REGISTRY_SETTINGS)) \
 		go test ./test/e2e/ -count=1 -v -timeout 30m
 
+# `make deploy OVERLAY=<overlay>` applies a copy of
+# deploy/openshift/overlays/example to the namespace it names, in the cluster
+# `oc` is logged in to. Before the apply it makes the registry front's two
+# Secrets where they are missing, which no manifest holds and make undeploy
+# deletes: fleetreg-signing-key of 32 random bytes, fleetreg-upstream of the
+# file UPSTREAM_CREDENTIALS or else with no upstream registry. It never
+# replaces one that is there. DRY_RUN=1 asks the cluster and changes nothing
+# (deploy/openshift/deploy.sh).
+.PHONY: deploy
+deploy: ## Apply the overlay OVERLAY, making the registry front's Secrets first where missing (UPSTREAM_CREDENTIALS=<file>, DRY_RUN=1 changes nothing)
+	$(if $(strip $(OVERLAY)),,$(error OVERLAY is not set: make deploy OVERLAY=<copy of deploy/openshift/overlays/example> applies that overlay))
+	DRY_RUN='$(DRY_RUN)' UPSTREAM_CREDENTIALS='$(UPSTREAM_CREDENTIALS)' deploy/openshift/deploy.sh '$(OVERLAY)'
+
 # `make undeploy OPENSHIFT_NAMESPACE=<namespace>` removes a deployment of
 # deploy/openshift from that namespace of the cluster `oc` is logged in to,
 # whichever overlay applied it: what the manifests create, the Secrets
