@@ -2,8 +2,9 @@
 # QM it is shown the directory of the socket it reaches the host agent on,
 # the device's seed, read-only, a directory of QM's own /var for its key
 # and certificate, what it brings QM's apps to their revisions with: QM's
-# Podman, QM's systemd and the directory of QM's quadlet units, and the
-# directory Performance Co-Pilot's logger writes its archives to.
+# Podman, QM's systemd and the directory of QM's quadlet units, the
+# directory Performance Co-Pilot's logger writes its archives to, and QM's
+# /etc/resolv.conf.
 #
 # The container is removed whenever it stops, and its files with it. The key
 # is the device's identity at the fleet service, which answers the outcome of
@@ -30,6 +31,13 @@ Volume=/var/lib/app-agent:/var/lib/app-agent
 Volume=/run/podman:/run/podman
 Volume=/run/systemd:/run/systemd
 Volume=/etc/containers/systemd:/etc/containers/systemd
+# QM's name servers, as they are now and not as they were when the container
+# started. Podman gives a container a copy of /etc/resolv.conf, taken at its
+# start, and at boot it may start before the host has written the file into
+# QM: the copy is then empty, and every name the agent looks up, the broker's
+# and the fleet service's, fails until the container is started again. The
+# host writes the file in place, so the mount sees every change.
+Volume=/etc/resolv.conf:/etc/resolv.conf:ro
 # The recording of metrics, which the agent looks at and keeps within its
 # limits: read-write, since it deletes what the logger's user wrote, and it
 # runs as root. The image's tmpfiles.d makes the directory before the
