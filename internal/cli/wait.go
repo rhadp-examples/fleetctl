@@ -45,12 +45,8 @@ func waitForDevices(ctx context.Context, client *Client, filter url.Values, chan
 		if err != nil {
 			return false, err
 		}
-		devices := make([]devicestate.WaitDevice, 0, len(listed))
-		for _, d := range listed {
-			devices = append(devices, d.Waited(change))
-		}
-		seen = devices
-		return devicestate.CountDone(devices) == len(devices), nil
+		seen = devicestate.WaitedAll(listed, change)
+		return devicestate.CountDone(seen) == len(seen), nil
 	})
 	return seen, done, unreachable, err
 }
@@ -165,15 +161,8 @@ func waitForMetrics(ctx context.Context, read func(context.Context) ([]devicesta
 		if err != nil {
 			return false, err
 		}
-		devices := make([]devicestate.MetricsDevice, 0, len(listed))
-		all := true
-		for _, d := range listed {
-			m := d.MetricsWaited(change)
-			all = all && m.Done
-			devices = append(devices, m)
-		}
-		seen = devices
-		return all, nil
+		seen = devicestate.MetricsWaitedAll(listed, change)
+		return devicestate.CountMetricsDone(seen) == len(seen), nil
 	})
 	return seen, done, unreachable, err
 }

@@ -206,14 +206,8 @@ func runMetricsChange(cmd *cobra.Command, noun, name, method, path string, body 
 		message := fmt.Sprintf("device %q, as last read, had not reported where its metrics collection stands under change %d when %d s ran out%s; the change stays accepted",
 			name, change, waitSeconds, ranOutWhile(unreachable))
 		if noun == "fleet" {
-			n := 0
-			for _, d := range devices {
-				if d.Done {
-					n++
-				}
-			}
 			message = fmt.Sprintf("%d of %d members of fleet %q, as last listed, had reported where their metrics collection stands under change %d when %d s ran out%s; the change stays accepted",
-				n, len(devices), name, change, waitSeconds, ranOutWhile(unreachable))
+				devicestate.CountMetricsDone(devices), len(devices), name, change, waitSeconds, ranOutWhile(unreachable))
 		}
 		return printWaitTimeout(cmd, message, devices)
 	}

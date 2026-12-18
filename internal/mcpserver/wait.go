@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/rhadp/fleetctl/internal/apierr"
 	"github.com/rhadp/fleetctl/internal/devicestate"
 )
 
@@ -123,7 +124,7 @@ func (a Action) waitFor(args map[string]json.RawMessage) (seconds int64, wait bo
 func (a Action) ask(ctx context.Context, api http.Handler, args map[string]json.RawMessage, authorization string) (body []byte, refusal *mcp.CallToolResult) {
 	status, body, err := a.send(ctx, api, args, authorization)
 	if err != nil {
-		return nil, toolError(http.StatusInternalServerError, err.Error(), "internal")
+		return nil, toolError(http.StatusInternalServerError, err.Error(), apierr.TypeInternal)
 	}
 	if status >= http.StatusBadRequest {
 		return nil, toolResult(status, body)
@@ -150,12 +151,12 @@ func watchFleet(ctx context.Context, api http.Handler, authorization string, arg
 	}
 	if err := json.Unmarshal(body, &current); err != nil {
 		return false, toolError(http.StatusInternalServerError,
-			fmt.Sprintf("the answer to GET /fleets is not a fleet: %v", err), "internal")
+			fmt.Sprintf("the answer to GET /fleets is not a fleet: %v", err), apierr.TypeInternal)
 	}
 	var requested *string
 	if err := json.Unmarshal(args["release"], &requested); err != nil {
 		return false, toolError(http.StatusInternalServerError,
-			fmt.Sprintf("the checked argument release, %s, is not a string or null: %v", args["release"], err), "internal")
+			fmt.Sprintf("the checked argument release, %s, is not a string or null: %v", args["release"], err), apierr.TypeInternal)
 	}
 	if (requested == nil && current.Release == nil) || (requested != nil && current.Release != nil && *requested == *current.Release) {
 		return false, nil
@@ -186,7 +187,7 @@ func waitForFleet(ctx context.Context, api http.Handler, authorization string, a
 	}
 	if err := json.Unmarshal(answer, &fleet); err != nil || fleet.Name == "" || fleet.Change == 0 {
 		return toolError(http.StatusInternalServerError,
-			"the change of the fleet was accepted, but its answer names no fleet and change to wait for", "internal")
+			"the change of the fleet was accepted, but its answer names no fleet and change to wait for", apierr.TypeInternal)
 	}
 
 	seen := []devicestate.WaitDevice{}
@@ -257,11 +258,7 @@ func listMembers(ctx context.Context, api http.Handler, authorization, name stri
 	if refusal != nil {
 		return nil, refusal
 	}
-	devices := make([]devicestate.WaitDevice, 0, len(listed))
-	for _, d := range listed {
-		devices = append(devices, d.Waited(change))
-	}
-	return devices, nil
+	return devicestate.WaitedAll(listed, change), nil
 }
 
 // listFleet lists the members of the fleet name, every page, with
@@ -270,7 +267,7 @@ func listMembers(ctx context.Context, api http.Handler, authorization, name stri
 func listFleet(ctx context.Context, api http.Handler, authorization, name string) ([]devicestate.Listed, *mcp.CallToolResult) {
 	fleetArg, err := json.Marshal(name)
 	if err != nil {
-		return nil, toolError(http.StatusInternalServerError, err.Error(), "internal")
+		return nil, toolError(http.StatusInternalServerError, err.Error(), apierr.TypeInternal)
 	}
 	devices := []devicestate.Listed{}
 	cursor := ""
@@ -281,7 +278,7 @@ func listFleet(ctx context.Context, api http.Handler, authorization, name string
 		}
 		if cursor != "" {
 			if args["cursor"], err = json.Marshal(cursor); err != nil {
-				return nil, toolError(http.StatusInternalServerError, err.Error(), "internal")
+				return nil, toolError(http.StatusInternalServerError, err.Error(), apierr.TypeInternal)
 			}
 		}
 		body, refusal := deviceList.ask(ctx, api, args, authorization)
@@ -294,7 +291,7 @@ func listFleet(ctx context.Context, api http.Handler, authorization, name string
 		}
 		if err := json.Unmarshal(body, &page); err != nil {
 			return nil, toolError(http.StatusInternalServerError,
-				fmt.Sprintf("the answer to GET /devices is not a page of devices: %v", err), "internal")
+				fmt.Sprintf("the answer to GET /devices is not a page of devices: %v", err), apierr.TypeInternal)
 		}
 		devices = append(devices, page.Items...)
 		if page.NextCursor == "" {
@@ -309,7 +306,7 @@ func listFleet(ctx context.Context, api http.Handler, authorization, name string
 func waited(key string, answer []byte, devices any) *mcp.CallToolResult {
 	body, err := json.Marshal(map[string]any{key: json.RawMessage(answer), "devices": devices})
 	if err != nil {
-		return toolError(http.StatusInternalServerError, fmt.Sprintf("encoding the result of the wait: %v", err), "internal")
+		return toolError(http.StatusInternalServerError, fmt.Sprintf("encoding the result of the wait: %v", err), apierr.TypeInternal)
 	}
 	return toolResult(http.StatusOK, body)
 }
@@ -332,12 +329,12 @@ func unwatched(key string, answer []byte, refusal *mcp.CallToolResult, told stri
 	}
 	raw, _ := refusal.StructuredContent.(json.RawMessage)
 	if json.Unmarshal(raw, &envelope) != nil || envelope.Error.Code == 0 {
-		envelope.Error = envelopeError{http.StatusInternalServerError, "the members could not be listed", "internal"}
+		envelope.Error = envelopeError{http.StatusInternalServerError, "the members could not be listed", apierr.TypeInternal}
 	}
 	envelope.Error.Message = told + ": " + envelope.Error.Message
 	body, err := json.Marshal(map[string]any{"error": envelope.Error, key: json.RawMessage(answer)})
 	if err != nil {
-		return toolError(http.StatusInternalServerError, fmt.Sprintf("encoding the failure of the wait: %v", err), "internal")
+		return toolError(http.StatusInternalServerError, fmt.Sprintf("encoding the failure of the wait: %v", err), apierr.TypeInternal)
 	}
 	return toolResult(envelope.Error.Code, body)
 }
@@ -348,7 +345,7 @@ func unwatched(key string, answer []byte, refusal *mcp.CallToolResult, told stri
 func timedOut(message string, devices any) *mcp.CallToolResult {
 	body, err := json.Marshal(map[string]any{"error": envelopeError{timeoutCode, message, errorTypeTimeout}, "devices": devices})
 	if err != nil {
-		return toolError(http.StatusInternalServerError, fmt.Sprintf("encoding the timeout of the wait: %v", err), "internal")
+		return toolError(http.StatusInternalServerError, fmt.Sprintf("encoding the timeout of the wait: %v", err), apierr.TypeInternal)
 	}
 	return toolResult(timeoutCode, body)
 }
@@ -398,7 +395,7 @@ func waitForMetrics(ctx context.Context, api http.Handler, authorization string,
 	}
 	if err := json.Unmarshal(answer, &changed); err != nil || *name == "" || changed.Change == 0 {
 		return toolError(http.StatusInternalServerError,
-			fmt.Sprintf("the change of the metrics of the %s was accepted, but its answer names no %s and change to wait for", key, key), "internal")
+			fmt.Sprintf("the change of the metrics of the %s was accepted, but its answer names no %s and change to wait for", key, key), apierr.TypeInternal)
 	}
 	read := func(ctx context.Context) ([]devicestate.Listed, *mcp.CallToolResult) {
 		if key == "fleet" {
@@ -413,15 +410,8 @@ func waitForMetrics(ctx context.Context, api http.Handler, authorization string,
 		if refusal != nil {
 			return false, refusal
 		}
-		devices := make([]devicestate.MetricsDevice, 0, len(listed))
-		all := true
-		for _, d := range listed {
-			m := d.MetricsWaited(changed.Change)
-			all = all && m.Done
-			devices = append(devices, m)
-		}
-		seen = devices
-		return all, nil
+		seen = devicestate.MetricsWaitedAll(listed, changed.Change)
+		return devicestate.CountMetricsDone(seen) == len(seen), nil
 	})
 	switch {
 	case done:
@@ -430,14 +420,8 @@ func waitForMetrics(ctx context.Context, api http.Handler, authorization string,
 		return unwatched(key, answer, refusal,
 			fmt.Sprintf("change %d of the metrics of %s %q was accepted and stays, but the wait could not read the devices it concerns", changed.Change, key, *name))
 	}
-	n := 0
-	for _, d := range seen {
-		if d.Done {
-			n++
-		}
-	}
 	return timedOut(fmt.Sprintf("%d of %d devices of %s %q, as last read, had said where their metrics collection stands under change %d %s; the change stays accepted",
-		n, len(seen), key, *name, changed.Change, ended(ctx, seconds)), seen)
+		devicestate.CountMetricsDone(seen), len(seen), key, *name, changed.Change, ended(ctx, seconds)), seen)
 }
 
 // readDevice reads the device did with device_show's REST request to api
@@ -446,7 +430,7 @@ func waitForMetrics(ctx context.Context, api http.Handler, authorization string,
 func readDevice(ctx context.Context, api http.Handler, authorization, did string) ([]devicestate.Listed, *mcp.CallToolResult) {
 	didArg, err := json.Marshal(did)
 	if err != nil {
-		return nil, toolError(http.StatusInternalServerError, err.Error(), "internal")
+		return nil, toolError(http.StatusInternalServerError, err.Error(), apierr.TypeInternal)
 	}
 	body, refusal := deviceShow.ask(ctx, api, map[string]json.RawMessage{"did": didArg}, authorization)
 	if refusal != nil {
@@ -455,7 +439,7 @@ func readDevice(ctx context.Context, api http.Handler, authorization, did string
 	var d devicestate.Listed
 	if err := json.Unmarshal(body, &d); err != nil {
 		return nil, toolError(http.StatusInternalServerError,
-			fmt.Sprintf("the answer to GET /devices/%s is not a device: %v", did, err), "internal")
+			fmt.Sprintf("the answer to GET /devices/%s is not a device: %v", did, err), apierr.TypeInternal)
 	}
 	return []devicestate.Listed{d}, nil
 }

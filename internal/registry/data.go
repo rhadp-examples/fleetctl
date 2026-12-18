@@ -37,16 +37,6 @@ type data struct {
 	shards map[string]map[string][]string
 }
 
-// isHex says whether s is lowercase hexadecimal characters alone.
-func isHex(s string) bool {
-	for _, c := range s {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
-}
-
 // ready says whether the list was read.
 func (d *data) ready() bool {
 	d.mu.RLock()
@@ -106,7 +96,7 @@ func (d *data) setList(payload []byte) (left []string, err error) {
 // or nothing, which forgets the shard. A shard is kept whether or not the
 // list names its devices: the two arrive in any order.
 func (d *data) setShard(shard string, payload []byte) error {
-	if len(shard) != 3 || !isHex(shard) {
+	if !broker.IsShard(shard) {
 		return errors.New("the topic names no shard")
 	}
 	if len(payload) == 0 {
@@ -239,41 +229,21 @@ func (f *Front) connectBroker(u *url.URL) (*brokerClient, error) {
 	if limit <= 0 {
 		limit = DefaultBrokerRetryCap
 	}
-	host := u.Hostname()
 	ctx, cancel := context.WithCancel(context.Background())
 	down := func(err string) {
 		f.log.write(entry{Level: levelWarn, Event: "disconnected", Broker: u.String(), Error: err})
 	}
 	conn, err := autopaho.NewConnection(ctx, autopaho.ClientConfig{
 		ServerUrls: []*url.URL{u},
-		TlsCfg: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			ServerName: host,
-			// The certificate is read for each attempt: one that was issued
-			// anew needs no restart.
-			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-				cert, err := pki.LoadTLSCertificate(f.opts.BrokerClientCertFile, f.opts.BrokerClientKeyFile)
-				if err != nil {
-					return nil, err
-				}
-				return &cert, nil
-			},
-			// The library verifies against roots fixed when the
-			// configuration is made; the CAs are those of this moment.
-			InsecureSkipVerify: true,
-			VerifyConnection: func(cs tls.ConnectionState) error {
-				return broker.VerifyServer(cs, host, f.brokerCAs)
-			},
-		},
+		// The certificate is read for each attempt: one that was issued anew
+		// needs no restart.
+		TlsCfg: broker.ClientTLS(u.Hostname(), func() (tls.Certificate, error) {
+			return pki.LoadTLSCertificate(f.opts.BrokerClientCertFile, f.opts.BrokerClientKeyFile)
+		}, f.brokerCAs),
 		KeepAlive:                     brokerKeepAlive,
 		CleanStartOnInitialConnection: true,
 		ConnectTimeout:                brokerConnectTimeout,
-		ReconnectBackoff: func(attempt int) time.Duration {
-			if attempt <= 0 {
-				return 0
-			}
-			return min(time.Second<<min(attempt-1, 20), limit)
-		},
+		ReconnectBackoff:              broker.Backoff(limit),
 		OnConnectionUp: func(cm *autopaho.ConnectionManager, _ *paho.Connack) {
 			f.log.write(entry{Level: levelInfo, Event: "connected", Broker: u.String()})
 			// The session of the connection before is gone with it.

@@ -23,6 +23,7 @@ import (
 
 	"github.com/rhadp/fleetctl/internal/bootstrap"
 	"github.com/rhadp/fleetctl/internal/broker"
+	"github.com/rhadp/fleetctl/internal/enrollment"
 	"github.com/rhadp/fleetctl/internal/fleetd"
 	"github.com/rhadp/fleetctl/internal/kube"
 	"github.com/rhadp/fleetctl/internal/local"
@@ -52,7 +53,6 @@ const (
 	brokerAddrEnv     = "FLEETD_BROKER_ADDR"
 	brokerCertFileEnv = "FLEETD_BROKER_CERT_FILE"
 	brokerKeyFileEnv  = "FLEETD_BROKER_KEY_FILE"
-	caCertFileEnv     = "FLEETD_CA_CERT_FILE"
 )
 
 // bootstrapKube is where `fleetd bootstrap` finds the Kubernetes API and its
@@ -237,14 +237,14 @@ func brokerCmd(args []string, stderr io.Writer) int {
 		Addr:     os.Getenv(brokerAddrEnv),
 		CertFile: os.Getenv(brokerCertFileEnv),
 		KeyFile:  os.Getenv(brokerKeyFileEnv),
-		CAFile:   os.Getenv(caCertFileEnv),
+		CAFile:   os.Getenv(enrollment.CACertFileEnv),
 		Log:      stderr,
 	}
 	// The setting of each file, by the Options field a broker.FileError names.
 	settings := []struct{ field, env, value string }{
 		{"CertFile", brokerCertFileEnv, opts.CertFile},
 		{"KeyFile", brokerKeyFileEnv, opts.KeyFile},
-		{"CAFile", caCertFileEnv, opts.CAFile},
+		{"CAFile", enrollment.CACertFileEnv, opts.CAFile},
 	}
 	for _, s := range settings {
 		if s.value == "" {

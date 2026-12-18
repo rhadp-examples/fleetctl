@@ -10,7 +10,6 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -125,19 +124,6 @@ pub fn program(krate: &str, name: &str) -> PathBuf {
     binary
 }
 
-/// A port of 127.0.0.1 nothing listens on at the time of the call.
-///
-/// # Panics
-///
-/// Panics when no port can be bound.
-#[must_use]
-pub fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("a free port")
-        .port()
-}
-
 /// One line a program wrote, and how long after the program's start it
 /// arrived.
 #[derive(Clone, Debug)]
@@ -249,12 +235,6 @@ impl Program {
             }
             thread::sleep(POLL);
         }
-    }
-
-    /// The first line of stdout that `want` accepts, waiting at most `limit`
-    /// from now for it.
-    pub fn wait_stdout(&self, limit: Duration, want: impl Fn(&str) -> bool) -> Option<Line> {
-        Self::wait_line(&self.stdout, limit, want)
     }
 
     /// The first line of stderr that `want` accepts, waiting at most `limit`

@@ -11,14 +11,11 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/txsvc/apikit"
 
+	"github.com/rhadp/fleetctl/internal/apierr"
 	"github.com/rhadp/fleetctl/internal/enrollment"
 	"github.com/rhadp/fleetctl/internal/fleets"
 	"github.com/rhadp/fleetctl/internal/pki"
 )
-
-// CACertFileEnv names the environment variable that holds the path of the
-// file with the CA certificates the fleet service runs under.
-const CACertFileEnv = "FLEETD_CA_CERT_FILE"
 
 // caCertificate is one CA certificate as GET /api/v1/ca answers it.
 type caCertificate struct {
@@ -68,7 +65,7 @@ func handleCA(c echo.Context, enroll *enrollment.Store, fl *fleets.Store) error 
 	// this is answered is shown whole or not at all.
 	trusted, overlap, err := enroll.TrustedCAsAndOverlap(ctx)
 	if err != nil {
-		return apikit.WriteAPIErrorWithType(c, http.StatusServiceUnavailable, noCAMessage(err), "unavailable")
+		return apikit.WriteAPIErrorWithType(c, http.StatusServiceUnavailable, noCAMessage(err), apierr.TypeUnavailable)
 	}
 	certs := make([]caCertificate, 0, len(trusted))
 	for _, cert := range trusted {
@@ -99,13 +96,13 @@ func handleCA(c echo.Context, enroll *enrollment.Store, fl *fleets.Store) error 
 func noCAMessage(err error) string {
 	switch {
 	case errors.Is(err, enrollment.ErrNoCAFile):
-		return fmt.Sprintf("no CA certificate is configured: %s is not set", CACertFileEnv)
+		return fmt.Sprintf("no CA certificate is configured: %s is not set", enrollment.CACertFileEnv)
 	case errors.Is(err, os.ErrNotExist):
-		return fmt.Sprintf("no CA certificate: the file %s names does not exist", CACertFileEnv)
+		return fmt.Sprintf("no CA certificate: the file %s names does not exist", enrollment.CACertFileEnv)
 	case errors.Is(err, pki.ErrBadCertificate):
-		return fmt.Sprintf("no CA certificate: the file %s names holds a certificate that cannot be parsed", CACertFileEnv)
+		return fmt.Sprintf("no CA certificate: the file %s names holds a certificate that cannot be parsed", enrollment.CACertFileEnv)
 	case errors.Is(err, pki.ErrNoCertificate):
-		return fmt.Sprintf("no CA certificate: the file %s names holds no PEM certificate", CACertFileEnv)
+		return fmt.Sprintf("no CA certificate: the file %s names holds no PEM certificate", enrollment.CACertFileEnv)
 	}
-	return fmt.Sprintf("no CA certificate: the file %s names cannot be read", CACertFileEnv)
+	return fmt.Sprintf("no CA certificate: the file %s names cannot be read", enrollment.CACertFileEnv)
 }

@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v4"
-	"github.com/rhadp/fleetctl/internal/audit"
 	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
+
+	"github.com/rhadp/fleetctl/internal/audit"
+	"github.com/rhadp/fleetctl/internal/catalog"
 )
 
 // apiPrefix is the path the REST API is mounted under.
@@ -167,15 +169,14 @@ func registerAudit(api *echo.Group, store *audit.Store) {
 		}
 		filter, err := auditFilter(c)
 		if err != nil {
-			return apikit.WriteAPIErrorWithType(c, http.StatusBadRequest, err.Error(), "invalid-request")
+			return catalog.InvalidRequest(c, err)
 		}
 		page, err := store.List(c.Request().Context(), filter)
 		if errors.Is(err, audit.ErrInvalidCursor) {
-			return apikit.WriteAPIErrorWithType(c, http.StatusBadRequest, err.Error(), "invalid-request")
+			return catalog.InvalidRequest(c, err)
 		}
 		if err != nil {
-			logrus.WithFields(logrus.Fields{"error": err.Error()}).Error("listing audit entries")
-			return apikit.WriteAPIErrorWithType(c, http.StatusInternalServerError, "internal server error", "internal")
+			return catalog.ReadFailed(c, "listing audit entries", err)
 		}
 		return c.JSON(http.StatusOK, page)
 	})
