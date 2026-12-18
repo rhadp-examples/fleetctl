@@ -925,8 +925,14 @@ tool needs its action's permission ([mcp.md](mcp.md)).
 **200**: the JSON-RPC answer. A tool's refusal is inside it, not an HTTP
 error.
 
-**Errors**: 401 `unauthenticated`; 403 `forbidden` for a blocked user; 405 for
-a method other than `POST`.
+Send `Content-Type: application/json` and an `Accept` that names both
+`application/json` and `text/event-stream`.
+
+**Errors**: 401 `unauthenticated` · 403 `forbidden` for a blocked user. The MCP
+library answers these in plain text, without the error envelope: 400 for an
+`Accept` without both types, an unsupported protocol version, or a message it
+cannot read · 405 for a method other than `POST` · 415 for another
+`Content-Type`.
 
 ### Device type routes
 

@@ -4,7 +4,7 @@ info:
   version: "0.1"
   description: >-
     The fleet service's own endpoints and apikit's probes. The fleet service
-    also serves apikit v0.5.0's REST API (users, keys, personal access
+    also serves apikit v0.6.0's REST API (users, keys, personal access
     tokens, organizations, OAuth login) under /api/v1, which apikit
     describes. Every error answer under /api/v1 is the error envelope with an
     error_type (docs/api.md).
@@ -405,7 +405,13 @@ paths:
                     additionalProperties: false
                     required: [name, class, activation]
                     properties:
-                      name: {type: string, minLength: 1, description: Unique in the release}
+                      name:
+                        type: string
+                        pattern: "^[A-Za-z0-9_][A-Za-z0-9._-]*$"
+                        description: >-
+                          Unique in the release. Letters, digits, ".", "_" and
+                          "-", not starting with "." or "-": a device uses it as
+                          a directory's and a unit's name.
                       class: {type: string, enum: [platform-bound, independent, feature-on-demand]}
                       signal:
                         type: string
@@ -427,7 +433,13 @@ paths:
                           additionalProperties: false
                           required: [path]
                           properties:
-                            path: {type: string, minLength: 1}
+                            path:
+                              type: string
+                              pattern: "^/"
+                              description: >-
+                                An absolute path that names a file, with no "."
+                                or ".." part, and without a control character,
+                                white space or any of : % $ " ' \.
                             content: {type: string, default: ""}
                       activation: {type: string, enum: [restart, reload, none]}
                       min_os_version: {type: string, minLength: 1}
@@ -1764,9 +1776,12 @@ paths:
         responses: one JSON-RPC message per request (initialize, tools/list,
         tools/call). A tool sends its action's REST request to the fleet
         service's own handlers with the caller's credential; its result and
-        its refusals are in the JSON-RPC answer (docs/mcp.md). The credential
-        is checked before the message is read; with a valid credential, any
-        other method is answered 405.
+        its refusals are in the JSON-RPC answer (docs/mcp.md). The request
+        needs Content-Type application/json and an Accept that names both
+        application/json and text/event-stream. The credential is checked
+        before the message is read; with a valid credential, any other method
+        is answered 405. The 400, 405 and 415 answers come from the MCP
+        library and are plain text, not the error envelope.
       operationId: mcp
       requestBody:
         required: true
@@ -1788,6 +1803,24 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
+        "400":
+          description: >-
+            An Accept that does not name both application/json and
+            text/event-stream, an unsupported MCP protocol version, or a
+            message that cannot be read (plain text).
+          content:
+            text/plain:
+              schema: {type: string}
+        "405":
+          description: A method other than POST, with a valid credential; the answer carries Allow POST (plain text).
+          content:
+            text/plain:
+              schema: {type: string}
+        "415":
+          description: A Content-Type other than application/json (plain text).
+          content:
+            text/plain:
+              schema: {type: string}
 components:
   parameters:
     Limit:
@@ -1924,19 +1957,19 @@ components:
             message: {type: string}
             error_type:
               type: string
-              examples: [invalid-request, unauthenticated, forbidden, not-found, conflict, too-large, rate-limited, unavailable, internal, unknown-device-type, unknown-release, unknown-fleet, unknown-device, already-exists, not-pinned, type-mismatch, in-use, unknown-enrollment-token, unknown-enrollment, wrong-state, invalid-enrollment-token, did-in-use, too-many-pending]
+              examples: [invalid-request, unauthenticated, forbidden, not-found, conflict, too-large, rate-limited, unavailable, internal, unknown-device-type, unknown-release, unknown-fleet, unknown-device, unknown-feature, unknown-entitlement, unknown-change, already-exists, not-pinned, type-mismatch, in-use, unknown-enrollment-token, unknown-enrollment, wrong-state, invalid-enrollment-token, did-in-use, too-many-pending]
     AuditEntry:
       type: object
       required: [id, time, user, credential, action, resource, request_id]
       properties:
         id: {type: integer, format: int64}
         time: {type: string, format: date-time}
-        user: {type: string, description: The user's id, or admin-token}
+        user: {type: string, description: "The user's id, admin-token, or device for an entry a device caused"}
         credential:
           type: object
           required: [kind, id]
           properties:
-            kind: {type: string, enum: [admin_token, api_key, pat]}
+            kind: {type: string, enum: [admin_token, api_key, pat, device]}
             id: {type: string, description: "The key's or token's id; empty for the admin token"}
         action: {type: string, examples: ["POST /api/v1/users"]}
         resource: {type: string, examples: [users]}
