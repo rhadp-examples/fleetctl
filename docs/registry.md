@@ -374,8 +374,11 @@ device's container tools pull through it, and they trust what the device's
 system trusts. The cluster's router must therefore have a certificate
 devices trust for that host.
 
-The operator creates two Secrets, which no manifest holds, before the first
-apply. The front's pods do not start without them:
+Two Secrets are the operator's, which no manifest holds; the front's pods
+do not start without them. `make deploy` makes each that is missing before
+it applies ([openshift.md](openshift.md#deploying-step-by-step)): the
+signing key of 32 random bytes, and `fleetreg-upstream` of the file
+`UPSTREAM_CREDENTIALS`, or else naming no registry. By hand:
 
 ```sh
 oc create secret generic fleetreg-upstream -n <namespace> \
