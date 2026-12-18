@@ -25,7 +25,8 @@ repository's own pieces: the device image of `device/manifests/`, the root
 - [The example devices](#the-example-devices): what runs where, and the
   three workloads.
 - [Before you start](#before-you-start): tools, logins and settings, local
-  and on OpenShift.
+  and on OpenShift, and installing and logging in to
+  [Jumpstarter](#jumpstarter).
 - [The scripts](#the-scripts): what each script of `bin/` does.
 - [Scenario 1: A fleet from scratch](#scenario-1-a-fleet-from-scratch):
   build, boot, enroll, group and roll out a first release.
@@ -132,7 +133,7 @@ tens of minutes; later ones reuse its work.
   and `oc` logged in to that cluster;
 - `caib` logged in to the cluster's build service, as
   [../docs/devspace-build.md](../docs/devspace-build.md#setting-up) says
-  (`jmp-login` does it);
+  (`jmp-login` does it, [below](#jumpstarter));
 - a Jumpstarter client whose leases reach exporters with the labels
   `JMP_SELECTOR` (`type=virtual,device=qemu` unless set): the same
   `jmp-login` configures it.
@@ -140,6 +141,51 @@ tens of minutes; later ones reuse its work.
 The devices reach the fleet service and its broker through the routes of
 the deployment, and the registry over the network: the Jumpstarter
 devices need both, and NTP, from inside the cluster.
+
+### Jumpstarter
+
+The devices on OpenShift are leased, flashed and powered through
+Jumpstarter's `jmp`. To install it, with the QEMU drivers the exporters of
+the examples use, run this from the repository's root:
+
+```sh
+make local-venv          # needs uv
+. venv/bin/activate      # in every shell that runs the scripts
+jmp version
+```
+
+`make local-venv` makes the Python virtual environment `venv/` (ignored by
+git) from scratch, removing one that is there. It installs `jumpstarter-all`
+from `JUMPSTARTER_REPO` at `JUMPSTARTER_VERSION` (the `develop` branch of
+`github.com/mickume/jumpstarter` unless set), and the `rhas-driver-qemu`,
+`rhas-driver-opendal` and `rhas-driver-power` drivers of
+`github.com/rhadp/qemu-exporter`. For another Jumpstarter, name it on the
+command line: `make local-venv JUMPSTARTER_VERSION=<branch, tag or commit>`.
+
+Then log `jmp` and `caib` in with your user name of the cluster's single
+sign-on:
+
+```sh
+oc login https://api.<cluster>:6443                # the cluster that runs Jumpstarter
+examples/bin/jmp-login <user name>
+jmp get exporters -l type=virtual,device=qemu      # the exporters your leases can reach
+```
+
+`jmp-login` needs `oc` logged in, and `jmp` (the activated `venv/`) and
+`caib` on `PATH`. It works out the cluster's addresses from `oc`'s server,
+then:
+
+1. creates a Jumpstarter client for you in the namespace `auto-jumpstarter`,
+   named after your user name (lowercased, other characters turned into `-`,
+   at most 63), for the Keycloak user `<user name>`. A client of that name
+   that is there already is deleted and made anew;
+2. logs `jmp` in to it with the device flow (OAuth 2.0 device authorization):
+   it prints a link and a code, which you open and confirm in a browser. The
+   client's configuration is kept in
+   `~/.config/jumpstarter/clients/<client>.yaml`;
+3. logs `caib` in to the build service, replacing `~/.config/caib`.
+
+Run it again when a login has expired.
 
 ## The scripts
 
