@@ -9,8 +9,9 @@ are clients of it. Read this document when you want to script the fleet
 service with `curl` or your own code, or understand what `fleetctl` sends.
 For the big picture, see [architecture.md](architecture.md).
 
-This document explains how to use the API. The request and response schemas
-of every endpoint, with every field's rules and limits, are in
+This document explains how to use the API, then lists every route in a
+[reference](#reference): its query parameters, its body, its answer and its
+errors. The same schemas, in machine-readable form, are in
 [api/openapi.yaml](../api/openapi.yaml) (OpenAPI 3.1).
 
 ## Contents
@@ -39,6 +40,8 @@ of every endpoint, with every field's rules and limits, are in
 - [Enrollment](#enrollment): admitting new devices.
 - [Status](#status), [`GET /api/v1/ca`](#get-apiv1ca) and
   [The audit log](#the-audit-log): reading the service's own state.
+- [Reference](#reference): every route with its parameters, body, answer
+  and errors, and the [objects](#objects) the answers carry.
 
 ## How the API fits together
 
@@ -238,6 +241,9 @@ Paths are under `/api/v1` unless they start with another prefix.
 
 apikit's own endpoints (users, keys, tokens, organizations, OAuth login) are
 served under `/api/v1` too and are described by apikit.
+
+Each route's parameters, body, answer and errors are in the
+[Reference](#reference).
 
 ## Device types and releases
 
@@ -672,3 +678,807 @@ resource or anything below it), and paged as [lists](#lists) are:
 ```sh
 api "$FLEETD/api/v1/audit?resource=fleets/f1&since=2026-12-01T00:00:00Z"
 ```
+
+## Reference
+
+This part lists every route with what it takes and what it answers. The
+sections above explain why; this is what to look up while you write a
+client. Field rules and limits match the schemas in
+[api/openapi.yaml](../api/openapi.yaml).
+
+### Conventions
+
+- **Errors left out of each route.** Every route under `/api/v1` can answer
+  401 `unauthenticated` (no credential, or one that is unknown or expired) and
+  403 `forbidden` (a PAT without the route's permission). Any route can answer
+  500 `internal` when a read of the database fails. The **Errors** line of a
+  route lists the other errors it gives; each has the [error envelope](#errors).
+- **400 `invalid-request`.** A body that is not one JSON object, carries a
+  field the route does not know, or breaks a field's rule is refused, and so
+  is a query parameter the route cannot use. The message names the field or
+  parameter.
+- **503 `unavailable`.** A change the database does not take is answered
+  503: nothing changed, and you can try again.
+- **Path parameters.** `<name>` is a [name](#field-rules). `<did>` is a
+  [DID](#field-rules); a path segment that is not one is answered as an unknown
+  device (or the route's own 404). `<feature>` is a feature's name.
+- **Lists.** A route marked *paged* takes `limit` and `cursor` and answers one
+  page ([Lists](#lists)). It answers 400 for a `limit` outside 1 to 1000 or a
+  cursor it did not issue.
+- **`change`.** Every answer to a change that can alter a desired state
+  carries the change's number in the object's `change`
+  ([How the API fits together](#how-the-api-fits-together)).
+
+### Field rules
+
+| Kind | Rule |
+|---|---|
+| name | 1 to 63 characters of `a-z`, `0-9`, `.`, `_` and `-`, starting with a letter or a digit: device types, releases, fleets, features |
+| DID | 32 lowercase hexadecimal characters |
+| digest | `sha256:` and 64 lowercase hexadecimal characters |
+| pairs | a JSON object of strings, keys and values each 1 to 63 characters; `{}` for none: labels, selectors, config values |
+| time | RFC 3339 |
+| app name | letters, digits, `.`, `_` and `-`, not starting with `.` or `-` |
+| config file path | absolute, names a file, no `.` or `..` part, and no control character, white space or any of `:` `%` `$` `"` `'` `\` |
+
+### Objects
+
+The answers below refer to these objects. A field shown as `T \| null` is
+always present, with `null` when it has no value.
+
+#### Device type
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | name | |
+| `os_image_repository` | string | the repository of its OS image, without a tag or digest |
+| `architecture` | `aarch64` \| `x86_64` | |
+| `default_release` | name \| null | the release its devices run when neither a fleet nor an override gives one |
+| `created_at` | time | |
+
+#### Release
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | name | unique across every device type |
+| `device_type` | name | |
+| `os_image_digest` | digest | the OS image, in the device type's `os_image_repository` |
+| `apps` | array of [app](#app) | |
+| `created_at` | time | |
+
+#### App
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | app name | unique in the release |
+| `class` | `platform-bound` \| `independent` \| `feature-on-demand` | where the app comes from ([Device types and releases](#device-types-and-releases)) |
+| `image` | string \| null | a full image reference ending in `@sha256:` and 64 hexadecimal characters; `null` for a `platform-bound` app |
+| `config_files` | array of `{"path", "content"}` | files written for the app; `path` is a config file path, `content` a string |
+| `activation` | `restart` \| `reload` \| `none` | what the device does when the app's config changes |
+| `min_os_version` | string \| null | the oldest OS version the app runs on |
+| `signal` | string \| null | on a `feature-on-demand` app only: `<name>=<value>`, see [Features and entitlements](#features-and-entitlements) |
+
+#### Fleet
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | name | |
+| `device_type` | name | |
+| `selector` | pairs | the labels a device must have to be a member |
+| `release` | name \| null | the release of its members, unless a device has an override |
+| `update_mode` | `automatic` \| `safe` | |
+| `config_values` | pairs | values filled into its apps' config files |
+| `features` | array of [added feature](#added-feature) | the features added to the fleet, in name order |
+| `metrics` | [metrics](#metrics-setting) | the fleet's metrics setting; off at 10 s for a new fleet |
+| `change` | integer | the number of the fleet's last change |
+| `created_at` | time | |
+
+#### Device
+
+| Field | Type | Meaning |
+|---|---|---|
+| `did` | DID | |
+| `device_type` | name | |
+| `labels` | pairs | |
+| `state` | `enrolled` \| `online` \| `offline` | `enrolled` until its first report; `online` while its last report is less than 180 s old |
+| `fleet` | name \| null | the fleet it is a member of |
+| `override` | `{"release", "update_mode"}` \| null | the release and update mode set for this device alone; each part may be `null` |
+| `metrics_override` | [metrics](#metrics-setting) \| null | its own metrics setting, which holds in place of its fleet's |
+| `features` | array of [added feature](#added-feature) | the features added to the device itself |
+| `conditions` | array of `{"type", "message"}` | `type` is `fleet-conflict`, `type-mismatch` or `render-error` ([desired-state.md](desired-state.md#conditions)) |
+| `desired` | object | its desired state: `release`, `update_mode`, `apps`, `features`, `available_features`, `metrics` and `change` ([desired-state.md](desired-state.md)) |
+| `actual` | object \| null | its last inventory, exactly as it sent it ([device.md](device.md#the-inventory)) |
+| `last_seen` | time \| null | when its last inventory arrived |
+| `certificate` | `{"not_after", "ca"}` \| null | the certificate last issued to it; `ca` is the hexadecimal SHA-256 of its CA's certificate |
+| `change` | integer | the number of the device's last change |
+| `created_at` | time | |
+
+#### Metrics setting
+
+| Field | Type | Meaning |
+|---|---|---|
+| `enabled` | boolean | whether the device records resource metrics |
+| `interval_seconds` | integer, 1 to 10 | the sampling interval |
+
+#### Added feature
+
+| Field | Type | Meaning |
+|---|---|---|
+| `feature` | string | the feature's name |
+| `prestage` | boolean | whether a feature with a signal is installed before its signal turns on |
+
+#### Entitlement
+
+| Field | Type | Meaning |
+|---|---|---|
+| `did` | DID | |
+| `feature` | name | |
+| `until` | time \| null | when it ends; `null` for never |
+| `granted_by` | string | the user of the credential that granted it, `admin-token` for the admin token |
+| `granted_at` | time | |
+
+#### Approval
+
+| Field | Type | Meaning |
+|---|---|---|
+| `did` | DID | |
+| `id` | string | the change: `app-<name>-<12 hex digits of the revision>`, `app-<name>-removal` or `os-<12 hex digits of the digest>` |
+| `kind` | `app` \| `feature` \| `os` | as the device reported it |
+| `target` | string | the app's name, or `os` |
+| `summary` | string | what the change would do, as the device reported it |
+| `state` | `awaiting-approval` \| `denied` | |
+| `reason` | string \| null | why it waits: `device-state-unavailable`, `device-not-safe`, `operator-approval-missing` or `operator-denied` |
+| `decision` | `approved` \| `denied` \| null | the operator's decision |
+| `decided_by` | string \| null | the user's id, or `admin-token` |
+| `decided_at` | time \| null | |
+
+#### Nudges
+
+`{"nudges": [{"did", "state"}]}`, one entry per device nudged, in DID order.
+`state` is `acknowledged`, `sent` or `expired`
+([Updating on demand](#updating-on-demand)).
+
+#### Enrollment token
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string | |
+| `state` | `unused` \| `used` \| `revoked` \| `expired` | |
+| `expires_at` | time | |
+| `created_at` | time | |
+| `used_by` | DID \| null | the device that used it |
+
+No answer but the creation's carries a token's plaintext.
+
+#### Enrollment request
+
+| Field | Type | Meaning |
+|---|---|---|
+| `did` | DID | |
+| `state` | `pending` \| `approved` \| `rejected` | |
+| `device_type` | string | as the device sent it |
+| `architecture` | `aarch64` \| `x86_64` | |
+| `reason` | string \| null | set while `rejected` |
+| `requested_at` | time | |
+| `decided_at` | time \| null | set while `approved` or `rejected` |
+
+#### Decision
+
+`{"did", "state", "reason"}`: an enrollment request after a decision.
+`reason` is present only when `state` is `rejected`.
+
+#### Audit entry
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | integer | |
+| `time` | time | with nanoseconds |
+| `user` | string | the user's id, `admin-token`, or `device` |
+| `credential` | `{"kind", "id"}` | `kind` is `admin_token`, `api_key`, `pat` or `device`; `id` is the key's or token's id, `""` for the admin token |
+| `action` | string | see [The audit log](#the-audit-log) |
+| `resource` | string | |
+| `request_id` | string | the answer's `X-Request-ID` |
+
+### Service routes
+
+#### `GET /healthz`, `GET /readyz`, `GET /version`
+
+No credential. See [Probes](#probes).
+
+#### `GET /api/v1/status`
+
+Permission `devices:read`.
+
+**200**: `{"broker": "connected" | "unreachable", "devices": {"online", "offline", "enrolled"}}`, the counts as integers.
+
+#### `GET /api/v1/ca`
+
+Any valid credential.
+
+**200**: `{"certificates": [{"pem", "not_after"}], "replacing", "overlap"}`.
+`overlap` is `null`, or `{"started_at", "ends_at", "old_ca", "new_ca",
+"devices_under_old_ca"}` while a CA is being replaced ([details](#get-apiv1ca)).
+
+**Errors**: 503 `unavailable` (no readable CA certificate; the message names
+`FLEETD_CA_CERT_FILE`).
+
+#### `GET /api/v1/audit`
+
+Permission `audit:read`. Paged, newest first.
+
+| Query | Meaning |
+|---|---|
+| `since` | time: only entries made at or after it |
+| `user` | only entries of this user id, or `admin-token` |
+| `resource` | only entries of this resource or anything below it |
+
+**200**: a page of [audit entries](#audit-entry).
+
+**Errors**: 400 `invalid-request`.
+
+#### `POST /mcp`
+
+The MCP server: one JSON-RPC 2.0 message per request (`initialize`,
+`tools/list`, `tools/call`), with the same credentials as the REST API; each
+tool needs its action's permission ([mcp.md](mcp.md)).
+
+**200**: the JSON-RPC answer. A tool's refusal is inside it, not an HTTP
+error.
+
+**Errors**: 401 `unauthenticated`; 403 `forbidden` for a blocked user; 405 for
+a method other than `POST`.
+
+### Device type routes
+
+#### `GET /api/v1/device-types`
+
+Permission `device_types:read`. Paged, in name order.
+
+**200**: a page of [device types](#device-type).
+
+**Errors**: 400 `invalid-request`.
+
+#### `POST /api/v1/device-types`
+
+Permission `device_types:write`. Audit `device-type.create`.
+
+| Body field | Type | Required |
+|---|---|---|
+| `name` | name | yes |
+| `os_image_repository` | string, not empty | yes |
+| `architecture` | `aarch64` \| `x86_64` | yes |
+
+**201**: the [device type](#device-type), with `default_release` `null`.
+
+**Errors**: 400 `invalid-request` · 409 `already-exists` · 503 `unavailable`.
+
+#### `GET /api/v1/device-types/<name>`
+
+Permission `device_types:read`.
+
+**200**: the [device type](#device-type).
+
+**Errors**: 404 `unknown-device-type`.
+
+#### `PATCH /api/v1/device-types/<name>`
+
+Permission `device_types:write`. Audit `device-type.set`.
+
+| Body field | Type | Required |
+|---|---|---|
+| `default_release` | name \| null | yes; `null` clears it |
+
+**200**: the [device type](#device-type).
+
+**Errors**: 400 `invalid-request` · 404 `unknown-device-type`, `unknown-release`
+· 409 `type-mismatch` (a release of another device type) · 503 `unavailable`.
+
+#### `DELETE /api/v1/device-types/<name>`
+
+Permission `device_types:write`. Audit `device-type.delete`.
+
+**204**: no body.
+
+**Errors**: 404 `unknown-device-type` · 409 `in-use` (a release, fleet or
+device is of it) · 503 `unavailable`.
+
+### Release routes
+
+#### `GET /api/v1/releases`
+
+Permission `releases:read`. Paged, in name order.
+
+| Query | Meaning |
+|---|---|
+| `type` | only the releases of this device type; an empty page for one that does not exist |
+
+**200**: a page of [releases](#release).
+
+**Errors**: 400 `invalid-request`.
+
+#### `POST /api/v1/releases`
+
+Permission `releases:write`. Audit `release.create`. A release cannot be
+changed once created; there is no `PUT` or `PATCH`.
+
+| Body field | Type | Required |
+|---|---|---|
+| `name` | name | yes |
+| `device_type` | name | yes |
+| `os_image_digest` | digest | yes |
+| `apps` | array of apps, below | yes; `[]` for none |
+
+Each app:
+
+| Field | Type | Required |
+|---|---|---|
+| `name` | app name | yes |
+| `class` | `platform-bound` \| `independent` \| `feature-on-demand` | yes |
+| `activation` | `restart` \| `reload` \| `none` | yes |
+| `image` | image reference pinned by `@sha256:` | for `independent` and `feature-on-demand`; refused for `platform-bound` |
+| `config_files` | array of `{"path", "content"}` | no; `content` defaults to `""` |
+| `min_os_version` | string, not empty | no |
+| `signal` | `<name>=<value>` | no; only on `feature-on-demand`. The name is a lowercase letter and up to 63 of `a-z`, `0-9` and `-`; the value 1 to 256 characters without a control character |
+
+**201**: the [release](#release).
+
+**Errors**: 400 `invalid-request` · 404 `unknown-device-type` · 409
+`already-exists`, `not-pinned` (an image named by a tag; the message names the
+app or `os_image_digest`) · 503 `unavailable`.
+
+#### `GET /api/v1/releases/<name>`
+
+Permission `releases:read`.
+
+**200**: the [release](#release), exactly as created.
+
+**Errors**: 404 `unknown-release`.
+
+#### `DELETE /api/v1/releases/<name>`
+
+Permission `releases:write`. Audit `release.delete`.
+
+**204**: no body.
+
+**Errors**: 404 `unknown-release` · 409 `in-use` (a device type, fleet,
+override or desired state names it) · 503 `unavailable`.
+
+### Fleet routes
+
+#### `GET /api/v1/fleets`
+
+Permission `fleets:read`. Paged, in name order.
+
+**200**: a page of [fleets](#fleet).
+
+**Errors**: 400 `invalid-request`.
+
+#### `POST /api/v1/fleets`
+
+Permission `fleets:write`. Audit `fleet.create`. The members' desired states
+are worked out before the answer.
+
+| Body field | Type | Required |
+|---|---|---|
+| `name` | name | yes |
+| `device_type` | name | yes |
+| `selector` | pairs | no; `{}` |
+| `release` | name \| null | no; none |
+| `update_mode` | `automatic` \| `safe` | no; `automatic` |
+| `config_values` | pairs | no; `{}` |
+
+**201**: the [fleet](#fleet).
+
+**Errors**: 400 `invalid-request` · 404 `unknown-device-type`, `unknown-release`
+· 409 `already-exists`, `type-mismatch` · 503 `unavailable`.
+
+#### `GET /api/v1/fleets/<name>`
+
+Permission `fleets:read`.
+
+**200**: the [fleet](#fleet).
+
+**Errors**: 404 `unknown-fleet`.
+
+#### `PATCH /api/v1/fleets/<name>`
+
+Permission `fleets:write`. Audit `fleet.set`. Send at least one field; only
+those you send change. `name` and `device_type` cannot be changed.
+
+| Body field | Type | Meaning |
+|---|---|---|
+| `release` | name \| null | `null` clears it |
+| `selector` | pairs | replaces the whole selector |
+| `update_mode` | `automatic` \| `safe` | |
+| `config_values` | pairs | replaces all config values |
+
+**200**: the [fleet](#fleet), with the change's number in `change`.
+
+**Errors**: 400 `invalid-request` · 404 `unknown-fleet`, `unknown-release` ·
+409 `type-mismatch` · 503 `unavailable`.
+
+#### `DELETE /api/v1/fleets/<name>`
+
+Permission `fleets:write`. Audit `fleet.delete`. Its members are left in no
+fleet, and its feature adds go with it.
+
+**204**: no body.
+
+**Errors**: 404 `unknown-fleet` · 503 `unavailable`.
+
+#### `POST /api/v1/fleets/<name>/update`
+
+Permission `fleets:write`, and `approvals:force` with `"force": true`. Audit
+`fleet.update`. Nudges every member; see
+[Updating on demand](#updating-on-demand).
+
+| Body field | Type | Default |
+|---|---|---|
+| `ttl_seconds` | integer, 1 to 86400 | 300 |
+| `wait_seconds` | integer, 1 to 300 | 10 |
+| `force` | boolean | `false` |
+
+The body is optional, and so is each field.
+
+**200**: [nudges](#nudges), in DID order; `{"nudges": []}` for a fleet
+without members.
+
+**Errors**: 400 `invalid-request` · 404 `unknown-fleet`.
+
+#### `PUT /api/v1/fleets/<name>/metrics`
+
+Permission `fleets:write`. Audit `fleet.metrics-set`. Replaces the whole
+setting under a new change number, even when nothing changes.
+
+| Body field | Type | Required |
+|---|---|---|
+| `enabled` | boolean | yes |
+| `interval_seconds` | integer, 1 to 10 | no; 10 |
+
+**200**: the [fleet](#fleet), with the new `metrics` and `change`.
+
+**Errors**: 400 `invalid-request` · 404 `not-found` (not `unknown-fleet`) · 503
+`unavailable`.
+
+#### `PUT /api/v1/fleets/<name>/features/<feature>`
+
+Permission `fleets:write`. Audit `feature.add`. Replaces an earlier add of the
+feature to the fleet. The fleet's release must list the feature.
+
+| Body field | Type | Default |
+|---|---|---|
+| `prestage` | boolean | `false` |
+
+The body is optional.
+
+**200**: the [added feature](#added-feature).
+
+**Errors**: 400 `invalid-request` · 404 `unknown-fleet`, `unknown-feature` (the
+fleet has no release, or its release does not list the feature) · 503
+`unavailable`.
+
+#### `DELETE /api/v1/fleets/<name>/features/<feature>`
+
+Permission `fleets:write`. Audit `feature.remove`, when an add was removed.
+
+**200**: `{"feature"}`, also when the feature was not added.
+
+**Errors**: 404 `unknown-fleet` · 503 `unavailable`.
+
+### Device routes
+
+#### `GET /api/v1/devices`
+
+Permission `devices:read`. Paged, in DID order. Filters combine with AND.
+
+| Query | Meaning |
+|---|---|
+| `fleet` | only its members; an empty page for a fleet that does not exist |
+| `type` | only devices of this device type |
+| `label` | `key=value`; repeat it for several labels |
+| `state` | `enrolled`, `online` or `offline`; any other value is 400 |
+
+**200**: a page of [devices](#device).
+
+**Errors**: 400 `invalid-request`.
+
+#### `GET /api/v1/devices/<did>`
+
+Permission `devices:read`.
+
+**200**: the [device](#device).
+
+**Errors**: 404 `unknown-device`.
+
+#### `DELETE /api/v1/devices/<did>`
+
+Permission `devices:write`. Audit `device.delete`. Also removes the device's
+enrollment request, feature adds and entitlements.
+
+**204**: no body.
+
+**Errors**: 404 `unknown-device` · 503 `unavailable`.
+
+#### `PATCH /api/v1/devices/<did>/labels`
+
+Permission `devices:write`. Audit `device.label`.
+
+The body is an object of at least one label: a string value (1 to 63
+characters) sets the label, `null` removes it, and labels left out stay. One
+key or value that breaks the rules refuses the whole body.
+
+**200**: the [device](#device), with the change's number in `change`.
+
+**Errors**: 400 `invalid-request` · 404 `unknown-device` · 503 `unavailable`.
+
+#### `PUT /api/v1/devices/<did>/override`
+
+Permission `devices:write`. Audit `device.override-set`. Replaces the whole
+override; a part left out or `null` is not set.
+
+| Body field | Type |
+|---|---|
+| `release` | name \| null: a release of the device's type |
+| `update_mode` | `automatic` \| `safe` \| null |
+
+**200**: the [device](#device), with the change's number in `change`.
+
+**Errors**: 400 `invalid-request` · 404 `unknown-device`, `unknown-release` ·
+409 `type-mismatch` · 503 `unavailable`.
+
+#### `DELETE /api/v1/devices/<did>/override`
+
+Permission `devices:write`. Audit `device.override-clear`.
+
+**200**: the [device](#device), `override` `null`, also when it had none.
+
+**Errors**: 404 `unknown-device` · 503 `unavailable`.
+
+#### `PUT /api/v1/devices/<did>/metrics`
+
+Permission `devices:write`. Audit `device.metrics-set`. Replaces the device's
+own setting under a new change number, even when nothing changes.
+
+| Body field | Type | Required |
+|---|---|---|
+| `enabled` | boolean | yes |
+| `interval_seconds` | integer, 1 to 10 | no; 10 |
+
+**200**: the [device](#device), with the new `metrics_override` and `change`.
+
+**Errors**: 400 `invalid-request` · 404 `not-found` (not `unknown-device`) ·
+503 `unavailable`.
+
+#### `DELETE /api/v1/devices/<did>/metrics`
+
+Permission `devices:write`. Audit `device.metrics-clear`. The device follows
+its fleet's setting again.
+
+**200**: the [device](#device), `metrics_override` `null`, also when it had
+none.
+
+**Errors**: 404 `not-found` · 503 `unavailable`.
+
+#### `PUT /api/v1/devices/<did>/features/<feature>`
+
+Permission `devices:write`. Audit `feature.add`. As the fleet's
+[feature add](#put-apiv1fleetsnamefeaturesfeature), for the release of the
+device's desired state.
+
+**200**: the [added feature](#added-feature).
+
+**Errors**: 400 `invalid-request` · 404 `unknown-device`, `unknown-feature` ·
+503 `unavailable`.
+
+#### `DELETE /api/v1/devices/<did>/features/<feature>`
+
+Permission `devices:write`. Audit `feature.remove`, when an add was removed.
+
+**200**: `{"feature"}`, also when the feature was not added.
+
+**Errors**: 404 `unknown-device` · 503 `unavailable`.
+
+#### `POST /api/v1/devices/<did>/update`
+
+Permission `devices:write`, and `approvals:force` with `"force": true`. Audit
+`device.update`, and `approval.force` when forced. The body is that of
+the [fleet's update](#post-apiv1fleetsnameupdate).
+
+**200**: [nudges](#nudges), with one entry.
+
+**Errors**: 400 `invalid-request` · 404 `unknown-device`.
+
+### Entitlement routes
+
+#### `GET /api/v1/entitlements`
+
+Permission `entitlements:read`. Paged, in DID and feature order; ended
+entitlements are left out.
+
+| Query | Meaning |
+|---|---|
+| `did` | only this device's entitlements |
+
+**200**: `{"entitlements": [...], "next_cursor"}`, a page of
+[entitlements](#entitlement).
+
+**Errors**: 400 `invalid-request`.
+
+#### `PUT /api/v1/devices/<did>/entitlements/<feature>`
+
+Permission `entitlements:write`. Audit `entitlement.grant`. Replaces an
+earlier entitlement to the feature. The feature need not be in any release.
+
+| Body field | Type | Default |
+|---|---|---|
+| `until` | time, or a date (`2030-01-31`) for the end of that day in UTC, or `null` | `null`: never ends |
+
+`until` must be later than now and no later than `2261-12-31T23:59:59Z`. The
+body is optional.
+
+**200**: the [entitlement](#entitlement).
+
+**Errors**: 400 `invalid-request` · 404 `unknown-device` · 503 `unavailable`.
+
+#### `DELETE /api/v1/devices/<did>/entitlements/<feature>`
+
+Permission `entitlements:write`. Audit `entitlement.revoke`.
+
+**200**: `{"did", "feature"}`.
+
+**Errors**: 404 `unknown-entitlement` (the device holds none in force for the
+feature, or does not exist) · 503 `unavailable`.
+
+### Approval routes
+
+#### `GET /api/v1/approvals`
+
+Permission `approvals:read`. Paged, in DID and then id order.
+
+| Query | Meaning |
+|---|---|
+| `did` | only this device's changes |
+
+**200**: `{"approvals": [...], "next_cursor"}`, a page of
+[approvals](#approval).
+
+**Errors**: 400 `invalid-request`.
+
+#### `POST /api/v1/approvals/<did>/<change>/approve`, `POST .../deny`
+
+Permission `approvals:write`. Audit `approval.approve` or `approval.deny`.
+`<change>` is an approval's `id`. Leave out the body, or send `{}`. The
+decision replaces an earlier one, and the device is nudged.
+
+**200**: the [approval](#approval), with its decision.
+
+**Errors**: 400 `invalid-request` · 404 `unknown-device`, `unknown-change`
+(the device never listed it) · 409 `wrong-state` (its last report no longer
+lists it) · 503 `unavailable`.
+
+### Enrollment routes
+
+#### `GET /api/v1/enrollment-tokens`
+
+Permission `enrollments:read`. Paged, newest first.
+
+**200**: a page of [enrollment tokens](#enrollment-token).
+
+**Errors**: 400 `invalid-request`.
+
+#### `POST /api/v1/enrollment-tokens`
+
+Permission `enrollments:write`. Audit `enrollment-token.create`.
+
+| Body field | Type | Default |
+|---|---|---|
+| `count` | integer, 1 to 100 | 1 |
+| `ttl` | a Go duration (`90m`, `48h`) or whole days (`7d`), 1 minute to 7 days | `24h` |
+
+**201**: `{"items": [{"id", "token", "expires_at", "created_at"}]}`. `token` is
+the plaintext, which no later answer carries.
+
+**Errors**: 400 `invalid-request` · 503 `unavailable`.
+
+#### `DELETE /api/v1/enrollment-tokens/<id>`
+
+Permission `enrollments:write`. Audit `enrollment-token.revoke`.
+
+**204**: no body; the token admits no enrollment request any more.
+
+**Errors**: 404 `unknown-enrollment-token` · 409 `wrong-state` (the token is
+not unused; the message names its state) · 503 `unavailable`.
+
+#### `GET /api/v1/enrollments`
+
+Permission `enrollments:read`. Paged, newest first.
+
+| Query | Meaning |
+|---|---|
+| `state` | `pending`, `approved` or `rejected`; any other value is 400 |
+
+**200**: a page of [enrollment requests](#enrollment-request).
+
+**Errors**: 400 `invalid-request`.
+
+#### `POST /api/v1/enrollments/<did>/approve`
+
+Permission `enrollments:write`. Audit `enrollment.approve`. Issues the
+device's certificate and adds the device in state `enrolled`.
+
+| Body field | Type | Default |
+|---|---|---|
+| `labels` | pairs | `{}` |
+
+The body is optional.
+
+**200**: the [decision](#decision).
+
+**Errors**: 400 `invalid-request` · 404 `unknown-enrollment`,
+`unknown-device-type` · 409 `wrong-state` (not `pending`), `did-in-use` · 503
+`unavailable` (the signer is not configured, refused, or did not answer within
+30 s; or the database did not take the change). Every refusal leaves the
+request `pending`.
+
+#### `POST /api/v1/enrollments/<did>/deny`
+
+Permission `enrollments:write`. Audit `enrollment.deny`.
+
+| Body field | Type | Required |
+|---|---|---|
+| `reason` | string, 1 to 500 characters | yes |
+
+**200**: the [decision](#decision), `rejected` with the reason.
+
+**Errors**: 400 `invalid-request` · 404 `unknown-enrollment` · 409
+`wrong-state` · 503 `unavailable`.
+
+#### `POST /api/v1/enrollments/<did>/reopen`
+
+Permission `enrollments:write`. Audit `enrollment.reopen`. Takes no body.
+
+**200**: the [decision](#decision), `pending` again.
+
+**Errors**: 404 `unknown-enrollment` · 409 `wrong-state` (not `rejected`) ·
+503 `unavailable`.
+
+#### `POST /enroll/requests`
+
+The device's own endpoint: no credential, never audited
+([enrollment.md](enrollment.md)).
+
+| Body field | Type | Required |
+|---|---|---|
+| `token` | string: the enrollment token's plaintext | yes |
+| `did` | DID | yes |
+| `device_type` | string, not empty | yes |
+| `architecture` | `aarch64` \| `x86_64` | yes |
+| `csr` | a PEM certificate request for an ECDSA P-256 key, with the DID as common name | yes |
+
+**202**: the [decision](#decision), `pending`. A repeat of an accepted
+request, with the same token, DID and CSR, is answered 202 with its current
+state.
+
+**Errors**: 400 `invalid-request` · 401 `invalid-enrollment-token` (no token,
+or one that is unknown, expired, revoked or used by another request) · 409
+`did-in-use` · 413 `too-large` (a body over 16 KiB) · 429 `too-many-pending`
+(1000 requests are pending) · 503 `unavailable`. A refusal stores nothing and
+leaves the token unused.
+
+#### `GET /enroll/requests/<did>`
+
+The device asks for the outcome of its request. No credential; signed by the
+key of the stored request instead.
+
+| Header | Value |
+|---|---|
+| `X-Fleet-Timestamp` | an RFC 3339 time within 300 s of the fleet service's clock |
+| `X-Fleet-Signature` | standard base64 of the ASN.1 ECDSA signature, over the SHA-256 of `GET /enroll/requests/<did>`, a line feed, and the timestamp as sent |
+
+**200**: `{"did", "state", "reason", "certificate", "ca_certificates",
+"broker_url"}`. `reason` is present when `rejected`. `certificate` (PEM) and
+`ca_certificates` (PEM, every CA the fleet service trusts) are present when
+`approved`, and so is `broker_url` when `FLEETD_BROKER_PUBLIC_URL` is set.
+
+**Errors**: 401 `unauthenticated` (one answer for every failure, an unknown
+DID included) · 503 `unavailable`.
