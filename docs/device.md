@@ -1001,7 +1001,7 @@ change one, change both.
 | host | `fleet-selinux` and `fleet-selinux-qm`, the fleet's SELinux policy modules (`device/selinux/fleet.cil`, `fleet-qm.cil`) |
 | host | `sshd` with root login, and `chronyd` (without the time, the device trusts no certificate) |
 | host, with `HOST_METRICS=on` | PCP, `metrics-keeper.service` and `fleet-pcp2opentelemetry` |
-| QM | the app agent's container `localhost/fleet-app-agent`, run by the quadlet `app-agent.container` |
+| QM | the app agent's container `localhost/fleet-app-agent`, run by the quadlet `app-agent.container`, which mounts QM's `/etc/resolv.conf` instead of letting Podman copy it: at boot the container can start before the host has written the file into QM, and a copy taken then stays empty |
 | QM | PCP, stopped, and `fleet-pcp2opentelemetry` |
 | QM | of the host's files, only `/run/hostlink` and the seed (read-only at `/etc/fleet/seed`) |
 
