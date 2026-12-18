@@ -111,14 +111,14 @@ func runFleetSet(cmd *cobra.Command, args []string) error {
 		return apikit.CLIHandleError(cmd, err)
 	}
 	deadline := time.Now().Add(time.Duration(waitSeconds) * time.Second)
-	devices, done, err := waitForDevices(cmd.Context(), client, url.Values{"fleet": {name}}, change, deadline)
+	devices, done, unreachable, err := waitForDevices(cmd.Context(), client, url.Values{"fleet": {name}}, change, deadline)
 	if err != nil {
 		return apikit.CLIHandleError(cmd, err)
 	}
 	if !done {
 		return printWaitTimeout(cmd, fmt.Sprintf(
-			"%d of %d members of fleet %q, as last listed, had taken change %d in and come to rest when %d s ran out; the change stays accepted",
-			devicestate.CountDone(devices), len(devices), name, change, waitSeconds), devices)
+			"%d of %d members of fleet %q, as last listed, had taken change %d in and come to rest when %d s ran out%s; the change stays accepted",
+			devicestate.CountDone(devices), len(devices), name, change, waitSeconds, ranOutWhile(unreachable)), devices)
 	}
 	return apikit.CLIPrintResult(cmd, map[string]any{"fleet": answer, "devices": devices})
 }
