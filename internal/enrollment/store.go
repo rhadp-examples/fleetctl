@@ -541,11 +541,7 @@ func (s *Store) Approve(ctx context.Context, did string, labels map[string]strin
 		return Request{}, err
 	}
 
-	var stored Request
-	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := s.inState(ctx, tx, did, StatePending); err != nil {
-			return err
-		}
+	stored, err := s.decide(ctx, did, StatePending, func(tx *sql.Tx) error {
 		if _, err := s.fleets.AddDeviceIn(ctx, tx, fleets.Device{DID: did, DeviceType: r.DeviceType, Labels: labels}); err != nil {
 			return err
 		}
@@ -557,8 +553,7 @@ func (s *Store) Approve(ctx context.Context, did string, labels map[string]strin
 			StateApproved, s.now().UnixNano(), string(cert), did); err != nil {
 			return fmt.Errorf("approving enrollment request %s: %w", did, err)
 		}
-		stored, err = s.requestIn(ctx, tx, did)
-		return err
+		return nil
 	})
 	if err != nil {
 		return Request{}, err

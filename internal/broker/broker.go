@@ -360,3 +360,42 @@ func VerifyServer(cs tls.ConnectionState, host string, trusted func() ([]*x509.C
 	})
 	return err
 }
+
+// ClientTLS is the TLS configuration of a client's connection to the broker
+// at host. The client certificate cert gives, and the CA certificates trusted
+// gives, are read for each connection, so that a certificate issued anew and
+// a changed CA file need no restart: the broker's certificate is verified by
+// VerifyServer, as the library would verify it only against roots fixed when
+// the configuration is made.
+func ClientTLS(host string, cert func() (tls.Certificate, error), trusted func() ([]*x509.Certificate, error)) *tls.Config {
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: host,
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			c, err := cert()
+			if err != nil {
+				return nil, err
+			}
+			return &c, nil
+		},
+		InsecureSkipVerify: true,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			return VerifyServer(cs, host, trusted)
+		},
+	}
+}
+
+// Backoff is the wait of a client of the broker before each attempt to
+// connect: none before the first, then 1 s, 2 s, 4 s and so on, never longer
+// than limit.
+func Backoff(limit time.Duration) func(attempt int) time.Duration {
+	return func(attempt int) time.Duration {
+		if attempt <= 0 {
+			return 0
+		}
+		// Beyond 2^20 s the wait is past any limit, and the shift must not
+		// overflow.
+		wait := time.Second << min(attempt-1, 20)
+		return min(wait, limit)
+	}
+}

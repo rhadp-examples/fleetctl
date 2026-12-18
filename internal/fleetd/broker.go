@@ -177,39 +177,7 @@ func (cfg *brokerConfig) clientCert() (tls.Certificate, error) {
 // connection, so that a renewed certificate and a changed CA file need no
 // restart.
 func (cfg *brokerConfig) tlsConfig() *tls.Config {
-	host := cfg.url.Hostname()
-	return &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		ServerName: host,
-		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			cert, err := cfg.clientCert()
-			if err != nil {
-				return nil, err
-			}
-			return &cert, nil
-		},
-		// The library verifies against roots fixed when the configuration
-		// is made. VerifyConnection below verifies the broker's certificate
-		// and its name in its place, against the trusted CAs as they are now.
-		InsecureSkipVerify: true,
-		VerifyConnection: func(cs tls.ConnectionState) error {
-			return broker.VerifyServer(cs, host, cfg.trusted)
-		},
-	}
-}
-
-// brokerBackoff is the wait before each attempt to connect: none before the
-// first, then 1 s, 2 s, 4 s and so on, never longer than limit.
-func brokerBackoff(limit time.Duration) func(attempt int) time.Duration {
-	return func(attempt int) time.Duration {
-		if attempt <= 0 {
-			return 0
-		}
-		// Beyond 2^20 s the wait is past any limit, and the shift must not
-		// overflow.
-		wait := time.Second << min(attempt-1, 20)
-		return min(wait, limit)
-	}
+	return broker.ClientTLS(cfg.url.Hostname(), cfg.clientCert, cfg.trusted)
 }
 
 // brokerClient is the fleet service's connection to the broker. It connects
@@ -323,7 +291,7 @@ func (c *brokerClient) start() error {
 		TlsCfg:                        c.cfg.tlsConfig(),
 		KeepAlive:                     brokerKeepAlive,
 		CleanStartOnInitialConnection: true,
-		ReconnectBackoff:              brokerBackoff(c.cfg.retryCap),
+		ReconnectBackoff:              broker.Backoff(c.cfg.retryCap),
 		ConnectTimeout:                brokerConnectTimeout,
 		OnConnectionUp: func(*autopaho.ConnectionManager, *paho.Connack) {
 			c.subscribed.Store(false)
@@ -418,7 +386,7 @@ func (c *brokerClient) run(ctx context.Context, conn *autopaho.ConnectionManager
 	defer close(done)
 	// What failed over a connection that is up is tried again, with the
 	// waits of the attempts to connect.
-	backoff := brokerBackoff(c.cfg.retryCap)
+	backoff := broker.Backoff(c.cfg.retryCap)
 	failures := 0
 	var retry <-chan time.Time
 	subscribeDue, listDue := false, false
@@ -511,7 +479,7 @@ func (c *brokerClient) run(ctx context.Context, conn *autopaho.ConnectionManager
 // new connection: the broker admits a device by the list.
 func (c *brokerClient) runImages(ctx context.Context, conn *autopaho.ConnectionManager, done chan<- struct{}) {
 	defer close(done)
-	backoff := brokerBackoff(c.cfg.retryCap)
+	backoff := broker.Backoff(c.cfg.retryCap)
 	failures := 0
 	var retry <-chan time.Time
 	// shards are the shards that are due, and published what each shard was

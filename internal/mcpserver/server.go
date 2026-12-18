@@ -147,23 +147,23 @@ func (a Action) handle(api http.Handler) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args, err := a.checkArguments(req.Params.Arguments)
 		if err != nil {
-			return toolError(http.StatusBadRequest, err.Error(), "invalid-request"), nil
+			return toolError(http.StatusBadRequest, err.Error(), apierr.TypeInvalidRequest), nil
 		}
 		a, err := a.chosen(args)
 		var refused *argumentError
 		switch {
 		case errors.As(err, &refused):
-			return toolError(http.StatusBadRequest, err.Error(), "invalid-request"), nil
+			return toolError(http.StatusBadRequest, err.Error(), apierr.TypeInvalidRequest), nil
 		case err != nil:
 			// The action itself is at fault, which the caller cannot mend.
-			return toolError(http.StatusInternalServerError, err.Error(), "internal"), nil
+			return toolError(http.StatusInternalServerError, err.Error(), apierr.TypeInternal), nil
 		}
 		if !a.confirmed(args) {
 			return toolError(http.StatusBadRequest, a.unconfirmed(args), confirmRequired), nil
 		}
 		if !a.immediate(args) {
 			return toolError(http.StatusBadRequest,
-				fmt.Sprintf("%s needs the argument %s set to true; nothing was sent", a.Name, nowName), "invalid-request"), nil
+				fmt.Sprintf("%s needs the argument %s set to true; nothing was sent", a.Name, nowName), apierr.TypeInvalidRequest), nil
 		}
 		var authorization string
 		if req.Extra != nil {
@@ -171,7 +171,7 @@ func (a Action) handle(api http.Handler) mcp.ToolHandler {
 		}
 		seconds, wait, err := a.waitFor(args)
 		if err != nil {
-			return toolError(http.StatusInternalServerError, err.Error(), "internal"), nil
+			return toolError(http.StatusInternalServerError, err.Error(), apierr.TypeInternal), nil
 		}
 		switch {
 		case wait && a.waitsForMetrics:
@@ -187,7 +187,7 @@ func (a Action) handle(api http.Handler) mcp.ToolHandler {
 		}
 		status, body, err := a.send(ctx, api, args, authorization)
 		if err != nil {
-			return toolError(http.StatusInternalServerError, err.Error(), "internal"), nil
+			return toolError(http.StatusInternalServerError, err.Error(), apierr.TypeInternal), nil
 		}
 		if wait && status < http.StatusBadRequest {
 			if a.waitsForMetrics {
@@ -232,7 +232,7 @@ func toolResult(status int, body []byte) *mcp.CallToolResult {
 		body = []byte("{}")
 	}
 	if !json.Valid(body) {
-		return toolError(http.StatusInternalServerError, "the fleet service answered with a body that is not JSON", "internal")
+		return toolError(http.StatusInternalServerError, "the fleet service answered with a body that is not JSON", apierr.TypeInternal)
 	}
 	return &mcp.CallToolResult{
 		Content:           []mcp.Content{&mcp.TextContent{Text: string(body)}},

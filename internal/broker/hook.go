@@ -325,7 +325,7 @@ func (h *hook) OnACLCheck(cl *mqtt.Client, topic string, write bool) bool {
 	}
 	if name == FleetRegistry {
 		// It reads the list and the devices' images and writes nothing.
-		if !write && (topic == ListTopic || topic == ImagesTopicPrefix+"#" || isShard(strings.TrimPrefix(topic, ImagesTopicPrefix)) && strings.HasPrefix(topic, ImagesTopicPrefix)) {
+		if !write && (topic == ListTopic || topic == ImagesTopicPrefix+"#" || IsShard(strings.TrimPrefix(topic, ImagesTopicPrefix)) && strings.HasPrefix(topic, ImagesTopicPrefix)) {
 			return true
 		}
 	} else if topic == own {
@@ -347,7 +347,7 @@ func (h *hook) OnPublish(cl *mqtt.Client, pk packets.Packet) (packets.Packet, er
 	if name, _ := commonName(cl); name != FleetService {
 		return pk, refused(pk, packets.ErrNotAuthorized)
 	}
-	devices, cas, err := parseList(pk.Payload)
+	devices, cas, err := ParseList(pk.Payload)
 	if err != nil {
 		h.log.write(entry{Level: levelError, Event: "refused", CommonName: FleetService, Action: "publish", Topic: ListTopic, Reason: reasonInvalidList, Error: err.Error()})
 		return pk, refused(pk, packets.ErrPayloadFormatInvalid)
@@ -383,8 +383,9 @@ func ImagesShard(did string) string {
 	return did[:3]
 }
 
-// isShard says whether s is three lowercase hexadecimal characters.
-func isShard(s string) bool {
+// IsShard says whether s is a shard of ImagesTopicPrefix's topics: three
+// lowercase hexadecimal characters.
+func IsShard(s string) bool {
 	if len(s) != 3 {
 		return false
 	}
@@ -396,19 +397,13 @@ func isShard(s string) bool {
 	return true
 }
 
-// ParseList reads a payload of ListTopic as the broker does: the enrolled
-// DIDs and the CA certificates the fleet service trusts.
-func ParseList(payload []byte) (devices map[string]struct{}, cas []*x509.Certificate, err error) {
-	return parseList(payload)
-}
-
-// parseList reads {"devices": ["<did>", ...], "cas": "<PEM>"}: the enrolled
-// DIDs, and the CA certificates the fleet service trusts as one PEM text of
-// certificates and nothing else. A list without cas, or with an empty one,
-// names no CA: the broker then trusts those of its file alone. A cas that is
-// no such text is an error, as a device that cannot be a DID is: the list is
-// refused whole.
-func parseList(payload []byte) (map[string]struct{}, []*x509.Certificate, error) {
+// ParseList reads a payload of ListTopic as the broker does,
+// {"devices": ["<did>", ...], "cas": "<PEM>"}: the enrolled DIDs, and the CA
+// certificates the fleet service trusts as one PEM text of certificates and
+// nothing else. A list without cas, or with an empty one, names no CA: the
+// broker then trusts those of its file alone. A cas that is no such text is
+// an error, as a device that cannot be a DID is: the list is refused whole.
+func ParseList(payload []byte) (map[string]struct{}, []*x509.Certificate, error) {
 	var list struct {
 		Devices *[]string `json:"devices"`
 		CAs     *string   `json:"cas"`

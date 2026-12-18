@@ -560,6 +560,18 @@ impl Update {
         }
     }
 
+    /// The update of the removal of an app, which waits in `state` for
+    /// [`REMOVAL`] and is for no revision.
+    fn removal(state: UpdateState) -> Update {
+        Update {
+            state,
+            reason: Some(REMOVAL.into()),
+            revision: None,
+            failed_revision: None,
+            forced: false,
+        }
+    }
+
     /// The update of a revision that failed, as it is kept. A revision the
     /// app ran and returned from is named as the one that failed.
     fn of_failed(failed: &Failed) -> Update {
@@ -680,17 +692,13 @@ impl Observer {
     /// whose unit names an image.
     #[must_use]
     pub fn list(&self, entries: &[Entry]) -> Vec<Listed> {
-        let baked = self
-            .baked()
-            .into_iter()
-            .filter(|name| entries.iter().all(|entry| &entry.name != name))
-            .map(|name| Entry {
-                name,
-                class: PLATFORM_BOUND.into(),
-                revision: Some(BAKED.into()),
-                config_digest: None,
-                update: None,
-            });
+        let baked = self.unnamed_baked(entries).map(|name| Entry {
+            name,
+            class: PLATFORM_BOUND.into(),
+            revision: Some(BAKED.into()),
+            config_digest: None,
+            update: None,
+        });
         entries
             .iter()
             .cloned()
@@ -716,13 +724,7 @@ impl Observer {
                     if !usable_name(&name) {
                         return (UNKNOWN.into(), Health::None);
                     }
-                    let unit_state = unit_state(&self.config, &name);
-                    let health = if unit_state == ACTIVE {
-                        health(&self.config, &name)
-                    } else {
-                        Health::None
-                    };
-                    (unit_state, health)
+                    observed(&self.config, &name)
                 })
             })
             .collect()
@@ -744,16 +746,10 @@ impl Observer {
             .iter()
             .filter(|entry| entry.class == PLATFORM_BOUND)
             .map(|entry| entry.name.clone());
-        let baked = self
-            .baked()
-            .into_iter()
-            .filter(|name| entries.iter().all(|entry| &entry.name != name));
         named
-            .chain(baked)
+            .chain(self.unnamed_baked(entries))
             .map(|name| {
-                let healthy = usable_name(&name)
-                    && unit_state(&self.config, &name) == ACTIVE
-                    && health(&self.config, &name) != Health::Unhealthy;
+                let healthy = usable_name(&name) && healthy(&self.config, &name);
                 PlatformApp { name, healthy }
             })
             .collect()
@@ -776,6 +772,13 @@ impl Observer {
         names
     }
 
+    /// The names of [`Self::baked`] that none of `entries` names, sorted.
+    fn unnamed_baked<'a>(&self, entries: &'a [Entry]) -> impl Iterator<Item = String> + 'a {
+        self.baked()
+            .into_iter()
+            .filter(|name| entries.iter().all(|entry| &entry.name != name))
+    }
+
     /// The app of `entry` with what QM says of it now.
     fn look(&self, entry: Entry) -> Listed {
         // A name that can be no unit's has no unit to ask for.
@@ -791,12 +794,7 @@ impl Observer {
                     (None, None)
                 }
             });
-        let unit_state = unit_state(&self.config, &entry.name);
-        let health = if unit_state == ACTIVE {
-            health(&self.config, &entry.name)
-        } else {
-            Health::None
-        };
+        let (unit_state, health) = observed(&self.config, &entry.name);
         Listed {
             image_digest,
             image_revision,
@@ -862,6 +860,30 @@ fn health(config: &Config, name: &str) -> Health {
     } else {
         Health::Unhealthy
     }
+}
+
+/// What `systemctl is-active` prints for the service of the app `name`
+/// ([`unit_state`]), and the health of its container ([`health`]) when that
+/// is [`ACTIVE`]; [`Health::None`] for one that is not, of which `podman` is
+/// not asked.
+fn observed(config: &Config, name: &str) -> (String, Health) {
+    let unit_state = unit_state(config, name);
+    let health = if unit_state == ACTIVE {
+        health(config, name)
+    } else {
+        Health::None
+    };
+    (unit_state, health)
+}
+
+/// Whether the app `name` is running and healthy: `systemctl is-active`
+/// prints `active` for its service, and then `podman healthcheck run` exits 0
+/// for its container, or says that the container has no health check (see
+/// [`health`]). `podman` is not asked of an app that is not active, and one
+/// that cannot be run answers no.
+fn healthy(config: &Config, name: &str) -> bool {
+    let (unit_state, health) = observed(config, name);
+    unit_state == ACTIVE && health != Health::Unhealthy
 }
 
 /// The classes of apps the reconciler brings to their revisions.
@@ -1627,12 +1649,10 @@ pub struct Reconciler {
 enum Slot {
     /// The feature is brought to its revision: its place among them.
     Brought(usize),
-    /// Nothing of the feature is installed: the entry that says what it
-    /// waits for.
-    Waiting(features::Entry),
-    /// The feature left the desired state and runs on while its stop is
-    /// held: the entry that says so.
-    Leaving(features::Entry),
+    /// The entry that says what the feature waits for, when nothing of it
+    /// is installed, or that it runs on while its stop is held, when it left
+    /// the desired state.
+    Told(features::Entry),
 }
 
 /// What a reconcile removed nothing of, because its removal or its stop is
@@ -1681,7 +1701,7 @@ fn told_features(slots: &[Slot], brought: &[features::Entry]) -> Vec<features::E
         .iter()
         .map(|slot| match slot {
             Slot::Brought(index) => brought[*index].clone(),
-            Slot::Waiting(entry) | Slot::Leaving(entry) => entry.clone(),
+            Slot::Told(entry) => entry.clone(),
         })
         .collect()
 }
@@ -1922,7 +1942,7 @@ impl Reconciler {
                 let signal = feature.signal.as_deref();
                 let revision = Some(app.revision.as_str());
                 let waiting = features::Entry::waiting(&app.name, signal, revision, demand);
-                slots.extend(waiting.map(Slot::Waiting));
+                slots.extend(waiting.map(Slot::Told));
                 continue;
             }
             let mut kept = self.kept_for(app, Class::FeatureOnDemand);
@@ -1949,9 +1969,9 @@ impl Reconciler {
             }
             let signal = available.signal.as_deref();
             let waiting = features::Entry::waiting(&available.name, signal, None, demand);
-            slots.extend(waiting.map(Slot::Waiting));
+            slots.extend(waiting.map(Slot::Told));
         }
-        slots.extend(leaving.into_iter().map(Slot::Leaving));
+        slots.extend(leaving.into_iter().map(Slot::Told));
         (wanted, slots)
     }
 
@@ -2506,22 +2526,13 @@ impl Reconciler {
         self.fall_back(&app.name, class, kept, &wanted)
     }
 
-    /// Whether the app `name` is running and healthy: `systemctl is-active`
-    /// prints `active` for its service, and then `podman healthcheck run`
-    /// exits 0 for its container, or says that the container has no health
-    /// check (see [`health`]). `podman` is not asked of an app that is not
-    /// active, and one that cannot be run answers no.
-    fn healthy(&self, name: &str) -> bool {
-        unit_state(&self.config, name) == ACTIVE && health(&self.config, name) != Health::Unhealthy
-    }
-
     /// Whether the app `name` is running and healthy within the health
     /// timeout: it is asked at once, then every [`HEALTH_POLL`], and a last
     /// time when the timeout ends.
     fn healthy_in_time(&self, name: &str) -> bool {
         let began = Instant::now();
         loop {
-            if self.healthy(name) {
+            if healthy(&self.config, name) {
                 return true;
             }
             let left = self.config.health_timeout.saturating_sub(began.elapsed());
@@ -2759,13 +2770,7 @@ impl Reconciler {
         }
         let running = kept.running.as_ref()?;
         let change = approvals.stop(name)?;
-        let update = Update {
-            state: change.state.into(),
-            reason: Some(REMOVAL.into()),
-            revision: None,
-            failed_revision: None,
-            forced: false,
-        };
+        let update = Update::removal(change.state.into());
         let entry = features::Entry::leaving(name, signal, &running.revision, update);
         Some((entry, change))
     }
@@ -2796,13 +2801,7 @@ impl Reconciler {
             class: class.name().into(),
             revision: Some(running.revision.clone()),
             config_digest: Some(running.config_digest.clone()),
-            update: Some(Update {
-                state: change.state.into(),
-                reason: Some(REMOVAL.into()),
-                revision: None,
-                failed_revision: None,
-                forced: false,
-            }),
+            update: Some(Update::removal(change.state.into())),
         };
         Some((entry, change))
     }

@@ -128,6 +128,16 @@ func (d Listed) Waited(change int64) WaitDevice {
 	return out
 }
 
+// WaitedAll returns each of listed as the wait for change gives it
+// (Listed.Waited), in the same order.
+func WaitedAll(listed []Listed, change int64) []WaitDevice {
+	devices := make([]WaitDevice, 0, len(listed))
+	for _, d := range listed {
+		devices = append(devices, d.Waited(change))
+	}
+	return devices
+}
+
 // CountDone returns how many of devices are done.
 func CountDone(devices []WaitDevice) int {
 	n := 0
@@ -184,4 +194,25 @@ func (d Listed) MetricsWaited(change int64) MetricsDevice {
 	away := d.State == stateEnrolled || d.State == stateOffline
 	out.Done = d.Desired.Change >= change && (away || stands)
 	return out
+}
+
+// MetricsWaitedAll returns each of listed as the wait for change of a metrics
+// setting gives it (Listed.MetricsWaited), in the same order.
+func MetricsWaitedAll(listed []Listed, change int64) []MetricsDevice {
+	devices := make([]MetricsDevice, 0, len(listed))
+	for _, d := range listed {
+		devices = append(devices, d.MetricsWaited(change))
+	}
+	return devices
+}
+
+// CountMetricsDone returns how many of devices are done.
+func CountMetricsDone(devices []MetricsDevice) int {
+	n := 0
+	for _, d := range devices {
+		if d.Done {
+			n++
+		}
+	}
+	return n
 }

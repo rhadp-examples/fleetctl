@@ -4,9 +4,9 @@ import (
 	"net/http"
 
 	"github.com/labstack/echo/v4"
-	"github.com/sirupsen/logrus"
 	"github.com/txsvc/apikit"
 
+	"github.com/rhadp/fleetctl/internal/catalog"
 	"github.com/rhadp/fleetctl/internal/fleets"
 )
 
@@ -35,11 +35,7 @@ func registerStatus(api *echo.Group, fl *fleets.Store, broker *brokerClient) {
 		}
 		devices, err := fl.CountDevices(c.Request().Context())
 		if err != nil {
-			logrus.WithFields(logrus.Fields{
-				"request_id": c.Response().Header().Get(echo.HeaderXRequestID),
-				"error":      err.Error(),
-			}).Error("status read failed")
-			return apikit.WriteAPIErrorWithType(c, http.StatusInternalServerError, "internal server error", "internal")
+			return catalog.ReadFailed(c, "status read failed", err)
 		}
 		answer := statusAnswer{Broker: brokerUnreachable, Devices: devices}
 		if broker != nil && broker.reachesDevices() {
