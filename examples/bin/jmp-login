@@ -2,9 +2,25 @@
 set -euo pipefail
 
 JUMPSTARTER_NAMESPACE=auto-jumpstarter
+BUILDER_NAMESPACE=automotive-dev-operator-system
+
+if [ "$#" -ne 1 ]; then
+  echo "Usage: $(basename "$0") USERNAME" >&2
+  echo "  USERNAME: the username to use for setting up the jumpstarter client." >&2
+  exit 1
+fi
 
 USER_NAME=$1
-JUMPSTARTER_LOGIN_ENDPOINT=$2
+
+# get the ocp base route
+OCP_API_ENDPOINT=$(oc whoami --show-server)
+OCP_API_ENDPOINT=${OCP_API_ENDPOINT#https://api.}
+OCP_API_ENDPOINT=${OCP_API_ENDPOINT%:6443}
+
+# login endpoint for jumpstarter
+JUMPSTARTER_LOGIN_ENDPOINT="https://login.$JUMPSTARTER_NAMESPACE.apps.$OCP_API_ENDPOINT"
+# caib server for builder
+CAIB_SERVER="https://ado-build-api-$BUILDER_NAMESPACE.apps.$OCP_API_ENDPOINT"
 
 # generate location for the jumpstarter config
 JMP_CONFIG_LOCATION=~/.config/jumpstarter/clients
