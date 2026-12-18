@@ -2,8 +2,9 @@
 
 This guide is for you if you deploy the fleet service (`fleetd`) and its
 MQTT broker to an OpenShift cluster. The Kustomize manifests in
-`deploy/openshift` bring up everything with one `oc apply -k`, and nothing
-needs to be done by hand afterwards. cert-manager creates and renews the
+`deploy/openshift` bring up everything with one `make deploy`, which makes
+the two Secrets no manifest holds and runs `oc apply -k`, and nothing needs
+to be done by hand afterwards. cert-manager creates and renews the
 fleet's certificate authority (CA) and signs every certificate under it,
 including the device certificates, so the CA's private key never enters the
 fleet service. For how the fleet service, the broker and the devices fit
@@ -71,18 +72,29 @@ together, see [architecture.md](architecture.md).
    you copied the overlay before the broker or the registry front existed,
    add their patches, the image `fleetreg` and these replacements.
 
-3. **Create the registry front's two Secrets**, `fleetreg-upstream` and
-   `fleetreg-signing-key`, as [registry.md](registry.md#on-openshift) shows.
-   No manifest holds them, and the front's pods do not start without them;
-   the fleet service and the broker do.
-
-4. **Apply it:**
+3. **Apply it:**
 
    ```sh
-   oc apply -k <copy of the overlay>
+   make deploy OVERLAY=<copy of the overlay>                      # DRY_RUN=1 changes nothing
+   make deploy OVERLAY=<copy> UPSTREAM_CREDENTIALS=<file>         # with upstream credentials
    ```
 
-5. **Wait for the pods.** cert-manager creates the CA and the broker's
+   Before it runs `oc apply -k` on the overlay, it makes the registry
+   front's two Secrets in the overlay's namespace where they are missing.
+   No manifest holds them, and the front's pods do not start without them;
+   the fleet service and the broker do:
+
+   | Secret | Made of |
+   |---|---|
+   | `fleetreg-signing-key` | 32 random bytes, the key pull credentials are signed with. |
+   | `fleetreg-upstream` | The file `UPSTREAM_CREDENTIALS`, the credentials of the upstream registries ([registry.md](registry.md#on-openshift)). Without it, a file that names no registry, which is enough while the devices pull public images only; it says so. |
+
+   It never replaces a Secret that is there, and refuses, before it changes
+   anything, when `UPSTREAM_CREDENTIALS` is given for a `fleetreg-upstream`
+   that is there, or a Secret lacks the key the front reads. `oc apply -k`
+   alone works too, once the two Secrets exist.
+
+4. **Wait for the pods.** cert-manager creates the CA and the broker's
    certificates, the Job `fleetd-bootstrap` creates the admin token, and the
    fleet service's pod starts once all of their Secrets exist
    ([The first start](#the-first-start-fleetd-bootstrap) shows the order).
@@ -94,13 +106,37 @@ together, see [architecture.md](architecture.md).
    The fleet service is ready when `GET /readyz` answers 200, which is when
    its database can be written.
 
-6. **Fetch the admin token and the CA certificate, and talk to the fleet
+5. **Fetch the admin token and the CA certificate, and talk to the fleet
    service** as [Reaching the fleet service](#reaching-the-fleet-service)
    shows.
 
 If cert-manager is missing, `oc apply -k` exits non-zero naming the unknown
 kinds `Issuer` and `Certificate`, and the fleet service's pod never starts,
 because it mounts Secrets that only cert-manager creates.
+
+**If the registry front's pods stay `Pending`** while the fleet service and
+the broker run, one of the two Secrets of step 3 is missing. This is what
+`oc apply -k` without `make deploy` leads to in a namespace that
+[`make undeploy`](#removing-a-deployment) emptied, since it deletes them
+too. The pods' most recent events
+name the Secret; older ones may name cert-manager's, which were made later:
+
+```sh
+oc get events -n <namespace> --field-selector reason=FailedMount
+```
+
+`make deploy` makes what is missing and applies again, which changes
+nothing else:
+
+```sh
+make deploy OVERLAY=<copy of the overlay>
+```
+
+The waiting pods mount them at their next try, within about two minutes,
+and start: there is nothing to apply or restart. `oc rollout status
+deployment/fleetreg` cannot show that, because the Deployment's progress
+deadline of ten minutes has passed and it reports that at once; watch
+`oc get deployment fleetreg -n <namespace>` until it shows `2/2` instead.
 
 ## How it works
 
@@ -481,6 +517,12 @@ applied it:
   the registry front's `fleetreg-upstream` and `fleetreg-signing-key`;
 - the `CertificateRequest`s whose names start with `fleetd-` or `fleetreg-`,
   the device certificates' among them.
+
+**Deploy into the namespace again with `make deploy`**
+([Deploying step by step](#deploying-step-by-step)): `fleetreg-upstream` and
+`fleetreg-signing-key` are gone, and no manifest makes them again, so
+`oc apply -k` alone leaves the registry front's pods `Pending`. Give
+`UPSTREAM_CREDENTIALS` again if the front had upstream credentials.
 
 **The database goes with it:** the volume `fleetd-data` is deleted, and with
 it every fleet, release, device and audit entry. Devices enrolled with the
