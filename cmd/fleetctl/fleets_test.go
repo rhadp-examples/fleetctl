@@ -331,9 +331,40 @@ type waitServer struct {
 	device func(pass int) string
 	// hang makes the device list never answer, until the request is given up.
 	hang bool
-	// passesMu guards passes, the passes over the device list so far.
+	// drop, unless nil, says of the read-th read of the devices (a page of the
+	// list or one device), counting from 1, whether to close the connection
+	// without an answer, as a fleet service that cannot be reached does.
+	drop func(read int) bool
+	// fail, unless nil, gives the status to refuse the read-th read of the
+	// devices with, 0 to answer it.
+	fail func(read int) int
+	// passesMu guards passes, the passes over the device list so far, and
+	// reads, the reads of the devices so far.
 	passesMu sync.Mutex
 	passes   int
+	reads    int
+}
+
+// dropOrFail answers a read of the devices as s.drop and s.fail say, and
+// reports whether it did.
+func (s *waitServer) dropOrFail(w http.ResponseWriter) bool {
+	s.passesMu.Lock()
+	s.reads++
+	read := s.reads
+	s.passesMu.Unlock()
+	if s.drop != nil && s.drop(read) {
+		if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
+			_ = conn.Close()
+		}
+		return true
+	}
+	if s.fail != nil {
+		if status := s.fail(read); status != 0 {
+			writeError(w, status, "the test server refuses this read", "internal")
+			return true
+		}
+	}
+	return false
 }
 
 func (s *waitServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -353,6 +384,9 @@ func (s *waitServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, deviceObject(did, s.change, "r2"))
 	case r.Method == http.MethodGet && s.device != nil && strings.HasPrefix(r.URL.Path, "/api/v1/devices/") && !strings.Contains(did, "/"):
+		if s.dropOrFail(w) {
+			return
+		}
 		s.passesMu.Lock()
 		s.passes++
 		pass := s.passes
@@ -366,6 +400,9 @@ func (s *waitServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			case <-r.Context().Done():
 			case <-time.After(20 * time.Second):
 			}
+			return
+		}
+		if s.dropOrFail(w) {
 			return
 		}
 		cursor := r.URL.Query().Get("cursor")
@@ -621,6 +658,109 @@ func TestFleetSetWaitThatRunsOutPrintsTheDevicesReachedAndExitsOne(t *testing.T)
 				t.Errorf("the change was not sent first: %+v", reqs)
 			}
 		})
+	}
+}
+
+func TestFleetSetWaitGoesOnWhileTheFleetServiceCannotBeReached(t *testing.T) {
+	t.Parallel()
+	// The first reads of the device list get no answer, as when the route's
+	// load balancer refuses connections for a while; then the list answers
+	// with the member at the change.
+	s := &waitServer{change: 5,
+		drop:    func(read int) bool { return read <= 3 },
+		devices: func(int, string) string { return devicePage("", deviceObject(did1, 5, "r2")) }}
+	flags := startWaitServer(t, s)
+	stdout, stderr, exit := runFleetctl(t, nil, append([]string{"fleet", "set", "f1", "--release", "r2", "--wait", "30"}, flags...)...)
+	if exit != 0 {
+		t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
+	}
+	var out waitOutput
+	testutil.DecodeOneJSON(t, stdout, &out)
+	if out.Error != nil || out.Fleet == nil || out.Fleet.Change != 5 {
+		t.Fatalf("stdout = %s, want the fleet and no error", stdout)
+	}
+	want := []waitDevice{{DID: did1, State: "enrolled", DesiredRelease: ptr("r2"), Done: true}}
+	if !sameDevices(out.Devices, want) {
+		t.Errorf("devices = %+v, want %+v", out.Devices, want)
+	}
+	s.passesMu.Lock()
+	reads := s.reads
+	s.passesMu.Unlock()
+	if reads < 4 {
+		t.Errorf("the device list was read %d times, want the 3 that got no answer and one more", reads)
+	}
+}
+
+func TestFleetSetWaitThatRunsOutWhileTheFleetServiceCannotBeReachedSaysSoAndExitsOne(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		drop func(read int) bool
+		want []waitDevice
+	}{
+		{"never reached after the change", func(int) bool { return true }, []waitDevice{}},
+		{"reached once, then no more", func(read int) bool { return read > 1 },
+			[]waitDevice{{DID: did3, State: "enrolled", DesiredRelease: ptr("r1"), Done: false}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := &waitServer{change: 9, drop: tt.drop,
+				devices: func(int, string) string { return devicePage("", deviceObject(did3, 4, "r1")) }}
+			flags := startWaitServer(t, s)
+			start := time.Now()
+			stdout, stderr, exit := runFleetctl(t, nil, append([]string{"fleet", "set", "f1", "--release", "r2", "--wait", "2"}, flags...)...)
+			elapsed := time.Since(start)
+			if exit != 1 || elapsed < 2*time.Second || elapsed > 4*time.Second {
+				t.Errorf("exit = %d after %s, want 1 after 2 to 4 s; stdout: %s stderr: %s", exit, elapsed, stdout, stderr)
+			}
+			var out waitOutput
+			testutil.DecodeOneJSON(t, stdout, &out)
+			if out.Error == nil || out.Error.Code != 1 || out.Error.ErrorType != "timeout" {
+				t.Fatalf("stdout = %s, want the timeout envelope with the code 1", stdout)
+			}
+			for _, part := range []string{"cannot reach the fleet service at https://", "the change stays accepted"} {
+				if !strings.Contains(out.Error.Message, part) {
+					t.Errorf("message %q does not say %q", out.Error.Message, part)
+				}
+			}
+			if !sameDevices(out.Devices, tt.want) {
+				t.Errorf("devices = %+v, want %+v", out.Devices, tt.want)
+			}
+		})
+	}
+}
+
+func TestFleetSetWaitEndsAtOnceOnAnyOtherFailureOfARead(t *testing.T) {
+	t.Parallel()
+	s := &waitServer{change: 9, fail: func(read int) int { return http.StatusInternalServerError },
+		devices: func(int, string) string { return devicePage("", deviceObject(did3, 4, "r1")) }}
+	flags := startWaitServer(t, s)
+	start := time.Now()
+	stdout, stderr, exit := runFleetctl(t, nil, append([]string{"fleet", "set", "f1", "--release", "r2", "--wait", "30"}, flags...)...)
+	if elapsed := time.Since(start); exit != 1 || elapsed > 5*time.Second {
+		t.Errorf("exit = %d after %s, want 1 at once; stdout: %s stderr: %s", exit, elapsed, stdout, stderr)
+	}
+	var out waitOutput
+	testutil.DecodeOneJSON(t, stdout, &out)
+	if out.Error == nil || out.Error.Code != http.StatusInternalServerError {
+		t.Errorf("stdout = %s, want the refusal of the read", stdout)
+	}
+}
+
+func TestADeviceMetricsWaitGoesOnWhileTheFleetServiceCannotBeReached(t *testing.T) {
+	t.Parallel()
+	active := testutil.InventoryQMMetrics("active", 5, "")
+	s := &waitServer{change: 9, drop: func(read int) bool { return read <= 2 },
+		device: func(int) string { return reportingMetrics(did1, "online", 9, 9, active) }}
+	flags := startWaitServer(t, s)
+	stdout, stderr, exit := runFleetctl(t, nil, append([]string{"device", "metrics", "enable", did1, "--wait", "30"}, flags...)...)
+	if exit != 0 {
+		t.Fatalf("exit = %d, want 0; stdout: %s stderr: %s", exit, stdout, stderr)
+	}
+	out := printedMetricsWait(t, stdout)
+	if out.Error != nil || len(out.Devices) != 1 || !out.Devices[0].Done {
+		t.Errorf("stdout = %s, want the device done and no error", stdout)
 	}
 }
 

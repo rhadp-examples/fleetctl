@@ -198,13 +198,13 @@ func runMetricsChange(cmd *cobra.Command, noun, name, method, path string, body 
 		}
 	}
 	deadline := time.Now().Add(time.Duration(waitSeconds) * time.Second)
-	devices, done, err := waitForMetrics(cmd.Context(), read, change, deadline)
+	devices, done, unreachable, err := waitForMetrics(cmd.Context(), read, change, deadline)
 	if err != nil {
 		return apikit.CLIHandleError(cmd, err)
 	}
 	if !done {
-		message := fmt.Sprintf("device %q, as last read, had not reported where its metrics collection stands under change %d when %d s ran out; the change stays accepted",
-			name, change, waitSeconds)
+		message := fmt.Sprintf("device %q, as last read, had not reported where its metrics collection stands under change %d when %d s ran out%s; the change stays accepted",
+			name, change, waitSeconds, ranOutWhile(unreachable))
 		if noun == "fleet" {
 			n := 0
 			for _, d := range devices {
@@ -212,8 +212,8 @@ func runMetricsChange(cmd *cobra.Command, noun, name, method, path string, body 
 					n++
 				}
 			}
-			message = fmt.Sprintf("%d of %d members of fleet %q, as last listed, had reported where their metrics collection stands under change %d when %d s ran out; the change stays accepted",
-				n, len(devices), name, change, waitSeconds)
+			message = fmt.Sprintf("%d of %d members of fleet %q, as last listed, had reported where their metrics collection stands under change %d when %d s ran out%s; the change stays accepted",
+				n, len(devices), name, change, waitSeconds, ranOutWhile(unreachable))
 		}
 		return printWaitTimeout(cmd, message, devices)
 	}

@@ -313,6 +313,18 @@ error and exits 1; the change itself stays accepted:
  "devices": [ … ]}
 ```
 
+**A fleet service that cannot be reached does not end the wait.** The
+change was accepted before the wait began, so a listing that gets no
+answer (the cluster's load balancer refusing connections for a while, the
+fleet service restarting) is tried again a second later, until the time
+runs out. If it runs out before a listing got through again, the
+`timeout` envelope adds why: `…when 60 s ran out; by then the fleet
+service could not be reached (cannot reach the fleet service at <url>:
+<reason>); the change stays accepted`, with the members as last listed.
+Any other failure of a listing, such as a refusal by the fleet service,
+ends the wait at once with that error. The metrics commands' `--wait`
+does the same.
+
 Some waits can only run out: a member with a `render-error` keeps its
 earlier change number, and an online device whose agent is too old to
 report a change number never matches. A device in `fleet-conflict` is no
