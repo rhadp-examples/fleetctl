@@ -14,7 +14,10 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{atomic::AtomicBool, Arc, RwLock},
+    sync::{
+        atomic::{AtomicBool, AtomicI32, Ordering},
+        Arc, RwLock,
+    },
     time::Duration,
 };
 
@@ -486,8 +489,20 @@ impl MqttClientOperations for PahoBasedMqttClientOperations {
         let connect_options = paho_mqtt::ConnectOptions::try_from(&self.client_options).map_err(
             |e: paho_mqtt::Error| UStatus::fail_with_code(UCode::INVALID_ARGUMENT, e.to_string()),
         )?;
+        // Changed from 0.4.0 as published, which calls `connect`: the
+        // client's error is `Failure` both for an MQTT 5 CONNACK that refuses
+        // the connection and for an attempt that failed before any broker
+        // answered. The code the failure callback is given tells them apart:
+        // a refusal's reason code is positive, the client's own failure -1.
+        // A refusal is given as `Refused(<reason code>)`.
+        let code = Arc::new(AtomicI32::new(0));
+        let failed_with = code.clone();
         self.inner_mqtt_client
-            .connect(connect_options)
+            .connect_with_callbacks(
+                connect_options,
+                |_, _| {},
+                move |_, _, rc| failed_with.store(rc, Ordering::SeqCst),
+            )
             .await
             .map(|response| {
                 if let Some(user_data) = self.inner_mqtt_client.user_data() {
@@ -495,9 +510,13 @@ impl MqttClientOperations for PahoBasedMqttClientOperations {
                 }
             })
             .map_err(|e| {
+                let error = match (e, code.load(Ordering::SeqCst)) {
+                    (paho_mqtt::Error::Failure, rc) if rc > 0 => format!("Refused({rc})"),
+                    (e, _) => format!("{e:?}"),
+                };
                 UStatus::fail_with_code(
                     UCode::INTERNAL,
-                    format!("Failed to connect to MQTT broker: {e:?}"),
+                    format!("Failed to connect to MQTT broker: {error}"),
                 )
             })
     }
