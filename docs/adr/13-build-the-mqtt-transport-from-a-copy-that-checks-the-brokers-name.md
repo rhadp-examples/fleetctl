@@ -47,6 +47,10 @@ brackets that includes the opening bracket, which no certificate names.
 - The copy goes when a release of the crate sets `verify`, or lets its
   caller set it: the `[patch.crates-io]` entry and the directory are removed
   together, and the test of the refusal says whether the release does it.
+  Changed by
+  [ADR 44](44-tell-a-brokers-refusal-from-a-failure-on-the-device-by-the-clients-code.md):
+  the copy also gives a refusing CONNACK's reason code, and goes only when a
+  release does that as well.
 - A newer version of the crate is taken by replacing the copy and making the
   change again; the comment at the change says what it is.
 - The device image's build copies `third_party` beside `crates`

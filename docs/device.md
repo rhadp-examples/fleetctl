@@ -438,8 +438,8 @@ Every message that goes over this connection, and how, is in
 | Event | Level | When | Fields |
 |---|---|---|---|
 | `connected` | info | the broker admitted the device | `did`, `broker` |
-| `broker-unreachable` | warn | the broker cannot be reached or verified, the connection was lost, or the subscription was not taken in 5 s; back-off up to 300 s | `reason` (`connect`, `connection-lost`, `not-listening`, `invalid-address`, `client`), `retry_seconds`, `error` |
-| `broker-refused` | warn | the broker refused the device, which then counts as not enrolled; the agent keeps trying and checks its seed for a new token every 10 s | `broker`, `retry_seconds` |
+| `broker-unreachable` | warn | the broker cannot be reached or verified (its name not looked up among them), the connection was lost, or the subscription was not taken in 5 s; back-off up to 300 s | `reason` (`connect`, `connection-lost`, `not-listening`, `invalid-address`, `client`), `retry_seconds`, `error` |
+| `broker-refused` | warn | the broker answered and refused the device, which then counts as not enrolled; the agent keeps trying and checks its seed for a new token every 10 s | `broker`, `reason_code` (the CONNACK's, such as 135 Not authorized), `retry_seconds` |
 | `broker-unknown` | warn | enrolled, but the approval named no broker | `did` |
 
 ### Renewing the certificate

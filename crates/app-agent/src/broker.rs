@@ -352,20 +352,26 @@ pub enum Switched {
 /// could not be made.
 const CONNECT_FAILED: &str = "Failed to connect to MQTT broker: ";
 
-/// The client's error for a connection the broker answered and refused.
+/// What the transport says, before the CONNACK's reason code and a closing
+/// parenthesis, of a connection the broker answered and refused.
 ///
-/// The transport gives the client's error as text only, and the client has
-/// no name for an MQTT 5 reason code in a CONNACK: every refusal, Not
-/// authorized among them, is its general failure, while a broker that could
-/// not be reached, a TLS session that could not be made and a time-out each
-/// have a name of their own.
-const REFUSED: &str = "Failure";
+/// The client has no name for an MQTT 5 reason code in a CONNACK: a refusal,
+/// Not authorized among them, is its general failure, as is an attempt that
+/// failed on the device before any broker answered. The workspace's copy of
+/// the transport tells them apart by the code the client's failure callback
+/// is given, and names a refusal so (ADR 44).
+const REFUSED: &str = "Refused(";
+
+/// The client's general failure when it is no refusal: the attempt failed on
+/// the device, as when the broker's name could not be looked up.
+const FAILED_HERE: &str = "Failure";
 
 /// Why a connection could not be made.
 #[derive(Debug, PartialEq, Eq)]
 enum Failure {
-    /// The broker answered, and refused the connection.
-    Refused,
+    /// The broker answered, and refused the connection, with this reason
+    /// code in its CONNACK.
+    Refused(u8),
     /// The broker gave no answer: the reason as the log names it, and what
     /// the client said.
     Unreachable(&'static str, String),
@@ -545,10 +551,17 @@ impl Connection {
 /// by what the transport says of a failed connection.
 fn failure(message: &str) -> Failure {
     let cause = message.strip_prefix(CONNECT_FAILED).unwrap_or(message);
-    if cause == REFUSED {
-        Failure::Refused
-    } else {
-        Failure::Unreachable("connect", cause.to_string())
+    let refused = cause
+        .strip_prefix(REFUSED)
+        .and_then(|rest| rest.strip_suffix(')'))
+        .and_then(|code| code.parse().ok());
+    match refused {
+        Some(code) => Failure::Refused(code),
+        None if cause == FAILED_HERE => Failure::Unreachable(
+            "connect",
+            format!("{FAILED_HERE}: the attempt failed on the device, before any broker answered"),
+        ),
+        None => Failure::Unreachable("connect", cause.to_string()),
     }
 }
 
@@ -731,7 +744,7 @@ impl Holding<'_> {
     fn failed(&mut self, failure: Failure) -> Option<Duration> {
         let with_new = self.with_new();
         match failure {
-            Failure::Refused if with_new => {
+            Failure::Refused(_) if with_new => {
                 // The broker does not take the new certificate. The device
                 // keeps what it had, and connects with it at once.
                 renewal::give_up(&self.state);
@@ -740,13 +753,17 @@ impl Holding<'_> {
                 }
                 Some(Duration::ZERO)
             }
-            Failure::Refused => {
+            Failure::Refused(reason_code) => {
                 self.new_next();
                 let wait = self.back_off.wait();
                 hostlink::log(
                     "warn",
                     "broker-refused",
-                    json!({"broker": self.address, "retry_seconds": wait.as_secs()}),
+                    json!({
+                        "broker": self.address,
+                        "reason_code": reason_code,
+                        "retry_seconds": wait.as_secs(),
+                    }),
                 );
                 if token_changed(self.options, &self.state) {
                     return None;
@@ -926,10 +943,24 @@ mod tests {
     #[test]
     fn tells_a_refusal_from_a_broker_that_gave_no_answer() {
         assert_eq!(
-            failure("Failed to connect to MQTT broker: Failure"),
-            Failure::Refused
+            failure("Failed to connect to MQTT broker: Refused(135)"),
+            Failure::Refused(135)
+        );
+        assert_eq!(
+            failure("Failed to connect to MQTT broker: Refused(137)"),
+            Failure::Refused(137)
         );
         for (said, cause) in [
+            // The client's general failure without a reason code is its own:
+            // no broker answered, as when the broker's name was not found.
+            (
+                "Failed to connect to MQTT broker: Failure",
+                "Failure: the attempt failed on the device, before any broker answered",
+            ),
+            (
+                "Failed to connect to MQTT broker: Refused(nothing)",
+                "Refused(nothing)",
+            ),
             (
                 "Failed to connect to MQTT broker: TcpTlsConnectFailure",
                 "TcpTlsConnectFailure",
